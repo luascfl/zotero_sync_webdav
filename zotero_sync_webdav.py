@@ -2093,6 +2093,7 @@ def clear_stale_review_duplicate_tags(
     parent_index: List[dict],
     stats: dict,
     tag_name: str = REVIEW_DUPLICATE_TAG,
+    mutate_items: bool = True,
 ) -> None:
     """Remove tags antigas dos itens que não foram marcados como risco nesta execução."""
     current_keys = stats.setdefault('current_review_duplicate_keys', set())
@@ -2104,7 +2105,8 @@ def clear_stale_review_duplicate_tags(
         tags = ((entry.get('item') or {}).get('data') or {}).get('tags') or []
         if not any(isinstance(tag, dict) and tag.get("tag") == tag_name for tag in tags):
             continue
-        if remove_review_tag_from_item(zot, item_key, item=entry.get('item'), tag_name=tag_name):
+        item_arg = entry.get('item') if mutate_items else copy.deepcopy(entry.get('item'))
+        if remove_review_tag_from_item(zot, item_key, item=item_arg, tag_name=tag_name):
             stats['review_tags_removed'] += 1
 
 
@@ -2283,6 +2285,15 @@ class ZoteroLibraryCache:
         self.items: dict[str, dict] = {}
         self.last_mode = "none"
         self._loaded = False
+        self._revision = 0
+        self._views: dict[str, tuple[int, List[dict]]] = {}
+
+    def _bump_revision(self) -> None:
+        self._revision += 1
+        self._views.clear()
+
+    def has_snapshot(self) -> bool:
+        return self._loaded and (self.last_mode != "none" or self.version > 0 or self._revision > 0)
 
     def _load(self) -> None:
         """Lê o snapshot do disco; qualquer inconsistência descarta tudo e força recarga completa."""
@@ -2305,6 +2316,7 @@ class ZoteroLibraryCache:
             logging.warning("[SNAPSHOT] Snapshot ignorado (%s); será feita recarga completa.", exc)
             return
         self.items, self.version, self.full_at = items, version, full_at
+        self._bump_revision()
 
     def _save(self) -> None:
         payload = {
@@ -2334,6 +2346,7 @@ class ZoteroLibraryCache:
         self.version = version
         self.full_at = self._now()
         self.last_mode = "full"
+        self._bump_revision()
         self._save()
         logging.info("[SNAPSHOT] Recarga completa: %d itens na versão %d.", len(self.items), version)
 
@@ -2357,6 +2370,7 @@ class ZoteroLibraryCache:
             removed += self.items.pop(key, None) is not None
         self.version = version
         self.last_mode = "incremental"
+        self._bump_revision()
         self._save()
         logging.info(
             "[SNAPSHOT] Incremental: %d alterados, %d removidos, %d itens na versão %d.",
@@ -2388,31 +2402,50 @@ class ZoteroLibraryCache:
         self._fetch_full(current)
         return self.last_mode
 
-    def attachments(self) -> List[dict]:
-        """Anexos do mais recente ao mais antigo, como cópias independentes do snapshot."""
-        found = [item for item in self.items.values() if (item.get("data") or {}).get("itemType") == "attachment"]
-        return self._sorted_copies(found)
+    def attachments(self, read_only: bool = False) -> List[dict]:
+        """Anexos do mais recente ao mais antigo; por padrão devolve cópias independentes do snapshot."""
+        view = self._get_view(
+            "attachments",
+            lambda: [item for item in self.items.values() if (item.get("data") or {}).get("itemType") == "attachment"],
+        )
+        return view if read_only else copy.deepcopy(view)
 
-    def bibliographic_items(self) -> List[dict]:
+    def bibliographic_items(self, read_only: bool = False) -> List[dict]:
         """Itens top-level não-anexo com título, do mais recente ao mais antigo."""
-        found = [
-            item for item in self.items.values()
-            if not (item.get("data") or {}).get("parentItem")
-            and (item.get("data") or {}).get("itemType") != "attachment"
-            and (item.get("data") or {}).get("title")
-        ]
-        return self._sorted_copies(found)
+        view = self._get_view(
+            "bibliographic_items",
+            lambda: [
+                item for item in self.items.values()
+                if not (item.get("data") or {}).get("parentItem")
+                and (item.get("data") or {}).get("itemType") != "attachment"
+                and (item.get("data") or {}).get("title")
+            ],
+        )
+        return view if read_only else copy.deepcopy(view)
 
-    def all_items(self) -> List[dict]:
-        """Todos os itens do snapshot, sem anotações, como cópias independentes."""
-        return self._sorted_copies(list(self.items.values()))
+    def all_items(self, read_only: bool = False) -> List[dict]:
+        """Todos os itens do snapshot, sem anotações; por padrão devolve cópias independentes."""
+        view = self._get_view("all_items", lambda: list(self.items.values()))
+        return view if read_only else copy.deepcopy(view)
+
+    def _get_view(self, view_name: str, builder) -> List[dict]:
+        cached = self._views.get(view_name)
+        if cached is not None and cached[0] == self._revision:
+            return cached[1]
+        ordered = self._sort_items(builder())
+        self._views[view_name] = (self._revision, ordered)
+        return ordered
+
+    @staticmethod
+    def _sort_items(items: List[dict]) -> List[dict]:
+        ordered = sorted(items, key=lambda item: item.get("key") or "")
+        ordered.sort(key=lambda item: (item.get("data") or {}).get("dateAdded") or "", reverse=True)
+        return ordered
 
     @staticmethod
     def _sorted_copies(items: List[dict]) -> List[dict]:
         # Os chamadores alteram os itens que recebem; cópias impedem que isso vaze para o snapshot.
-        ordered = sorted(items, key=lambda item: item.get("key") or "")
-        ordered.sort(key=lambda item: (item.get("data") or {}).get("dateAdded") or "", reverse=True)
-        return copy.deepcopy(ordered)
+        return copy.deepcopy(ZoteroLibraryCache._sort_items(items))
 
 
 _LIBRARY_CACHE: ZoteroLibraryCache | None = None
@@ -2502,6 +2535,9 @@ def collect_all_attachments_full(
 def collect_all_attachments(
     zot: zotero.Zotero,
     stats: dict,
+    refresh: bool = True,
+    read_only: bool = False,
+    include_indexes: bool = True,
 ) -> Tuple[List[dict], dict, dict]:
     """Anexos da biblioteca inteira, a partir do snapshot incremental.
 
@@ -2509,14 +2545,25 @@ def collect_all_attachments(
     de "recentes" deixava anexos antigos fora da comparação e gerava duplicatas. Se o
     snapshot falhar de qualquer forma, volta à listagem completa pela API.
     """
+    if read_only and include_indexes:
+        raise ValueError("collect_all_attachments requer read_only=False quando include_indexes=True.")
     try:
         cache = get_library_cache(zot)
-        cache.refresh()
-        items = cache.attachments()
+        has_snapshot = (
+            cache.has_snapshot()
+            if hasattr(cache, "has_snapshot")
+            else bool(getattr(cache, "_loaded", False))
+        )
+        if refresh or not has_snapshot:
+            cache.refresh()
+        items = cache.attachments(read_only=read_only)
     except Exception as exc:
         logging.warning("[SNAPSHOT] Snapshot indisponível (%s); usando listagem completa de anexos.", exc)
         return collect_all_attachments_full(zot, stats)
     stats['library_fetch_mode'] = cache.last_mode
+    if not include_indexes:
+        stats['zotero_attachments_scanned'] = len(items)
+        return items, {}, {}
     return index_attachment_items(items, stats)
 
 
@@ -2558,12 +2605,23 @@ def collect_all_bibliographic_items_full(zot: zotero.Zotero, stats: dict) -> Lis
     return all_items
 
 
-def collect_all_bibliographic_items(zot: zotero.Zotero, stats: dict) -> List[dict]:
+def collect_all_bibliographic_items(
+    zot: zotero.Zotero,
+    stats: dict,
+    refresh: bool = True,
+    read_only: bool = False,
+) -> List[dict]:
     """Itens bibliográficos top-level, a partir do snapshot incremental, para evitar anexos soltos duplicadores."""
     try:
         cache = get_library_cache(zot)
-        cache.refresh()
-        all_items = cache.bibliographic_items()
+        has_snapshot = (
+            cache.has_snapshot()
+            if hasattr(cache, "has_snapshot")
+            else bool(getattr(cache, "_loaded", False))
+        )
+        if refresh or not has_snapshot:
+            cache.refresh()
+        all_items = cache.bibliographic_items(read_only=read_only)
         stats['library_fetch_mode'] = cache.last_mode
     except Exception as exc:
         logging.warning("[SNAPSHOT] Snapshot indisponível (%s); usando listagem completa de itens.", exc)
@@ -2828,6 +2886,7 @@ def run_safe_bibliographic_duplicate_cleanup(
     zot: zotero.Zotero,
     stats: dict,
     key_to_path: Dict[str, str],
+    refresh: bool = True,
 ) -> bool:
     """Remove automaticamente duplicatas bibliográficas comprovadamente redundantes."""
     stats.setdefault('bibliographic_duplicate_groups', 0)
@@ -2837,7 +2896,12 @@ def run_safe_bibliographic_duplicate_cleanup(
     stats.setdefault('review_tags_applied', 0)
 
     try:
-        bibliographic_items = collect_all_bibliographic_items(zot, stats)
+        bibliographic_items = collect_all_bibliographic_items(
+            zot,
+            stats,
+            refresh=refresh,
+            read_only=True,
+        )
         parent_index = build_bibliographic_parent_index(bibliographic_items)
     except Exception as exc:
         stats['errors'] += 1
@@ -2904,7 +2968,7 @@ def run_safe_bibliographic_duplicate_cleanup(
                     zot,
                     duplicate_key,
                     f"duplicata bibliográfica preservada: {reason}",
-                    item=duplicate.get('item'),
+                    item=copy.deepcopy(duplicate.get('item')),
                 ):
                     stats['review_tags_applied'] += 1
                 logging.warning(
@@ -2915,17 +2979,20 @@ def run_safe_bibliographic_duplicate_cleanup(
                 continue
 
             try:
-                before_collections = set((keeper.get('item') or {}).get('data', {}).get('collections') or [])
+                keeper_copy = dict(keeper)
+                if keeper.get('item') is not None:
+                    keeper_copy['item'] = copy.deepcopy(keeper['item'])
+                before_collections = set((keeper_copy.get('item') or {}).get('data', {}).get('collections') or [])
                 before_tags = {
                     tag.get('tag')
-                    for tag in (keeper.get('item') or {}).get('data', {}).get('tags', [])
+                    for tag in (keeper_copy.get('item') or {}).get('data', {}).get('tags', [])
                     if tag.get('tag')
                 }
-                merge_duplicate_metadata_into_keeper(zot, keeper, duplicate)
-                after_collections = set((keeper.get('item') or {}).get('data', {}).get('collections') or [])
+                merge_duplicate_metadata_into_keeper(zot, keeper_copy, duplicate)
+                after_collections = set((keeper_copy.get('item') or {}).get('data', {}).get('collections') or [])
                 after_tags = {
                     tag.get('tag')
-                    for tag in (keeper.get('item') or {}).get('data', {}).get('tags', [])
+                    for tag in (keeper_copy.get('item') or {}).get('data', {}).get('tags', [])
                     if tag.get('tag')
                 }
                 if before_collections != after_collections or before_tags != after_tags:
@@ -3153,8 +3220,8 @@ def run_duplicates_report_mode() -> None:
     if not os.path.isdir(TARGET_FOLDER):
         raise SystemExit(f'Pasta alvo não encontrada: {TARGET_FOLDER}')
     stats: dict = defaultdict(int)
-    attachments, _, _ = collect_all_attachments(zot, stats)
-    bibliographic_items = collect_all_bibliographic_items(zot, stats)
+    attachments, _, _ = collect_all_attachments(zot, stats, read_only=True, include_indexes=False)
+    bibliographic_items = collect_all_bibliographic_items(zot, stats, refresh=False, read_only=True)
     parent_items_by_key = build_item_by_key(bibliographic_items)
     collection_by_key, _, _ = build_collection_path_model(fetch_zotero_collections(zot))
     pdf_paths = collect_all_pdfs(TARGET_FOLDER, stats)
@@ -3295,7 +3362,11 @@ def run_library_health_mode() -> None:
         zot = connect_zotero_client(require_target=False)
         cache = get_library_cache(zot)
         cache.refresh()
-        report = build_library_health_report(cache.all_items(), fetch_zotero_collections(zot))
+        try:
+            health_items = cache.all_items(read_only=True)
+        except TypeError:
+            health_items = cache.all_items()
+        report = build_library_health_report(health_items, fetch_zotero_collections(zot))
     except Exception as exc:
         # Só o tipo do erro: a mensagem pode ecoar detalhes da requisição num log público.
         print(f"## Saúde da biblioteca Zotero\n\nFalha ao consultar a API do Zotero: {type(exc).__name__}.")
@@ -3313,7 +3384,12 @@ def run_diagnostic_mode() -> None:
         raise SystemExit(f'❌ Falha na conexão: {exc}')
 
     print('\n📥 Buscando TODOS os anexos da biblioteca...')
-    attachments, _, _ = collect_all_attachments(client, {'zotero_attachments_scanned': 0})
+    attachments, _, _ = collect_all_attachments(
+        client,
+        {'zotero_attachments_scanned': 0},
+        read_only=True,
+        include_indexes=False,
+    )
     print('\n🔍 Verificando duplicatas...')
     duplicate_groups = build_duplicate_groups(attachments)
     print(f"\n📂 Verificando PDFs ausentes no Zotero (pasta: {TARGET_FOLDER})...")
@@ -3535,7 +3611,12 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
         raise SystemExit(f'❌ Falha na conexão: {exc}')
 
     print('📥 Buscando todos os anexos...')
-    attachments, _, _ = collect_all_attachments(client, {'zotero_attachments_scanned': 0})
+    attachments, _, _ = collect_all_attachments(
+        client,
+        {'zotero_attachments_scanned': 0},
+        read_only=True,
+        include_indexes=False,
+    )
     print('\n🔍 Detectando duplicatas de PDFs...')
     groups = build_duplicate_groups(attachments)
 
@@ -6731,6 +6812,7 @@ def reconcile_drive_collection_paths(
     stats: dict,
     ambiguous_drive_names: set[str],
     move_evidence: dict[tuple[str, str], set] | None = None,
+    mutate_items: bool = True,
 ) -> None:
     """Alinha a coleção do Zotero ao caminho real já existente no drive quando houver conteúdo."""
     stats.setdefault('drive_authoritative_collection_updates', 0)
@@ -6788,6 +6870,7 @@ def reconcile_drive_collection_paths(
             drive_collection_key,
             collection_by_key,
             item=target_item,
+            mutate_item=mutate_items,
         ):
             stats['drive_authoritative_collection_updates'] += 1
             if move_evidence is not None:
@@ -7200,6 +7283,7 @@ def sync_item_collections_to_drive_collection(
     drive_collection_key: str | None,
     collection_by_key: dict[str, dict],
     item: dict | None = None,
+    mutate_item: bool = True,
 ) -> bool:
     """Torna a coleção do drive a fonte de verdade entre as coleções espelhadas."""
     if not item_key or not drive_collection_key or drive_collection_key not in collection_by_key:
@@ -7233,7 +7317,7 @@ def sync_item_collections_to_drive_collection(
             return False
         item_data["collections"] = new_collections
         zot.update_item(sanitize_zotero_update_payload(item_data))
-        if item is not None:
+        if item is not None and mutate_item:
             item["data"] = item_data
         logging.info(
             "[COLLECTION] Item %s agora segue a coleção do drive %s (antes=%s, depois=%s).",
@@ -8703,12 +8787,17 @@ def run_recover_orphans_mode(dry_run: bool = False) -> None:
         'renamed_webdav': 0,
         'moved_drive_files_to_collection': 0,
     }
-    (all_attachments, existing_filenames, existing_filenames_aggressive) = collect_all_attachments(zot, stats)
+    (all_attachments, existing_filenames, existing_filenames_aggressive) = collect_all_attachments(
+        zot,
+        stats,
+        read_only=True,
+        include_indexes=False,
+    )
     
     collections = fetch_zotero_collections(zot)
     collection_by_key, children_map, collection_path_to_key = build_collection_path_model(collections)
     
-    parent_items = collect_all_bibliographic_items(zot, stats)
+    parent_items = collect_all_bibliographic_items(zot, stats, refresh=False, read_only=True)
     parent_items_by_key = build_item_by_key(parent_items)
     
     drive_name_index, drive_aggressive_index, drive_path_index, drive_path_aggressive_index, drive_hash_index = build_drive_pdf_index(TARGET_FOLDER, stats)
@@ -9022,6 +9111,7 @@ def run_sync_mode(notification_policy: dict | None = None):
 
     # 2. Coletar TODOS os anexos existentes no Zotero
     print("\nColetando anexos da biblioteca Zotero... (pode levar alguns instantes)")
+    snapshot_dirty = False
     try:
         (
             all_attachments,
@@ -9053,8 +9143,9 @@ def run_sync_mode(notification_policy: dict | None = None):
             all_attachments,
             existing_filenames,
             existing_filenames_aggressive,
-        ) = collect_all_attachments(zot, stats)
+        ) = collect_all_attachments(zot, stats, refresh=True)
         stats['zotero_unique_filenames'] = len(existing_filenames)
+        snapshot_dirty = False
 
     desktop_recognition_changed = recognize_standalone_pdf_attachments(
         all_attachments,
@@ -9066,12 +9157,19 @@ def run_sync_mode(notification_policy: dict | None = None):
             all_attachments,
             existing_filenames,
             existing_filenames_aggressive,
-        ) = collect_all_attachments(zot, stats)
+        ) = collect_all_attachments(zot, stats, refresh=True)
         stats['zotero_unique_filenames'] = len(existing_filenames)
+        snapshot_dirty = False
 
     print("\nColetando itens bibliográficos para evitar anexos soltos duplicadores...")
     try:
-        bibliographic_items = collect_all_bibliographic_items(zot, stats)
+        bibliographic_items = collect_all_bibliographic_items(
+            zot,
+            stats,
+            refresh=snapshot_dirty,
+            read_only=True,
+        )
+        snapshot_dirty = False
         bibliographic_parent_index = build_bibliographic_parent_index(bibliographic_items)
         stats['zotero_bibliographic_indexed'] = len(bibliographic_parent_index)
         parent_items_by_key = build_item_by_key(bibliographic_items)
@@ -9101,13 +9199,15 @@ def run_sync_mode(notification_policy: dict | None = None):
             all_attachments,
             existing_filenames,
             existing_filenames_aggressive,
-        ) = collect_all_attachments(zot, stats)
+        ) = collect_all_attachments(zot, stats, refresh=True)
         stats['zotero_unique_filenames'] = len(existing_filenames)
+        snapshot_dirty = False
 
     collections = fetch_zotero_collections(zot)
     if reconcile_collection_folder_renames(
         zot, collections, all_attachments, parent_items_by_key, TARGET_FOLDER, stats, drive_scan,
     ):
+        snapshot_dirty = True
         collections = fetch_zotero_collections(zot)
     collection_by_key, collection_children, collection_path_to_key = build_collection_path_model(collections)
     if ensure_drive_content_collections(
@@ -9117,6 +9217,7 @@ def run_sync_mode(notification_policy: dict | None = None):
         collection_path_to_key,
         stats,
     ):
+        snapshot_dirty = True
         collections = fetch_zotero_collections(zot)
         collection_by_key, collection_children, collection_path_to_key = build_collection_path_model(collections)
     ensure_unified_vault_collection_directories(collection_by_key, TARGET_FOLDER, stats)
@@ -9141,6 +9242,7 @@ def run_sync_mode(notification_policy: dict | None = None):
             ambiguous_name,
         )
     collection_move_evidence: dict[tuple[str, str], set] = {}
+    before_collection_updates = stats['drive_authoritative_collection_updates']
     reconcile_drive_collection_paths(
         zot,
         all_attachments,
@@ -9153,7 +9255,10 @@ def run_sync_mode(notification_policy: dict | None = None):
         stats,
         ambiguous_drive_names,
         collection_move_evidence,
+        mutate_items=False,
     )
+    if stats['drive_authoritative_collection_updates'] != before_collection_updates:
+        snapshot_dirty = True
     desktop_import_available = ensure_desktop_recognizer_available(stats)
 
 
@@ -9259,13 +9364,15 @@ def run_sync_mode(notification_policy: dict | None = None):
                         parent_items_by_key.get(attachment_parent_key)
                         if attachment_parent_key else attachment_item
                     )
-                    sync_item_collections_to_drive_collection(
+                    if sync_item_collections_to_drive_collection(
                         zot,
                         target_item_key,
                         drive_collection_key,
                         collection_by_key,
                         item=target_item,
-                    )
+                        mutate_item=False,
+                    ):
+                        snapshot_dirty = True
                 expected_filename = os.path.basename(get_filename_from_item(attachment_item)) if attachment_item else file_name
                 desired_location = attachment_target_location(
                     attachment_item or {'data': {'key': zotero_key}},
@@ -9417,9 +9524,11 @@ def run_sync_mode(notification_policy: dict | None = None):
                                 canonical_path = updated_path
                                 local_copy_name = metadata_name
                                 stats['renamed_local'] += 1
+                                snapshot_dirty = True
                         if zotero_name != metadata_name:
                             if update_zotero_attachment_filename(zot, canonical_key, metadata_name, attachment_item):
                                 stats['canonical_attachment_names'] += 1
+                                snapshot_dirty = True
                             zotero_name = metadata_name
                             if attachment_item:
                                 attachment_item.setdefault('data', {})['filename'] = metadata_name
@@ -9446,6 +9555,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                                 entry['filename'] = zotero_name
                                 key_to_path[canonical_key] = updated_path
                                 stats['renamed_local'] += 1
+                                snapshot_dirty = True
 
                         new_path = enforce_drive_canonical_name(file_path, zotero_name, file_hash, stats)
                         if new_path != file_path:
@@ -9465,6 +9575,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                             entry_info['original'] = webdav_name
                             entry_info['dateModified'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
                             stats['renamed_local'] += 1
+                            snapshot_dirty = True
                             logging.info("[CASO 3] Zotero atualizado para nome não-cópia do drive: '%s'.", webdav_name)
                         canonical_name = webdav_name
                     elif webdav_mtime > zotero_mtime:
@@ -9476,6 +9587,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                             entry_info['original'] = webdav_name
                             entry_info['dateModified'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
                             stats['renamed_local'] += 1
+                            snapshot_dirty = True
                             logging.info("[CASO 3] Zotero atualizado para o nome mais recente do drive: '%s'.", webdav_name)
 
                         canonical_drive_path = os.path.join(os.path.dirname(file_path), zotero_name)
@@ -9490,6 +9602,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                                 entry['filename'] = zotero_name
                                 key_to_path[canonical_key] = updated_path
                                 stats['renamed_local'] += 1
+                                snapshot_dirty = True
 
                         new_path = enforce_drive_canonical_name(file_path, zotero_name, file_hash, stats)
                         if new_path != file_path:
@@ -9548,9 +9661,10 @@ def run_sync_mode(notification_policy: dict | None = None):
                         zot,
                         candidate['key'],
                         f"candidato ambíguo para anexo bloqueado: {file_name}",
-                        item=candidate.get('item'),
+                        item=copy.deepcopy(candidate.get('item')),
                     ):
                         stats['review_tags_applied'] += 1
+                        snapshot_dirty = True
                 logging.warning(
                     "[DUP-RISK] '%s' parece pertencer a mais de um item bibliográfico existente. "
                     "Upload bloqueado para não criar nova duplicata. Candidatos: %s",
@@ -9624,6 +9738,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                     continue
 
                 stats['added'] += 1
+                snapshot_dirty = True
                 if parent_key:
                     stats['attached_to_existing_parent'] += 1
 
@@ -9655,12 +9770,13 @@ def run_sync_mode(notification_policy: dict | None = None):
                     register_local_hash(hash_index, key_to_path, new_key, local_path, info)
 
                 if parent_key and drive_collection_key and final_parent_key == parent_key and normalize_aggressive(file_name) not in ambiguous_drive_names:
-                    sync_item_collections_to_drive_collection(
+                    if sync_item_collections_to_drive_collection(
                         zot,
                         parent_key,
                         drive_collection_key,
                         collection_by_key,
-                    )
+                    ):
+                        snapshot_dirty = True
 
                 if final_parent_key and not parent_key:
                     logging.info(
@@ -9690,30 +9806,59 @@ def run_sync_mode(notification_policy: dict | None = None):
 
 
 
-        cleanup_changed = run_safe_bibliographic_duplicate_cleanup(zot, stats, key_to_path)
+        before_cleanup_review_tags = stats['review_tags_applied']
+        before_cleanup_merges = stats['merged_duplicate_metadata']
+        cleanup_changed = run_safe_bibliographic_duplicate_cleanup(
+            zot,
+            stats,
+            key_to_path,
+            refresh=snapshot_dirty,
+        )
+        snapshot_dirty = (
+            cleanup_changed
+            or stats['review_tags_applied'] != before_cleanup_review_tags
+            or stats['merged_duplicate_metadata'] != before_cleanup_merges
+        )
         if cleanup_changed:
             logging.info("[DUP-BIB] Biblioteca alterada por limpeza automática. Recarregando anexos antes de Zotero -> drive.")
             (
                 all_attachments,
                 existing_filenames,
                 existing_filenames_aggressive,
-            ) = collect_all_attachments(zot, stats)
+            ) = collect_all_attachments(zot, stats, refresh=True)
             stats['zotero_unique_filenames'] = len(existing_filenames)
+            snapshot_dirty = False
             expected_path_index, expected_path_aggressive_index = build_expected_attachment_path_indexes(
                 all_attachments,
                 parent_items_by_key,
                 collection_by_key,
             )
         try:
-            refreshed_bibliographic_items = collect_all_bibliographic_items(zot, stats)
+            refreshed_bibliographic_items = collect_all_bibliographic_items(
+                zot,
+                stats,
+                refresh=snapshot_dirty,
+                read_only=True,
+            )
+            snapshot_dirty = False
             refreshed_parent_index = build_bibliographic_parent_index(refreshed_bibliographic_items)
-            clear_stale_review_duplicate_tags(zot, refreshed_parent_index, stats)
+            before_tags_removed = stats['review_tags_removed']
+            clear_stale_review_duplicate_tags(
+                zot,
+                refreshed_parent_index,
+                stats,
+                mutate_items=False,
+            )
+            if stats['review_tags_removed'] != before_tags_removed:
+                snapshot_dirty = True
         except Exception as exc:
             stats['errors'] += 1
             logging.warning("[TAG] Falha ao limpar tags de revisão antigas: %s", exc)
 
         logging.info("[ZOT->DRIVE] Iniciando reconciliação Zotero -> drive para anexos ausentes.")
         drive_name_index, drive_aggressive_index, drive_path_index, drive_path_aggressive_index, drive_hash_index = build_drive_pdf_index(TARGET_FOLDER, stats)
+        before_materialize_canonical = stats['canonical_attachment_names']
+        before_materialize_renamed = stats['renamed_local']
         materialize_zotero_attachments_to_drive(
             zot,
             all_attachments,
@@ -9728,6 +9873,12 @@ def run_sync_mode(notification_policy: dict | None = None):
             stats,
             tie_conflicts,
         )
+        if (
+            stats['canonical_attachment_names'] != before_materialize_canonical
+            or stats['renamed_local'] != before_materialize_renamed
+        ):
+            snapshot_dirty = True
+        before_post_collection_updates = stats['drive_authoritative_collection_updates']
         reconcile_drive_collection_paths(
             zot,
             all_attachments,
@@ -9740,10 +9891,14 @@ def run_sync_mode(notification_policy: dict | None = None):
             stats,
             ambiguous_drive_names,
             collection_move_evidence,
+            mutate_items=False,
         )
+        if stats['drive_authoritative_collection_updates'] != before_post_collection_updates:
+            snapshot_dirty = True
         if prune_superseded_collections(
             zot, fetch_zotero_collections(zot), TARGET_FOLDER, collection_move_evidence, stats,
         ):
+            snapshot_dirty = True
             collections = fetch_zotero_collections(zot)
             collection_by_key, collection_children, collection_path_to_key = build_collection_path_model(collections)
     except Exception as e:
@@ -9753,9 +9908,21 @@ def run_sync_mode(notification_policy: dict | None = None):
     if web_cache_enabled():
         try:
             publish_sync_status(stats, "running", "Atualizando cache de leitura web")
-            cache_attachments, _, _ = collect_all_attachments(zot, stats)
+            cache_attachments, _, _ = collect_all_attachments(
+                zot,
+                stats,
+                refresh=snapshot_dirty,
+                read_only=True,
+                include_indexes=False,
+            )
+            snapshot_dirty = False
             cache_parents = build_item_by_key(
-                collect_all_bibliographic_items(zot, stats)
+                collect_all_bibliographic_items(
+                    zot,
+                    stats,
+                    refresh=False,
+                    read_only=True,
+                )
             )
             reconcile_zotero_web_cache(
                 cache_attachments,
