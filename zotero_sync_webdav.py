@@ -6613,23 +6613,15 @@ def reconcile_drive_collection_paths(
             filename = metadata_filename
         current_location = attachment_target_location(item, filename, parent_items_by_key, collection_by_key)
 
-        local_path = key_to_path.get(key) or get_latest_pdf_path(os.path.join(LOCAL_COPY_DIR, key))
-        if not local_path or not os.path.exists(local_path):
-            continue
-        local_hash = compute_sha256(local_path)
-        if not local_hash:
-            continue
-
         norm_name = normalize_filename(filename)
         norm_name_aggressive = normalize_aggressive(filename)
         candidate_path = (
             drive_name_index.get(norm_name)
             or drive_aggressive_index.get(norm_name_aggressive)
         )
-        if not candidate_path or not os.path.exists(candidate_path):
+        if not candidate_path:
             continue
-        candidate_hash = compute_sha256(candidate_path)
-        if not candidate_hash or candidate_hash != local_hash:
+        if normalize_aggressive(os.path.basename(candidate_path)) in ambiguous_drive_names:
             continue
 
         relative_drive_path = relpath_from_root(TARGET_FOLDER, candidate_path)
@@ -6637,9 +6629,17 @@ def reconcile_drive_collection_paths(
             relative_drive_path,
             collection_path_to_key,
         )
-        if normalize_aggressive(os.path.basename(candidate_path)) in ambiguous_drive_names:
-            continue
         if not drive_collection_key or drive_collection_key == current_location['collection_key']:
+            continue
+
+        local_path = key_to_path.get(key) or get_latest_pdf_path(os.path.join(LOCAL_COPY_DIR, key))
+        if not local_path or not os.path.exists(local_path) or not os.path.exists(candidate_path):
+            continue
+        local_hash = compute_sha256(local_path)
+        if not local_hash:
+            continue
+        candidate_hash = compute_sha256(candidate_path)
+        if not candidate_hash or candidate_hash != local_hash:
             continue
 
         target_item_key = data.get('parentItem') or key

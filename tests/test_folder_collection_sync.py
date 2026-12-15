@@ -425,6 +425,170 @@ class MoveEvidenceTests(FolderSyncCase):
         self.assertFalse((self.root / "Antiga").exists())
         self.assertTrue((self.root / "Nova" / "Doc - Silva 2024.pdf").exists())
 
+    def test_reconcile_skips_hashing_for_aligned_unmapped_and_ambiguous_pdfs(self):
+        class NoWriteZotero(FakeZotero):
+            def item(self, key):
+                raise AssertionError("Zotero API should not be queried for skipped items")
+
+            def update_item(self, item):
+                raise AssertionError("Zotero API should not be updated for skipped items")
+
+        aligned_pdf = self.pdf("Nova/Aligned - Silva 2024.pdf", b"aligned")
+        unmapped_pdf = self.pdf("SemColecao/Unmapped - Silva 2024.pdf", b"unmapped")
+        ambiguous_pdf = self.pdf("Nova/Ambiguous - Silva 2024.pdf", b"ambiguous")
+
+        local_aligned = Path(self.tmp.name) / "local_aligned.pdf"
+        local_unmapped = Path(self.tmp.name) / "local_unmapped.pdf"
+        local_ambiguous = Path(self.tmp.name) / "local_ambiguous.pdf"
+        local_missing_drive = Path(self.tmp.name) / "local_missing_drive.pdf"
+        for p, payload in (
+            (local_aligned, b"aligned"),
+            (local_unmapped, b"unmapped"),
+            (local_ambiguous, b"ambiguous"),
+            (local_missing_drive, b"missing"),
+        ):
+            p.write_bytes(payload)
+
+        parents = {
+            "P_ALIGNED": {"key": "P_ALIGNED", "data": {
+                "key": "P_ALIGNED", "itemType": "journalArticle", "title": "Aligned", "date": "2024",
+                "creators": [{"creatorType": "author", "lastName": "Silva"}], "collections": ["NEW"],
+            }},
+            "P_UNMAPPED": {"key": "P_UNMAPPED", "data": {
+                "key": "P_UNMAPPED", "itemType": "journalArticle", "title": "Unmapped", "date": "2024",
+                "creators": [{"creatorType": "author", "lastName": "Silva"}], "collections": ["OLD"],
+            }},
+            "P_AMBIG": {"key": "P_AMBIG", "data": {
+                "key": "P_AMBIG", "itemType": "journalArticle", "title": "Ambiguous", "date": "2024",
+                "creators": [{"creatorType": "author", "lastName": "Silva"}], "collections": ["OLD"],
+            }},
+            "P_MISSING": {"key": "P_MISSING", "data": {
+                "key": "P_MISSING", "itemType": "journalArticle", "title": "Missing", "date": "2024",
+                "creators": [{"creatorType": "author", "lastName": "Silva"}], "collections": ["OLD"],
+            }},
+        }
+        attachments = [
+            {"key": "A_ALIGNED", "data": {
+                "key": "A_ALIGNED", "itemType": "attachment", "parentItem": "P_ALIGNED",
+                "filename": "Aligned - Silva 2024.pdf", "contentType": "application/pdf",
+            }},
+            {"key": "A_UNMAPPED", "data": {
+                "key": "A_UNMAPPED", "itemType": "attachment", "parentItem": "P_UNMAPPED",
+                "filename": "Unmapped - Silva 2024.pdf", "contentType": "application/pdf",
+            }},
+            {"key": "A_AMBIG", "data": {
+                "key": "A_AMBIG", "itemType": "attachment", "parentItem": "P_AMBIG",
+                "filename": "Ambiguous - Silva 2024.pdf", "contentType": "application/pdf",
+            }},
+            {"key": "A_MISSING", "data": {
+                "key": "A_MISSING", "itemType": "attachment", "parentItem": "P_MISSING",
+                "filename": "Missing - Silva 2024.pdf", "contentType": "application/pdf",
+            }},
+        ]
+        collections = [make_collection("OLD", "Antiga", version=5), make_collection("NEW", "Nova", version=2)]
+        by_key, _c, path_to_key = zsync.build_collection_path_model(collections)
+        drive_name_index = {
+            zsync.normalize_filename("Aligned - Silva 2024.pdf"): str(aligned_pdf),
+            zsync.normalize_filename("Unmapped - Silva 2024.pdf"): str(unmapped_pdf),
+            zsync.normalize_filename("Ambiguous - Silva 2024.pdf"): str(ambiguous_pdf),
+        }
+        drive_aggressive_index = {
+            zsync.normalize_aggressive("Aligned - Silva 2024.pdf"): str(aligned_pdf),
+            zsync.normalize_aggressive("Unmapped - Silva 2024.pdf"): str(unmapped_pdf),
+            zsync.normalize_aggressive("Ambiguous - Silva 2024.pdf"): str(ambiguous_pdf),
+        }
+        ambiguous_names = {zsync.normalize_aggressive("Ambiguous - Silva 2024.pdf")}
+        key_to_path = {
+            "A_ALIGNED": str(local_aligned),
+            "A_UNMAPPED": str(local_unmapped),
+            "A_AMBIG": str(local_ambiguous),
+            "A_MISSING": str(local_missing_drive),
+        }
+        stats, evidence = {}, {}
+
+        with (
+            mock.patch.object(zsync, "TARGET_FOLDER", str(self.root)),
+            mock.patch.object(zsync, "compute_sha256", wraps=zsync.compute_sha256) as mock_hash,
+            mock.patch.object(zsync.os.path, "exists", wraps=zsync.os.path.exists) as mock_exists,
+        ):
+            zsync.reconcile_drive_collection_paths(
+                NoWriteZotero(), attachments, parents, by_key, path_to_key,
+                drive_name_index, drive_aggressive_index, key_to_path,
+                stats, ambiguous_names, evidence,
+            )
+
+        self.assertEqual(mock_hash.call_count, 0)
+        self.assertEqual(mock_exists.call_count, 0)
+        self.assertEqual(stats.get("drive_authoritative_collection_updates", 0), 0)
+        self.assertEqual(evidence, {})
+
+    def test_reconcile_skips_deleted_candidate_before_hashing_and_rejects_mismatched_bytes(self):
+        class NoWriteZotero(FakeZotero):
+            def item(self, key):
+                raise AssertionError("Zotero API should not be queried when files are missing or mismatched")
+
+            def update_item(self, item):
+                raise AssertionError("Zotero API should not be updated when files are missing or mismatched")
+
+        mismatched_pdf = self.pdf("Nova/Different - Silva 2024.pdf", b"drive-bytes")
+        deleted_pdf_path = str(self.root / "Nova" / "Deleted - Silva 2024.pdf")
+        local_diff = Path(self.tmp.name) / "local_diff.pdf"
+        local_diff.write_bytes(b"local-bytes")
+        local_deleted = Path(self.tmp.name) / "local_deleted.pdf"
+        local_deleted.write_bytes(b"local-bytes")
+
+        parents = {
+            "P_DIFF": {"key": "P_DIFF", "data": {
+                "key": "P_DIFF", "itemType": "journalArticle", "title": "Different", "date": "2024",
+                "creators": [{"creatorType": "author", "lastName": "Silva"}], "collections": ["OLD"],
+            }},
+            "P_DEL": {"key": "P_DEL", "data": {
+                "key": "P_DEL", "itemType": "journalArticle", "title": "Deleted", "date": "2024",
+                "creators": [{"creatorType": "author", "lastName": "Silva"}], "collections": ["OLD"],
+            }},
+        }
+        attachments = [
+            {"key": "A_DIFF", "data": {
+                "key": "A_DIFF", "itemType": "attachment", "parentItem": "P_DIFF",
+                "filename": "Different - Silva 2024.pdf", "contentType": "application/pdf",
+            }},
+            {"key": "A_DEL", "data": {
+                "key": "A_DEL", "itemType": "attachment", "parentItem": "P_DEL",
+                "filename": "Deleted - Silva 2024.pdf", "contentType": "application/pdf",
+            }},
+        ]
+        collections = [make_collection("OLD", "Antiga", version=5), make_collection("NEW", "Nova", version=2)]
+        by_key, _c, path_to_key = zsync.build_collection_path_model(collections)
+        drive_name_index = {
+            zsync.normalize_filename("Different - Silva 2024.pdf"): str(mismatched_pdf),
+            zsync.normalize_filename("Deleted - Silva 2024.pdf"): deleted_pdf_path,
+        }
+        drive_aggressive_index = {
+            zsync.normalize_aggressive("Different - Silva 2024.pdf"): str(mismatched_pdf),
+            zsync.normalize_aggressive("Deleted - Silva 2024.pdf"): deleted_pdf_path,
+        }
+        key_to_path = {
+            "A_DIFF": str(local_diff),
+            "A_DEL": str(local_deleted),
+        }
+        stats, evidence = {}, {}
+
+        with (
+            mock.patch.object(zsync, "TARGET_FOLDER", str(self.root)),
+            mock.patch.object(zsync, "compute_sha256", wraps=zsync.compute_sha256) as mock_hash,
+        ):
+            zsync.reconcile_drive_collection_paths(
+                NoWriteZotero(), attachments, parents, by_key, path_to_key,
+                drive_name_index, drive_aggressive_index, key_to_path,
+                stats, set(), evidence,
+            )
+
+        # Only A_DIFF should be hashed (local + drive); A_DEL should skip on os.path.exists without hashing either path
+        self.assertEqual(mock_hash.call_count, 2)
+        self.assertEqual(stats.get("drive_authoritative_collection_updates", 0), 0)
+        self.assertEqual(parents["P_DIFF"]["data"]["collections"], ["OLD"])
+        self.assertEqual(evidence, {})
+
     def test_prune_does_nothing_while_the_run_is_blocked(self):
         zot = FakeZotero()
         stats = {"folder_sync_blocked": True}
