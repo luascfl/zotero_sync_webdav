@@ -6799,6 +6799,40 @@ DEFAULT_OBSIDIAN_SNAP_APP_DIR = Path.home() / "snap/obsidian/current/.config/obs
 DEFAULT_OBSIDIAN_DEB_APP_DIR = Path.home() / ".config/obsidian"
 
 INVALID_OBSIDIAN_FS_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1F]')
+VALID_OBSIDIAN_VAULT_ID_RE = re.compile(r'^[A-Za-z0-9_-]+\Z')
+
+
+def validate_obsidian_vault_id(vault_id: str) -> str:
+    if not isinstance(vault_id, str) or not vault_id:
+        raise ValueError(f"ID de vault inválido (vazio): {vault_id!r}")
+    if (
+        "/" in vault_id
+        or "\\" in vault_id
+        or ":" in vault_id
+        or vault_id in {".", ".."}
+        or not VALID_OBSIDIAN_VAULT_ID_RE.fullmatch(vault_id)
+    ):
+        raise ValueError(f"ID de vault inválido: {vault_id!r}")
+    return vault_id
+
+
+def resolve_obsidian_bundle_obsidian_dir(vaults_bundle: Path, vault_id: str) -> Path:
+    validate_obsidian_vault_id(vault_id)
+    bundle_root = vaults_bundle.resolve()
+    vault_entry_dir = vaults_bundle / vault_id
+    candidate = vault_entry_dir / ".obsidian"
+    if vault_entry_dir.is_symlink() or candidate.is_symlink():
+        raise ValueError(f"Symlink não permitido no bundle para vault '{vault_id}': {candidate}")
+    if not vault_entry_dir.resolve().is_relative_to(bundle_root) or not candidate.resolve().is_relative_to(bundle_root):
+        raise ValueError(f"Caminho do bundle escapa de {bundle_root}: {candidate}")
+    return candidate
+
+
+def path_has_parent_traversal(raw_path: str) -> bool:
+    if "\x00" in raw_path:
+        return True
+    normalized = raw_path.replace("\\", "/")
+    return ".." in normalized.split("/")
 
 
 def obsidian_log(msg: str) -> None:
@@ -6828,12 +6862,33 @@ def parse_path_map_entries(entries: List[str] | None) -> List[Tuple[str, str]]:
     return pairs
 
 
-def replace_path_prefix(text: str, pairs: List[Tuple[str, str]]) -> str:
+def _match_path_prefix(text: str, pairs: List[Tuple[str, str]]) -> Tuple[str, str | None]:
+    if path_has_parent_traversal(text):
+        raise ValueError(f"Caminho contém segmento '..' ou caractere inválido: {text!r}")
+    normalized_text = text.replace("\\", "/")
     for old, new in pairs:
-        if text == old or text.startswith(old.rstrip("/") + "/"):
-            suffix = text[len(old.rstrip("/")):]
-            return new.rstrip("/") + suffix
-    return text
+        if path_has_parent_traversal(new):
+            raise ValueError(f"Prefixo de destino contém segmento '..' ou caractere inválido: {new!r}")
+        normalized_old = old.replace("\\", "/").rstrip("/")
+        if normalized_old:
+            matched = normalized_text == normalized_old or normalized_text.startswith(normalized_old + "/")
+            suffix = normalized_text[len(normalized_old):] if matched else ""
+        else:
+            matched = old.replace("\\", "/") == "/" and normalized_text.startswith("/")
+            suffix = normalized_text if matched else ""
+        if matched:
+            if path_has_parent_traversal(suffix):
+                raise ValueError(f"Sufixo mapeado contém segmento '..' não permitido: {suffix!r}")
+            mapped = new.rstrip("/\\") + suffix
+            if path_has_parent_traversal(mapped):
+                raise ValueError(f"Caminho mapeado contém segmento '..' não permitido: {mapped!r}")
+            return mapped, new
+    return text, None
+
+
+def replace_path_prefix(text: str, pairs: List[Tuple[str, str]]) -> str:
+    mapped, _ = _match_path_prefix(text, pairs)
+    return mapped
 
 
 def default_windows_obsidian_app_dir() -> Path:
@@ -6907,9 +6962,29 @@ def backup_existing_path(path: Path, dry_run: bool) -> Path | None:
     return backup
 
 
+def validate_tree_no_symlinks(root: Path, label: str) -> None:
+    if root.is_symlink():
+        obsidian_fail(f"Symlink não permitido em {label}: {root}")
+    if not root.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        for name in dirnames:
+            entry = current / name
+            if entry.is_symlink():
+                obsidian_fail(f"Symlink não permitido em {label}: {entry}")
+        for name in filenames:
+            entry = current / name
+            if entry.is_symlink():
+                obsidian_fail(f"Symlink não permitido em {label}: {entry}")
+
+
 def copy_tree_checked(src: Path, dst: Path, dry_run: bool) -> None:
-    if not src.exists():
+    if not src.exists() and not src.is_symlink():
         obsidian_fail(f"Origem não encontrada: {src}")
+    validate_tree_no_symlinks(src, "origem")
+    if dst.exists() or dst.is_symlink():
+        validate_tree_no_symlinks(dst, "destino")
     if dry_run:
         obsidian_log(f"[dry-run] copiar árvore {src} -> {dst}")
         return
@@ -8176,24 +8251,40 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
 
     obsidian_json_path = app_dir / "obsidian.json"
     obsidian_json = read_json_file(obsidian_json_path)
+    vaults_info = obsidian_json.get("vaults", {})
+    if not isinstance(vaults_info, dict):
+        obsidian_fail("campo 'vaults' não é objeto no obsidian.json de origem")
+
     out_dir = Path(args.out).expanduser()
+    app_bundle = out_dir / "app"
+    vaults_bundle = out_dir / "vaults"
+    validated_vaults: list[tuple[str, dict, Path]] = []
+    for vault_id, info in vaults_info.items():
+        if not isinstance(info, dict):
+            obsidian_fail(f"Entrada de vault inválida para '{vault_id}' no obsidian.json de origem")
+        try:
+            bundle_target = resolve_obsidian_bundle_obsidian_dir(vaults_bundle, vault_id)
+        except ValueError as exc:
+            obsidian_fail(str(exc))
+        validated_vaults.append((vault_id, info, bundle_target))
+
     if out_dir.exists() and not args.force:
         obsidian_fail(f"Diretório de saída já existe: {out_dir}. Use --force para sobrescrever")
     if out_dir.exists() and args.force and not args.dry_run:
         shutil.rmtree(out_dir)
 
-    app_bundle = out_dir / "app"
-    vaults_bundle = out_dir / "vaults"
     for candidate in app_dir.glob("*.json"):
         copy_file_checked(candidate, app_bundle / candidate.name, args.dry_run)
 
-    vaults_info: dict[str, dict] = obsidian_json.get("vaults", {})
     exported = 0
     skipped = 0
-    for vault_id, info in vaults_info.items():
+    for vault_id, info, _ in validated_vaults:
         vault_path = Path(info.get("path", "")).expanduser()
         obsidian_dir = vault_path / ".obsidian"
-        bundle_target = vaults_bundle / vault_id / ".obsidian"
+        try:
+            bundle_target = resolve_obsidian_bundle_obsidian_dir(vaults_bundle, vault_id)
+        except ValueError as exc:
+            obsidian_fail(str(exc))
         if obsidian_dir.exists():
             copy_tree_checked(obsidian_dir, bundle_target, args.dry_run)
             exported += 1
@@ -8214,14 +8305,25 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
     obsidian_log(f"Vaults exportados: {exported}, ignorados: {skipped}")
 
 
+def resolve_target_vault_path_with_root(
+    original_path: str,
+    target_kind: str,
+    map_pairs: List[Tuple[str, str]],
+) -> Tuple[str, str | None]:
+    mapped, matched_root = _match_path_prefix(original_path, map_pairs)
+    if target_kind == "windows":
+        mapped = windows_style_path(mapped)
+        if matched_root is not None:
+            matched_root = windows_style_path(matched_root)
+    return mapped, matched_root
+
+
 def resolve_target_vault_path(
     original_path: str,
     target_kind: str,
     map_pairs: List[Tuple[str, str]],
 ) -> str:
-    mapped = replace_path_prefix(original_path, map_pairs)
-    if target_kind == "windows":
-        mapped = windows_style_path(mapped)
+    mapped, _ = resolve_target_vault_path_with_root(original_path, target_kind, map_pairs)
     return mapped
 
 def ensure_unified_vault_registry_entry(
@@ -8269,6 +8371,81 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
         existing_vaults = configured_vaults
 
 
+    source_vaults = source_obsidian_json.get("vaults", {})
+    if not isinstance(source_vaults, dict):
+        obsidian_fail("campo 'vaults' não é objeto no obsidian.json do bundle")
+
+    unified_root = resolve_unified_vault_root().resolve()
+    mapped_roots: list[Path] = []
+    for _, new_prefix in map_pairs:
+        if path_has_parent_traversal(new_prefix):
+            obsidian_fail(f"Prefixo de destino contém segmento '..' ou caractere inválido: {new_prefix!r}")
+        root_path = Path(new_prefix) if (target_kind == "windows" and os.name == "nt") else Path(new_prefix).expanduser()
+        mapped_roots.append(root_path.resolve())
+
+    existing_vault_roots: set[Path] = set()
+    for info in existing_vaults.values():
+        if not isinstance(info, dict):
+            continue
+        raw_existing = str(info.get("path", "")).strip()
+        if raw_existing and not path_has_parent_traversal(raw_existing):
+            existing_path = Path(raw_existing) if (target_kind == "windows" and os.name == "nt") else Path(raw_existing).expanduser()
+            existing_vault_roots.add(existing_path.resolve())
+
+    prepared_vaults: list[tuple[str, dict, str, Path, Path]] = []
+    for vault_id, vault_info in source_vaults.items():
+        try:
+            validate_obsidian_vault_id(vault_id)
+            source_obsidian_dir = resolve_obsidian_bundle_obsidian_dir(vaults_bundle, vault_id)
+        except ValueError as exc:
+            obsidian_fail(str(exc))
+
+        if not isinstance(vault_info, dict):
+            obsidian_fail(f"Entrada de vault inválida para '{vault_id}' no obsidian.json do bundle")
+
+        original_path = str(vault_info.get("path", "")).strip()
+        if not original_path:
+            obsidian_log(f"Aviso: vault '{vault_id}' sem path válido. Ignorando")
+            continue
+
+        try:
+            mapped_path, matched_root = resolve_target_vault_path_with_root(
+                original_path, target_kind, map_pairs
+            )
+        except ValueError as exc:
+            obsidian_fail(f"Caminho inválido para vault '{vault_id}': {exc}")
+
+        local_vault_path = Path(mapped_path).expanduser()
+        if target_kind == "windows" and os.name == "nt":
+            local_vault_path = Path(mapped_path)
+        resolved_target = local_vault_path.resolve()
+
+        if matched_root is not None:
+            allowed_root = Path(matched_root) if (target_kind == "windows" and os.name == "nt") else Path(matched_root).expanduser()
+            resolved_allowed_root = allowed_root.resolve()
+            if not resolved_target.is_relative_to(resolved_allowed_root):
+                obsidian_fail(
+                    f"Caminho do vault '{vault_id}' ({resolved_target}) escapa da raiz mapeada ({resolved_allowed_root})"
+                )
+        else:
+            is_allowed_unmapped = (
+                resolved_target.is_relative_to(unified_root)
+                or any(resolved_target.is_relative_to(r) for r in mapped_roots)
+                or resolved_target in existing_vault_roots
+            )
+            if not is_allowed_unmapped:
+                obsidian_fail(
+                    f"Caminho não mapeado para vault '{vault_id}' fora das raízes permitidas: {resolved_target}. "
+                    "Use --map para mapear explicitamente o destino"
+                )
+
+        target_obsidian_dir = local_vault_path / ".obsidian"
+        if target_obsidian_dir.is_symlink() or not target_obsidian_dir.resolve().is_relative_to(resolved_target):
+            obsidian_fail(
+                f"Pasta .obsidian inválida ou fora do vault '{vault_id}': {target_obsidian_dir}"
+            )
+        prepared_vaults.append((vault_id, vault_info, mapped_path, local_vault_path, source_obsidian_dir))
+
     if target_app_dir.exists():
         for existing_json in target_app_dir.glob("*.json"):
             backup_existing_path(existing_json, args.dry_run)
@@ -8278,19 +8455,8 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
             continue
         copy_file_checked(bundled_json, target_app_dir / bundled_json.name, args.dry_run)
 
-    source_vaults: dict[str, dict] = source_obsidian_json.get("vaults", {})
     target_vaults: dict[str, dict] = copy.deepcopy(existing_vaults)
-    for vault_id, vault_info in source_vaults.items():
-        original_path = str(vault_info.get("path", "")).strip()
-        if not original_path:
-            obsidian_log(f"Aviso: vault '{vault_id}' sem path válido. Ignorando")
-            continue
-
-        mapped_path = resolve_target_vault_path(original_path, target_kind, map_pairs)
-        local_vault_path = Path(mapped_path).expanduser()
-        if target_kind == "windows" and os.name == "nt":
-            local_vault_path = Path(mapped_path)
-
+    for vault_id, vault_info, mapped_path, local_vault_path, _ in prepared_vaults:
         if not local_vault_path.exists():
             if args.create_missing_vaults:
                 if args.dry_run:
@@ -8304,8 +8470,15 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
                 continue
 
         target_obsidian_dir = local_vault_path / ".obsidian"
+        if target_obsidian_dir.is_symlink() or not target_obsidian_dir.resolve().is_relative_to(local_vault_path.resolve()):
+            obsidian_fail(
+                f"Pasta .obsidian inválida ou fora do vault '{vault_id}': {target_obsidian_dir}"
+            )
         backup_existing_path(target_obsidian_dir, args.dry_run)
-        source_obsidian_dir = vaults_bundle / vault_id / ".obsidian"
+        try:
+            source_obsidian_dir = resolve_obsidian_bundle_obsidian_dir(vaults_bundle, vault_id)
+        except ValueError as exc:
+            obsidian_fail(str(exc))
         if source_obsidian_dir.exists():
             copy_tree_checked(source_obsidian_dir, target_obsidian_dir, args.dry_run)
         else:
