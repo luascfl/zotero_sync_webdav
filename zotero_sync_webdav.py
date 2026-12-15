@@ -2164,6 +2164,11 @@ class DriveScan:
         self._paths = None
 
 
+def _is_skipped_drive_dir(name: str) -> bool:
+    """Retorna True para diretórios ocultos ou auxiliares que nunca devem ser percorridos no drive."""
+    return name.startswith('.') or name in {'__pycache__', 'trash'}
+
+
 def collect_all_pdfs(directory: str, stats: dict) -> List[str]:
     """Retorna todos os PDFs da pasta, incluindo subpastas, ordenados do mais recente ao mais antigo."""
     logging.info("[SCAN] Iniciando varredura recursiva de PDFs em %s", directory)
@@ -2172,7 +2177,7 @@ def collect_all_pdfs(directory: str, stats: dict) -> List[str]:
 
     try:
         for root, dirnames, filenames in os.walk(directory):
-            dirnames[:] = [name for name in dirnames if name not in {'.git', '.obsidian', '__pycache__'}]
+            dirnames[:] = [name for name in dirnames if not _is_skipped_drive_dir(name)]
             for name in filenames:
                 if not name.lower().endswith('.pdf'):
                     continue
@@ -2207,18 +2212,26 @@ def collect_all_pdfs(directory: str, stats: dict) -> List[str]:
     return [path for _, path in entries]
 
 
-def preprocess_drive_copy_variants(file_paths: List[str], stats: dict) -> List[str]:
+def preprocess_drive_copy_variants(
+    file_paths: List[str],
+    stats: dict,
+    trust_existing: bool = False,
+) -> List[str]:
     """Normaliza nomes com marcador de cópia antes do loop principal do sync."""
     stats.setdefault('preprocessed_drive_copy_variants', 0)
     stats.setdefault('blocked_drive_copy_variants', 0)
     seen_paths: set[str] = set()
     normalized_paths: list[str] = []
     for file_path in file_paths:
-        if not file_path or not os.path.exists(file_path):
+        if not file_path:
             continue
         current_path = file_path
         file_name = os.path.basename(file_path)
-        if is_copy_variant_filename(file_name):
+        is_copy = is_copy_variant_filename(file_name)
+        if not trust_existing or is_copy:
+            if not os.path.exists(file_path):
+                continue
+        if is_copy:
             desired_name = canonical_duplicate_filename(file_name)
             desired_path = os.path.join(os.path.dirname(file_path), desired_name)
             new_path = relocate_drive_file(file_path, desired_path, None, stats)
@@ -2236,8 +2249,8 @@ def preprocess_drive_copy_variants(file_paths: List[str], stats: dict) -> List[s
                     "[PRE-COPY] Não foi possível consolidar o marcador de cópia de '%s'.",
                     file_path,
                 )
-        if not os.path.exists(current_path):
-            continue
+            if not os.path.exists(current_path):
+                continue
         abs_path = os.path.abspath(current_path)
         if abs_path in seen_paths:
             continue
@@ -7945,6 +7958,24 @@ def write_folder_ledger_if_clean(
     return sync_registered_folders_state(drive_root, collection_by_key)
 
 
+def nonempty_directory_paths_from_files(root: str | Path, file_paths: List[str]) -> list[str]:
+    """Deriva diretórios relativos que contêm PDFs a partir de uma lista de caminhos já coletada."""
+    root_abs = os.path.abspath(str(root))
+    discovered: set[str] = set()
+    for file_path in file_paths:
+        if not file_path or not file_path.lower().endswith('.pdf'):
+            continue
+        parent_dir = os.path.dirname(os.path.abspath(file_path))
+        relative_dir = relpath_from_root(root_abs, parent_dir)
+        if not relative_dir or relative_dir == '.' or relative_dir == '..' or relative_dir.startswith('../'):
+            continue
+        parts = [part for part in relative_dir.split('/') if part]
+        if any(_is_skipped_drive_dir(part) for part in parts):
+            continue
+        discovered.add(relative_dir)
+    return sorted(discovered, key=lambda value: (value.count('/'), value.casefold()))
+
+
 def collect_nonempty_directory_paths(root: str | Path) -> list[str]:
     """Lista diretórios relativos que contêm PDFs, ignorando pastas ocultas e notas do vault."""
     root = os.path.abspath(str(root))
@@ -7952,7 +7983,7 @@ def collect_nonempty_directory_paths(root: str | Path) -> list[str]:
         return []
     discovered: set[str] = set()
     for current_root, dirnames, filenames in os.walk(root):
-        dirnames[:] = [name for name in dirnames if not name.startswith('.') and name not in {'__pycache__'}]
+        dirnames[:] = [name for name in dirnames if not _is_skipped_drive_dir(name)]
         relative_dir = relpath_from_root(root, current_root)
         has_pdfs = any(name.lower().endswith('.pdf') for name in filenames)
         if has_pdfs and relative_dir != '.':
@@ -7966,11 +7997,17 @@ def ensure_drive_content_collections(
     collection_by_key: dict[str, dict],
     collection_path_to_key: dict[str, str],
     stats: dict,
+    drive_scan: 'DriveScan | None' = None,
 ) -> bool:
     """Cria coleções Zotero ausentes para pastas não vazias já existentes no drive."""
     stats.setdefault('created_zotero_collections_from_drive', 0)
     changed = False
-    for relative_path in collect_nonempty_directory_paths(drive_root):
+    relative_dirs = (
+        nonempty_directory_paths_from_files(drive_root, drive_scan.paths())
+        if drive_scan is not None
+        else collect_nonempty_directory_paths(drive_root)
+    )
+    for relative_path in relative_dirs:
         normalized = normalize_relative_path_key(relative_path)
         if not normalized or normalized in collection_path_to_key:
             continue
@@ -8838,20 +8875,58 @@ def ensure_single_instance() -> None:
 def get_registered_folders(target_folder: str) -> dict[str, str]:
     return load_folder_ledger(target_folder)
 
-def preprocess_drive_duplicate_folders(target_folder: str, stats: dict) -> None:
+def preprocess_drive_duplicate_folders(
+    target_folder: str,
+    stats: dict,
+    drive_scan: 'DriveScan | None' = None,
+) -> None:
     import shutil
     logging.info("[DEDUP-FOLDER] Verificando pastas duplicadas no Drive...")
+    if not target_folder or not os.path.isdir(target_folder):
+        return
     registered_folders = get_registered_folders(target_folder)
     registered_paths = set(registered_folders.values())
-    
+
     _get_core_name = normalize_duplicate_collection_core_name
 
-    for root, dirs, files in os.walk(target_folder, topdown=False):
-        if '.obsidian' in root or '.git' in root or 'trash' in root:
-            continue
+    walked_dirs: list[tuple[str, list[str]]] = []
+    pdf_counts_by_dir: dict[str, int] = {}
+    pdf_entries: List[Tuple[float, str]] = []
+
+    try:
+        for root, dirnames, filenames in os.walk(target_folder):
+            dirnames[:] = [name for name in dirnames if not _is_skipped_drive_dir(name)]
+            walked_dirs.append((root, list(dirnames)))
+            pdf_count = 0
+            for name in filenames:
+                if not name.lower().endswith('.pdf'):
+                    continue
+                pdf_count += 1
+                if drive_scan is not None:
+                    file_path = os.path.join(root, name)
+                    try:
+                        mtime = os.path.getmtime(file_path)
+                    except OSError as exc:
+                        logging.warning("[SCAN] Não foi possível ler mtime de '%s': %s", file_path, exc)
+                        continue
+                    pdf_entries.append((mtime, file_path))
+            pdf_counts_by_dir[root] = pdf_count
+    except FileNotFoundError:
+        logging.error("A pasta alvo não foi encontrada: %s", target_folder)
+        return
+    except PermissionError:
+        logging.error("Sem permissão para acessar a pasta: %s", target_folder)
+        return
+    except Exception as exc:
+        logging.error("Erro ao varrer a pasta '%s': %s", target_folder, exc)
+        return
+
+    mutated = False
+    for root, dirs in reversed(walked_dirs):
         groups = {}
         for d in dirs:
-            if d.startswith('.'): continue
+            if d.startswith('.'):
+                continue
             core = _get_core_name(d)
             if core:
                 groups.setdefault(core, []).append(d)
@@ -8860,11 +8935,18 @@ def preprocess_drive_duplicate_folders(target_folder: str, stats: dict) -> None:
                 canon_dir = None
                 canon_score = -1
                 for d in dup_dirs:
-                    full_rel_path = relpath_from_root(target_folder, os.path.join(root, d))
+                    dir_full_path = os.path.join(root, d)
+                    full_rel_path = relpath_from_root(target_folder, dir_full_path)
                     score = 0
                     if full_rel_path in registered_paths:
                         score += 1000
-                    pdf_count = len([f for f in os.listdir(os.path.join(root, d)) if f.lower().endswith('.pdf')])
+                    if dir_full_path in pdf_counts_by_dir:
+                        pdf_count = pdf_counts_by_dir[dir_full_path]
+                    else:
+                        try:
+                            pdf_count = len([f for f in os.listdir(dir_full_path) if f.lower().endswith('.pdf')])
+                        except OSError:
+                            pdf_count = 0
                     score += pdf_count
                     if score > canon_score:
                         canon_score = score
@@ -8880,31 +8962,51 @@ def preprocess_drive_duplicate_folders(target_folder: str, stats: dict) -> None:
                             if os.path.isfile(src_item) and item.lower().endswith('.pdf'):
                                 if not os.path.exists(dst_item):
                                     shutil.move(src_item, dst_item)
+                                    mutated = True
                                 else:
                                     src_hash = compute_sha256(src_item)
                                     dst_hash = compute_sha256(dst_item)
                                     if src_hash and src_hash == dst_hash:
-                                        if not quarantine_file(
+                                        if quarantine_file(
                                             src_item,
                                             action="folder_dedup_same_hash",
                                             reason="same_hash_in_canonical_folder",
                                             kept_path=dst_item,
                                             file_hash=src_hash,
                                         ):
+                                            mutated = True
+                                        else:
                                             logging.warning("[DEDUP-FOLDER] Quarentena falhou; '%s' mantido.", src_item)
                                     else:
                                         base, ext = os.path.splitext(item)
                                         shutil.move(src_item, os.path.join(canon_full_path, f"{base} (cópia){ext}"))
+                                        mutated = True
                             elif os.path.isfile(src_item) and not os.path.exists(dst_item):
                                 shutil.move(src_item, dst_item)
+                                mutated = True
                         try:
                             remaining = os.listdir(dup_full_path)
                             if not remaining or all(f.startswith('.') for f in remaining):
                                 shutil.rmtree(dup_full_path)
+                                mutated = True
                                 stats.setdefault('pruned_drive_duplicates', 0)
                                 stats['pruned_drive_duplicates'] += 1
                         except Exception:
                             pass
+
+    if drive_scan is not None:
+        if mutated:
+            drive_scan.invalidate()
+        else:
+            if pdf_entries:
+                pdf_entries.sort(key=lambda x: x[0], reverse=True)
+                stats['folder_total_pdfs'] = len(pdf_entries)
+                stats['folder_checked_pdfs'] = len(pdf_entries)
+                logging.info("[SCAN] PDFs encontrados: %d", len(pdf_entries))
+                drive_scan.replace([path for _, path in pdf_entries])
+            else:
+                logging.info("[SCAN] Nenhum PDF encontrado em %s.", target_folder)
+                drive_scan.replace([])
 
 def run_sync_mode(notification_policy: dict | None = None):
     """Executa a sincronização observando API do Zotero, drive montado e storage local."""
@@ -9004,11 +9106,12 @@ def run_sync_mode(notification_policy: dict | None = None):
 
     # 0.5. Deduplicação e renomeio PRÉVIO de Pastas e Arquivos do Drive
     print("\nExecutando deduplicação e renomeio prévio no Drive...")
-    preprocess_drive_duplicate_folders(TARGET_FOLDER, stats)
-    
     drive_scan = DriveScan(TARGET_FOLDER, stats)
+    preprocess_drive_duplicate_folders(TARGET_FOLDER, stats, drive_scan=drive_scan)
     if os.path.isdir(TARGET_FOLDER):
-        drive_scan.replace(preprocess_drive_copy_variants(drive_scan.paths(), stats))
+        drive_scan.replace(
+            preprocess_drive_copy_variants(drive_scan.paths(), stats, trust_existing=True)
+        )
 
     # 1. Conectar ao Zotero
     try:
@@ -9116,6 +9219,7 @@ def run_sync_mode(notification_policy: dict | None = None):
         collection_by_key,
         collection_path_to_key,
         stats,
+        drive_scan=drive_scan,
     ):
         collections = fetch_zotero_collections(zot)
         collection_by_key, collection_children, collection_path_to_key = build_collection_path_model(collections)
