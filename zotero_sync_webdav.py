@@ -7306,6 +7306,34 @@ def folder_sync_dry_run() -> bool:
     return os.environ.get('ZOTERO_FOLDER_SYNC_DRY_RUN') == '1'
 
 
+_WINDOWS_DRIVE_PREFIX_RE = re.compile(r'^[A-Za-z]:')
+
+
+def validate_vault_relative_path(drive_root: str | Path, relative_path: str) -> tuple[str, ...]:
+    """Valida um caminho relativo do livro-razão e garante contenção estrita sob `drive_root`."""
+    if not isinstance(relative_path, str) or not relative_path:
+        raise ValueError("caminho relativo vazio")
+    if '\x00' in relative_path:
+        raise ValueError("caminho contém byte nulo")
+    if relative_path.startswith('/'):
+        raise ValueError("caminho absoluto não permitido")
+    if '\\' in relative_path:
+        raise ValueError("barra invertida não permitida")
+    if _WINDOWS_DRIVE_PREFIX_RE.match(relative_path):
+        raise ValueError("prefixo de unidade Windows não permitido")
+    parts = tuple(relative_path.split('/'))
+    if any(not part or part in ('.', '..') for part in parts):
+        raise ValueError("segmento inválido ('.', '..' ou vazio)")
+    try:
+        root_resolved = Path(drive_root).resolve()
+        candidate = root_resolved.joinpath(*parts).resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"não foi possível resolver o caminho: {exc}") from exc
+    if not candidate.is_relative_to(root_resolved) or candidate == root_resolved:
+        raise ValueError("caminho escapa da raiz do vault")
+    return parts
+
+
 def load_folder_ledger(drive_root: str | Path) -> dict[str, str]:
     """Lê o livro-razão chave -> caminho. Arquivo ausente ou ilegível equivale a vazio."""
     state_file = Path(drive_root) / FOLDER_LEDGER_NAME
@@ -7318,7 +7346,18 @@ def load_folder_ledger(drive_root: str | Path) -> dict[str, str]:
         return {}
     if not isinstance(raw, dict):
         return {}
-    return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and v}
+    validated: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            logging.warning("[FOLDER-SYNC] Entrada inválida no livro-razão ignorada (%r -> %r): tipo inválido.", k, v)
+            continue
+        try:
+            validate_vault_relative_path(drive_root, v)
+        except ValueError as exc:
+            logging.warning("[FOLDER-SYNC] Entrada inválida no livro-razão ignorada (%r -> %r): %s.", k, v, exc)
+            continue
+        validated[k] = v
+    return validated
 
 
 def folder_ledger_max_age_days() -> int:
@@ -7337,7 +7376,8 @@ def folder_ledger_age_days(drive_root: str | Path) -> float | None:
 
 
 def _vault_dir(drive_root: str | Path, relative_path: str) -> str:
-    return os.path.join(str(drive_root), *relative_path.split('/'))
+    parts = validate_vault_relative_path(drive_root, relative_path)
+    return os.path.join(str(drive_root), *parts)
 
 
 def _dir_has_files(path: str) -> bool:
@@ -7378,7 +7418,15 @@ def drive_ledger_is_healthy(drive_root: str | Path, ledger: dict[str, str]) -> b
         return False
     if not ledger:
         return True
-    return any(os.path.isdir(_vault_dir(drive_root, rel)) for rel in ledger.values())
+    for rel in ledger.values():
+        try:
+            target = _vault_dir(drive_root, rel)
+        except ValueError as exc:
+            logging.warning("[FOLDER-SYNC] Caminho inseguro ignorado na verificação do drive (%r): %s.", rel, exc)
+            continue
+        if os.path.isdir(target):
+            return True
+    return False
 
 
 def build_collection_pdf_names(
@@ -7430,12 +7478,25 @@ def plan_collection_folder_actions(
                 old = dst + old[len(src):]
         col = collection_by_key.get(key)
         if col is None:
-            old_dir = _vault_dir(drive_root, old)
+            try:
+                old_dir = _vault_dir(drive_root, old)
+            except ValueError as exc:
+                actions.append({'type': 'conflict', 'key': key, 'reason': f"caminho inseguro '{old}': {exc}"})
+                continue
             if os.path.isdir(old_dir) and not _dir_has_files(old_dir):
                 actions.append({'type': 'remove_empty_drive_dir', 'key': key, 'path': old})
             continue
         new = col['relative_path']
         if old != new:
+            try:
+                _vault_dir(drive_root, old)
+                _vault_dir(drive_root, new)
+            except ValueError as exc:
+                actions.append({
+                    'type': 'conflict', 'key': key,
+                    'reason': f"caminho inseguro '{old}' -> '{new}': {exc}",
+                })
+                continue
             actions.append({'type': 'rename_drive_dir', 'key': key, 'old': old, 'new': new})
             renamed_prefixes.append((old, new))
 
@@ -7443,10 +7504,21 @@ def plan_collection_folder_actions(
     vanished: list[str] = []
     for key in sorted(collection_by_key, key=lambda k: collection_by_key[k]['relative_path'].count('/')):
         path = collection_by_key[key]['relative_path']
-        if ledger.get(key) != path or os.path.isdir(_vault_dir(drive_root, path)):
+        if ledger.get(key) != path:
+            continue
+        try:
+            path_dir = _vault_dir(drive_root, path)
+        except ValueError as exc:
+            actions.append({'type': 'conflict', 'key': key, 'reason': f"caminho inseguro '{path}': {exc}"})
+            continue
+        if os.path.isdir(path_dir):
             continue
         parent_rel = path.rpartition('/')[0]
-        parent_dir = _vault_dir(drive_root, parent_rel) if parent_rel else str(drive_root)
+        try:
+            parent_dir = _vault_dir(drive_root, parent_rel) if parent_rel else str(drive_root)
+        except ValueError as exc:
+            actions.append({'type': 'conflict', 'key': key, 'reason': f"caminho pai inseguro '{parent_rel}': {exc}"})
+            continue
         if os.path.isdir(parent_dir):  # pai ausente: tratado no nível do ancestral
             vanished.append(key)
 
@@ -7456,7 +7528,11 @@ def plan_collection_folder_actions(
         if not zotero_names:
             continue
         parent_rel = collection_by_key[key]['relative_path'].rpartition('/')[0]
-        parent_dir = _vault_dir(drive_root, parent_rel) if parent_rel else str(drive_root)
+        try:
+            parent_dir = _vault_dir(drive_root, parent_rel) if parent_rel else str(drive_root)
+        except ValueError as exc:
+            actions.append({'type': 'conflict', 'key': key, 'reason': f"caminho pai inseguro '{parent_rel}': {exc}"})
+            continue
         try:
             siblings = sorted(os.scandir(parent_dir), key=lambda entry: entry.name)
         except OSError:
@@ -7528,8 +7604,16 @@ def apply_collection_folder_actions(
             log_event("ZSW-FOLD-001", "%s Conflito na coleção %s: %s.", prefix, key, action['reason'], subject=key)
 
         elif kind == 'rename_drive_dir':
-            src = _vault_dir(drive_root, action['old'])
-            dst = _vault_dir(drive_root, action['new'])
+            try:
+                src = _vault_dir(drive_root, action['old'])
+                dst = _vault_dir(drive_root, action['new'])
+            except ValueError as exc:
+                stats['folder_sync_errors'] += 1
+                logging.error(
+                    "%s Caminho inseguro bloqueado ao renomear '%s' -> '%s': %s",
+                    prefix, action['old'], action['new'], exc,
+                )
+                continue
             if not os.path.isdir(src):
                 continue  # já veio junto com o pai, ou nunca existiu
             if os.path.exists(dst) and not _dir_has_files(dst) and _dir_has_files(src):
@@ -7617,8 +7701,17 @@ def apply_collection_folder_actions(
                 collections_changed = True
 
         elif kind == 'remove_empty_drive_dir':
+            try:
+                target_dir = _vault_dir(drive_root, action['path'])
+            except ValueError as exc:
+                stats['folder_sync_errors'] += 1
+                logging.error(
+                    "%s Caminho inseguro bloqueado ao remover '%s': %s",
+                    prefix, action['path'], exc,
+                )
+                continue
             logging.info("%s Coleção apagada no Zotero: pasta vazia '%s' removida.", prefix, action['path'])
-            if not dry_run and _remove_empty_tree(_vault_dir(drive_root, action['path'])):
+            if not dry_run and _remove_empty_tree(target_dir):
                 drive_changed = True
     return drive_changed, collections_changed
 
