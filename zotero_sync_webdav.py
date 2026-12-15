@@ -7205,6 +7205,16 @@ def sync_item_collections_to_drive_collection(
     if not item_key or not drive_collection_key or drive_collection_key not in collection_by_key:
         return False
     try:
+        cached_data = item.get("data") if isinstance(item, dict) else None
+        if isinstance(cached_data, dict):
+            if cached_data.get("deleted"):
+                # Item na lixeira: a coleção dele não é gerenciada e o PUT rejeitaria a chave `deleted`.
+                logging.debug("[COLLECTION] Item %s está na lixeira; coleção não alinhada.", item_key)
+                return False
+            cached_collections = list(cached_data.get("collections") or [])
+            cached_managed = [key for key in cached_collections if key in collection_by_key]
+            if cached_managed == [drive_collection_key]:
+                return False
         # A lista de anexos pertence ao início do ciclo e pode ficar defasada
         # enquanto o Zotero Desktop sincroniza. O PATCH precisa da versão atual.
         current_item = zot.item(item_key)

@@ -887,6 +887,89 @@ class BibliographicMatchingTests(unittest.TestCase):
             "collections": ["FREEFORM", "NEWCOL"],
         }])
 
+    def test_sync_item_collections_to_drive_collection_skips_fetch_when_cached_collections_match(self):
+        class FakeZotero:
+            def __init__(self):
+                self.updated = []
+                self.item_calls = []
+
+            def item(self, key):
+                self.item_calls.append(key)
+                raise AssertionError("zot.item should not be called when cached collections match")
+
+            def update_item(self, item):
+                self.updated.append(item)
+
+        zot = FakeZotero()
+        aligned_item = {"data": {"key": "ITEM1", "version": 41, "collections": ["FREEFORM", "NEWCOL"]}}
+        changed = zsync.sync_item_collections_to_drive_collection(
+            zot,
+            "ITEM1",
+            "NEWCOL",
+            {"OLDCOL": {}, "NEWCOL": {}},
+            item=aligned_item,
+        )
+        self.assertFalse(changed)
+        self.assertEqual(zot.item_calls, [])
+        self.assertEqual(zot.updated, [])
+
+    def test_sync_item_collections_to_drive_collection_skips_fetch_when_cached_item_is_trashed(self):
+        class FakeZotero:
+            def __init__(self):
+                self.updated = []
+                self.item_calls = []
+
+            def item(self, key):
+                self.item_calls.append(key)
+                raise AssertionError("zot.item should not be called for cached trashed item")
+
+            def update_item(self, item):
+                self.updated.append(item)
+
+        zot = FakeZotero()
+        trashed_item = {"data": {"key": "ITEM1", "version": 9, "deleted": 1, "collections": ["OLDCOL"]}}
+        changed = zsync.sync_item_collections_to_drive_collection(
+            zot,
+            "ITEM1",
+            "NEWCOL",
+            {"OLDCOL": {}, "NEWCOL": {}},
+            item=trashed_item,
+        )
+        self.assertFalse(changed)
+        self.assertEqual(zot.item_calls, [])
+        self.assertEqual(zot.updated, [])
+
+    def test_sync_item_collections_to_drive_collection_fetches_when_cached_item_lacks_data(self):
+        class FakeZotero:
+            def __init__(self):
+                self.updated = []
+                self.item_calls = []
+
+            def item(self, key):
+                self.item_calls.append(key)
+                return {
+                    "data": {
+                        "key": key,
+                        "version": 10,
+                        "collections": ["NEWCOL"],
+                    }
+                }
+
+            def update_item(self, item):
+                self.updated.append(item)
+
+        zot = FakeZotero()
+        changed = zsync.sync_item_collections_to_drive_collection(
+            zot,
+            "ITEM1",
+            "NEWCOL",
+            {"OLDCOL": {}, "NEWCOL": {}},
+            item={"key": "ITEM1"},
+        )
+        self.assertFalse(changed)
+        self.assertEqual(zot.item_calls, ["ITEM1"])
+        self.assertEqual(zot.updated, [])
+
 
     def test_collect_nonempty_directory_paths_ignores_notes_and_hidden_dirs(self):
         with tempfile.TemporaryDirectory() as temp_dir:
