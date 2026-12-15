@@ -63,6 +63,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import tempfile
 import subprocess
 import sys
@@ -8988,24 +8989,57 @@ class SyncLockBusy(SystemExit):
         super().__init__(1)
 
 
+def resolve_single_instance_lock_dir() -> str:
+    """Resolve um diretório privado do usuário para o lock de instância única."""
+    xdg_runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_runtime_dir and os.path.isabs(xdg_runtime_dir):
+        try:
+            st = os.lstat(xdg_runtime_dir)
+            if (
+                stat.S_ISDIR(st.st_mode)
+                and st.st_uid == os.getuid()
+                and stat.S_IMODE(st.st_mode) == 0o700
+            ):
+                return xdg_runtime_dir
+        except OSError:
+            pass
+
+    lock_dir = CACHE_DIR
+    os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+    os.chmod(lock_dir, 0o700)
+    return lock_dir
+
+
 def ensure_single_instance() -> None:
     """Garante que apenas uma instância do script rode usando fcntl lock."""
     import fcntl
-    import tempfile
     global _SINGLE_INSTANCE_LOCK_FD
     if '_SINGLE_INSTANCE_LOCK_FD' in globals() and _SINGLE_INSTANCE_LOCK_FD is not None:
         return
-        
-    lock_file = os.path.join(tempfile.gettempdir(), 'zotero_sync_webdav.lock')
+
+    fd: int | None = None
     try:
-        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR)
+        lock_dir = resolve_single_instance_lock_dir()
+        lock_file = os.path.join(lock_dir, "zotero_sync_webdav.lock")
+        open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lock_file, open_flags, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         _SINGLE_INSTANCE_LOCK_FD = fd
     except BlockingIOError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         log_event("ZSW-SYS-001", "Outra instância do Zotero Sync já está em execução. Abortando.")
         print("❌ Sincronização cancelada: Outra instância já está em execução.")
         raise SyncLockBusy()
     except Exception as e:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         logging.warning("[SYSTEM] Não foi possível criar arquivo de lock de instância: %s", e)
 
 def get_registered_folders(target_folder: str) -> dict[str, str]:
