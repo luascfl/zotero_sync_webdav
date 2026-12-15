@@ -2408,6 +2408,25 @@ class ZoteroLibraryCache:
         """Todos os itens do snapshot, sem anotações, como cópias independentes."""
         return self._sorted_copies(list(self.items.values()))
 
+    def children_for_parents(self, parent_keys) -> Dict[str, List[dict]]:
+        """Agrupa filhos não apagados dos pais pedidos em uma única varredura, como cópias independentes."""
+        requested = {key for key in parent_keys if key}
+        if not requested:
+            return {}
+        grouped: Dict[str, List[dict]] = {key: [] for key in requested}
+        for item in self.items.values():
+            data = item.get("data") or {}
+            parent_key = data.get("parentItem")
+            if not parent_key or parent_key not in grouped:
+                continue
+            if data.get("deleted"):
+                continue
+            grouped[parent_key].append(item)
+        return {
+            parent_key: self._sorted_copies(children)
+            for parent_key, children in grouped.items()
+        }
+
     @staticmethod
     def _sorted_copies(items: List[dict]) -> List[dict]:
         # Os chamadores alteram os itens que recebem; cópias impedem que isso vaze para o snapshot.
@@ -2568,6 +2587,7 @@ def collect_all_bibliographic_items(zot: zotero.Zotero, stats: dict) -> List[dic
         stats['library_fetch_mode'] = cache.last_mode
     except Exception as exc:
         logging.warning("[SNAPSHOT] Snapshot indisponível (%s); usando listagem completa de itens.", exc)
+        stats['library_fetch_mode'] = 'fallback'
         all_items = collect_all_bibliographic_items_full(zot, stats)
 
     stats['zotero_bibliographic_scanned'] = len(all_items)
@@ -2767,6 +2787,8 @@ def move_item_to_zotero_trash(
     reason: str,
     kept_key: str | None = None,
     title: str = "",
+    children: List[dict] | None = None,
+    item: dict | None = None,
 ) -> list[str]:
     """Move um item e seus filhos para a lixeira do Zotero, recuperável pela interface.
 
@@ -2775,7 +2797,20 @@ def move_item_to_zotero_trash(
     Retorna as chaves dos filhos movidos. Qualquer falha propaga para o chamador.
     """
     trashed_children: list[str] = []
-    for child in zot.children(item_key):
+    if children is not None and all(
+        isinstance(child, dict)
+        and (
+            (child.get("data") or {}).get("deleted")
+            or child.get("version")
+            or (child.get("data") or {}).get("version")
+        )
+        for child in children
+    ):
+        child_items = children
+    else:
+        child_items = zot.children(item_key)
+
+    for child in child_items:
         child_data = child.get("data") or {}
         if child_data.get("deleted"):
             continue
@@ -2791,8 +2826,16 @@ def move_item_to_zotero_trash(
         "children_trashed": trashed_children,
     }
     try:
-        item = zot.item(item_key)
-        patch_item_deleted_flag(zot, item_key, item.get("version") or (item.get("data") or {}).get("version"))
+        target_item = item
+        item_version = (
+            target_item.get("version") or (target_item.get("data") or {}).get("version")
+            if isinstance(target_item, dict)
+            else None
+        )
+        if not item_version:
+            target_item = zot.item(item_key)
+            item_version = target_item.get("version") or (target_item.get("data") or {}).get("version")
+        patch_item_deleted_flag(zot, item_key, item_version)
     except Exception:
         record_duplicate_action({**record, "action": f"{action}_partial"})
         raise
@@ -2854,19 +2897,39 @@ def run_safe_bibliographic_duplicate_cleanup(
     logging.info("[DUP-BIB] %d grupo(s) de duplicatas bibliográficas detectado(s).", len(groups))
     changed = False
 
+    cached_children_by_parent: Dict[str, List[dict]] | None = None
+    if stats.get('library_fetch_mode') in {'full', 'incremental', 'unchanged'}:
+        try:
+            cache = get_library_cache(zot)
+            if cache.last_mode in {'full', 'incremental', 'unchanged'}:
+                all_group_keys = {
+                    entry['key']
+                    for group in groups
+                    for entry in group['items']
+                    if entry.get('key')
+                }
+                cached_children_by_parent = cache.children_for_parents(all_group_keys)
+        except Exception as exc:
+            logging.warning("[DUP-BIB] Falha ao ler filhos do snapshot (%s); usando zot.children().", exc)
+
     for group in groups:
         child_summaries: dict[str, dict] = {}
+        children_by_key: dict[str, list[dict]] = {}
         failed_children = False
         for entry in group['items']:
             key = entry['key']
-            try:
-                children = zot.children(key)
-            except Exception as exc:
-                stats['errors'] += 1
-                stats['auto_duplicate_cleanup_skipped'] += 1
-                failed_children = True
-                logging.warning("[DUP-BIB] Falha ao buscar filhos de %s: %s", key, exc)
-                break
+            if cached_children_by_parent is not None and key in cached_children_by_parent:
+                children = cached_children_by_parent[key]
+            else:
+                try:
+                    children = zot.children(key)
+                except Exception as exc:
+                    stats['errors'] += 1
+                    stats['auto_duplicate_cleanup_skipped'] += 1
+                    failed_children = True
+                    logging.warning("[DUP-BIB] Falha ao buscar filhos de %s: %s", key, exc)
+                    break
+            children_by_key[key] = children
             child_summaries[key] = summarize_duplicate_children(children, key_to_path)
 
         if failed_children:
@@ -2939,6 +3002,8 @@ def run_safe_bibliographic_duplicate_cleanup(
                     reason=f"duplicata por DOI; mestre={keeper_key}",
                     kept_key=keeper_key,
                     title=duplicate.get('title', ''),
+                    children=children_by_key.get(duplicate_key),
+                    item=duplicate.get('item'),
                 )
                 stats['auto_removed_bibliographic_duplicates'] += 1
                 changed = True
