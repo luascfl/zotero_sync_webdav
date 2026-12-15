@@ -51,6 +51,7 @@ import atexit
 import configparser
 import hashlib
 import heapq
+from collections import Counter
 from difflib import SequenceMatcher
 from operator import itemgetter
 import io
@@ -58,6 +59,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -72,7 +74,7 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Tuple
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 from pyzotero import zotero
 from tqdm import tqdm
 
@@ -364,6 +366,10 @@ ZOTERO_DESKTOP_RECOGNIZER_RECOGNIZE_URL = (
 )
 ZOTERO_DESKTOP_RECOGNIZER_IMPORT_URL = (
     f"{ZOTERO_DESKTOP_CONNECTOR_URL}/zoteroSyncRecognize/import"
+)
+PLUGIN_AUTH_HEADER = "X-Zotero-Sync-Token"
+PLUGIN_AUTH_TOKEN_FILE = (
+    Path.home() / ".config" / "zotero_sync_webdav" / "plugin_auth_token"
 )
 ZOTERO_DESKTOP_RECOGNITION_ENABLED = get_env_bool(
     "ZOTERO_DESKTOP_RECOGNITION_ENABLED",
@@ -1542,9 +1548,8 @@ SEQUENCE_MARKER_RE = re.compile(
 )
 
 
-def split_terminal_sequence_marker(value: str) -> tuple[str, str] | None:
-    """Separa marcador terminal de série, como I, II, III ou parte 1."""
-    normalized = normalize_bibliographic_text(value)
+def _split_terminal_sequence_marker_normalized(normalized: str) -> tuple[str, str] | None:
+    """Separa marcador terminal de série a partir de texto já normalizado."""
     match = SEQUENCE_MARKER_RE.match(normalized)
     if not match:
         return None
@@ -1555,24 +1560,42 @@ def split_terminal_sequence_marker(value: str) -> tuple[str, str] | None:
     return base, marker
 
 
-def terminal_sequence_markers_conflict(left: str, right: str) -> bool:
-    """Detecta títulos de uma série que diferem apenas pelo marcador final."""
-    left_marker = split_terminal_sequence_marker(left)
-    right_marker = split_terminal_sequence_marker(right)
+def split_terminal_sequence_marker(value: str) -> tuple[str, str] | None:
+    """Separa marcador terminal de série, como I, II, III ou parte 1."""
+    return _split_terminal_sequence_marker_normalized(normalize_bibliographic_text(value))
+
+
+def _terminal_sequence_markers_conflict_parsed(
+    left_marker: tuple[str, str] | None,
+    right_marker: tuple[str, str] | None,
+) -> bool:
+    """Detecta conflito entre marcadores terminais já extraídos."""
     if not left_marker or not right_marker:
         return False
     return left_marker[0] == right_marker[0] and left_marker[1] != right_marker[1]
 
 
-def title_match_score(candidate_title: str, item_title: str) -> float:
-    """Pontua uma possível correspondência de título sem aceitar palpites fracos."""
-    candidate = normalize_bibliographic_text(candidate_title)
-    title = normalize_bibliographic_text(item_title)
+def terminal_sequence_markers_conflict(left: str, right: str) -> bool:
+    """Detecta títulos de uma série que diferem apenas pelo marcador final."""
+    return _terminal_sequence_markers_conflict_parsed(
+        split_terminal_sequence_marker(left),
+        split_terminal_sequence_marker(right),
+    )
+
+
+def _title_match_score_normalized(
+    candidate: str,
+    title: str,
+    candidate_marker: tuple[str, str] | None,
+    title_marker: tuple[str, str] | None,
+    candidate_char_counts: Counter[str],
+    title_char_counts: Counter[str],
+) -> float:
+    """Pontua correspondência entre títulos já normalizados com limites exatos para SequenceMatcher."""
     if len(candidate) < 20 or len(title) < 20:
         return 0.0
-    if terminal_sequence_markers_conflict(candidate, title):
+    if _terminal_sequence_markers_conflict_parsed(candidate_marker, title_marker):
         return 0.0
-
 
     if candidate == title:
         return 1.0
@@ -1590,10 +1613,43 @@ def title_match_score(candidate_title: str, item_title: str) -> float:
     if (candidate in title or title in candidate) and min(len(candidate), len(title)) >= 30:
         return 0.85
 
+    total_len = len(candidate) + len(title)
+    if (2.0 * min(len(candidate), len(title)) / total_len) < 0.92:
+        return 0.0
+
+    if len(candidate_char_counts) <= len(title_char_counts):
+        smaller_counts, larger_counts = candidate_char_counts, title_char_counts
+    else:
+        smaller_counts, larger_counts = title_char_counts, candidate_char_counts
+    overlap = 0
+    larger_get = larger_counts.get
+    for char, count in smaller_counts.items():
+        other = larger_get(char)
+        if other:
+            overlap += count if count < other else other
+    if (2.0 * overlap / total_len) < 0.92:
+        return 0.0
+
     ratio = SequenceMatcher(None, candidate, title).ratio()
     if ratio >= 0.92:
         return ratio
     return 0.0
+
+
+def title_match_score(candidate_title: str, item_title: str) -> float:
+    """Pontua uma possível correspondência de título sem aceitar palpites fracos."""
+    candidate = normalize_bibliographic_text(candidate_title)
+    title = normalize_bibliographic_text(item_title)
+    if len(candidate) < 20 or len(title) < 20:
+        return 0.0
+    return _title_match_score_normalized(
+        candidate,
+        title,
+        _split_terminal_sequence_marker_normalized(candidate),
+        _split_terminal_sequence_marker_normalized(title),
+        Counter(candidate),
+        Counter(title),
+    )
 
 
 def bibliographic_item_entry(item: dict) -> dict | None:
@@ -1617,6 +1673,8 @@ def bibliographic_item_entry(item: dict) -> dict | None:
         'tags': list(data.get('tags') or []),
         'relations': dict(data.get('relations') or {}),
         'item': item,
+        '_terminal_sequence_marker': _split_terminal_sequence_marker_normalized(normalized_title),
+        '_title_char_counts': Counter(normalized_title),
     }
 
 
@@ -1644,17 +1702,52 @@ def find_parent_candidates_for_pdf(
     if not title_candidates:
         return []
 
+    prepared_candidates = [
+        (
+            candidate,
+            _split_terminal_sequence_marker_normalized(candidate),
+            Counter(candidate),
+        )
+        for candidate in title_candidates
+    ]
+
     matches: list[dict] = []
     for entry in parent_index:
+        if '_terminal_sequence_marker' in entry and '_title_char_counts' in entry:
+            entry_title = entry.get('normalized_title') or ''
+            if len(entry_title) < 20:
+                continue
+            entry_marker = entry['_terminal_sequence_marker']
+            entry_char_counts = entry['_title_char_counts']
+        else:
+            entry_title = normalize_bibliographic_text(entry.get('normalized_title') or '')
+            if len(entry_title) < 20:
+                continue
+            entry_marker = _split_terminal_sequence_marker_normalized(entry_title)
+            entry_char_counts = Counter(entry_title)
+
         best_score = 0.0
         best_candidate = ""
-        for candidate in title_candidates:
-            score = title_match_score(candidate, entry.get('normalized_title', ''))
+        for candidate, candidate_marker, candidate_char_counts in prepared_candidates:
+            score = _title_match_score_normalized(
+                candidate,
+                entry_title,
+                candidate_marker,
+                entry_marker,
+                candidate_char_counts,
+                entry_char_counts,
+            )
             if score > best_score:
                 best_score = score
                 best_candidate = candidate
+                if best_score == 1.0:
+                    break
         if best_score >= min_score:
-            match = dict(entry)
+            match = {
+                key: value
+                for key, value in entry.items()
+                if key not in ('_terminal_sequence_marker', '_title_char_counts')
+            }
             match['score'] = round(best_score, 4)
             match['matched_candidate'] = best_candidate
             matches.append(match)
@@ -5503,6 +5596,43 @@ def install_desktop_recognizer_plugin(stats: dict) -> tuple[bool, bool]:
     return True, changed
 
 
+def ensure_plugin_auth_token(token_path: Path | None = None) -> str:
+    """Carrega ou provisiona o segredo compartilhado do plugin com permissão 0600."""
+    path = Path(token_path) if token_path is not None else PLUGIN_AUTH_TOKEN_FILE
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path.parent, 0o700)
+
+    if path.is_file():
+        existing = path.read_text(encoding="utf-8").strip()
+        if existing:
+            os.chmod(path, 0o600)
+            return existing
+
+    token = secrets.token_hex(32)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(f"{token}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return token
+
+
+def is_recognizer_plugin_url(url: str) -> bool:
+    """Retorna True se a URL aponta para um endpoint do plugin zoteroSyncRecognize."""
+    path = urlsplit(url).path or ""
+    return path == "/zoteroSyncRecognize" or path.startswith("/zoteroSyncRecognize/")
+
+
 def request_local_json(
     url: str,
     payload: dict | None = None,
@@ -5516,6 +5646,8 @@ def request_local_json(
         body = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
         method = "POST"
+    if is_recognizer_plugin_url(url):
+        headers[PLUGIN_AUTH_HEADER] = ensure_plugin_auth_token()
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
@@ -5580,6 +5712,7 @@ def ensure_desktop_recognizer_available(stats: dict) -> bool:
     installed, changed = install_desktop_recognizer_plugin(stats)
     if not installed:
         return False
+    ensure_plugin_auth_token()
     if not ensure_zotero_desktop_connector_running():
         return False
 

@@ -79,6 +79,11 @@ function makeNsIFile(initialPath) {
 const importCalls = [];
 const loggedErrors = [];
 
+const tokenDir = path.join(homeDir, ".config", "zotero_sync_webdav");
+fs.mkdirSync(tokenDir, { recursive: true, mode: 0o700 });
+const testAuthToken = "a".repeat(64);
+fs.writeFileSync(path.join(tokenDir, "plugin_auth_token"), testAuthToken + "\n", { mode: 0o600 });
+
 const sandbox = {
 	console,
 	Map,
@@ -102,6 +107,9 @@ const sandbox = {
 		},
 	},
 	IOUtils: {
+		async readUTF8(filePath) {
+			return fs.readFileSync(filePath, "utf8");
+		},
 		async read(filePath, options) {
 			const maxBytes = options && options.maxBytes ? options.maxBytes : undefined;
 			const fd = fs.openSync(filePath, "r");
@@ -157,15 +165,26 @@ sandbox.installEndpoints();
 
 const ImportEndpoint = sandbox.Zotero.Server.Endpoints["/zoteroSyncRecognize/import"];
 const endpoint = new ImportEndpoint();
-endpoint.init(payloadJson, (status, contentType, body) => {
-	process.stdout.write(JSON.stringify({
-		status,
-		contentType,
-		body: JSON.parse(body),
-		importCalls,
-		loggedErrors,
-	}));
-});
+endpoint.init(
+	{
+		method: "POST",
+		headers: {
+			host: "127.0.0.1:23119",
+			"content-type": "application/json",
+			"x-zotero-sync-token": testAuthToken,
+		},
+		data: payloadJson,
+	},
+	(status, contentType, body) => {
+		process.stdout.write(JSON.stringify({
+			status,
+			contentType,
+			body: JSON.parse(body),
+			importCalls,
+			loggedErrors,
+		}));
+	}
+);
 """
 
 

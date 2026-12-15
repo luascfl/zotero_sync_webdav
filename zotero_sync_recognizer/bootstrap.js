@@ -3,6 +3,10 @@ var STATUS_MENU_ID = "zotero-sync-recognizer-status-menuitem";
 var STATUS_WINDOWS = new Map();
 var STATUS_WINDOW_NAME = "zotero-sync-recognizer-status";
 var STATUS_POLL_INTERVAL_MS = 2000;
+var PLUGIN_AUTH_HEADER = "x-zotero-sync-token";
+var PLUGIN_AUTH_TOKEN_REL_PATH = "/.config/zotero_sync_webdav/plugin_auth_token";
+var IMPORT_STAGING_REL_PATH = "/.cache/zotero_sync_webdav/logs/desktop-import-staging";
+var LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
 
 function log(msg) {
 	Zotero.debug("Zotero Sync Recognizer: " + msg);
@@ -10,6 +14,261 @@ function log(msg) {
 
 function respondJSON(sendResponseCallback, status, payload) {
 	sendResponseCallback(status, "application/json", JSON.stringify(payload));
+}
+
+function getHomeDir() {
+	if (typeof Services != "undefined" && Services && Services.dirsvc) {
+		try {
+			return Services.dirsvc.get("Home", Ci.nsIFile).path || "";
+		}
+		catch (_e) {
+			return "";
+		}
+	}
+	return "";
+}
+
+function getPluginAuthTokenPath() {
+	let home = getHomeDir();
+	return home ? home + PLUGIN_AUTH_TOKEN_REL_PATH : "";
+}
+
+function getAllowedImportStagingDir() {
+	if (typeof Zotero != "undefined" && Zotero && Zotero.Prefs && typeof Zotero.Prefs.get == "function") {
+		try {
+			let configured = Zotero.Prefs.get("extensions.zotero-sync-recognizer.stagingDir", true);
+			if (typeof configured == "string" && configured.trim()) {
+				return configured.trim();
+			}
+		}
+		catch (_e) {
+			// Ignore preference lookup errors and fall back to default staging path.
+		}
+	}
+	let home = getHomeDir();
+	return home ? stripTrailingSeparators(home) + IMPORT_STAGING_REL_PATH : "";
+}
+
+function generateRandomTokenHex(byteLength = 32) {
+	let bytes = null;
+	if (typeof crypto != "undefined" && crypto && typeof crypto.getRandomValues == "function") {
+		bytes = new Uint8Array(byteLength);
+		crypto.getRandomValues(bytes);
+	}
+	else if (typeof Cc != "undefined" && typeof Ci != "undefined" && Cc["@mozilla.org/security/random-generator;1"]) {
+		let rng = Cc["@mozilla.org/security/random-generator;1"].getService(Ci.nsIRandomGenerator);
+		bytes = rng.generateRandomBytes(byteLength);
+	}
+	else {
+		throw new Error("Gerador criptográfico aleatório indisponível");
+	}
+	let hex = "";
+	for (let i = 0; i < bytes.length; i++) {
+		hex += bytes[i].toString(16).padStart(2, "0");
+	}
+	return hex;
+}
+
+async function readPluginAuthToken() {
+	let tokenPath = getPluginAuthTokenPath();
+	if (!tokenPath) {
+		return "";
+	}
+	try {
+		let raw = "";
+		if (typeof IOUtils != "undefined" && IOUtils && typeof IOUtils.readUTF8 == "function") {
+			raw = await IOUtils.readUTF8(tokenPath);
+		}
+		else if (Zotero.File && typeof Zotero.File.getContentsAsync == "function") {
+			raw = await Zotero.File.getContentsAsync(tokenPath);
+		}
+		else {
+			return "";
+		}
+		return typeof raw == "string" ? raw.trim() : "";
+	}
+	catch (_e) {
+		return "";
+	}
+}
+
+async function writePluginAuthTokenAtomic(token) {
+	let tokenPath = getPluginAuthTokenPath();
+	if (!tokenPath) {
+		throw new Error("Caminho do token de autenticação indisponível");
+	}
+	let lastSlash = tokenPath.lastIndexOf("/");
+	let dirPath = lastSlash > 0 ? tokenPath.slice(0, lastSlash) : "/";
+	let payload = token + "\n";
+
+	if (typeof IOUtils != "undefined" && IOUtils && typeof IOUtils.writeUTF8 == "function") {
+		if (typeof IOUtils.makeDirectory == "function") {
+			await IOUtils.makeDirectory(dirPath, { ignoreExisting: true, permissions: 0o700 });
+		}
+		if (typeof IOUtils.setPermissions == "function") {
+			await IOUtils.setPermissions(dirPath, 0o700);
+		}
+		let tmpPath = tokenPath + ".tmp." + generateRandomTokenHex(8);
+		await IOUtils.writeUTF8(tmpPath, payload);
+		if (typeof IOUtils.setPermissions == "function") {
+			await IOUtils.setPermissions(tmpPath, 0o600);
+		}
+		if (typeof IOUtils.move == "function") {
+			await IOUtils.move(tmpPath, tokenPath);
+		}
+		else {
+			await IOUtils.writeUTF8(tokenPath, payload);
+		}
+		if (typeof IOUtils.setPermissions == "function") {
+			await IOUtils.setPermissions(tokenPath, 0o600);
+		}
+		return;
+	}
+
+	if (typeof Cc != "undefined" && typeof Ci != "undefined" && Cc["@mozilla.org/file/local;1"]) {
+		let dir = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+		dir.initWithPath(dirPath);
+		if (!dir.exists()) {
+			dir.create(Ci.nsIFile.DIRECTORY_TYPE, 0o700);
+		}
+		dir.permissions = 0o700;
+
+		let tmpFile = dir.clone();
+		tmpFile.append("plugin_auth_token.tmp." + generateRandomTokenHex(8));
+		let foStream = Cc["@mozilla.org/network/file-output-stream;1"].createInstance(Ci.nsIFileOutputStream);
+		foStream.init(tmpFile, 0x02 | 0x08 | 0x20, 0o600, 0);
+		try {
+			foStream.write(payload, payload.length);
+		}
+		finally {
+			foStream.close();
+		}
+		tmpFile.permissions = 0o600;
+		tmpFile.moveTo(dir, "plugin_auth_token");
+		return;
+	}
+
+	if (Zotero.File && typeof Zotero.File.putContentsAsync == "function") {
+		await Zotero.File.putContentsAsync(tokenPath, payload);
+		return;
+	}
+
+	throw new Error("API de escrita de arquivo indisponível para o token");
+}
+
+async function ensurePluginAuthToken() {
+	let existing = await readPluginAuthToken();
+	if (existing) {
+		return existing;
+	}
+	let token = generateRandomTokenHex(32);
+	await writePluginAuthTokenAtomic(token);
+	return token;
+}
+
+function constantTimeEqual(a, b) {
+	if (typeof a != "string" || typeof b != "string") {
+		return false;
+	}
+	let maxLen = Math.max(a.length, b.length);
+	let diff = a.length ^ b.length;
+	for (let i = 0; i < maxLen; i++) {
+		let ca = i < a.length ? a.charCodeAt(i) : 0;
+		let cb = i < b.length ? b.charCodeAt(i) : 0;
+		diff |= ca ^ cb;
+	}
+	return diff === 0 && a.length > 0;
+}
+
+function getRequestHeader(requestData, headerName) {
+	if (!requestData || typeof requestData != "object" || !requestData.headers) {
+		return "";
+	}
+	let headers = requestData.headers;
+	let target = headerName.toLowerCase();
+	if (typeof headers.get == "function") {
+		let value = headers.get(headerName) || headers.get(target);
+		return typeof value == "string" ? value.trim() : "";
+	}
+	for (let key of Object.keys(headers)) {
+		if (key.toLowerCase() === target) {
+			let value = headers[key];
+			if (Array.isArray(value)) {
+				value = value[0];
+			}
+			return typeof value == "string" ? value.trim() : "";
+		}
+	}
+	return "";
+}
+
+function isLoopbackHost(host) {
+	if (typeof host != "string" || !host) {
+		return false;
+	}
+	let match = LOOPBACK_HOST_RE.exec(host.trim());
+	if (!match) {
+		return false;
+	}
+	if (match[1] !== undefined) {
+		let port = Number(match[1]);
+		if (!Number.isInteger(port) || port < 1 || port > 65535) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function isJsonContentType(contentType) {
+	if (typeof contentType != "string" || !contentType) {
+		return false;
+	}
+	let mediaType = contentType.split(";")[0].trim().toLowerCase();
+	return mediaType === "application/json";
+}
+
+async function guardRequest(requestData, sendResponseCallback, options) {
+	let requireJson = Boolean(options && options.requireJson);
+	let origin = getRequestHeader(requestData, "origin");
+	let referer = getRequestHeader(requestData, "referer");
+	if (origin || referer) {
+		respondJSON(sendResponseCallback, 403, { error: "Cross-origin requests are not allowed" });
+		return false;
+	}
+
+	let host = getRequestHeader(requestData, "host");
+	if (!isLoopbackHost(host)) {
+		respondJSON(sendResponseCallback, 403, { error: "Forbidden host" });
+		return false;
+	}
+
+	let method = requestData && typeof requestData.method == "string"
+		? requestData.method.trim().toUpperCase()
+		: "";
+	let contentType = getRequestHeader(requestData, "content-type");
+	if (requireJson || method === "POST" || contentType) {
+		if (!isJsonContentType(contentType)) {
+			respondJSON(sendResponseCallback, 415, { error: "Unsupported Media Type" });
+			return false;
+		}
+	}
+
+	let providedToken = getRequestHeader(requestData, PLUGIN_AUTH_HEADER);
+	let expectedToken = await readPluginAuthToken();
+	if (!expectedToken) {
+		try {
+			expectedToken = await ensurePluginAuthToken();
+		}
+		catch (_e) {
+			expectedToken = "";
+		}
+	}
+	if (!expectedToken || !constantTimeEqual(providedToken, expectedToken)) {
+		respondJSON(sendResponseCallback, 401, { error: "Unauthorized" });
+		return false;
+	}
+
+	return true;
 }
 
 async function getItemByLibraryAndKey(libraryID, key) {
@@ -64,8 +323,13 @@ function parsePayload(postData) {
 	if (typeof postData == "string") {
 		return JSON.parse(postData);
 	}
-	if (postData.data && typeof postData.data == "string") {
-		return JSON.parse(postData.data);
+	if (postData.data !== undefined && postData.data !== null) {
+		if (typeof postData.data == "string") {
+			return postData.data ? JSON.parse(postData.data) : {};
+		}
+		if (typeof postData.data == "object") {
+			return postData.data;
+		}
 	}
 	return postData;
 }
@@ -412,8 +676,14 @@ function getStatusSnapshotPath() {
 }
 
 function getDesktopImportStagingRoot() {
-	let home = Services.dirsvc.get("Home", Ci.nsIFile).path;
-	let rawPath = stripTrailingSeparators(home) + "/.cache/zotero_sync_webdav/logs/desktop-import-staging";
+	let rawPath = stripTrailingSeparators(getAllowedImportStagingDir());
+	if (!rawPath) {
+		return {
+			exists: false,
+			rawPath: "",
+			canonicalPath: "",
+		};
+	}
 	let dir = Zotero.File.pathToFile(rawPath);
 	let exists = Boolean(dir && typeof dir.exists == "function" && dir.exists() && typeof dir.isDirectory == "function" && dir.isDirectory());
 	if (exists && typeof dir.normalize == "function") {
@@ -644,17 +914,34 @@ function installEndpoints() {
 	var PingEndpoint = Zotero.Server.Endpoints[pingPath] = function () {};
 	PingEndpoint.prototype = {
 		supportedMethods: ["GET", "POST"],
-		init: function (_data, sendResponseCallback) {
-			respondJSON(sendResponseCallback, 200, { ok: true, plugin: "zotero-sync-recognizer" });
+		init: function (requestData, sendResponseCallback) {
+			(async () => {
+				try {
+					if (!(await guardRequest(requestData, sendResponseCallback, { requireJson: false }))) {
+						return;
+					}
+					respondJSON(sendResponseCallback, 200, { ok: true, plugin: "zotero-sync-recognizer" });
+				}
+				catch (e) {
+					Zotero.logError(e);
+					respondJSON(sendResponseCallback, 500, {
+						error: e && e.message ? e.message : String(e),
+					});
+				}
+			})();
 		}
 	};
 
 	var RecognizeEndpoint = Zotero.Server.Endpoints[recognizePath] = function () {};
 	RecognizeEndpoint.prototype = {
 		supportedMethods: ["POST"],
+		supportedDataTypes: ["application/json"],
 		init: function (postData, sendResponseCallback) {
 			(async () => {
 				try {
+					if (!(await guardRequest(postData, sendResponseCallback, { requireJson: true }))) {
+						return;
+					}
 					let payload = parsePayload(postData);
 					let libraryID = payload.libraryID || Zotero.Libraries.userLibraryID;
 					let autoRecognize = payload.autoRecognize !== false;
@@ -691,7 +978,7 @@ function installEndpoints() {
 				}
 				catch (e) {
 					Zotero.logError(e);
-					respondJSON(sendResponseCallback, 500, {
+					respondJSON(sendResponseCallback, e && e.status ? e.status : 500, {
 						error: e && e.message ? e.message : String(e),
 					});
 				}
@@ -702,15 +989,19 @@ function installEndpoints() {
 	var ImportEndpoint = Zotero.Server.Endpoints[importPath] = function () {};
 	ImportEndpoint.prototype = {
 		supportedMethods: ["POST"],
+		supportedDataTypes: ["application/json"],
 		init: function (postData, sendResponseCallback) {
 			(async () => {
 				try {
+					if (!(await guardRequest(postData, sendResponseCallback, { requireJson: true }))) {
+						return;
+					}
 					let payload = parsePayload(postData);
 					let result = await importAttachment(payload);
 					respondJSON(sendResponseCallback, 200, result);
 				}
 				catch (e) {
-					let status = (e && e.statusCode) || 500;
+					let status = (e && (e.statusCode || e.status)) || 500;
 					if (status >= 500) {
 						Zotero.logError(e);
 					}
@@ -725,15 +1016,19 @@ function installEndpoints() {
 	var DiscardEndpoint = Zotero.Server.Endpoints[discardPath] = function () {};
 	DiscardEndpoint.prototype = {
 		supportedMethods: ["POST"],
+		supportedDataTypes: ["application/json"],
 		init: function (postData, sendResponseCallback) {
 			(async () => {
 				try {
+					if (!(await guardRequest(postData, sendResponseCallback, { requireJson: true }))) {
+						return;
+					}
 					let result = await discardStandaloneAttachment(parsePayload(postData));
 					respondJSON(sendResponseCallback, 200, result);
 				}
 				catch (e) {
 					Zotero.logError(e);
-					respondJSON(sendResponseCallback, 500, {
+					respondJSON(sendResponseCallback, e && e.status ? e.status : 500, {
 						error: e && e.message ? e.message : String(e),
 					});
 				}
@@ -755,6 +1050,9 @@ function removeEndpoints() {
 function install() {}
 
 function startup() {
+	ensurePluginAuthToken().catch(e => {
+		Zotero.logError(e);
+	});
 	installEndpoints();
 	for (let win of Zotero.getMainWindows()) {
 		installStatusMenu(win);
