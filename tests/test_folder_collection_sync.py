@@ -597,5 +597,152 @@ class MoveEvidenceTests(FolderSyncCase):
         self.assertEqual(zot.deleted, [])
 
 
+class LedgerPathContainmentTests(FolderSyncCase):
+    def test_vault_dir_accepts_normal_nested_relative_paths(self):
+        resolved = zsync._vault_dir(self.root, "Area/Subcollection")
+        self.assertEqual(resolved, os.path.join(str(self.root), "Area", "Subcollection"))
+
+    def test_vault_dir_rejects_traversal_absolute_backslash_windows_and_dot_paths(self):
+        invalid_paths = [
+            "",
+            ".",
+            "..",
+            "../outside",
+            "Area/../outside",
+            "Area/..",
+            "./Area",
+            "Area/.",
+            "Area//Sub",
+            "Area/",
+            "/etc/passwd",
+            "/tmp/outside",
+            r"Area\Sub",
+            r"..\outside",
+            "C:/outside",
+            "C:outside",
+            "d:relative",
+            "Area\x00Sub",
+        ]
+        for bad in invalid_paths:
+            with self.subTest(path=bad):
+                with self.assertRaises(ValueError):
+                    zsync._vault_dir(self.root, bad)
+
+    def test_vault_dir_rejects_symlinks_escaping_or_aliasing_drive_root(self):
+        outside = Path(self.tmp.name) / "outside_target"
+        outside.mkdir()
+        escape_link = self.root / "escape_link"
+        escape_link.symlink_to(outside)
+        self_link = self.root / "self_link"
+        self_link.symlink_to(self.root)
+
+        with self.assertRaises(ValueError):
+            zsync._vault_dir(self.root, "escape_link")
+        with self.assertRaises(ValueError):
+            zsync._vault_dir(self.root, "escape_link/new_child")
+        with self.assertRaises(ValueError):
+            zsync._vault_dir(self.root, "self_link")
+
+    def test_load_folder_ledger_filters_invalid_and_symlink_entries_with_warnings(self):
+        outside = Path(self.tmp.name) / "outside_dir"
+        outside.mkdir()
+        (self.root / "escape_link").symlink_to(outside)
+        self.ledger({
+            "GOOD": "Area/Subcollection",
+            "TRAV": "../outside_dir",
+            "ABS": "/tmp/outside",
+            "BACK": r"Area\Sub",
+            "WIN": "C:/outside",
+            "DOT": "./Area",
+            "EMPTY": "",
+            "SYM": "escape_link",
+        })
+        with self.assertLogs(level="WARNING") as logs:
+            loaded = zsync.load_folder_ledger(self.root)
+        self.assertEqual(loaded, {"GOOD": "Area/Subcollection"})
+        self.assertGreaterEqual(len(logs.output), 7)
+
+    def test_load_folder_ledger_returns_empty_when_all_entries_are_invalid(self):
+        self.ledger({"K1": "../outside", "K2": "/abs/path"})
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(zsync.load_folder_ledger(self.root), {})
+
+    def test_drive_ledger_is_healthy_skips_unsafe_paths(self):
+        outside = Path(self.tmp.name) / "outside_existing"
+        outside.mkdir()
+        self.assertFalse(zsync.drive_ledger_is_healthy(self.root, {"K1": "../outside_existing"}))
+        (self.root / "Valid").mkdir()
+        self.assertTrue(zsync.drive_ledger_is_healthy(self.root, {"K1": "../outside_existing", "K2": "Valid"}))
+
+    def test_plan_and_apply_handle_unsafe_paths_defensively(self):
+        canary_dir = Path(self.tmp.name) / "canary_outside_dir"
+        canary_dir.mkdir()
+        (canary_dir / "marker.txt").write_text("keep", encoding="utf-8")
+        canary_empty = Path(self.tmp.name) / "canary_empty_outside"
+        canary_empty.mkdir()
+        (self.root / "dest_link").symlink_to(canary_dir)
+
+        collections = [make_collection("K1", "CollectionA")]
+        actions = self.plan(collections, {"K1": "../canary_outside_dir", "K2": "../canary_empty_outside"})
+        self.assertEqual({a["type"] for a in actions}, {"conflict"})
+
+        stats = new_stats()
+        direct_actions = [
+            {"type": "rename_drive_dir", "key": "K1", "old": "../canary_outside_dir", "new": "CollectionA"},
+            {"type": "rename_drive_dir", "key": "K3", "old": "ValidSrc", "new": "dest_link/Sub"},
+            {"type": "remove_empty_drive_dir", "key": "K2", "path": "../canary_empty_outside"},
+        ]
+        (self.root / "ValidSrc").mkdir()
+        drive_changed, collections_changed = zsync.apply_collection_folder_actions(
+            FakeZotero(), direct_actions, collections, self.root, stats)
+
+        self.assertFalse(drive_changed)
+        self.assertFalse(collections_changed)
+        self.assertEqual(stats["folder_sync_errors"], 3)
+        self.assertTrue((canary_dir / "marker.txt").is_file())
+        self.assertTrue(canary_empty.exists())
+        self.assertFalse((self.root / "CollectionA").exists())
+        self.assertFalse((canary_dir / "Sub").exists())
+
+    def test_reconcile_rejects_traversal_entries_and_preserves_outside_canaries(self):
+        canary_dir = Path(self.tmp.name) / "canary_outside_dir"
+        canary_dir.mkdir()
+        (canary_dir / "marker.txt").write_text("do-not-move", encoding="utf-8")
+        canary_empty = Path(self.tmp.name) / "canary_empty_outside"
+        canary_empty.mkdir()
+
+        self.ledger({"COLKEY01": "../canary_outside_dir", "COLKEY02": "../canary_empty_outside"})
+        collections = [make_collection("COLKEY01", "CollectionA")]
+        stats = new_stats()
+        changed = zsync.reconcile_collection_folder_renames(
+            FakeZotero(), collections, [], {}, self.root, stats)
+
+        self.assertFalse(changed)
+        self.assertTrue((canary_dir / "marker.txt").is_file())
+        self.assertTrue(canary_empty.exists())
+        self.assertFalse((self.root / "CollectionA" / "marker.txt").exists())
+
+    def test_reconcile_rejects_symlink_entries_pointing_outside_vault(self):
+        canary_dir = Path(self.tmp.name) / "canary_sym_dir"
+        canary_dir.mkdir()
+        (canary_dir / "marker.txt").write_text("do-not-move", encoding="utf-8")
+        canary_empty = Path(self.tmp.name) / "canary_sym_empty"
+        canary_empty.mkdir()
+        (self.root / "sym_dir").symlink_to(canary_dir)
+        (self.root / "sym_empty").symlink_to(canary_empty)
+        self.pdf("Keep/a.pdf")
+
+        self.ledger({"K1": "sym_dir", "K2": "sym_empty", "KEEP": "Keep"})
+        collections = [make_collection("K1", "CollectionA"), make_collection("KEEP", "Keep")]
+        stats = new_stats()
+        changed = zsync.reconcile_collection_folder_renames(
+            FakeZotero(), collections, [], {}, self.root, stats)
+
+        self.assertFalse(changed)
+        self.assertTrue((canary_dir / "marker.txt").is_file())
+        self.assertTrue(canary_empty.exists())
+        self.assertFalse((self.root / "CollectionA" / "marker.txt").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
