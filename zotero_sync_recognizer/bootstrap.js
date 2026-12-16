@@ -694,25 +694,27 @@ function buildStatusWindow(statusState) {
 	while (body.firstChild) {
 		body.firstChild.remove();
 	}
-	body.style.cssText = "font: menu; margin: 0; min-width: 430px;";
+	body.style.cssText = "font: menu; margin: 0; min-width: 0;";
 	let main = appendStatusElement(doc, body, "main");
-	main.style.cssText = "display: grid; gap: 14px; padding: 20px;";
+	main.style.cssText = "box-sizing: border-box; display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); padding: 20px; width: 100%;";
 	statusState.title = appendStatusElement(doc, main, "h1");
-	statusState.title.style.cssText = "font-size: 1.15rem; margin: 0;";
+	statusState.title.style.cssText = "font-size: 1.15rem; margin: 0; min-width: 0; overflow-wrap: anywhere;";
 	statusState.stage = appendStatusElement(doc, main, "p");
+	statusState.stage.style.cssText = "min-width: 0; overflow-wrap: anywhere;";
 	statusState.progress = appendStatusElement(doc, main, "progress");
 	statusState.progress.max = 100;
 	statusState.progress.value = 0;
 	statusState.progress.style.width = "100%";
 	statusState.progressLabel = appendStatusElement(doc, main, "p");
+	statusState.progressLabel.style.cssText = "min-width: 0; overflow-wrap: anywhere;";
 	statusState.counts = appendStatusElement(doc, main, "p");
-	statusState.counts.style.cssText = "margin: 0;";
+	statusState.counts.style.cssText = "margin: 0; min-width: 0; overflow-wrap: anywhere;";
 	statusState.details = appendStatusElement(doc, main, "p");
-	statusState.details.style.overflowWrap = "anywhere";
+	statusState.details.style.cssText = "min-width: 0; overflow-wrap: anywhere;";
 	statusState.updated = appendStatusElement(doc, main, "p");
-	statusState.updated.style.cssText = "color: #6a6a6a; font-size: 0.9em; margin: 0;";
+	statusState.updated.style.cssText = "color: #6a6a6a; font-size: 0.9em; margin: 0; min-width: 0; overflow-wrap: anywhere;";
 	let footer = appendStatusElement(doc, main, "footer");
-	footer.style.cssText = "display: flex; justify-content: flex-end;";
+	footer.style.cssText = "display: flex; flex-wrap: wrap; justify-content: flex-end; min-width: 0;";
 	let closeButton = appendStatusElement(doc, footer, "button", "Fechar");
 	closeButton.addEventListener("click", () => statusState.window.close());
 	refreshStatusWindow(statusState);
