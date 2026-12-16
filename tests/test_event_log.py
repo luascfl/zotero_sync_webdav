@@ -6,7 +6,6 @@ import json
 import os
 import re
 import tempfile
-import time
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta
