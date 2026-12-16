@@ -18,9 +18,15 @@ Use the GSD plus Ralph workflow for changes. GSD defines milestones and dependen
 - Do not discard user changes. The deletion of `padronizar_contatos_google.py` is intentional per user clarification.
 
 ## Local development
-- Syntax gate:
+- Enable repository Git hooks once per clone (runs `.githooks/pre-commit` automatically on `git commit`):
+  ```bash
+  git config core.hooksPath .githooks
+  ```
+- Full local verification (matches `.github/workflows/tests.yml`):
   ```bash
   python3 -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py
+  bash -n <(python3 -c "import zotero_sync_webdav as z; print(z.SETUP_AUTOSTART_SHELL)")
+  python3 -m unittest discover -s tests
   ```
 - Main sync:
   ```bash

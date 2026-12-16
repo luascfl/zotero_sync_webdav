@@ -17,10 +17,18 @@ Gemini is the implementation executor for closed Ralph stories in this repositor
 - Preserve the current supporting scripts unless the active story explicitly touches them.
 
 ## Verification baseline
-Run the story-specific commands first. At minimum, keep this syntax gate passing:
+Enable the repository pre-commit hook once per clone:
 
 ```bash
-python3 -m py_compile zotero_sync_webdav.py zotero_mirror_collections_to_obsidian.py
+git config core.hooksPath .githooks
+```
+
+Run the story-specific commands first. At minimum, keep the full CI verification gate passing:
+
+```bash
+python3 -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py
+bash -n <(python3 -c "import zotero_sync_webdav as z; print(z.SETUP_AUTOSTART_SHELL)")
+python3 -m unittest discover -s tests
 ```
 
 The main script now exposes integrated operational modes:

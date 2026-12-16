@@ -9,29 +9,32 @@ status: filled
 
 # Testing strategy
 
-The repository currently has no observed automated test suite. The immediate hardening direction is to make the primary synchronizer import-safe and add unit tests around pure logic before changing live Zotero or WebDAV behavior.
+The repository maintains an automated `unittest` suite under `tests/` alongside Python bytecode compilation and generated autostart shell syntax checks. All checks run offline in CI (`.github/workflows/tests.yml`) and locally via `.githooks/pre-commit`.
 
 ## Test types
-- Unit tests: should cover path resolution, filename normalization, hash cache behavior, response coercion, and filesystem decision helpers using temporary directories.
-- Integration tests: should be opt-in only, because they would require real Zotero credentials and a mounted WebDAV folder.
+- Unit tests: cover path resolution, filename normalization, hash cache behavior, response coercion, snapshot/folder sync, desktop assets, and filesystem decision helpers under `tests/` using temporary directories and isolation (`tests/test_000_isolation.py`).
+- Integration tests: opt-in only, because they require real Zotero credentials and a mounted WebDAV folder.
 - End-to-end tests: not defined yet. They should not be introduced until the script has a safe fixture or fake Zotero boundary.
 
 ## Running tests
-- Current syntax gate:
+- Enable the tracked pre-commit hook once per clone:
+  ```bash
+  git config core.hooksPath .githooks
+  ```
+- Full local verification (matches `.github/workflows/tests.yml` and `.githooks/pre-commit`):
   ```bash
   python3 -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py
-  ```
-- Recommended first unit-test gate after US-001:
-  ```bash
+  bash -n <(python3 -c "import zotero_sync_webdav as z; print(z.SETUP_AUTOSTART_SHELL)")
   python3 -m unittest discover -s tests
   ```
 
 ## Quality gates
-The PRD currently sets these gates:
+Both `.github/workflows/tests.yml` and `.githooks/pre-commit` enforce these offline gates:
 - `python3 -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py`
+- `bash -n <(python3 -c "import zotero_sync_webdav as z; print(z.SETUP_AUTOSTART_SHELL)")`
 - `python3 -m unittest discover -s tests`
 
-The unit-test gate is expected to become valid during the first hardening story, which creates the first tests.
+CI also validates hook script syntax via `bash -n .githooks/pre-commit`.
 
 ## Test boundaries
 - Unit tests must not require `ZOTERO_API_KEY`, a live Zotero account, or a mounted WebDAV folder.

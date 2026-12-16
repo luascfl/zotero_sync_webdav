@@ -11,9 +11,15 @@ This repository contains automation scripts for a personal Linux Zotero/WebDAV w
 - Secrets belong in `.env` or `~/.config/zotero_sync_webdav/zotero_sync.env`. Never commit secrets.
 
 ## Current commands
-- Syntax check active scripts:
+- Enable repository Git hooks (runs pre-commit verification automatically):
+  ```bash
+  git config core.hooksPath .githooks
+  ```
+- Local verification (matches `.github/workflows/tests.yml` and `.githooks/pre-commit`):
   ```bash
   python3 -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py
+  bash -n <(python3 -c "import zotero_sync_webdav as z; print(z.SETUP_AUTOSTART_SHELL)")
+  python3 -m unittest discover -s tests
   ```
 - Main sync:
   ```bash

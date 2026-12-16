@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+python3 -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py
+bash -n <(python3 -c "import zotero_sync_webdav as z; print(z.SETUP_AUTOSTART_SHELL)")
+python3 -m unittest discover -s tests
