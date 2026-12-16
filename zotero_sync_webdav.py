@@ -76,7 +76,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Tuple
 from urllib.parse import unquote, urlsplit
-from pyzotero import zotero
+from pyzotero import zotero, zotero_errors
 from tqdm import tqdm
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -5323,6 +5323,112 @@ def register_local_hash(
     key_to_path[key] = file_path
 
 
+def _has_item_data(item: dict | None) -> bool:
+    """Retorna True quando item já possui um dicionário 'data' não vazio."""
+    return isinstance(item, dict) and isinstance(item.get('data'), dict) and bool(item['data'])
+
+
+def _prepare_attachment_filename_update(
+    zotero_item: dict,
+    key: str,
+    new_filename: str,
+    linked_path: str | None = None,
+) -> dict | None:
+    """Prepara item_data com os novos campos de nome/título/caminho ou retorna None se já estiver igual."""
+    item_data = dict(zotero_item.get('data') or zotero_item)
+    current_name = os.path.basename(get_filename_from_item({'data': item_data}))
+    current_title = item_data.get('title')
+    if item_data.get('linkMode') == 'linked_file':
+        resolved_linked_path = linked_path
+        if not resolved_linked_path:
+            current_path = get_attachment_file_path({'data': item_data, 'key': key})
+            if current_path:
+                resolved_linked_path = os.path.join(os.path.dirname(current_path), new_filename)
+            else:
+                resolved_linked_path = os.path.join(TARGET_FOLDER, new_filename)
+        if (
+            current_name == new_filename
+            and current_title == new_filename
+            and os.path.abspath(item_data.get('path') or "") == os.path.abspath(resolved_linked_path)
+        ):
+            return None
+        item_data.pop('filename', None)
+        item_data['title'] = new_filename
+        item_data['path'] = os.path.abspath(resolved_linked_path)
+    else:
+        if current_name == new_filename and current_title == new_filename:
+            return None
+        item_data['filename'] = new_filename
+        item_data['title'] = new_filename
+        if item_data.get('path', '').startswith('storage:'):
+            item_data['path'] = f"storage:{new_filename}"
+    return item_data
+
+
+def _is_zotero_precondition_failed(exc: BaseException) -> bool:
+    """Identifica conflito de concorrência otimista (HTTP 412 / PreConditionFailedError)."""
+    if isinstance(exc, zotero_errors.PreConditionFailedError):
+        return True
+    if getattr(exc, 'status_code', None) == 412:
+        return True
+    response = getattr(exc, 'response', None)
+    if getattr(response, 'status_code', None) == 412:
+        return True
+    if exc.__class__.__name__ == 'PreConditionFailedError':
+        return True
+    msg = str(exc).lower()
+    return bool(re.search(r'\b412\b', msg)) and any(
+        token in msg for token in ('precondition', 'http 412', 'code: 412', 'version')
+    )
+
+
+def _extract_last_modified_version(zot: object) -> int | None:
+    """Extrai o cabeçalho inteiro Last-Modified-Version de zot.request, quando disponível."""
+    request = getattr(zot, 'request', None)
+    headers = getattr(request, 'headers', None)
+    if not headers or not hasattr(headers, 'get'):
+        return None
+    raw_version = headers.get('Last-Modified-Version')
+    if raw_version is None:
+        raw_version = headers.get('last-modified-version')
+    if raw_version is None and hasattr(headers, 'items'):
+        for header_name, header_value in headers.items():
+            if str(header_name).lower() == 'last-modified-version':
+                raw_version = header_value
+                break
+    if raw_version is None:
+        return None
+    try:
+        return int(raw_version)
+    except (TypeError, ValueError):
+        return None
+
+
+def _sync_in_memory_attachment_item(
+    item: dict | None,
+    applied_data: dict,
+    new_version: int | None = None,
+) -> None:
+    """Sincroniza campos atualizados no dicionário em memória do chamador."""
+    if item is None:
+        return
+    target_data = item.setdefault('data', {})
+    if 'filename' in applied_data:
+        target_data['filename'] = applied_data['filename']
+    else:
+        target_data.pop('filename', None)
+    target_data['title'] = applied_data.get('title')
+    if 'path' in applied_data:
+        target_data['path'] = applied_data['path']
+    if new_version is not None:
+        item['version'] = new_version
+        target_data['version'] = new_version
+    elif 'version' in applied_data:
+        target_data['version'] = applied_data['version']
+        if 'version' in item:
+            item['version'] = applied_data['version']
+
+
 def update_zotero_attachment_filename(
     zot: zotero.Zotero,
     key: str,
@@ -5334,51 +5440,51 @@ def update_zotero_attachment_filename(
     if not key or not new_filename:
         return False
     try:
-        zotero_item = item if item and item.get('data') else zot.item(key)
-        item_data = dict(zotero_item.get('data') or zotero_item)
-        current_name = os.path.basename(get_filename_from_item({'data': item_data}))
-        current_title = item_data.get('title')
-        if item_data.get('linkMode') == 'linked_file':
-            resolved_linked_path = linked_path
-            if not resolved_linked_path:
-                current_path = get_attachment_file_path({'data': item_data, 'key': key})
-                if current_path:
-                    resolved_linked_path = os.path.join(os.path.dirname(current_path), new_filename)
-                else:
-                    resolved_linked_path = os.path.join(TARGET_FOLDER, new_filename)
-            if (
-                current_name == new_filename
-                and current_title == new_filename
-                and os.path.abspath(item_data.get('path') or "") == os.path.abspath(resolved_linked_path)
-            ):
-                return False
-            item_data.pop('filename', None)
-            item_data['title'] = new_filename
-            item_data['path'] = os.path.abspath(resolved_linked_path)
-        else:
-            if current_name == new_filename and current_title == new_filename:
-                return False
-            item_data['filename'] = new_filename
-            item_data['title'] = new_filename
-            if item_data.get('path', '').startswith('storage:'):
-                item_data['path'] = f"storage:{new_filename}"
-        zot.update_item(sanitize_zotero_update_payload(item_data))
-        latest = zot.item(key)
-        latest_name = os.path.basename(get_filename_from_item(latest))
-        latest_title = latest.get('data', {}).get('title')
-        if latest_name != new_filename and latest_title != new_filename:
-            logging.warning(
-                "[RENOMEIO] Zotero aceitou atualização do anexo %s, mas o nome retornado ainda é '%s'.",
-                key,
-                latest_name or latest_title,
-            )
+        used_passed_item = _has_item_data(item)
+        zotero_item = item if used_passed_item else zot.item(key)
+        item_data = _prepare_attachment_filename_update(
+            zotero_item,
+            key,
+            new_filename,
+            linked_path=linked_path,
+        )
+        if item_data is None:
             return False
-        if item is not None:
-            target_data = item.setdefault('data', {})
-            target_data['filename'] = latest.get('data', {}).get('filename')
-            target_data['title'] = latest.get('data', {}).get('title')
-            target_data['path'] = latest.get('data', {}).get('path')
-            target_data['dateModified'] = latest.get('data', {}).get('dateModified')
+
+        try:
+            result = zot.update_item(sanitize_zotero_update_payload(item_data))
+        except Exception as exc:
+            if not (used_passed_item and _is_zotero_precondition_failed(exc)):
+                raise
+            logging.info(
+                "[RENOMEIO] Conflito de versão (HTTP 412) ao atualizar anexo %s; recarregando item e tentando novamente.",
+                key,
+            )
+            fresh_item = zot.item(key)
+            if not _has_item_data(fresh_item):
+                logging.warning("[RENOMEIO] Recarga do anexo %s após HTTP 412 não retornou dados válidos.", key)
+                return False
+            retry_data = _prepare_attachment_filename_update(
+                fresh_item,
+                key,
+                new_filename,
+                linked_path=linked_path,
+            )
+            if retry_data is None:
+                fresh_data = fresh_item.get('data') or {}
+                fresh_version = fresh_item.get('version', fresh_data.get('version'))
+                _sync_in_memory_attachment_item(item, fresh_data, new_version=fresh_version)
+                logging.info("[RENOMEIO] Anexo %s já estava atualizado para '%s' no Zotero.", key, new_filename)
+                return True
+            item_data = retry_data
+            result = zot.update_item(sanitize_zotero_update_payload(item_data))
+
+        if result is False:
+            logging.warning("[RENOMEIO] Zotero não confirmou atualização do anexo %s.", key)
+            return False
+
+        new_version = _extract_last_modified_version(zot)
+        _sync_in_memory_attachment_item(item, item_data, new_version=new_version)
         logging.info("[RENOMEIO] Anexo %s atualizado para '%s'.", key, new_filename)
         return True
     except Exception as exc:
@@ -5391,17 +5497,19 @@ def rename_local_attachment(
     key: str,
     current_path: str,
     new_filename: str,
+    item: dict | None = None,
 ) -> str:
     """Renomeia o anexo local do Zotero e atualiza metadados via API."""
     if not key or not current_path or not os.path.exists(current_path) or not new_filename:
         return current_path
 
     current_name = os.path.basename(current_path)
-    try:
-        item = zot.item(key)
-    except Exception as exc:
-        logging.warning("[RENOMEIO] Falha ao obter anexo %s: %s", key, exc)
-        return current_path
+    if not _has_item_data(item):
+        try:
+            item = zot.item(key)
+        except Exception as exc:
+            logging.warning("[RENOMEIO] Falha ao obter anexo %s: %s", key, exc)
+            return current_path
 
     if current_name == new_filename:
         update_zotero_attachment_filename(zot, key, new_filename, item)
@@ -5447,17 +5555,19 @@ def rename_linked_attachment_file(
     key: str,
     current_path: str,
     new_filename: str,
+    item: dict | None = None,
 ) -> str:
     """Renomeia o arquivo real de um linked_file e atualiza o Zotero."""
     if not key or not current_path or not os.path.exists(current_path) or not new_filename:
         return current_path
 
     current_name = os.path.basename(current_path)
-    try:
-        item = zot.item(key)
-    except Exception as exc:
-        logging.warning("[RENOMEIO] Falha ao obter linked_file %s: %s", key, exc)
-        return current_path
+    if not _has_item_data(item):
+        try:
+            item = zot.item(key)
+        except Exception as exc:
+            logging.warning("[RENOMEIO] Falha ao obter linked_file %s: %s", key, exc)
+            return current_path
 
     if current_name == new_filename:
         update_zotero_attachment_filename(zot, key, new_filename, item, linked_path=current_path)
@@ -5804,14 +5914,14 @@ def normalize_standalone_attachment_names(
         if data.get('linkMode') == 'linked_file':
             linked_path = get_attachment_file_path(item)
             if linked_path and os.path.exists(linked_path):
-                updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name)
+                updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name, item=item)
                 changed_this_item = updated_path != linked_path
             else:
                 changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
         else:
             local_path = get_latest_pdf_path(os.path.join(LOCAL_COPY_DIR, key))
             if local_path and os.path.exists(local_path):
-                updated_path = rename_local_attachment(zot, key, local_path, desired_name)
+                updated_path = rename_local_attachment(zot, key, local_path, desired_name, item=item)
                 changed_this_item = updated_path != local_path
             else:
                 changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
@@ -5963,7 +6073,7 @@ def enforce_attachment_metadata_filenames(
         if data.get('linkMode') == 'linked_file':
             linked_path = get_attachment_file_path(item)
             if linked_path and os.path.exists(linked_path):
-                updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name)
+                updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name, item=item)
                 if updated_path != linked_path:
                     changed_this_item = True
             else:
@@ -5973,12 +6083,12 @@ def enforce_attachment_metadata_filenames(
             if local_path and os.path.exists(local_path):
                 local_name = os.path.basename(local_path)
                 if local_name != desired_name:
-                    updated_path = rename_local_attachment(zot, key, local_path, desired_name)
+                    updated_path = rename_local_attachment(zot, key, local_path, desired_name, item=item)
                     if updated_path != local_path:
                         stats['renamed_local'] += 1
                         changed_this_item = True
                 else:
-                    changed_this_item = update_zotero_attachment_filename(zot, key, desired_name)
+                    changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
             else:
                 changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
 
@@ -6595,7 +6705,7 @@ def materialize_zotero_attachments_to_drive(
                     data['filename'] = metadata_filename
                     data['title'] = metadata_filename
                 if os.path.basename(local_path) != metadata_filename:
-                    updated_path = rename_local_attachment(zot, key, local_path, metadata_filename)
+                    updated_path = rename_local_attachment(zot, key, local_path, metadata_filename, item=item)
                     if updated_path != local_path:
                         key_to_path[key] = updated_path
                         local_path = updated_path
@@ -6617,7 +6727,7 @@ def materialize_zotero_attachments_to_drive(
                     data['filename'] = drive_name
                     data['title'] = drive_name
                 if os.path.basename(local_path) != drive_name:
-                    updated_path = rename_local_attachment(zot, key, local_path, drive_name)
+                    updated_path = rename_local_attachment(zot, key, local_path, drive_name, item=item)
                     if updated_path != local_path:
                         key_to_path[key] = updated_path
                         local_path = updated_path
@@ -6638,7 +6748,7 @@ def materialize_zotero_attachments_to_drive(
                     drive_aggressive_index[norm_aggressive] = new_path
                     logging.info("[ZOT->DRIVE] Nome de cópia no drive consolidado pelo canônico Zotero: '%s'.", filename)
             elif copy_preferred_name == drive_name:
-                updated_path = rename_local_attachment(zot, key, local_path, drive_name)
+                updated_path = rename_local_attachment(zot, key, local_path, drive_name, item=item)
                 if updated_path != local_path:
                     key_to_path[key] = updated_path
                     stats['renamed_local'] += 1
@@ -6653,7 +6763,7 @@ def materialize_zotero_attachments_to_drive(
                     drive_aggressive_index[norm_aggressive] = new_path
                     logging.info("[ZOT->DRIVE] Drive renomeado pelo Zotero mais recente: '%s'.", filename)
             elif drive_mtime > zotero_mtime:
-                updated_path = rename_local_attachment(zot, key, local_path, drive_name)
+                updated_path = rename_local_attachment(zot, key, local_path, drive_name, item=item)
                 if updated_path != local_path:
                     key_to_path[key] = updated_path
                     stats['renamed_local'] += 1
@@ -9616,7 +9726,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                     )
                     if metadata_name:
                         if local_copy_name != metadata_name:
-                            updated_path = rename_local_attachment(zot, canonical_key, canonical_path, metadata_name)
+                            updated_path = rename_local_attachment(zot, canonical_key, canonical_path, metadata_name, item=attachment_item)
                             if updated_path != canonical_path:
                                 entry['path'] = updated_path
                                 entry['filename'] = metadata_name
@@ -9647,7 +9757,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                         pass
                     elif copy_preferred_name == zotero_name:
                         if local_copy_name != zotero_name:
-                            updated_path = rename_local_attachment(zot, canonical_key, canonical_path, zotero_name)
+                            updated_path = rename_local_attachment(zot, canonical_key, canonical_path, zotero_name, item=attachment_item)
                             if updated_path != canonical_path:
                                 entry['path'] = updated_path
                                 entry['filename'] = zotero_name
@@ -9664,7 +9774,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                             )
                         canonical_name = zotero_name
                     elif copy_preferred_name == webdav_name:
-                        updated_path = rename_local_attachment(zot, canonical_key, canonical_path, webdav_name)
+                        updated_path = rename_local_attachment(zot, canonical_key, canonical_path, webdav_name, item=attachment_item)
                         if updated_path != canonical_path:
                             entry['path'] = updated_path
                             entry['filename'] = webdav_name
@@ -9675,7 +9785,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                             logging.info("[CASO 3] Zotero atualizado para nome não-cópia do drive: '%s'.", webdav_name)
                         canonical_name = webdav_name
                     elif webdav_mtime > zotero_mtime:
-                        updated_path = rename_local_attachment(zot, canonical_key, canonical_path, webdav_name)
+                        updated_path = rename_local_attachment(zot, canonical_key, canonical_path, webdav_name, item=attachment_item)
                         if updated_path != canonical_path:
                             entry['path'] = updated_path
                             entry['filename'] = webdav_name
@@ -9691,7 +9801,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                                 stats['pruned_drive_duplicates'] += 1
                     elif zotero_mtime > webdav_mtime:
                         if local_copy_name != zotero_name:
-                            updated_path = rename_local_attachment(zot, canonical_key, canonical_path, zotero_name)
+                            updated_path = rename_local_attachment(zot, canonical_key, canonical_path, zotero_name, item=attachment_item)
                             if updated_path != canonical_path:
                                 entry['path'] = updated_path
                                 entry['filename'] = zotero_name
