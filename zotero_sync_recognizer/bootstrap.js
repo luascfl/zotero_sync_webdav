@@ -794,133 +794,100 @@ function removeStatusUI(win) {
 	}
 }
 
+function registerEndpoint(path, options, handler) {
+	let Endpoint = Zotero.Server.Endpoints[path] = function () {};
+	let proto = {
+		supportedMethods: options.supportedMethods,
+		init: function (requestData, sendResponseCallback) {
+			(async () => {
+				try {
+					if (!(await guardRequest(requestData, sendResponseCallback, { requireJson: Boolean(options.requireJson) }))) {
+						return;
+					}
+					let result = await handler(requestData);
+					respondJSON(sendResponseCallback, 200, result);
+				}
+				catch (e) {
+					Zotero.logError(e);
+					respondJSON(sendResponseCallback, e && e.status ? e.status : 500, {
+						error: e && e.message ? e.message : String(e),
+					});
+				}
+			})();
+		}
+	};
+	if (options.supportedDataTypes) {
+		proto.supportedDataTypes = options.supportedDataTypes;
+	}
+	Endpoint.prototype = proto;
+}
+
 function installEndpoints() {
 	var pingPath = "/zoteroSyncRecognize/ping";
 	var recognizePath = "/zoteroSyncRecognize/recognize";
 	var importPath = "/zoteroSyncRecognize/import";
 	var discardPath = "/zoteroSyncRecognize/discard";
 
-	var PingEndpoint = Zotero.Server.Endpoints[pingPath] = function () {};
-	PingEndpoint.prototype = {
-		supportedMethods: ["GET", "POST"],
-		init: function (requestData, sendResponseCallback) {
-			(async () => {
-				try {
-					if (!(await guardRequest(requestData, sendResponseCallback, { requireJson: false }))) {
-						return;
-					}
-					respondJSON(sendResponseCallback, 200, { ok: true, plugin: "zotero-sync-recognizer" });
+	registerEndpoint(
+		pingPath,
+		{ supportedMethods: ["GET", "POST"], requireJson: false },
+		() => ({ ok: true, plugin: "zotero-sync-recognizer" })
+	);
+
+	registerEndpoint(
+		recognizePath,
+		{ supportedMethods: ["POST"], supportedDataTypes: ["application/json"], requireJson: true },
+		async (postData) => {
+			let payload = parsePayload(postData);
+			let libraryID = payload.libraryID || Zotero.Libraries.userLibraryID;
+			let autoRecognize = payload.autoRecognize !== false;
+			let itemKeys = Array.isArray(payload.itemKeys) ? payload.itemKeys : [];
+			let items = [];
+			let skipped = [];
+
+			for (let key of itemKeys) {
+				let item = await getItemByLibraryAndKey(libraryID, key);
+				if (!item) {
+					skipped.push({ key, reason: "not_found" });
+					continue;
 				}
-				catch (e) {
-					Zotero.logError(e);
-					respondJSON(sendResponseCallback, 500, {
-						error: e && e.message ? e.message : String(e),
-					});
+				if (!Zotero.RecognizeDocument.canRecognize(item)) {
+					skipped.push({ key, reason: "not_recognizable" });
+					continue;
 				}
-			})();
+				items.push(item);
+			}
+
+			if (autoRecognize && items.length) {
+				await Zotero.RecognizeDocument.recognizeItems(items);
+			}
+
+			let createdParents = await postRecognizeFallback(libraryID, items);
+			return {
+				requested: itemKeys.length,
+				processed: items.length,
+				fallbackParents: createdParents.length,
+				skipped: skipped.length,
+				details: skipped,
+				createdParents,
+			};
 		}
-	};
+	);
 
-	var RecognizeEndpoint = Zotero.Server.Endpoints[recognizePath] = function () {};
-	RecognizeEndpoint.prototype = {
-		supportedMethods: ["POST"],
-		supportedDataTypes: ["application/json"],
-		init: function (postData, sendResponseCallback) {
-			(async () => {
-				try {
-					if (!(await guardRequest(postData, sendResponseCallback, { requireJson: true }))) {
-						return;
-					}
-					let payload = parsePayload(postData);
-					let libraryID = payload.libraryID || Zotero.Libraries.userLibraryID;
-					let autoRecognize = payload.autoRecognize !== false;
-					let itemKeys = Array.isArray(payload.itemKeys) ? payload.itemKeys : [];
-					let items = [];
-					let skipped = [];
-
-					for (let key of itemKeys) {
-						let item = await getItemByLibraryAndKey(libraryID, key);
-						if (!item) {
-							skipped.push({ key, reason: "not_found" });
-							continue;
-						}
-						if (!Zotero.RecognizeDocument.canRecognize(item)) {
-							skipped.push({ key, reason: "not_recognizable" });
-							continue;
-						}
-						items.push(item);
-					}
-
-					if (autoRecognize && items.length) {
-						await Zotero.RecognizeDocument.recognizeItems(items);
-					}
-
-					let createdParents = await postRecognizeFallback(libraryID, items);
-					respondJSON(sendResponseCallback, 200, {
-						requested: itemKeys.length,
-						processed: items.length,
-						fallbackParents: createdParents.length,
-						skipped: skipped.length,
-						details: skipped,
-						createdParents,
-					});
-				}
-				catch (e) {
-					Zotero.logError(e);
-					respondJSON(sendResponseCallback, e && e.status ? e.status : 500, {
-						error: e && e.message ? e.message : String(e),
-					});
-				}
-			})();
+	registerEndpoint(
+		importPath,
+		{ supportedMethods: ["POST"], supportedDataTypes: ["application/json"], requireJson: true },
+		async (postData) => {
+			let payload = parsePayload(postData);
+			return importAttachment(payload);
 		}
-	};
+	);
 
-	var ImportEndpoint = Zotero.Server.Endpoints[importPath] = function () {};
-	ImportEndpoint.prototype = {
-		supportedMethods: ["POST"],
-		supportedDataTypes: ["application/json"],
-		init: function (postData, sendResponseCallback) {
-			(async () => {
-				try {
-					if (!(await guardRequest(postData, sendResponseCallback, { requireJson: true }))) {
-						return;
-					}
-					let payload = parsePayload(postData);
-					let result = await importAttachment(payload);
-					respondJSON(sendResponseCallback, 200, result);
-				}
-				catch (e) {
-					Zotero.logError(e);
-					respondJSON(sendResponseCallback, e && e.status ? e.status : 500, {
-						error: e && e.message ? e.message : String(e),
-					});
-				}
-			})();
-		}
-	};
-
-	var DiscardEndpoint = Zotero.Server.Endpoints[discardPath] = function () {};
-	DiscardEndpoint.prototype = {
-		supportedMethods: ["POST"],
-		supportedDataTypes: ["application/json"],
-		init: function (postData, sendResponseCallback) {
-			(async () => {
-				try {
-					if (!(await guardRequest(postData, sendResponseCallback, { requireJson: true }))) {
-						return;
-					}
-					let result = await discardStandaloneAttachment(parsePayload(postData));
-					respondJSON(sendResponseCallback, 200, result);
-				}
-				catch (e) {
-					Zotero.logError(e);
-					respondJSON(sendResponseCallback, e && e.status ? e.status : 500, {
-						error: e && e.message ? e.message : String(e),
-					});
-				}
-			})();
-		}
-	};
+	registerEndpoint(
+		discardPath,
+		{ supportedMethods: ["POST"], supportedDataTypes: ["application/json"], requireJson: true },
+		async (postData) => discardStandaloneAttachment(parsePayload(postData))
+	);
 
 	ENDPOINTS = [pingPath, recognizePath, importPath, discardPath];
 }
