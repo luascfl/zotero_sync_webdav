@@ -185,10 +185,6 @@ def resolve_target_folder(raw_path: str | None) -> str:
     return expanded
 TARGET_FOLDER = resolve_target_folder(TARGET_FOLDER_RAW)
 
-def get_target_folder() -> str:
-    check_environment_requirements()
-    return TARGET_FOLDER
-
 
 # Pasta onde o Zotero Desktop espera encontrar os anexos importados.
 # Esta cópia local em ~/Zotero/storage é necessária para o workflow prático do projeto:
@@ -217,14 +213,6 @@ SYNC_PROGRESS_NOTIFICATION_SUMMARY = "Sync em andamento"
 PENDING_IMPORTS_LOG_FILE_NAME = "zotero_pending_imports_today.log"
 PENDING_IMPORTS_LOG_DATE_FILE = os.path.join(LOG_DIR, ".last_pending_imports_log_date")
 LOG_DATE_FILE = os.path.join(LOG_DIR, ".last_log_date")
-LOG_DESKTOP_ID = "zotero-sync-log"
-LOG_DESKTOP_FILE = os.path.join(
-    os.path.expanduser("~"),
-    ".local",
-    "share",
-    "applications",
-    f"{LOG_DESKTOP_ID}.desktop",
-)
 
 SYNC_STATUS_FILE = os.path.join(CACHE_DIR, "sync_status.json")
 SYNC_STATUS_SCHEMA_VERSION = 1
@@ -865,45 +853,6 @@ else:
     logging.info("Log diário indisponível (falha ao criar arquivo).")
 
 
-def ensure_log_desktop_entry(log_path: str) -> str | None:
-    """Garante um .desktop que abre o log diário em um clique."""
-    if not log_path:
-        return None
-
-    desktop_dir = os.path.dirname(LOG_DESKTOP_FILE)
-    try:
-        os.makedirs(desktop_dir, exist_ok=True)
-    except OSError as exc:
-        logging.warning("[LOG] Não foi possível preparar pasta de desktop entries: %s", exc)
-        return None
-
-    exec_cmd = f"xdg-open {shlex.quote(os.path.abspath(log_path))}"
-    desktop_content = "\n".join(
-        [
-            "[Desktop Entry]",
-            "Type=Application",
-            "Terminal=false",
-            "Name=Zotero Sync - Log de hoje",
-            "Comment=Abre o log diário do sincronizador Zotero/WebDAV",
-            f"Exec={exec_cmd}",
-            "Icon=text-x-log",
-            "Categories=Utility;",
-        ]
-    ) + "\n"
-
-    try:
-        if os.path.exists(LOG_DESKTOP_FILE):
-            existing = Path(LOG_DESKTOP_FILE).read_text(encoding="utf-8")
-            if existing == desktop_content:
-                return LOG_DESKTOP_ID
-        Path(LOG_DESKTOP_FILE).write_text(desktop_content, encoding="utf-8")
-    except OSError as exc:
-        logging.warning("[LOG] Não foi possível atualizar desktop entry: %s", exc)
-        return None
-
-    return LOG_DESKTOP_ID
-
-
 def send_desktop_notification_action(
     summary: str,
     body: str,
@@ -1011,11 +960,6 @@ def build_pending_queue_notification_body(pending_count: int) -> str:
 def build_first_open_sync_notification_body() -> str:
     """Monta texto da primeira sync disparada ao abrir o Zotero."""
     return "Zotero aberto detectado. Primeira sync iniciada."
-
-
-def build_sync_stage_notification_body(stage_name: str) -> str:
-    """Monta texto de progresso de etapa da sync."""
-    return f"Etapa: {stage_name}."
 
 
 def send_sync_progress_notification(body: str) -> None:
@@ -1561,11 +1505,6 @@ def _split_terminal_sequence_marker_normalized(normalized: str) -> tuple[str, st
     return base, marker
 
 
-def split_terminal_sequence_marker(value: str) -> tuple[str, str] | None:
-    """Separa marcador terminal de série, como I, II, III ou parte 1."""
-    return _split_terminal_sequence_marker_normalized(normalize_bibliographic_text(value))
-
-
 def _terminal_sequence_markers_conflict_parsed(
     left_marker: tuple[str, str] | None,
     right_marker: tuple[str, str] | None,
@@ -1574,14 +1513,6 @@ def _terminal_sequence_markers_conflict_parsed(
     if not left_marker or not right_marker:
         return False
     return left_marker[0] == right_marker[0] and left_marker[1] != right_marker[1]
-
-
-def terminal_sequence_markers_conflict(left: str, right: str) -> bool:
-    """Detecta títulos de uma série que diferem apenas pelo marcador final."""
-    return _terminal_sequence_markers_conflict_parsed(
-        split_terminal_sequence_marker(left),
-        split_terminal_sequence_marker(right),
-    )
 
 
 def _title_match_score_normalized(
@@ -1635,22 +1566,6 @@ def _title_match_score_normalized(
     if ratio >= 0.92:
         return ratio
     return 0.0
-
-
-def title_match_score(candidate_title: str, item_title: str) -> float:
-    """Pontua uma possível correspondência de título sem aceitar palpites fracos."""
-    candidate = normalize_bibliographic_text(candidate_title)
-    title = normalize_bibliographic_text(item_title)
-    if len(candidate) < 20 or len(title) < 20:
-        return 0.0
-    return _title_match_score_normalized(
-        candidate,
-        title,
-        _split_terminal_sequence_marker_normalized(candidate),
-        _split_terminal_sequence_marker_normalized(title),
-        Counter(candidate),
-        Counter(title),
-    )
 
 
 def bibliographic_item_entry(item: dict) -> dict | None:
@@ -4656,76 +4571,6 @@ def run_setup_autostart_mode(extra_args: List[str]) -> None:
         raise SystemExit(subprocess.run(cmd, check=False).returncode)
 
 
-
-def _coerce_response_items(items):
-    """Normaliza estruturas retornadas pela Pyzotero em listas de anexos."""
-    if not items:
-        return []
-    if isinstance(items, dict):
-        return list(items.values())
-    if isinstance(items, list):
-        return items
-    return [items]
-
-
-def cleanup_failed_attachment_upload(zot: zotero.Zotero, source_path: str) -> int:
-    """Remove anexos preliminares quebrados após falha de upload Pyzotero.
-
-    Quando o Pyzotero cria o item preliminar no Zotero, mas o upload S3 falha,
-    podem sobrar anexos sem conteúdo, com ou sem pai, e com `filename` derivado do
-    caminho absoluto local. Esses itens não representam um anexo funcional e
-    causam duplicatas em execuções futuras.
-    """
-    basename = os.path.basename(source_path)
-    path_filename = os.path.abspath(source_path).replace(os.sep, "_")
-    deleted = 0
-
-    try:
-        candidates = zot.items(
-            itemType="attachment",
-            limit=100,
-            start=0,
-            sort="dateAdded",
-            direction="desc",
-        )
-    except Exception as exc:
-        logging.warning(
-            "[ZOT-UPLOAD] Não foi possível buscar anexos recentes para limpar falha de upload de '%s': %s",
-            basename,
-            exc,
-        )
-        return 0
-
-    for item in candidates:
-        data = item.get("data", {})
-        if data.get("title") != basename:
-            continue
-        if data.get("filename") != path_filename:
-            continue
-        if data.get("contentType"):
-            continue
-        if data.get("linkMode") != "imported_file":
-            continue
-
-        key = item.get("key")
-        try:
-            zot.delete_item(item)
-            deleted += 1
-            logging.warning(
-                "[ZOT-UPLOAD] Anexo preliminar quebrado removido após falha de upload: key=%s filename='%s'.",
-                key,
-                data.get("filename"),
-            )
-        except Exception as exc:
-            logging.error(
-                "[ZOT-UPLOAD] Falha ao remover anexo preliminar quebrado key=%s: %s",
-                key,
-                exc,
-            )
-
-    return deleted
-
-
 def _normalize_cache_path(path: str) -> str:
     return os.path.abspath(path)
 
@@ -5254,35 +5099,6 @@ def build_unindexed_local_storage_hashes(indexed_paths: dict[str, str]) -> set[s
             hashes.add(file_hash)
     return hashes
 
-
-def rename_webdav_file(src_path: str, desired_name: str) -> str:
-    """Renomeia o arquivo no WebDAV para alinhar com o Zotero."""
-    current_name = os.path.basename(src_path)
-    if current_name == desired_name or not desired_name:
-        return src_path
-
-    dest_path = os.path.join(os.path.dirname(src_path), desired_name)
-    if os.path.exists(dest_path):
-        logging.warning(
-            "[RENOMEIO] Destino '%s' já existe ao tentar renomear '%s'. Mantido nome original.",
-            dest_path,
-            src_path,
-        )
-        return src_path
-
-    try:
-        os.rename(src_path, dest_path)
-        logging.info("[RENOMEIO] '%s' renomeado para '%s'.", current_name, desired_name)
-        rename_cache_entry(HASH_CACHE, src_path, dest_path)
-        return dest_path
-    except OSError as exc:
-        logging.warning(
-            "[RENOMEIO] Falha ao renomear '%s' para '%s': %s",
-            current_name,
-            desired_name,
-            exc,
-        )
-        return src_path
 
 def enforce_drive_canonical_name(
     file_path: str,
@@ -6887,11 +6703,6 @@ def _match_path_prefix(text: str, pairs: List[Tuple[str, str]]) -> Tuple[str, st
     return text, None
 
 
-def replace_path_prefix(text: str, pairs: List[Tuple[str, str]]) -> str:
-    mapped, _ = _match_path_prefix(text, pairs)
-    return mapped
-
-
 def default_windows_obsidian_app_dir() -> Path:
     if os.name != "nt":
         obsidian_fail("Diretório padrão do Windows só é resolvido no próprio Windows")
@@ -7254,20 +7065,6 @@ def ensure_unified_vault_collection_directories(
         if not vault_dir.is_dir():
             vault_dir.mkdir(parents=True, exist_ok=True)
             stats["created_unified_vault_collection_dirs"] += 1
-
-
-
-def ensure_directory_exists(path: str | Path, stats: dict | None = None, counter_key: str | None = None) -> bool:
-    """Cria diretório somente quando necessário e atualiza contador opcional."""
-    path = str(path)
-    if os.path.isdir(path):
-        return False
-    os.makedirs(path, exist_ok=True)
-    if stats is not None and counter_key:
-        stats[counter_key] = stats.get(counter_key, 0) + 1
-    return True
-
-
 
 
 def sync_item_collections_to_drive_collection(
@@ -8145,34 +7942,6 @@ def build_expected_attachment_path_indexes(
     return path_index, path_aggressive_index
 
 
-
-def update_item_collection_membership(
-    zot: zotero.Zotero,
-    item_key: str,
-    collection_key: str | None,
-    item: dict | None = None,
-) -> bool:
-    """Adiciona item a uma coleção se ainda não estiver nela."""
-    if not item_key or not collection_key:
-        return False
-    try:
-        current_item = item if item and item.get("data") else zot.item(item_key)
-        item_data = dict(current_item.get("data") or current_item)
-        collections = list(item_data.get("collections") or [])
-        if collection_key in collections:
-            return False
-        item_data["collections"] = sorted(set(collections + [collection_key]))
-        zot.update_item(sanitize_zotero_update_payload(item_data))
-        if item is not None:
-            item.setdefault("data", {})["collections"] = item_data["collections"]
-        logging.info("[COLLECTION] Item %s adicionado à coleção %s.", item_key, collection_key)
-        return True
-    except Exception as exc:
-        logging.warning("[COLLECTION] Falha ao adicionar item %s à coleção %s: %s", item_key, collection_key, exc)
-        return False
-
-
-
 def resolve_unified_vault_root() -> Path:
     """Retorna a raiz física única compartilhada pelo Drive e pelo Obsidian."""
     return Path(TARGET_FOLDER).expanduser().resolve()
@@ -8318,14 +8087,6 @@ def resolve_target_vault_path_with_root(
             matched_root = windows_style_path(matched_root)
     return mapped, matched_root
 
-
-def resolve_target_vault_path(
-    original_path: str,
-    target_kind: str,
-    map_pairs: List[Tuple[str, str]],
-) -> str:
-    mapped, _ = resolve_target_vault_path_with_root(original_path, target_kind, map_pairs)
-    return mapped
 
 def ensure_unified_vault_registry_entry(
     vaults: dict[str, dict],
@@ -10127,15 +9888,6 @@ def run_open_zotero_sync_loop(interval_seconds: int) -> None:
         time.sleep(interval_seconds)
 
 
-def run_adaptive_sync() -> None:
-    """Compatibilidade para o loop adaptativo configurado por ambiente."""
-    run_open_zotero_sync_loop(
-        get_env_int("ZOTERO_SYNC_INTERVAL_SECONDS", 300)
-    )
-
-
-
-
 def main(argv: List[str] | None = None) -> int:
     parser = build_cli_parser()
     args = parser.parse_args(argv)
@@ -10188,6 +9940,7 @@ def main(argv: List[str] | None = None) -> int:
     if args.command == 'watch-zotero':
         run_zotero_open_watch()
         return
+    parser.error(f'Comando não suportado: {args.command}')
 
 
 def run_zotero_open_watch() -> None:
@@ -10209,9 +9962,6 @@ def run_zotero_open_watch() -> None:
                 logging.error("[WATCHER] Falha no loop de sync: %s", exc, exc_info=True)
         was_running = is_running
         time.sleep(poll_seconds)
-
-
-    parser.error(f'Comando não suportado: {args.command}')
 
 
 if __name__ == "__main__":

@@ -167,11 +167,11 @@ class ObsidianBundleSecurityTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"Expected ValueError for {invalid!r}"):
                 zsync.validate_obsidian_vault_id(invalid)
 
-    def test_replace_path_prefix_and_resolve_reject_parent_traversal(self):
+    def test_match_path_prefix_and_resolve_reject_parent_traversal(self):
         pairs = [("/expected_old", "/allowed/root")]
         self.assertEqual(
-            zsync.replace_path_prefix("/expected_old/sub/vault", pairs),
-            "/allowed/root/sub/vault",
+            zsync._match_path_prefix("/expected_old/sub/vault", pairs),
+            ("/allowed/root/sub/vault", "/allowed/root"),
         )
         for bad_path in (
             "/expected_old/../escape",
@@ -181,14 +181,14 @@ class ObsidianBundleSecurityTests(unittest.TestCase):
             "/expected_old/vault\x00bad",
         ):
             with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_path!r}"):
-                zsync.replace_path_prefix(bad_path, pairs)
+                zsync._match_path_prefix(bad_path, pairs)
             with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_path!r}"):
-                zsync.resolve_target_vault_path(bad_path, "deb", pairs)
+                zsync.resolve_target_vault_path_with_root(bad_path, "deb", pairs)
             with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_path!r}"):
-                zsync.resolve_target_vault_path(bad_path, "windows", pairs)
+                zsync.resolve_target_vault_path_with_root(bad_path, "windows", pairs)
 
         with self.assertRaises(ValueError):
-            zsync.replace_path_prefix("/expected_old/vault", [("/expected_old", "/allowed/../escape")])
+            zsync._match_path_prefix("/expected_old/vault", [("/expected_old", "/allowed/../escape")])
 
     def test_obsidian_export_rejects_traversed_and_absolute_vault_ids(self):
         import argparse

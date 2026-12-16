@@ -114,18 +114,12 @@ class DesktopNotificationTests(unittest.TestCase):
 
     def test_first_open_sync_progress_notification_wording(self):
         progress_body = zsync.build_first_open_sync_notification_body()
-        stage_body = zsync.build_sync_stage_notification_body(
-            "Coletando anexos do Zotero"
-        )
+        stage_body = "Etapa: Coletando anexos do Zotero."
 
         self.assertEqual(zsync.SYNC_PROGRESS_NOTIFICATION_SUMMARY, "Sync em andamento")
         self.assertEqual(
             progress_body,
             "Zotero aberto detectado. Primeira sync iniciada.",
-        )
-        self.assertEqual(
-            stage_body,
-            "Etapa: Coletando anexos do Zotero.",
         )
         self.assertNotEqual(
             zsync.SYNC_PROGRESS_NOTIFICATION_SUMMARY,
@@ -187,7 +181,7 @@ class DesktopNotificationTests(unittest.TestCase):
         )
         mock_completion.assert_not_called()
 
-    def test_run_adaptive_sync_only_notifies_on_first_loop_when_zotero_starts_open(self):
+    def test_run_open_zotero_sync_loop_only_notifies_on_first_loop_when_zotero_starts_open(self):
         with patch.object(
             zsync,
             "is_zotero_running",
@@ -195,12 +189,7 @@ class DesktopNotificationTests(unittest.TestCase):
         ) as mock_is_running:
             with patch.object(zsync, "run_sync_mode") as mock_run_sync_mode:
                 with patch("time.sleep") as mock_sleep:
-                    with patch.dict(
-                        "os.environ",
-                        {"ZOTERO_SYNC_INTERVAL_SECONDS": "7"},
-                        clear=False,
-                    ):
-                        zsync.run_adaptive_sync()
+                    zsync.run_open_zotero_sync_loop(7)
 
         mock_run_sync_mode.assert_has_calls(
             [

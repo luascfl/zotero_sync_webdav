@@ -148,7 +148,6 @@ class BibliographicMatchingTests(unittest.TestCase):
 
         self.assertIsNone(parent)
         self.assertEqual(candidates, [])
-        self.assertEqual(zsync.title_match_score(title_ii, title_i), 0.0)
 
     def test_same_title_with_different_item_types_is_not_duplicate_risk(self):
         title = "O que é a Psicologia"
@@ -200,16 +199,13 @@ class BibliographicMatchingTests(unittest.TestCase):
 
         expected_above = zsync.SequenceMatcher(None, above_threshold, base).ratio()
         self.assertGreaterEqual(expected_above, 0.92)
-        self.assertEqual(zsync.title_match_score(above_threshold, base), expected_above)
 
         expected_below = zsync.SequenceMatcher(None, below_threshold, base).ratio()
         self.assertLess(expected_below, 0.92)
-        self.assertEqual(zsync.title_match_score(below_threshold, base), 0.0)
 
         # Transposition with identical character counts (passes both upper bounds) but ratio < 0.92
         reordered = "analise institucional contemporanea psicologia clinica e"
         self.assertLess(zsync.SequenceMatcher(None, reordered, base).ratio(), 0.92)
-        self.assertEqual(zsync.title_match_score(reordered, base), 0.0)
 
         index = zsync.build_bibliographic_parent_index([make_item("FUZZY1", base)])
         matches = zsync.find_parent_candidates_for_pdf(f"{above_threshold}.pdf", index)
@@ -221,14 +217,11 @@ class BibliographicMatchingTests(unittest.TestCase):
 
         no_matches = zsync.find_parent_candidates_for_pdf(f"{below_threshold}.pdf", index)
         self.assertEqual(no_matches, [])
+        self.assertEqual(zsync.find_parent_candidates_for_pdf(f"{reordered}.pdf", index), [])
 
     def test_terminal_sequence_marker_conflicts_block_matching_across_formats(self):
         part1 = "Historia da psicologia social no Brasil parte 1"
         part2 = "Historia da psicologia social no Brasil parte 2"
-        self.assertTrue(zsync.terminal_sequence_markers_conflict(part1, part2))
-        self.assertFalse(zsync.terminal_sequence_markers_conflict(part1, part1))
-        self.assertEqual(zsync.title_match_score(part1, part2), 0.0)
-        self.assertEqual(zsync.title_match_score(part1, part1), 1.0)
 
         index = zsync.build_bibliographic_parent_index([
             make_item("PART1", part1),
@@ -380,13 +373,14 @@ class BibliographicMatchingTests(unittest.TestCase):
             [("/mnt/old", "/mnt/new"), ("/vault a", "/vault b")],
         )
 
-    def test_replace_path_prefix_rewrites_vault_root(self):
-        mapped = zsync.replace_path_prefix(
+    def test_match_path_prefix_rewrites_vault_root(self):
+        mapped, matched_root = zsync._match_path_prefix(
             "/mnt/old/vaults/a",
             [("/mnt/old", "/srv/obsidian")],
         )
 
         self.assertEqual(mapped, "/srv/obsidian/vaults/a")
+        self.assertEqual(matched_root, "/srv/obsidian")
 
     def test_sanitize_obsidian_folder_name_replaces_invalid_chars(self):
         clean = zsync.sanitize_obsidian_folder_name('Pasta: "A/B"?', 'fallback')
