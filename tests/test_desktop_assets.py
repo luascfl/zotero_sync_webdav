@@ -1,5 +1,7 @@
+import io
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 import zotero_sync_webdav as zsync
@@ -75,6 +77,15 @@ class DesktopRecognizerAssetsTests(unittest.TestCase):
             self.assertNotEqual(staged, source)
             self.assertEqual(staged.name, source.name)
             self.assertEqual(staged.read_bytes(), b"pdf-content")
+
+    def test_xpi_packages_only_manifest_and_bootstrap_without_install_rdf(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        obsolete_manifest = repo_root / "zotero_sync_recognizer" / "install.rdf"
+        self.assertFalse(obsolete_manifest.exists())
+
+        payload = zsync.build_desktop_recognizer_xpi()
+        with zipfile.ZipFile(io.BytesIO(payload), "r") as archive:
+            self.assertEqual(archive.namelist(), ["manifest.json", "bootstrap.js"])
 
 
 
