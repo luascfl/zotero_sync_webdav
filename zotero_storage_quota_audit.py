@@ -24,7 +24,7 @@ import argparse
 import json
 import os
 import re
-from typing import Dict, Iterable, List
+from collections.abc import Iterable
 
 import zotero_sync_webdav as zsync
 
@@ -216,14 +216,14 @@ def summarize_rows(rows: Iterable[dict], storage_settings: dict) -> dict:
     return summary
 
 
-def top_managed_rows(rows: Iterable[dict], limit: int) -> List[dict]:
+def top_managed_rows(rows: Iterable[dict], limit: int) -> list[dict]:
     """Retorna os maiores anexos gerenciados pelo Zotero."""
     eligible = [row for row in rows if row["counts_toward_remote_storage"] and row["size_bytes"] is not None]
     eligible.sort(key=lambda row: row["size_bytes"], reverse=True)
     return eligible[:limit]
 
 
-def print_human_report(summary: dict, rows: List[dict], top_limit: int) -> None:
+def print_human_report(summary: dict, rows: list[dict], top_limit: int) -> None:
     """Imprime relatório legível para terminal."""
     settings = summary["desktop_storage_settings"]
     print("Relatório de armazenamento do Zotero")

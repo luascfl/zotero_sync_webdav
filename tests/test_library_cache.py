@@ -5,7 +5,7 @@ import os
 import shutil
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import zotero_sync_webdav as zsync
@@ -200,7 +200,7 @@ class PersistenceTests(LibraryCacheTestCase):
 
     def test_weekly_full_refresh_bounds_drift(self):
         library = FakeLibrary([make_item("A", title="a" * 25)])
-        start = datetime(2026, 10, 1, tzinfo=timezone.utc)
+        start = datetime(2026, 10, 1, tzinfo=UTC)
         self.cache(library, full_refresh_days=7, now=lambda: start).refresh()
         library.upsert(make_item("B", title="b" * 25))
 
