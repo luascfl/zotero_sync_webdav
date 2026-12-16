@@ -6151,21 +6151,183 @@ def select_recent_web_cache_candidates(
     budget_bytes: int,
 ) -> tuple[list[dict], int]:
     """Seleciona PDFs recentes por data de adição sem ultrapassar o orçamento."""
+    if budget_bytes <= 0 or not candidates:
+        return [], 0
+
     selected: list[dict] = []
-    selected_bytes = 0
-    for candidate in sorted(
-        candidates,
-        key=itemgetter("date_added", "source_attachment_key"),
-        reverse=True,
-    ):
-        size_bytes = candidate["size_bytes"]
-        if size_bytes <= 0 or size_bytes > budget_bytes:
-            continue
-        if selected_bytes + size_bytes > budget_bytes:
-            continue
-        selected.append(candidate)
-        selected_bytes += size_bytes
-    return selected, selected_bytes
+    remaining_bytes = budget_bytes
+    heappush = heapq.heappush
+    heapreplace = heapq.heapreplace
+    batch_size = 32
+    direct_sort_threshold = 256
+    pool: list[tuple[int, dict]] | None = None
+
+    while True:
+        heap: list[tuple[str, str, int, dict]] = []
+        heap_len = 0
+        min_unseen_size = remaining_bytes + 1
+        root_date = ""
+        root_key = ""
+        root_neg_index = 0
+
+        if pool is None:
+            for index, candidate in enumerate(candidates):
+                size_bytes = candidate["size_bytes"]
+                if size_bytes <= 0 or size_bytes > remaining_bytes:
+                    continue
+                date_added = candidate["date_added"]
+                if heap_len == batch_size:
+                    if date_added < root_date:
+                        if size_bytes < min_unseen_size:
+                            min_unseen_size = size_bytes
+                    elif date_added > root_date:
+                        evicted = heapreplace(
+                            heap,
+                            (date_added, candidate["source_attachment_key"], -index, candidate),
+                        )
+                        evicted_size = evicted[3]["size_bytes"]
+                        if evicted_size < min_unseen_size:
+                            min_unseen_size = evicted_size
+                        root_date, root_key, root_neg_index, _ = heap[0]
+                    else:
+                        source_key = candidate["source_attachment_key"]
+                        neg_index = -index
+                        if source_key > root_key or (
+                            source_key == root_key and neg_index > root_neg_index
+                        ):
+                            evicted = heapreplace(
+                                heap,
+                                (date_added, source_key, neg_index, candidate),
+                            )
+                            evicted_size = evicted[3]["size_bytes"]
+                            if evicted_size < min_unseen_size:
+                                min_unseen_size = evicted_size
+                            root_date, root_key, root_neg_index, _ = heap[0]
+                        elif size_bytes < min_unseen_size:
+                            min_unseen_size = size_bytes
+                else:
+                    heappush(
+                        heap,
+                        (date_added, candidate["source_attachment_key"], -index, candidate),
+                    )
+                    heap_len += 1
+                    if heap_len == batch_size:
+                        root_date, root_key, root_neg_index, _ = heap[0]
+        else:
+            for neg_index, candidate in pool:
+                size_bytes = candidate["size_bytes"]
+                if size_bytes <= 0 or size_bytes > remaining_bytes:
+                    continue
+                date_added = candidate["date_added"]
+                if heap_len == batch_size:
+                    if date_added < root_date:
+                        if size_bytes < min_unseen_size:
+                            min_unseen_size = size_bytes
+                    elif date_added > root_date:
+                        evicted = heapreplace(
+                            heap,
+                            (date_added, candidate["source_attachment_key"], neg_index, candidate),
+                        )
+                        evicted_size = evicted[3]["size_bytes"]
+                        if evicted_size < min_unseen_size:
+                            min_unseen_size = evicted_size
+                        root_date, root_key, root_neg_index, _ = heap[0]
+                    else:
+                        source_key = candidate["source_attachment_key"]
+                        if source_key > root_key or (
+                            source_key == root_key and neg_index > root_neg_index
+                        ):
+                            evicted = heapreplace(
+                                heap,
+                                (date_added, source_key, neg_index, candidate),
+                            )
+                            evicted_size = evicted[3]["size_bytes"]
+                            if evicted_size < min_unseen_size:
+                                min_unseen_size = evicted_size
+                            root_date, root_key, root_neg_index, _ = heap[0]
+                        elif size_bytes < min_unseen_size:
+                            min_unseen_size = size_bytes
+                else:
+                    heappush(
+                        heap,
+                        (date_added, candidate["source_attachment_key"], neg_index, candidate),
+                    )
+                    heap_len += 1
+                    if heap_len == batch_size:
+                        root_date, root_key, root_neg_index, _ = heap[0]
+
+        if not heap:
+            return selected, budget_bytes - remaining_bytes
+
+        heap.sort(reverse=True)
+        for _, _, _, candidate in heap:
+            size_bytes = candidate["size_bytes"]
+            if size_bytes <= remaining_bytes:
+                selected.append(candidate)
+                remaining_bytes -= size_bytes
+                if remaining_bytes == 0:
+                    return selected, budget_bytes
+
+        if remaining_bytes < min_unseen_size:
+            return selected, budget_bytes - remaining_bytes
+
+        cutoff_date, cutoff_key, cutoff_neg_index, _ = heap[-1]
+        next_pool: list[tuple[int, dict]] = []
+        if pool is None:
+            for index, candidate in enumerate(candidates):
+                size_bytes = candidate["size_bytes"]
+                if size_bytes <= 0 or size_bytes > remaining_bytes:
+                    continue
+                date_added = candidate["date_added"]
+                if date_added < cutoff_date:
+                    next_pool.append((-index, candidate))
+                elif date_added == cutoff_date:
+                    source_key = candidate["source_attachment_key"]
+                    neg_index = -index
+                    if source_key < cutoff_key or (
+                        source_key == cutoff_key and neg_index < cutoff_neg_index
+                    ):
+                        next_pool.append((neg_index, candidate))
+        else:
+            for neg_index, candidate in pool:
+                size_bytes = candidate["size_bytes"]
+                if size_bytes <= 0 or size_bytes > remaining_bytes:
+                    continue
+                date_added = candidate["date_added"]
+                if date_added < cutoff_date:
+                    next_pool.append((neg_index, candidate))
+                elif date_added == cutoff_date:
+                    source_key = candidate["source_attachment_key"]
+                    if source_key < cutoff_key or (
+                        source_key == cutoff_key and neg_index < cutoff_neg_index
+                    ):
+                        next_pool.append((neg_index, candidate))
+
+        pool = next_pool
+        if not pool:
+            return selected, budget_bytes - remaining_bytes
+
+        if len(pool) <= direct_sort_threshold:
+            tail = [
+                (
+                    candidate["date_added"],
+                    candidate["source_attachment_key"],
+                    neg_index,
+                    candidate,
+                )
+                for neg_index, candidate in pool
+            ]
+            tail.sort(reverse=True)
+            for _, _, _, candidate in tail:
+                size_bytes = candidate["size_bytes"]
+                if size_bytes <= remaining_bytes:
+                    selected.append(candidate)
+                    remaining_bytes -= size_bytes
+                    if remaining_bytes == 0:
+                        break
+            return selected, budget_bytes - remaining_bytes
+
+        batch_size *= 2
 
 
 def web_cache_source_marker(item: dict) -> tuple[str, str]:
