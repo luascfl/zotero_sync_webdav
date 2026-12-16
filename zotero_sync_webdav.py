@@ -5297,6 +5297,24 @@ def enforce_drive_canonical_name(
     return relocate_drive_file(file_path, dest_path, file_hash, stats)
 
 
+def _canonicalize_caso3_drive_file(
+    file_path: str,
+    file_name: str,
+    desired_name: str,
+    file_hash: str,
+    stats: dict,
+    log_message: str | None = None,
+) -> Tuple[str, str]:
+    """Aplica o nome canônico no drive no CASO 3 e retorna o par (file_path, file_name)."""
+    new_path = enforce_drive_canonical_name(file_path, desired_name, file_hash, stats)
+    if new_path != file_path:
+        file_path = new_path
+        file_name = os.path.basename(new_path)
+        if log_message:
+            logging.info(log_message, desired_name)
+    return file_path, file_name
+
+
 
 def register_local_hash(
     hash_index: Dict[str, List[dict]],
@@ -5440,6 +5458,34 @@ def rename_local_attachment(
         )
         return current_path
     return dest_path
+
+
+def _rename_caso3_local_attachment(
+    zot: zotero.Zotero,
+    canonical_key: str,
+    canonical_path: str,
+    target_name: str,
+    entry: dict,
+    key_to_path: Dict[str, str],
+    stats: dict,
+    *,
+    entry_info: dict | None = None,
+    update_entry_info: bool = False,
+    log_message: str | None = None,
+) -> str:
+    """Renomeia o anexo local no CASO 3 e atualiza metadados locais e estatísticas."""
+    updated_path = rename_local_attachment(zot, canonical_key, canonical_path, target_name)
+    if updated_path != canonical_path:
+        entry['path'] = updated_path
+        entry['filename'] = target_name
+        key_to_path[canonical_key] = updated_path
+        if update_entry_info and entry_info is not None:
+            entry_info['original'] = target_name
+            entry_info['dateModified'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+        stats['renamed_local'] += 1
+        if log_message:
+            logging.info(log_message, target_name)
+    return updated_path
 
 
 def rename_linked_attachment_file(
@@ -9616,14 +9662,18 @@ def run_sync_mode(notification_policy: dict | None = None):
                     )
                     if metadata_name:
                         if local_copy_name != metadata_name:
-                            updated_path = rename_local_attachment(zot, canonical_key, canonical_path, metadata_name)
+                            updated_path = _rename_caso3_local_attachment(
+                                zot,
+                                canonical_key,
+                                canonical_path,
+                                metadata_name,
+                                entry,
+                                key_to_path,
+                                stats,
+                            )
                             if updated_path != canonical_path:
-                                entry['path'] = updated_path
-                                entry['filename'] = metadata_name
-                                key_to_path[canonical_key] = updated_path
                                 canonical_path = updated_path
                                 local_copy_name = metadata_name
-                                stats['renamed_local'] += 1
                         if zotero_name != metadata_name:
                             if update_zotero_attachment_filename(zot, canonical_key, metadata_name, attachment_item):
                                 stats['canonical_attachment_names'] += 1
@@ -9631,14 +9681,14 @@ def run_sync_mode(notification_policy: dict | None = None):
                             if attachment_item:
                                 attachment_item.setdefault('data', {})['filename'] = metadata_name
                                 attachment_item.setdefault('data', {})['title'] = metadata_name
-                        new_path = enforce_drive_canonical_name(file_path, metadata_name, file_hash, stats)
-                        if new_path != file_path:
-                            file_path = new_path
-                            file_name = os.path.basename(new_path)
-                            logging.info(
-                                "[CASO 3] Drive atualizado para nome canônico por metadados: '%s'.",
-                                metadata_name,
-                            )
+                        file_path, file_name = _canonicalize_caso3_drive_file(
+                            file_path,
+                            file_name,
+                            metadata_name,
+                            file_hash,
+                            stats,
+                            "[CASO 3] Drive atualizado para nome canônico por metadados: '%s'.",
+                        )
                         canonical_name = metadata_name
                         metadata_canonical_applied = True
 
@@ -9647,43 +9697,52 @@ def run_sync_mode(notification_policy: dict | None = None):
                         pass
                     elif copy_preferred_name == zotero_name:
                         if local_copy_name != zotero_name:
-                            updated_path = rename_local_attachment(zot, canonical_key, canonical_path, zotero_name)
-                            if updated_path != canonical_path:
-                                entry['path'] = updated_path
-                                entry['filename'] = zotero_name
-                                key_to_path[canonical_key] = updated_path
-                                stats['renamed_local'] += 1
-
-                        new_path = enforce_drive_canonical_name(file_path, zotero_name, file_hash, stats)
-                        if new_path != file_path:
-                            file_path = new_path
-                            file_name = os.path.basename(new_path)
-                            logging.info(
-                                "[CASO 3] Nome de cópia no drive consolidado para canônico do Zotero: '%s'.",
+                            _rename_caso3_local_attachment(
+                                zot,
+                                canonical_key,
+                                canonical_path,
                                 zotero_name,
+                                entry,
+                                key_to_path,
+                                stats,
                             )
+
+                        file_path, file_name = _canonicalize_caso3_drive_file(
+                            file_path,
+                            file_name,
+                            zotero_name,
+                            file_hash,
+                            stats,
+                            "[CASO 3] Nome de cópia no drive consolidado para canônico do Zotero: '%s'.",
+                        )
                         canonical_name = zotero_name
                     elif copy_preferred_name == webdav_name:
-                        updated_path = rename_local_attachment(zot, canonical_key, canonical_path, webdav_name)
-                        if updated_path != canonical_path:
-                            entry['path'] = updated_path
-                            entry['filename'] = webdav_name
-                            key_to_path[canonical_key] = updated_path
-                            entry_info['original'] = webdav_name
-                            entry_info['dateModified'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
-                            stats['renamed_local'] += 1
-                            logging.info("[CASO 3] Zotero atualizado para nome não-cópia do drive: '%s'.", webdav_name)
+                        _rename_caso3_local_attachment(
+                            zot,
+                            canonical_key,
+                            canonical_path,
+                            webdav_name,
+                            entry,
+                            key_to_path,
+                            stats,
+                            entry_info=entry_info,
+                            update_entry_info=True,
+                            log_message="[CASO 3] Zotero atualizado para nome não-cópia do drive: '%s'.",
+                        )
                         canonical_name = webdav_name
                     elif webdav_mtime > zotero_mtime:
-                        updated_path = rename_local_attachment(zot, canonical_key, canonical_path, webdav_name)
-                        if updated_path != canonical_path:
-                            entry['path'] = updated_path
-                            entry['filename'] = webdav_name
-                            key_to_path[canonical_key] = updated_path
-                            entry_info['original'] = webdav_name
-                            entry_info['dateModified'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
-                            stats['renamed_local'] += 1
-                            logging.info("[CASO 3] Zotero atualizado para o nome mais recente do drive: '%s'.", webdav_name)
+                        _rename_caso3_local_attachment(
+                            zot,
+                            canonical_key,
+                            canonical_path,
+                            webdav_name,
+                            entry,
+                            key_to_path,
+                            stats,
+                            entry_info=entry_info,
+                            update_entry_info=True,
+                            log_message="[CASO 3] Zotero atualizado para o nome mais recente do drive: '%s'.",
+                        )
 
                         canonical_drive_path = os.path.join(os.path.dirname(file_path), zotero_name)
                         if canonical_drive_path != file_path and os.path.exists(canonical_drive_path):
@@ -9691,18 +9750,24 @@ def run_sync_mode(notification_policy: dict | None = None):
                                 stats['pruned_drive_duplicates'] += 1
                     elif zotero_mtime > webdav_mtime:
                         if local_copy_name != zotero_name:
-                            updated_path = rename_local_attachment(zot, canonical_key, canonical_path, zotero_name)
-                            if updated_path != canonical_path:
-                                entry['path'] = updated_path
-                                entry['filename'] = zotero_name
-                                key_to_path[canonical_key] = updated_path
-                                stats['renamed_local'] += 1
+                            _rename_caso3_local_attachment(
+                                zot,
+                                canonical_key,
+                                canonical_path,
+                                zotero_name,
+                                entry,
+                                key_to_path,
+                                stats,
+                            )
 
-                        new_path = enforce_drive_canonical_name(file_path, zotero_name, file_hash, stats)
-                        if new_path != file_path:
-                            file_path = new_path
-                            file_name = os.path.basename(new_path)
-                            logging.info("[CASO 3] Drive atualizado para o nome mais recente do Zotero: '%s'.", zotero_name)
+                        file_path, file_name = _canonicalize_caso3_drive_file(
+                            file_path,
+                            file_name,
+                            zotero_name,
+                            file_hash,
+                            stats,
+                            "[CASO 3] Drive atualizado para o nome mais recente do Zotero: '%s'.",
+                        )
                     else:
                         stats['mtime_ties'] += 1
                         tie_conflicts.append({
