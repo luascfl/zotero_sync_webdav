@@ -6953,6 +6953,8 @@ def write_json_file(path: Path, payload: dict, dry_run: bool) -> None:
 
 
 def backup_existing_path(path: Path, dry_run: bool) -> Path | None:
+    if path.is_symlink():
+        obsidian_fail(f"Symlink não permitido em destino: {path}")
     if not path.exists():
         return None
     backup = path.parent / f"{path.name}.backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
@@ -6993,9 +6995,58 @@ def copy_tree_checked(src: Path, dst: Path, dry_run: bool) -> None:
     shutil.copytree(src, dst, dirs_exist_ok=True)
 
 
-def copy_file_checked(src: Path, dst: Path, dry_run: bool) -> None:
+def _validate_path_parents_no_symlinks(
+    path: Path,
+    label: str,
+    allowed_root: Path | None = None,
+) -> None:
+    if allowed_root is not None and allowed_root.is_symlink():
+        obsidian_fail(f"Symlink não permitido em {label}: {allowed_root}")
+    resolved_root = allowed_root.resolve() if allowed_root is not None else None
+    for parent in path.parents:
+        if parent.is_symlink():
+            obsidian_fail(f"Symlink não permitido em {label}: {parent}")
+        if resolved_root is not None and (
+            parent == allowed_root or (parent.exists() and parent.resolve() == resolved_root)
+        ):
+            break
+
+
+def copy_file_checked(
+    src: Path,
+    dst: Path,
+    dry_run: bool,
+    allowed_src_root: Path | None = None,
+    allowed_dst_root: Path | None = None,
+) -> None:
+    if src.is_symlink():
+        obsidian_fail(f"Symlink não permitido em origem: {src}")
+    if dst.is_symlink():
+        obsidian_fail(f"Symlink não permitido em destino: {dst}")
+    _validate_path_parents_no_symlinks(src, "origem", allowed_src_root)
+    _validate_path_parents_no_symlinks(dst, "destino", allowed_dst_root)
     if not src.exists():
         obsidian_fail(f"Arquivo origem não encontrado: {src}")
+    if not src.is_file():
+        obsidian_fail(f"Arquivo origem inválido (não é arquivo regular): {src}")
+
+    if allowed_src_root is not None:
+        resolved_src_root = allowed_src_root.resolve()
+        resolved_src = src.resolve()
+        if not resolved_src.is_relative_to(resolved_src_root):
+            obsidian_fail(
+                f"Arquivo origem ({resolved_src}) escapa da raiz permitida ({resolved_src_root})"
+            )
+
+    if allowed_dst_root is not None:
+        resolved_dst_root = allowed_dst_root.resolve()
+        resolved_dst_parent = dst.parent.resolve()
+        resolved_dst = dst.resolve()
+        if not resolved_dst_parent.is_relative_to(resolved_dst_root) or not resolved_dst.is_relative_to(resolved_dst_root):
+            obsidian_fail(
+                f"Arquivo destino ({resolved_dst}) escapa da raiz permitida ({resolved_dst_root})"
+            )
+
     if dry_run:
         obsidian_log(f"[dry-run] copiar arquivo {src} -> {dst}")
         return
@@ -8245,19 +8296,27 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
         obsidian_log("source=windows em Linux, nenhuma ação executada (no-op)")
         return
     source_kind, app_dir = resolve_obsidian_app_dir(args.source, args.app_dir)
+    if app_dir.is_symlink():
+        obsidian_fail(f"Symlink não permitido em origem: {app_dir}")
     source_report = inspect_obsidian_config(source_kind, app_dir)
     print_obsidian_report("Pré-verificação (export)", source_report)
     if not source_report["ready"]:
         obsidian_fail("Configuração de origem inválida para exportar")
 
     obsidian_json_path = app_dir / "obsidian.json"
+    if obsidian_json_path.is_symlink():
+        obsidian_fail(f"Symlink não permitido em origem: {obsidian_json_path}")
     obsidian_json = read_json_file(obsidian_json_path)
     vaults_info = obsidian_json.get("vaults", {})
     if not isinstance(vaults_info, dict):
         obsidian_fail("campo 'vaults' não é objeto no obsidian.json de origem")
 
     out_dir = Path(args.out).expanduser()
+    if out_dir.is_symlink():
+        obsidian_fail(f"Symlink não permitido em destino: {out_dir}")
     app_bundle = out_dir / "app"
+    if app_bundle.is_symlink():
+        obsidian_fail(f"Symlink não permitido em destino: {app_bundle}")
     vaults_bundle = out_dir / "vaults"
     validated_vaults: list[tuple[str, dict, Path]] = []
     for vault_id, info in vaults_info.items():
@@ -8274,8 +8333,16 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
     if out_dir.exists() and args.force and not args.dry_run:
         shutil.rmtree(out_dir)
 
-    for candidate in app_dir.glob("*.json"):
-        copy_file_checked(candidate, app_bundle / candidate.name, args.dry_run)
+    resolved_app_dir = app_dir.resolve()
+    resolved_app_bundle = app_bundle.resolve()
+    for candidate in sorted(app_dir.glob("*.json")):
+        copy_file_checked(
+            candidate,
+            app_bundle / candidate.name,
+            args.dry_run,
+            allowed_src_root=resolved_app_dir,
+            allowed_dst_root=resolved_app_bundle,
+        )
 
     exported = 0
     skipped = 0
@@ -8352,17 +8419,28 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
         return
 
     bundle_dir = Path(args.bundle).expanduser()
+    if bundle_dir.is_symlink():
+        obsidian_fail(f"Symlink não permitido em origem: {bundle_dir}")
     if not bundle_dir.exists():
         obsidian_fail(f"Bundle não encontrado: {bundle_dir}")
     app_bundle = bundle_dir / "app"
+    if app_bundle.is_symlink():
+        obsidian_fail(f"Symlink não permitido em origem: {app_bundle}")
     vaults_bundle = bundle_dir / "vaults"
-    source_obsidian_json = read_json_file(app_bundle / "obsidian.json")
+    source_obsidian_json_path = app_bundle / "obsidian.json"
+    if source_obsidian_json_path.is_symlink():
+        obsidian_fail(f"Symlink não permitido em origem: {source_obsidian_json_path}")
+    source_obsidian_json = read_json_file(source_obsidian_json_path)
 
     target_kind, target_app_dir = resolve_obsidian_app_dir(args.target, args.app_dir)
+    if target_app_dir.is_symlink():
+        obsidian_fail(f"Symlink não permitido em destino: {target_app_dir}")
     map_pairs = parse_path_map_entries(args.map)
     pre_report = inspect_obsidian_config(target_kind, target_app_dir)
     print_obsidian_report("Pré-verificação (apply)", pre_report)
     target_obsidian_json_path = target_app_dir / "obsidian.json"
+    if target_obsidian_json_path.is_symlink():
+        obsidian_fail(f"Symlink não permitido em destino: {target_obsidian_json_path}")
     existing_vaults: dict[str, dict] = {}
     if target_obsidian_json_path.exists():
         existing_payload = read_json_file(target_obsidian_json_path)
@@ -8448,13 +8526,21 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
         prepared_vaults.append((vault_id, vault_info, mapped_path, local_vault_path, source_obsidian_dir))
 
     if target_app_dir.exists():
-        for existing_json in target_app_dir.glob("*.json"):
+        for existing_json in sorted(target_app_dir.glob("*.json")):
             backup_existing_path(existing_json, args.dry_run)
 
-    for bundled_json in app_bundle.glob("*.json"):
+    resolved_app_bundle = app_bundle.resolve()
+    resolved_target_app_dir = target_app_dir.resolve()
+    for bundled_json in sorted(app_bundle.glob("*.json")):
         if bundled_json.name == "obsidian.json":
             continue
-        copy_file_checked(bundled_json, target_app_dir / bundled_json.name, args.dry_run)
+        copy_file_checked(
+            bundled_json,
+            target_app_dir / bundled_json.name,
+            args.dry_run,
+            allowed_src_root=resolved_app_bundle,
+            allowed_dst_root=resolved_target_app_dir,
+        )
 
     target_vaults: dict[str, dict] = copy.deepcopy(existing_vaults)
     for vault_id, vault_info, mapped_path, local_vault_path, _ in prepared_vaults:
