@@ -1,6 +1,4 @@
 """Tests for US-006: orphaned file recovery."""
-import os
-import tempfile
 import unittest
 
 import zotero_sync_webdav as zsync

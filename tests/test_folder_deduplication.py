@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 import tempfile
 import os
 import shutil
@@ -33,8 +33,10 @@ class TestFolderDeduplication(unittest.TestCase):
         # Add identical PDFs
         pdf1 = os.path.join(dir1, "test.pdf")
         pdf2 = os.path.join(dir2, "test.pdf")
-        with open(pdf1, 'wb') as f: f.write(b"content")
-        with open(pdf2, 'wb') as f: f.write(b"content")
+        with open(pdf1, 'wb') as f:
+            f.write(b"content")
+        with open(pdf2, 'wb') as f:
+            f.write(b"content")
         
         # Add state file marking dir1 as canonical
         state_file = os.path.join(self.test_dir, ".zotero_folders.json")

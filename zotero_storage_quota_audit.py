@@ -24,7 +24,7 @@ import argparse
 import json
 import os
 import re
-from typing import Dict, Iterable, List
+from typing import Iterable, List
 
 import zotero_sync_webdav as zsync
 

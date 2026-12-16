@@ -50,7 +50,6 @@ import argparse
 import atexit
 import configparser
 import hashlib
-import heapq
 from collections import Counter
 from difflib import SequenceMatcher
 from operator import itemgetter
@@ -2585,7 +2584,7 @@ def extract_pdf_content_preview(key: str, filename: str, max_lines: int = 5) -> 
             ["pdftotext", pdf_path, "-", "-l", "1"],
             capture_output=True, text=True, timeout=10,
         )
-        lines = [l.strip() for l in result.stdout.splitlines() if l.strip()]
+        lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
         if not lines:
             return "(sem texto extraível)"
         return " | ".join(lines[:max_lines])
@@ -3129,8 +3128,8 @@ def print_duplicates_report(groups: List[dict], bibliographic_groups: List[dict]
         digest = f" sha256 {group['sha256'][:12]}" if group['sha256'] else ''
         print(f"\n[{verdict_labels.get(group['verdict'], group['verdict'])}] {group['kind']}{digest}")
         print(f"  {group['reason']}")
-        for copy in group['copies']:
-            print(f"  {role_labels[copy['role']]:>8}  {copy['path']}")
+        for entry in group['copies']:
+            print(f"  {role_labels[entry['role']]:>8}  {entry['path']}")
         for owner in group['owners']:
             collections = '; '.join(owner['collections']) or 'sem coleção'
             print(f"  item {owner['key']} '{owner['title'][:60]}' em: {collections}")
@@ -8586,7 +8585,6 @@ def run_bootstrap() -> None:
     py_deps = ["pyzotero", "python-dotenv"]
     missing_py = []
     for pkg in py_deps:
-        mod_name = pkg.replace("-", "_")
         try:
             import_name = "dotenv" if pkg == "python-dotenv" else pkg
             importlib.import_module(import_name)
@@ -8629,10 +8627,10 @@ def run_bootstrap() -> None:
     if env_file.is_file():
         print(f"  ✔ {env_file}")
     elif Path(".env").is_file():
-        print(f"  ✔ .env local (projeto)")
+        print("  ✔ .env local (projeto)")
     else:
         env_ok = False
-        print(f"  ✗ Nenhum .env encontrado")
+        print("  ✗ Nenhum .env encontrado")
         print()
         print("  Criando .env interativamente...")
         try:
@@ -8651,7 +8649,7 @@ def run_bootstrap() -> None:
             env_file.write_text(env_content, encoding="utf-8")
             print(f"  ✔ Salvo em {env_file}")
             Path(".env").write_text(env_content, encoding="utf-8")
-            print(f"  ✔ Salvo em .env (local)")
+            print("  ✔ Salvo em .env (local)")
             env_ok = True
         except EOFError:
             print("  ✗ Entrada interrompida. Crie manualmente:")
@@ -8725,8 +8723,8 @@ def run_bootstrap() -> None:
         print("  ✅ Tudo configurado! O Zotero sincroniza sozinho em segundo plano.")
         print()
         print("  Para replicar num outro PC:")
-        print(f"    1. git clone <repo>")
-        print(f"    2. cd zotero_sync_webdav")
+        print("    1. git clone <repo>")
+        print("    2. cd zotero_sync_webdav")
         print(f"    3. python3 {script_path.name} bootstrap")
     else:
         print("  ⚠️  Há itens pendentes acima. Resolva e rode bootstrap novamente.")
@@ -8892,8 +8890,6 @@ def run_recover_orphans_mode(dry_run: bool = False) -> None:
     # Find orphaned attachments
     orphan_count = 0
     for item in all_attachments:
-        data = item.get('data', {})
-        key = item.get('key')
         filename = get_filename_from_item(item)
         if not filename or not filename.lower().endswith('.pdf'):
             continue
@@ -8930,7 +8926,7 @@ def run_recover_orphans_mode(dry_run: bool = False) -> None:
         tie_conflicts,
     )
     
-    print(f"\n✅ Recuperação concluída:")
+    print("\n✅ Recuperação concluída:")
     print(f"   Materializados: {stats['materialized_drive']}")
     print(f"   Baixados do Zotero: {stats['downloaded_zotero']}")
     print(f"   Erros: {stats['errors']}")
@@ -9058,7 +9054,8 @@ def preprocess_drive_duplicate_folders(target_folder: str, stats: dict) -> None:
             continue
         groups = {}
         for d in dirs:
-            if d.startswith('.'): continue
+            if d.startswith('.'):
+                continue
             core = _get_core_name(d)
             if core:
                 groups.setdefault(core, []).append(d)
@@ -9483,7 +9480,6 @@ def run_sync_mode(notification_policy: dict | None = None):
                 )
                 desired_relpath = nome_info.get('relative_path') or desired_location['relative_path']
                 desired_drive_path = os.path.join(TARGET_FOLDER, *desired_relpath.split('/'))
-                desired_collection_key = desired_location['collection_key']
                 local_file = get_latest_pdf_path(local_dir)
 
                 if local_file and os.path.exists(local_file):
@@ -10189,6 +10185,8 @@ def main(argv: List[str] | None = None) -> int:
         run_zotero_open_watch()
         return
 
+    parser.error(f'Comando não suportado: {args.command}')
+
 
 def run_zotero_open_watch() -> None:
     """Serviço residente que dispara o sync assim que o Zotero é aberto."""
@@ -10209,9 +10207,6 @@ def run_zotero_open_watch() -> None:
                 logging.error("[WATCHER] Falha no loop de sync: %s", exc, exc_info=True)
         was_running = is_running
         time.sleep(poll_seconds)
-
-
-    parser.error(f'Comando não suportado: {args.command}')
 
 
 if __name__ == "__main__":
