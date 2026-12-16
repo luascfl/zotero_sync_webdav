@@ -6367,29 +6367,15 @@ def reconcile_zotero_web_cache(
                     )
 def build_drive_pdf_index(directory: str, stats: dict | None = None) -> tuple[dict, dict, dict, dict, dict]:
     """Indexa PDFs atuais do drive por nome, caminho relativo e hash."""
-    name_index: dict[str, str] = {}
-    aggressive_index: dict[str, str] = {}
-    path_index: dict[str, str] = {}
-    path_aggressive_index: dict[str, str] = {}
+    temp_stats = {'folder_total_pdfs': 0, 'folder_checked_pdfs': 0}
+    pdf_paths = collect_all_pdfs(directory, temp_stats)
+    name_index, aggressive_index, path_index, path_aggressive_index = build_drive_name_path_indexes(
+        directory,
+        pdf_paths,
+    )
     hash_index: dict[str, list[dict]] = {}
 
-    temp_stats = {'folder_total_pdfs': 0, 'folder_checked_pdfs': 0}
-    for path in collect_all_pdfs(directory, temp_stats):
-        filename = os.path.basename(path)
-        relative_path = relpath_from_root(directory, path)
-        norm = normalize_filename(filename)
-        norm_aggressive = normalize_aggressive(filename)
-        rel_norm = normalize_relative_path_key(relative_path)
-        rel_agg = normalize_relative_path_aggressive_key(relative_path)
-        if norm and norm not in name_index:
-            name_index[norm] = path
-        if norm_aggressive and norm_aggressive not in aggressive_index:
-            aggressive_index[norm_aggressive] = path
-        if rel_norm and rel_norm not in path_index:
-            path_index[rel_norm] = path
-        if rel_agg and rel_agg not in path_aggressive_index:
-            path_aggressive_index[rel_agg] = path
-
+    for path in pdf_paths:
         file_hash = compute_sha256(path)
         if not file_hash:
             if stats is not None:
@@ -6397,6 +6383,8 @@ def build_drive_pdf_index(directory: str, stats: dict | None = None) -> tuple[di
             logging.warning("[ZOT->DRIVE] Hash skip recuperável durante índice final: %s", path)
             continue
 
+        filename = os.path.basename(path)
+        relative_path = relpath_from_root(directory, path)
         try:
             mtime = os.path.getmtime(path)
         except OSError:
