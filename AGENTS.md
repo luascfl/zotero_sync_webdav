@@ -11,9 +11,25 @@ This repository contains automation scripts for a personal Linux Zotero/WebDAV w
 - Secrets belong in `.env` or `~/.config/zotero_sync_webdav/zotero_sync.env`. Never commit secrets.
 
 ## Current commands
+- Install pinned dependencies:
+  ```bash
+  python3 -m pip install -r requirements.txt
+  ```
+- Verify Pyzotero upload transport startup check:
+  ```bash
+  python3 -c "import zotero_sync_webdav as z; z.configure_pyzotero_upload_transport()"
+  ```
 - Syntax check active scripts:
   ```bash
   python3 -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py
+  ```
+- Shell syntax check for autostart launcher:
+  ```bash
+  bash -n <(python3 -c "import zotero_sync_webdav as z; print(z.SETUP_AUTOSTART_SHELL)")
+  ```
+- Run unit test suite:
+  ```bash
+  python3 -m unittest discover -s tests
   ```
 - Main sync:
   ```bash
