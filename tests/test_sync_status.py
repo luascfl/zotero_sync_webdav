@@ -79,6 +79,26 @@ class SyncStatusTests(unittest.TestCase):
         self.assertEqual(stats["errors"], 3)
         self.assertEqual(stats["last_error"], "Falha ao importar exemplo.pdf")
 
+    def test_status_window_uses_theme_aware_system_colors(self):
+        bootstrap_path = (
+            Path(__file__).resolve().parents[1]
+            / "zotero_sync_recognizer"
+            / "bootstrap.js"
+        )
+        source = bootstrap_path.read_text(encoding="utf-8")
+        start = source.index("function buildStatusWindow(")
+        end = source.index("function openStatusWindow(", start)
+        build_status_window = source[start:end]
+
+        self.assertIn("color-scheme: light dark;", build_status_window)
+        self.assertIn("background-color: Canvas;", build_status_window)
+        self.assertIn("color: CanvasText;", build_status_window)
+        self.assertNotIn("#6a6a6a", build_status_window)
+        self.assertIn(
+            'statusState.updated.style.cssText = "font-size: 0.9em; margin: 0;";',
+            build_status_window,
+        )
+
 
 class StatusWindowAccessibilityTests(unittest.TestCase):
     """Verify WCAG 2.2 language, progress labeling, and ARIA live regions in bootstrap.js."""
@@ -372,4 +392,3 @@ class StatusWindowAccessibilityTests(unittest.TestCase):
             0,
             f"Node status window accessibility harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
         )
-
