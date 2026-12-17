@@ -8,6 +8,8 @@ var STATUS_SNAPSHOT_REL_PATH = "/.cache/zotero_sync_webdav/sync_status.json";
 var STATUS_LOG_DIR_REL_PATH = "/.cache/zotero_sync_webdav/logs";
 var STATUS_TODAY_LOG_REL_PATH = "/.cache/zotero_sync_webdav/logs/zotero_sync_today.log";
 var STATUS_STYLE_ID = "zotero-sync-status-style";
+var STATUS_PROGRESS_LABEL_ID = "zotero-sync-progress-label";
+var VISUALLY_HIDDEN_STYLE = "position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); white-space: nowrap; border: 0;";
 var PLUGIN_AUTH_HEADER = "x-zotero-sync-token";
 var PLUGIN_AUTH_TOKEN_REL_PATH = "/.config/zotero_sync_webdav/plugin_auth_token";
 var IMPORT_STAGING_REL_PATH = "/.cache/zotero_sync_webdav/logs/desktop-import-staging";
@@ -928,7 +930,8 @@ function getStatusWindowStyles() {
 		"  font: menu;",
 		"  font-size: 13px;",
 		"  line-height: 1.4;",
-		"  min-width: 480px;",
+		"  min-width: 0;",
+		"  width: 100%;",
 		"  display: flex;",
 		"  flex-direction: column;",
 		"}",
@@ -940,26 +943,34 @@ function getStatusWindowStyles() {
 		"  display: flex;",
 		"  flex-direction: column;",
 		"  gap: 14px;",
+		"  min-width: 0;",
+		"  width: 100%;",
 		"  padding: 20px 22px 18px 22px;",
 		"}",
 		".status-header {",
 		"  display: flex;",
 		"  flex-direction: column;",
 		"  gap: 4px;",
+		"  min-width: 0;",
 		"}",
 		".status-title {",
 		"  font-size: 1.25rem;",
 		"  font-weight: 700;",
 		"  line-height: 1.3;",
+		"  min-width: 0;",
+		"  overflow-wrap: anywhere;",
 		"}",
 		".status-stage {",
 		"  color: GrayText;",
 		"  font-size: 0.95rem;",
+		"  min-width: 0;",
+		"  overflow-wrap: anywhere;",
 		"}",
 		".status-progress-section {",
 		"  display: flex;",
 		"  flex-direction: column;",
 		"  gap: 7px;",
+		"  min-width: 0;",
 		"}",
 		".status-progress {",
 		"  width: 100%;",
@@ -968,6 +979,8 @@ function getStatusWindowStyles() {
 		".status-progress-label {",
 		"  font-size: 0.92rem;",
 		"  font-variant-numeric: tabular-nums;",
+		"  min-width: 0;",
+		"  overflow-wrap: anywhere;",
 		"}",
 		".status-summary {",
 		"  border-top: 1px solid color-mix(in srgb, CanvasText 14%, Canvas);",
@@ -976,6 +989,7 @@ function getStatusWindowStyles() {
 		"  display: flex;",
 		"  flex-direction: column;",
 		"  gap: 8px;",
+		"  min-width: 0;",
 		"}",
 		".status-summary-row {",
 		"  display: flex;",
@@ -985,6 +999,7 @@ function getStatusWindowStyles() {
 		"  gap: 6px 14px;",
 		"  font-size: 0.92rem;",
 		"  font-variant-numeric: tabular-nums;",
+		"  min-width: 0;",
 		"}",
 		".status-summary-row + .status-summary-row {",
 		"  border-top: 1px solid color-mix(in srgb, CanvasText 8%, Canvas);",
@@ -992,6 +1007,8 @@ function getStatusWindowStyles() {
 		"}",
 		".status-metric {",
 		"  white-space: nowrap;",
+		"  min-width: 0;",
+		"  max-width: 100%;",
 		"}",
 		".status-metric-label {",
 		"  color: GrayText;",
@@ -1006,6 +1023,7 @@ function getStatusWindowStyles() {
 		"  display: flex;",
 		"  flex-direction: column;",
 		"  gap: 3px;",
+		"  min-width: 0;",
 		"  overflow-wrap: anywhere;",
 		"}",
 		".status-alert.is-error {",
@@ -1023,33 +1041,46 @@ function getStatusWindowStyles() {
 		".status-alert-title {",
 		"  font-weight: 600;",
 		"  font-size: 0.92rem;",
+		"  min-width: 0;",
+		"  overflow-wrap: anywhere;",
 		"}",
 		".status-alert-helper {",
 		"  font-size: 0.88rem;",
 		"  opacity: 0.92;",
+		"  min-width: 0;",
+		"  overflow-wrap: anywhere;",
 		"}",
 		".status-readonly-note {",
 		"  color: GrayText;",
 		"  font-size: 0.88rem;",
+		"  min-width: 0;",
+		"  overflow-wrap: anywhere;",
 		"}",
 		".status-updated {",
 		"  color: GrayText;",
 		"  font-size: 0.85rem;",
 		"  font-variant-numeric: tabular-nums;",
+		"  min-width: 0;",
+		"  overflow-wrap: anywhere;",
 		"}",
 		".status-footer {",
 		"  border-top: 1px solid color-mix(in srgb, CanvasText 14%, Canvas);",
 		"  background-color: color-mix(in srgb, CanvasText 3%, Canvas);",
 		"  padding: 12px 22px;",
 		"  display: flex;",
+		"  flex-wrap: wrap;",
 		"  align-items: center;",
 		"  justify-content: space-between;",
-		"  gap: 12px;",
+		"  gap: 8px 12px;",
+		"  min-width: 0;",
+		"  width: 100%;",
 		"}",
 		".status-footer-left {",
 		"  display: flex;",
+		"  flex-wrap: wrap;",
 		"  align-items: center;",
 		"  gap: 8px;",
+		"  min-width: 0;",
 		"}",
 		".status-btn {",
 		"  appearance: none;",
@@ -1116,8 +1147,18 @@ function setButtonHighlighted(button, highlighted) {
 	}
 }
 
+function updateLiveRegion(region, previousText, nextText) {
+	let normalized = nextText || "";
+	if (!region || normalized === (previousText || "")) {
+		return previousText || "";
+	}
+	region.textContent = normalized;
+	return normalized;
+}
+
 function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	let unavailable = snapshot.state == "unavailable";
+	let failed = snapshot.state == "failed";
 	let stale = !unavailable && isSnapshotStale(snapshot, nowMs);
 	let progress = snapshot.progress || {};
 	let counts = snapshot.counts || {};
@@ -1126,11 +1167,20 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	let percent = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 0;
 	let isRunning = snapshot.state == "running";
 	let isPreparing = isRunning && total <= 0;
-
-	statusState.title.textContent = statusTitle(snapshot.state, stale);
-	statusState.stage.textContent = unavailable
+	let titleText = statusTitle(snapshot.state, stale);
+	let stageText = unavailable
 		? "O sincronizador ainda não publicou um status local."
 		: (snapshot.stage || "Aguardando próxima atualização.");
+	let progressText = unavailable
+		? "Abra o log se o sincronizador não estiver em execução."
+		: (isPreparing
+			? "Preparando arquivos para sincronização..."
+			: (total > 0
+				? "PDFs processados: " + processed + " de " + total + " (" + percent + "%)"
+				: "Nenhum PDF em processamento."));
+
+	statusState.title.textContent = titleText;
+	statusState.stage.textContent = stageText;
 
 	statusState.progressSection.hidden = unavailable;
 	statusState.progress.hidden = unavailable;
@@ -1139,7 +1189,7 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 			if (typeof statusState.progress.removeAttribute == "function") {
 				statusState.progress.removeAttribute("value");
 			}
-			statusState.progressLabel.textContent = "Preparando arquivos para sincronização...";
+			statusState.progressLabel.textContent = progressText;
 		}
 		else {
 			statusState.progress.max = 100;
@@ -1147,9 +1197,7 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 			if (typeof statusState.progress.setAttribute == "function") {
 				statusState.progress.setAttribute("value", String(percent));
 			}
-			statusState.progressLabel.textContent = total > 0
-				? "PDFs processados: " + processed + " de " + total + " (" + percent + "%)"
-				: "Nenhum PDF em processamento.";
+			statusState.progressLabel.textContent = progressText;
 		}
 	}
 
@@ -1199,6 +1247,35 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		statusState.openLogButton.disabled = false;
 		setButtonHighlighted(statusState.openLogButton, stale);
 	}
+
+	let politeMessage = "";
+	let alertMessage = "";
+	if (failed) {
+		alertMessage = snapshot.lastError
+			? titleText + ". Último erro: " + snapshot.lastError
+			: titleText + ". " + stageText;
+	}
+	else {
+		politeMessage = unavailable
+			? titleText + ". " + stageText
+			: [titleText, stageText, progressText].filter(Boolean).join(". ");
+		if (!unavailable && snapshot.lastError) {
+			alertMessage = "Último erro: " + snapshot.lastError;
+		}
+		else if (stale) {
+			alertMessage = titleText + ". Sem atualização há mais de 15 minutos.";
+		}
+	}
+	statusState.lastPoliteAnnouncement = updateLiveRegion(
+		statusState.statusLiveRegion,
+		statusState.lastPoliteAnnouncement,
+		politeMessage
+	);
+	statusState.lastAlertAnnouncement = updateLiveRegion(
+		statusState.alertLiveRegion,
+		statusState.lastAlertAnnouncement,
+		alertMessage
+	);
 }
 
 async function refreshStatusWindow(statusState) {
@@ -1227,11 +1304,13 @@ function buildStatusWindow(statusState) {
 	if (!body) {
 		throw new Error("Janela de status sem corpo de documento.");
 	}
+	if (doc.documentElement) {
+		doc.documentElement.lang = "pt-BR";
+	}
 	doc.title = "Status da sincronização Zotero";
 	while (body.firstChild) {
 		body.firstChild.remove();
 	}
-
 	let styleHost = doc.head || body;
 	if (typeof doc.getElementById == "function") {
 		let existingStyle = doc.getElementById(STATUS_STYLE_ID);
@@ -1254,6 +1333,10 @@ function buildStatusWindow(statusState) {
 	statusState.progress.max = 100;
 	statusState.progress.value = 0;
 	statusState.progressLabel = appendStatusElement(doc, statusState.progressSection, "p", "", "status-progress-label");
+	statusState.progressLabel.id = STATUS_PROGRESS_LABEL_ID;
+	if (typeof statusState.progress.setAttribute == "function") {
+		statusState.progress.setAttribute("aria-labelledby", statusState.progressLabel.id);
+	}
 
 	statusState.summarySection = appendStatusElement(doc, main, "section", "", "status-summary");
 	let rowPrimary = appendStatusElement(doc, statusState.summarySection, "div", "", "status-summary-row");
@@ -1288,6 +1371,24 @@ function buildStatusWindow(statusState) {
 
 	statusState.updated = appendStatusElement(doc, main, "p", "", "status-updated");
 
+	statusState.statusLiveRegion = appendStatusElement(doc, main, "div");
+	if (typeof statusState.statusLiveRegion.setAttribute == "function") {
+		statusState.statusLiveRegion.setAttribute("role", "status");
+		statusState.statusLiveRegion.setAttribute("aria-live", "polite");
+		statusState.statusLiveRegion.setAttribute("aria-atomic", "true");
+	}
+	statusState.statusLiveRegion.style.cssText = VISUALLY_HIDDEN_STYLE;
+
+	statusState.alertLiveRegion = appendStatusElement(doc, main, "div");
+	if (typeof statusState.alertLiveRegion.setAttribute == "function") {
+		statusState.alertLiveRegion.setAttribute("role", "alert");
+		statusState.alertLiveRegion.setAttribute("aria-live", "assertive");
+		statusState.alertLiveRegion.setAttribute("aria-atomic", "true");
+	}
+	statusState.alertLiveRegion.style.cssText = VISUALLY_HIDDEN_STYLE;
+	statusState.lastPoliteAnnouncement = "";
+	statusState.lastAlertAnnouncement = "";
+
 	let footer = appendStatusElement(doc, body, "footer", "", "status-footer");
 	let footerLeft = appendStatusElement(doc, footer, "div", "", "status-footer-left");
 	statusState.openLogButton = appendStatusElement(doc, footerLeft, "button", "Abrir log", "status-btn");
@@ -1311,7 +1412,6 @@ function buildStatusWindow(statusState) {
 	statusState.closeButton = appendStatusElement(doc, footer, "button", "Fechar", "status-btn");
 	statusState.closeButton.type = "button";
 	statusState.closeButton.addEventListener("click", () => statusState.window.close());
-
 	refreshStatusWindow(statusState);
 	statusState.timer = statusState.window.setInterval(
 		() => refreshStatusWindow(statusState),
