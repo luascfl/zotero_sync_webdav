@@ -1,4 +1,5 @@
 import http.server
+import io
 import json
 import os
 import shutil
@@ -8,6 +9,7 @@ import tempfile
 import textwrap
 import threading
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -175,6 +177,36 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                 saveTx: async () => {},
             };
 
+            function makeNsIFile(initialPath) {
+                if (typeof initialPath !== "string" || !path.isAbsolute(initialPath)) {
+                    throw new Error("NS_ERROR_FILE_UNRECOGNIZED_PATH");
+                }
+                let currentPath = initialPath;
+                return {
+                    get path() { return currentPath; },
+                    get leafName() { return path.basename(currentPath); },
+                    get parent() {
+                        const parentPath = path.dirname(currentPath);
+                        return parentPath === currentPath ? null : makeNsIFile(parentPath);
+                    },
+                    exists() {
+                        try { fs.statSync(currentPath); return true; } catch (_e) { return false; }
+                    },
+                    isSymlink() {
+                        try { return fs.lstatSync(currentPath).isSymbolicLink(); } catch (_e) { return false; }
+                    },
+                    isFile() {
+                        try { return fs.statSync(currentPath).isFile(); } catch (_e) { return false; }
+                    },
+                    isDirectory() {
+                        try { return fs.statSync(currentPath).isDirectory(); } catch (_e) { return false; }
+                    },
+                    normalize() {
+                        currentPath = fs.realpathSync(currentPath);
+                    },
+                };
+            }
+
             const endpoints = {};
             const Zotero = {
                 debug: (msg) => debugLogs.push(String(msg)),
@@ -183,6 +215,7 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                 Libraries: { userLibraryID: 1 },
                 Server: { Endpoints: endpoints },
                 File: {
+                    pathToFile: (p) => makeNsIFile(p),
                     getContentsAsync: async (p) => fs.promises.readFile(p, "utf8"),
                     putContentsAsync: async (p, content) => {
                         await fs.promises.mkdir(path.dirname(p), { recursive: true, mode: 0o700 });
@@ -323,7 +356,12 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                 assert.strictEqual(fs.statSync(path.dirname(tokenPath)).mode & 0o777, 0o700);
                 assert.strictEqual(fs.statSync(tokenPath).mode & 0o777, 0o600);
 
-                // Verify supportedDataTypes is declared on all three POST endpoints.
+                // Verify supportedDataTypes is omitted on /ping and declared on all three POST endpoints.
+                assert.strictEqual(
+                    new endpoints["/zoteroSyncRecognize/ping"]().supportedDataTypes,
+                    undefined,
+                    "/zoteroSyncRecognize/ping must omit supportedDataTypes"
+                );
                 for (const p of ["/zoteroSyncRecognize/recognize", "/zoteroSyncRecognize/import", "/zoteroSyncRecognize/discard"]) {
                     const ep = new endpoints[p]();
                     assert.deepStrictEqual(Array.from(ep.supportedDataTypes), ["application/json"], `${p} must set supportedDataTypes`);
@@ -346,7 +384,10 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                 try {
                     const stagingDir = path.join(fakeHome, ".cache", "zotero_sync_webdav", "logs", "desktop-import-staging");
                     const stagedPdf = path.join(stagingDir, "zotero-import-abc", "canary.pdf");
+                    fs.mkdirSync(path.dirname(stagedPdf), { recursive: true });
+                    fs.writeFileSync(stagedPdf, "%PDF-1.7\\n%canary\\n");
                     const outsidePdf = path.join(fakeHome, "canary.pdf");
+                    fs.writeFileSync(outsidePdf, "%PDF-1.7\\n%outside\\n");
                     const traversalPdf = path.join(stagingDir, "..", "..", "canary.pdf");
 
                     // --- Acceptance Criteria Proof Checks ---
@@ -412,12 +453,12 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                     const outsideImport = await sendRequest(port, "/zoteroSyncRecognize/import",
                         { "Content-Type": "application/json", "X-Zotero-Sync-Token": token },
                         { filePath: outsidePdf, autoRecognize: false });
-                    assert.strictEqual(outsideImport.status, 403);
+                    assert.strictEqual(outsideImport.status, 400);
 
                     const traversalImport = await sendRequest(port, "/zoteroSyncRecognize/import",
                         { "Content-Type": "application/json", "X-Zotero-Sync-Token": token },
                         { filePath: traversalPdf, autoRecognize: false });
-                    assert.strictEqual(traversalImport.status, 403);
+                    assert.strictEqual(traversalImport.status, 400);
 
                     // None of the blocked calls may have reached side-effecting operations.
                     assert.strictEqual(calls.importFromFile.length, 0);
@@ -437,7 +478,7 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                         { filePath: stagedPdf, autoRecognize: false });
                     assert.strictEqual(okImport.status, 200);
                     assert.strictEqual(calls.importFromFile.length, 1);
-                    assert.strictEqual(calls.importFromFile[0].file, stagedPdf);
+                    assert.strictEqual(calls.importFromFile[0].file, fs.realpathSync(stagedPdf));
 
                     const okRecognize = await sendRequest(port, "/zoteroSyncRecognize/recognize",
                         { "Content-Type": "application/json", "X-Zotero-Sync-Token": token },
@@ -450,6 +491,82 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                         { itemKey: "CANARY01" });
                     assert.strictEqual(okDiscard.status, 200);
                     assert.strictEqual(calls.eraseTx.length, 1);
+
+                    // --- Unified error handling: custom e.status propagation and 500 fallback ---
+                    const errorLogsBefore = errorLogs.length;
+
+                    // 1. Custom e.status propagation on /ping (previously hardcoded 500).
+                    const origGuardRequest = sandbox.guardRequest;
+                    sandbox.guardRequest = async () => {
+                        const err = new Error("service temporarily unavailable");
+                        err.status = 503;
+                        throw err;
+                    };
+                    try {
+                        const pingCustomErr = await sendRequest(port, "/zoteroSyncRecognize/ping",
+                            { "X-Zotero-Sync-Token": token },
+                            undefined,
+                            "GET");
+                        assert.strictEqual(pingCustomErr.status, 503);
+                        assert.strictEqual(JSON.parse(pingCustomErr.body).error, "service temporarily unavailable");
+                    } finally {
+                        sandbox.guardRequest = origGuardRequest;
+                    }
+
+                    // 2. Custom e.status propagation and non-Error fallback on POST endpoint.
+                    const origGetByLibraryAndKeyAsync = Zotero.Items.getByLibraryAndKeyAsync;
+                    Zotero.Items.getByLibraryAndKeyAsync = async () => {
+                        const err = new Error("unprocessable entity");
+                        err.status = 422;
+                        throw err;
+                    };
+                    try {
+                        const recognizeCustomErr = await sendRequest(port, "/zoteroSyncRecognize/recognize",
+                            { "Content-Type": "application/json", "X-Zotero-Sync-Token": token },
+                            { itemKeys: ["CANARY01"] });
+                        assert.strictEqual(recognizeCustomErr.status, 422);
+                        assert.strictEqual(JSON.parse(recognizeCustomErr.body).error, "unprocessable entity");
+
+                        Zotero.Items.getByLibraryAndKeyAsync = async () => {
+                            throw "raw failure string";
+                        };
+                        const recognizeNonError = await sendRequest(port, "/zoteroSyncRecognize/recognize",
+                            { "Content-Type": "application/json", "X-Zotero-Sync-Token": token },
+                            { itemKeys: ["CANARY01"] });
+                        assert.strictEqual(recognizeNonError.status, 500);
+                        assert.strictEqual(JSON.parse(recognizeNonError.body).error, "raw failure string");
+                    } finally {
+                        Zotero.Items.getByLibraryAndKeyAsync = origGetByLibraryAndKeyAsync;
+                    }
+
+                    // 3. Default 500 fallback for Error without .status.
+                    const discardMissing = await sendRequest(port, "/zoteroSyncRecognize/discard",
+                        { "Content-Type": "application/json", "X-Zotero-Sync-Token": token },
+                        { itemKey: "MISSING01" });
+                    assert.strictEqual(discardMissing.status, 500);
+                    assert.strictEqual(
+                        JSON.parse(discardMissing.body).error,
+                        "Somente anexos standalone podem ser descartados"
+                    );
+
+                    // 5xx errors (503 on /ping, 500 non-Error on /recognize, 500 Error on /discard)
+                    // must be logged via Zotero.logError; 4xx client errors (422) must not be logged.
+                    assert.strictEqual(errorLogs.length, errorLogsBefore + 3, "Zotero.logError must record 5xx thrown errors only");
+
+                    // 4. removeEndpoints / shutdown cleanup removes all four registered routes.
+                    sandbox.shutdown();
+                    for (const p of ["/zoteroSyncRecognize/ping", "/zoteroSyncRecognize/recognize", "/zoteroSyncRecognize/import", "/zoteroSyncRecognize/discard"]) {
+                        assert.strictEqual(
+                            Object.prototype.hasOwnProperty.call(endpoints, p),
+                            false,
+                            `shutdown() must remove ${p}`
+                        );
+                        const afterShutdown = await sendRequest(port, p,
+                            { "Content-Type": "application/json", "X-Zotero-Sync-Token": token },
+                            p.endsWith("/ping") ? undefined : {},
+                            p.endsWith("/ping") ? "GET" : "POST");
+                        assert.strictEqual(afterShutdown.status, 404, `${p} must return 404 after shutdown`);
+                    }
 
                     // Token must never appear in debug or error logs.
                     const allLogs = [...debugLogs, ...errorLogs].join("\\n");
@@ -475,6 +592,187 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                 proc.returncode,
                 0,
                 f"Node bootstrap harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+
+class CommittedXpiParityAndSecurityTests(unittest.TestCase):
+    def test_committed_xpi_matches_plugin_source_and_builder(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        xpi_path = repo_root / "zotero-sync-recognizer.xpi"
+        if not xpi_path.exists():
+            self.skipTest("zotero-sync-recognizer.xpi is not present in repository")
+
+        plugin_dir = repo_root / "zotero_sync_recognizer"
+        expected_entries = ["manifest.json", "bootstrap.js"]
+
+        with zipfile.ZipFile(xpi_path, "r") as committed_zip:
+            self.assertEqual(committed_zip.namelist(), expected_entries)
+            for name in expected_entries:
+                self.assertEqual(
+                    committed_zip.read(name),
+                    (plugin_dir / name).read_bytes(),
+                    f"{name} inside zotero-sync-recognizer.xpi is out of sync with zotero_sync_recognizer/{name}",
+                )
+
+            built_bytes = zsync.build_desktop_recognizer_xpi()
+            with zipfile.ZipFile(io.BytesIO(built_bytes), "r") as built_zip:
+                self.assertEqual(committed_zip.namelist(), built_zip.namelist())
+                for name in built_zip.namelist():
+                    self.assertEqual(
+                        committed_zip.read(name),
+                        built_zip.read(name),
+                        f"{name} inside zotero-sync-recognizer.xpi differs from build_desktop_recognizer_xpi()",
+                    )
+
+    @unittest.skipUnless(shutil.which("node"), "node is required to execute extracted XPI bootstrap.js")
+    def test_committed_xpi_bootstrap_rejects_unauthenticated_cross_origin_requests(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        xpi_path = repo_root / "zotero-sync-recognizer.xpi"
+        if not xpi_path.exists():
+            self.skipTest("zotero-sync-recognizer.xpi is not present in repository")
+
+        harness_script = textwrap.dedent(
+            """
+            const assert = require("assert");
+            const crypto = require("crypto");
+            const fs = require("fs");
+            const path = require("path");
+            const vm = require("vm");
+
+            const bootstrapPath = process.argv[1];
+            const fakeHome = process.argv[2];
+            const canaryFile = path.join(fakeHome, "outside-staging-canary.pdf");
+            fs.writeFileSync(canaryFile, "%PDF-1.4\\n%canary\\n", "utf8");
+
+            const importedFiles = [];
+            const endpoints = {};
+            const Zotero = {
+                debug: () => {},
+                logError: () => {},
+                getMainWindows: () => [],
+                Libraries: { userLibraryID: 1 },
+                Server: { Endpoints: endpoints },
+                File: {
+                    getContentsAsync: async (p) => fs.promises.readFile(p, "utf8"),
+                    putContentsAsync: async (p, content) => {
+                        await fs.promises.mkdir(path.dirname(p), { recursive: true, mode: 0o700 });
+                        await fs.promises.writeFile(p, content, { mode: 0o600 });
+                    },
+                },
+                Items: {
+                    getByLibraryAndKeyAsync: async () => null,
+                    getAsync: async () => null,
+                },
+                Collections: {
+                    getByLibraryAndKeyAsync: async () => null,
+                },
+                Attachments: {
+                    importFromFile: async (opts) => {
+                        importedFiles.push(opts && opts.file ? opts.file : opts);
+                        return {
+                            id: 202,
+                            key: "NEWATT01",
+                            attachmentFilename: path.basename(opts.file),
+                            getField: () => "Imported",
+                        };
+                    },
+                },
+                RecognizeDocument: {
+                    canRecognize: () => false,
+                    recognizeItems: async () => {},
+                },
+            };
+
+            const IOUtils = {
+                readUTF8: async (p) => fs.promises.readFile(p, "utf8"),
+                writeUTF8: async (p, data) => fs.promises.writeFile(p, data, "utf8"),
+                makeDirectory: async (p, opts) => fs.promises.mkdir(p, { recursive: true, mode: (opts && opts.permissions) || 0o700 }),
+                setPermissions: async (p, mode) => fs.promises.chmod(p, mode),
+                move: async (src, dst) => fs.promises.rename(src, dst),
+            };
+
+            const sandbox = {
+                Zotero,
+                IOUtils,
+                Services: { dirsvc: { get: () => ({ path: fakeHome }) } },
+                Ci: { nsIFile: {} },
+                crypto: crypto.webcrypto,
+                Map,
+                Uint8Array,
+                URL,
+                setTimeout,
+                clearTimeout,
+            };
+
+            const code = fs.readFileSync(bootstrapPath, "utf8");
+            vm.runInNewContext(code, sandbox, { filename: bootstrapPath });
+            sandbox.startup();
+
+            function invokeEndpoint(endpointPath, requestData) {
+                return new Promise((resolve) => {
+                    const EndpointCtor = endpoints[endpointPath];
+                    assert(EndpointCtor, `Endpoint ${endpointPath} must be registered`);
+                    const ep = new EndpointCtor();
+                    ep.init(requestData, (status, contentType, body) => {
+                        resolve({ status, contentType, body });
+                    });
+                });
+            }
+
+            (async () => {
+                const pingRes = await invokeEndpoint("/zoteroSyncRecognize/ping", {
+                    method: "GET",
+                    headers: { origin: "https://example.invalid", host: "evil.invalid:23119" },
+                    data: "",
+                });
+                const importRes = await invokeEndpoint("/zoteroSyncRecognize/import", {
+                    method: "POST",
+                    headers: {
+                        origin: "https://example.invalid",
+                        host: "evil.invalid:23119",
+                        "content-type": "text/plain",
+                    },
+                    data: JSON.stringify({ filePath: canaryFile, autoRecognize: false }),
+                });
+
+                assert(
+                    [401, 403, 415].includes(pingRes.status),
+                    `Expected /zoteroSyncRecognize/ping to reject unauthenticated cross-origin request, got ${pingRes.status}: ${pingRes.body}`
+                );
+                assert(
+                    [401, 403, 415].includes(importRes.status),
+                    `Expected /zoteroSyncRecognize/import to reject unauthenticated cross-origin text/plain request, got ${importRes.status}: ${importRes.body}`
+                );
+                assert.deepStrictEqual(
+                    importedFiles,
+                    [],
+                    `Zotero.Attachments.importFromFile must not be called, got: ${JSON.stringify(importedFiles)}`
+                );
+            })().catch((err) => {
+                console.error(err);
+                process.exit(1);
+            });
+            """
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            extracted_bootstrap = Path(tmp) / "bootstrap.js"
+            with zipfile.ZipFile(xpi_path, "r") as archive:
+                extracted_bootstrap.write_bytes(archive.read("bootstrap.js"))
+
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir()
+
+            proc = subprocess.run(
+                ["node", "-e", harness_script, str(extracted_bootstrap), str(fake_home)],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Committed XPI security check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
             )
 
 
