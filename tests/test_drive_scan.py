@@ -68,6 +68,193 @@ class DriveScanTests(unittest.TestCase):
         name, *_ = zsync.build_drive_name_path_indexes(self.root)
         self.assertEqual(name[zsync.normalize_filename("Doc.pdf")], path)
 
+    def test_preprocess_drive_copy_variants_skips_exists_when_trusted(self):
+        p1 = self.write("A/doc1.pdf")
+        p2 = self.write("B/doc2.pdf")
+        stats = {
+            "renamed_webdav": 0,
+            "pruned_drive_duplicates": 0,
+        }
+        with patch.object(zsync.os.path, "exists", wraps=os.path.exists) as mock_exists:
+            result = zsync.preprocess_drive_copy_variants([p1, p2], stats, trust_existing=True)
+        self.assertEqual(result, [p1, p2])
+        self.assertEqual(mock_exists.call_count, 0)
+
+        # Copy variants are still checked and normalized when trust_existing=True
+        copy_pdf = self.write("A/Cópia de doc3.pdf", b"copy")
+        result_copy = zsync.preprocess_drive_copy_variants([p1, copy_pdf], stats, trust_existing=True)
+        self.assertEqual(result_copy, [p1, os.path.join(self.root, "A", "doc3.pdf")])
+        self.assertEqual(stats["preprocessed_drive_copy_variants"], 1)
+
+        # Default trust_existing=False still filters missing paths
+        missing = os.path.join(self.root, "A", "missing.pdf")
+        result_untrusted = zsync.preprocess_drive_copy_variants([p1, missing], stats)
+        self.assertEqual(result_untrusted, [p1])
+
+    def test_ensure_drive_content_collections_uses_drive_scan_without_rewalking(self):
+        class FakeZotero:
+            def __init__(self):
+                self.calls = []
+                self.next_id = 0
+
+            def create_collection(self, payload):
+                self.next_id += 1
+                key = f"COL{self.next_id}"
+                entry = payload[0]
+                self.calls.append((entry["name"], entry.get("parentCollection") or None))
+                return {"successful": {"0": {"key": key}}}
+
+        root_pdf = self.write("root_level.pdf")
+        hidden_pdf = self.write(".obsidian/secret.pdf")
+        nested_hidden_pdf = self.write("Area/.hidden/secret.pdf")
+        col_b_pdf = self.write("Beta/b.pdf")
+        col_a_pdf = self.write("alpha/a.pdf")
+        nested_pdf = self.write("alpha/Sub/c.pdf")
+
+        scan = zsync.DriveScan(self.root, {})
+        scan.replace([root_pdf, hidden_pdf, nested_hidden_pdf, col_b_pdf, col_a_pdf, nested_pdf])
+
+        zot = FakeZotero()
+        collection_by_key = {}
+        collection_path_to_key = {}
+        stats = {}
+        with (
+            patch.object(zsync.os, "walk", side_effect=AssertionError("should not walk")),
+            patch.object(
+                zsync,
+                "collect_nonempty_directory_paths",
+                side_effect=AssertionError("should not call collect_nonempty_directory_paths"),
+            ),
+        ):
+            changed = zsync.ensure_drive_content_collections(
+                zot,
+                self.root,
+                collection_by_key,
+                collection_path_to_key,
+                stats,
+                drive_scan=scan,
+            )
+
+        self.assertTrue(changed)
+        self.assertEqual(
+            zot.calls,
+            [("alpha", None), ("Beta", None), ("Sub", "COL1")],
+        )
+        self.assertEqual(stats["created_zotero_collections_from_drive"], 3)
+
+    def test_reconcile_rename_invalidation_triggers_one_shared_fresh_scan(self):
+        import json
+
+        class FakeZotero:
+            def __init__(self):
+                self.created = []
+
+            def create_collection(self, payload):
+                self.created.append(payload[0]["name"])
+                return {"successful": {"0": {"key": "NEWCOL"}}}
+
+        self.write("Antiga/a.pdf", b"pdf")
+        with open(os.path.join(self.root, ".zotero_folders.json"), "w", encoding="utf-8") as handle:
+            json.dump({"K1": "Antiga"}, handle)
+
+        collections = [
+            {
+                "key": "K1",
+                "version": 1,
+                "data": {"key": "K1", "version": 1, "name": "Nova", "parentCollection": False},
+            }
+        ]
+        stats = {}
+        scan = zsync.DriveScan(self.root, stats)
+        zsync.preprocess_drive_duplicate_folders(self.root, stats, drive_scan=scan)
+        self.assertEqual(scan.scans, 0)
+
+        audit_log = os.path.join(self.root, ".audit.jsonl")
+        with (
+            patch.object(zsync, "DUPLICATE_ACTIONS_LOG", audit_log),
+            patch.object(zsync, "collect_all_pdfs", wraps=zsync.collect_all_pdfs) as mock_collect,
+        ):
+            zsync.reconcile_collection_folder_renames(
+                FakeZotero(), collections, [], {}, self.root, stats, drive_scan=scan,
+            )
+            by_key, _children, path_to_key = zsync.build_collection_path_model(collections)
+            zsync.ensure_drive_content_collections(
+                FakeZotero(), self.root, by_key, path_to_key, stats, drive_scan=scan,
+            )
+            name_idx, *_ = zsync.build_drive_name_path_indexes(self.root, scan.paths())
+
+        self.assertEqual(mock_collect.call_count, 1)
+        self.assertEqual(scan.scans, 1)
+        self.assertEqual(
+            name_idx[zsync.normalize_filename("a.pdf")],
+            os.path.join(self.root, "Nova", "a.pdf"),
+        )
+
+    def test_synthetic_preloop_benchmark_single_walk_and_zero_exists(self):
+        # 20 collections x 5 PDFs = 100 PDFs
+        collections = []
+        for col_idx in range(20):
+            col_name = f"Collection_{col_idx:02d}"
+            collections.append(
+                {
+                    "key": f"K{col_idx:02d}",
+                    "version": 1,
+                    "data": {
+                        "key": f"K{col_idx:02d}",
+                        "version": 1,
+                        "name": col_name,
+                        "parentCollection": False,
+                    },
+                }
+            )
+            for pdf_idx in range(5):
+                self.write(f"{col_name}/doc_{col_idx:02d}_{pdf_idx:02d}.pdf", b"pdf")
+
+        # 52 hidden directories (.obsidian + 25 subdirs, .git + 25 subdirs) + trash
+        for idx in range(25):
+            os.makedirs(os.path.join(self.root, ".obsidian", f"plugin_{idx:02d}"), exist_ok=True)
+            os.makedirs(os.path.join(self.root, ".git", f"obj_{idx:02d}"), exist_ok=True)
+        os.makedirs(os.path.join(self.root, "trash", "old"), exist_ok=True)
+
+        walk_calls = 0
+        visited_roots = []
+        real_walk = os.walk
+
+        def tracking_walk(top, *args, **kwargs):
+            nonlocal walk_calls
+            walk_calls += 1
+            for root, dirnames, filenames in real_walk(top, *args, **kwargs):
+                visited_roots.append(root)
+                yield root, dirnames, filenames
+
+        stats = {}
+        scan = zsync.DriveScan(self.root, stats)
+        by_key, _children, path_to_key = zsync.build_collection_path_model(collections)
+
+        with patch.object(zsync.os, "walk", side_effect=tracking_walk):
+            zsync.preprocess_drive_duplicate_folders(self.root, stats, drive_scan=scan)
+            with patch.object(zsync.os.path, "exists", wraps=os.path.exists) as mock_exists:
+                scan.replace(
+                    zsync.preprocess_drive_copy_variants(scan.paths(), stats, trust_existing=True)
+                )
+            zsync.ensure_drive_content_collections(
+                None, self.root, by_key, path_to_key, stats, drive_scan=scan,
+            )
+            zsync.build_drive_name_path_indexes(self.root, scan.paths())
+
+        hidden_visits = [
+            path
+            for path in visited_roots
+            if ".obsidian" in path or ".git" in path or "trash" in path
+        ]
+        self.assertEqual(walk_calls, 1)
+        self.assertEqual(len(visited_roots), 21)
+        self.assertEqual(len(hidden_visits), 0)
+        self.assertEqual(mock_exists.call_count, 0)
+        self.assertEqual(len(scan.paths()), 100)
+        self.assertEqual(stats["folder_total_pdfs"], 100)
+        self.assertEqual(stats["folder_checked_pdfs"], 100)
+
 
 if __name__ == "__main__":
     unittest.main()
