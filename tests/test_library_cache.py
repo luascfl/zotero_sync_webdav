@@ -245,6 +245,26 @@ class DerivedListsTests(LibraryCacheTestCase):
         self.assertEqual(again[0]["data"]["title"], "b.pdf")
         self.assertNotIn("_timestamp", again[0])
 
+    def test_children_for_parents_groups_non_deleted_children_and_returns_isolated_copies(self):
+        cache = self.build()
+        cache.items["DEL_CHILD"] = make_item(
+            "DEL_CHILD", item_type="attachment", title="deleted.pdf", parent="NEW", deleted=True
+        )
+
+        grouped = cache.children_for_parents(["NEW", "OLD", "NO_CHILDREN"])
+
+        self.assertEqual(set(grouped), {"NEW", "OLD", "NO_CHILDREN"})
+        self.assertEqual({item["key"] for item in grouped["NEW"]}, {"ATT_NEW", "NOTE"})
+        self.assertEqual([item["key"] for item in grouped["OLD"]], ["ATT_OLD"])
+        self.assertEqual(grouped["NO_CHILDREN"], [])
+        self.assertEqual(cache.children_for_parents([]), {})
+
+        grouped["OLD"][0]["data"]["title"] = "mutated child"
+        grouped["OLD"][0]["extra"] = True
+        fresh = cache.children_for_parents(["OLD"])
+        self.assertEqual(fresh["OLD"][0]["data"]["title"], "a.pdf")
+        self.assertNotIn("extra", fresh["OLD"][0])
+
 
 class CollectorFallbackTests(unittest.TestCase):
     def test_attachment_collector_uses_the_legacy_listing_when_the_snapshot_fails(self):
