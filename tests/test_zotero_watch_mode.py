@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import MagicMock, call, patch
 
 import zotero_sync_webdav as zsync
 
@@ -189,6 +189,18 @@ class ZoteroWatchModeTests(unittest.TestCase):
                 ["systemctl", "--user", "enable", "--now", "zotero-sync-watch.service"],
                 commands,
             )
+
+    def test_main_reports_unsupported_command_via_parser_error(self):
+        fake_parser = MagicMock()
+        fake_parser.parse_args.return_value = type("Args", (), {"command": "comando-inexistente"})()
+        fake_parser.error.side_effect = SystemExit(2)
+
+        with patch.object(zsync, "build_cli_parser", return_value=fake_parser):
+            with self.assertRaises(SystemExit) as raised:
+                zsync.main(["comando-inexistente"])
+
+        self.assertEqual(raised.exception.code, 2)
+        fake_parser.error.assert_called_once_with("Comando não suportado: comando-inexistente")
 
 
 if __name__ == "__main__":

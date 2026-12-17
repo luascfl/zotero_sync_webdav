@@ -11,6 +11,10 @@ This repository contains automation scripts for a personal Linux Zotero/WebDAV w
 - Secrets belong in `.env` or `~/.config/zotero_sync_webdav/zotero_sync.env`. Never commit secrets.
 
 ## Current commands
+- Lint check (Pyflakes and error rules, matching CI):
+  ```bash
+  ruff check --select E4,E7,E9,F .
+  ```
 - Enable repository Git hooks (runs pre-commit verification automatically):
   ```bash
   git config core.hooksPath .githooks

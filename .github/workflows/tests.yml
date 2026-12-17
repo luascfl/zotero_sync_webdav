@@ -23,6 +23,8 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt
+      - run: pip install ruff==0.17.6
+      - run: ruff check --select E4,E7,E9,F .
       - run: bash -n .githooks/pre-commit
       - run: python -c "import zotero_sync_webdav as z; z.configure_pyzotero_upload_transport()"
       - run: python -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py bench_web_cache_selection.py

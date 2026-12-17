@@ -142,7 +142,7 @@ class BibliographicMatchingTests(unittest.TestCase):
         ])
 
         parent, candidates = zsync.select_parent_for_new_attachment(
-            "O processo de ensinagem no grau superior II.pdf",
+            f"{title_ii}.pdf",
             index,
         )
 
