@@ -1,4 +1,5 @@
 import http.server
+import io
 import json
 import os
 import shutil
@@ -8,6 +9,7 @@ import tempfile
 import textwrap
 import threading
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -590,6 +592,187 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                 proc.returncode,
                 0,
                 f"Node bootstrap harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+
+class CommittedXpiParityAndSecurityTests(unittest.TestCase):
+    def test_committed_xpi_matches_plugin_source_and_builder(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        xpi_path = repo_root / "zotero-sync-recognizer.xpi"
+        if not xpi_path.exists():
+            self.skipTest("zotero-sync-recognizer.xpi is not present in repository")
+
+        plugin_dir = repo_root / "zotero_sync_recognizer"
+        expected_entries = ["manifest.json", "bootstrap.js"]
+
+        with zipfile.ZipFile(xpi_path, "r") as committed_zip:
+            self.assertEqual(committed_zip.namelist(), expected_entries)
+            for name in expected_entries:
+                self.assertEqual(
+                    committed_zip.read(name),
+                    (plugin_dir / name).read_bytes(),
+                    f"{name} inside zotero-sync-recognizer.xpi is out of sync with zotero_sync_recognizer/{name}",
+                )
+
+            built_bytes = zsync.build_desktop_recognizer_xpi()
+            with zipfile.ZipFile(io.BytesIO(built_bytes), "r") as built_zip:
+                self.assertEqual(committed_zip.namelist(), built_zip.namelist())
+                for name in built_zip.namelist():
+                    self.assertEqual(
+                        committed_zip.read(name),
+                        built_zip.read(name),
+                        f"{name} inside zotero-sync-recognizer.xpi differs from build_desktop_recognizer_xpi()",
+                    )
+
+    @unittest.skipUnless(shutil.which("node"), "node is required to execute extracted XPI bootstrap.js")
+    def test_committed_xpi_bootstrap_rejects_unauthenticated_cross_origin_requests(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        xpi_path = repo_root / "zotero-sync-recognizer.xpi"
+        if not xpi_path.exists():
+            self.skipTest("zotero-sync-recognizer.xpi is not present in repository")
+
+        harness_script = textwrap.dedent(
+            """
+            const assert = require("assert");
+            const crypto = require("crypto");
+            const fs = require("fs");
+            const path = require("path");
+            const vm = require("vm");
+
+            const bootstrapPath = process.argv[1];
+            const fakeHome = process.argv[2];
+            const canaryFile = path.join(fakeHome, "outside-staging-canary.pdf");
+            fs.writeFileSync(canaryFile, "%PDF-1.4\\n%canary\\n", "utf8");
+
+            const importedFiles = [];
+            const endpoints = {};
+            const Zotero = {
+                debug: () => {},
+                logError: () => {},
+                getMainWindows: () => [],
+                Libraries: { userLibraryID: 1 },
+                Server: { Endpoints: endpoints },
+                File: {
+                    getContentsAsync: async (p) => fs.promises.readFile(p, "utf8"),
+                    putContentsAsync: async (p, content) => {
+                        await fs.promises.mkdir(path.dirname(p), { recursive: true, mode: 0o700 });
+                        await fs.promises.writeFile(p, content, { mode: 0o600 });
+                    },
+                },
+                Items: {
+                    getByLibraryAndKeyAsync: async () => null,
+                    getAsync: async () => null,
+                },
+                Collections: {
+                    getByLibraryAndKeyAsync: async () => null,
+                },
+                Attachments: {
+                    importFromFile: async (opts) => {
+                        importedFiles.push(opts && opts.file ? opts.file : opts);
+                        return {
+                            id: 202,
+                            key: "NEWATT01",
+                            attachmentFilename: path.basename(opts.file),
+                            getField: () => "Imported",
+                        };
+                    },
+                },
+                RecognizeDocument: {
+                    canRecognize: () => false,
+                    recognizeItems: async () => {},
+                },
+            };
+
+            const IOUtils = {
+                readUTF8: async (p) => fs.promises.readFile(p, "utf8"),
+                writeUTF8: async (p, data) => fs.promises.writeFile(p, data, "utf8"),
+                makeDirectory: async (p, opts) => fs.promises.mkdir(p, { recursive: true, mode: (opts && opts.permissions) || 0o700 }),
+                setPermissions: async (p, mode) => fs.promises.chmod(p, mode),
+                move: async (src, dst) => fs.promises.rename(src, dst),
+            };
+
+            const sandbox = {
+                Zotero,
+                IOUtils,
+                Services: { dirsvc: { get: () => ({ path: fakeHome }) } },
+                Ci: { nsIFile: {} },
+                crypto: crypto.webcrypto,
+                Map,
+                Uint8Array,
+                URL,
+                setTimeout,
+                clearTimeout,
+            };
+
+            const code = fs.readFileSync(bootstrapPath, "utf8");
+            vm.runInNewContext(code, sandbox, { filename: bootstrapPath });
+            sandbox.startup();
+
+            function invokeEndpoint(endpointPath, requestData) {
+                return new Promise((resolve) => {
+                    const EndpointCtor = endpoints[endpointPath];
+                    assert(EndpointCtor, `Endpoint ${endpointPath} must be registered`);
+                    const ep = new EndpointCtor();
+                    ep.init(requestData, (status, contentType, body) => {
+                        resolve({ status, contentType, body });
+                    });
+                });
+            }
+
+            (async () => {
+                const pingRes = await invokeEndpoint("/zoteroSyncRecognize/ping", {
+                    method: "GET",
+                    headers: { origin: "https://example.invalid", host: "evil.invalid:23119" },
+                    data: "",
+                });
+                const importRes = await invokeEndpoint("/zoteroSyncRecognize/import", {
+                    method: "POST",
+                    headers: {
+                        origin: "https://example.invalid",
+                        host: "evil.invalid:23119",
+                        "content-type": "text/plain",
+                    },
+                    data: JSON.stringify({ filePath: canaryFile, autoRecognize: false }),
+                });
+
+                assert(
+                    [401, 403, 415].includes(pingRes.status),
+                    `Expected /zoteroSyncRecognize/ping to reject unauthenticated cross-origin request, got ${pingRes.status}: ${pingRes.body}`
+                );
+                assert(
+                    [401, 403, 415].includes(importRes.status),
+                    `Expected /zoteroSyncRecognize/import to reject unauthenticated cross-origin text/plain request, got ${importRes.status}: ${importRes.body}`
+                );
+                assert.deepStrictEqual(
+                    importedFiles,
+                    [],
+                    `Zotero.Attachments.importFromFile must not be called, got: ${JSON.stringify(importedFiles)}`
+                );
+            })().catch((err) => {
+                console.error(err);
+                process.exit(1);
+            });
+            """
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            extracted_bootstrap = Path(tmp) / "bootstrap.js"
+            with zipfile.ZipFile(xpi_path, "r") as archive:
+                extracted_bootstrap.write_bytes(archive.read("bootstrap.js"))
+
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir()
+
+            proc = subprocess.run(
+                ["node", "-e", harness_script, str(extracted_bootstrap), str(fake_home)],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Committed XPI security check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
             )
 
 
