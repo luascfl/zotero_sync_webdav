@@ -7079,8 +7079,6 @@ def build_drive_hash_index(
     """Indexa PDFs do drive por hash SHA-256 a partir de uma lista já coletada."""
     hash_index: dict[str, list[dict]] = {}
     for path in pdf_paths:
-        filename = os.path.basename(path)
-        relative_path = relpath_from_root(directory, path)
         file_hash = compute_sha256(path)
         if not file_hash:
             if stats is not None:
@@ -7088,6 +7086,8 @@ def build_drive_hash_index(
             logging.warning("[ZOT->DRIVE] Hash skip recuperável durante índice final: %s", path)
             continue
 
+        filename = os.path.basename(path)
+        relative_path = relpath_from_root(directory, path)
         try:
             mtime = os.path.getmtime(path)
         except OSError:
