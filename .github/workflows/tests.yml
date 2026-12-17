@@ -27,4 +27,5 @@ jobs:
       - run: bash -n <(python -c "import zotero_sync_webdav as z; print(z.SETUP_AUTOSTART_SHELL)")
       - run: bash -n run_sync_until_done.sh autoresearch.sh
       - run: node --check zotero_sync_recognizer/bootstrap.js
+      - run: sha256sum -c zotero-sync-recognizer.xpi.sha256
       - run: python -m unittest discover -s tests
