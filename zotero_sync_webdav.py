@@ -2816,7 +2816,7 @@ def extract_pdf_content_preview(key: str, filename: str, max_lines: int = 5) -> 
             ["pdftotext", pdf_path, "-", "-l", "1"],
             capture_output=True, text=True, timeout=10,
         )
-        lines = [l.strip() for l in result.stdout.splitlines() if l.strip()]
+        lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
         if not lines:
             return "(sem texto extraível)"
         return " | ".join(lines[:max_lines])
@@ -3414,8 +3414,8 @@ def print_duplicates_report(groups: list[dict], bibliographic_groups: list[dict]
         digest = f" sha256 {group['sha256'][:12]}" if group['sha256'] else ''
         print(f"\n[{verdict_labels.get(group['verdict'], group['verdict'])}] {group['kind']}{digest}")
         print(f"  {group['reason']}")
-        for copy in group['copies']:
-            print(f"  {role_labels[copy['role']]:>8}  {copy['path']}")
+        for entry in group['copies']:
+            print(f"  {role_labels[entry['role']]:>8}  {entry['path']}")
         for owner in group['owners']:
             collections = '; '.join(owner['collections']) or 'sem coleção'
             print(f"  item {owner['key']} '{owner['title'][:60]}' em: {collections}")
@@ -8694,10 +8694,10 @@ def run_bootstrap() -> None:
     if env_file.is_file():
         print(f"  ✔ {env_file}")
     elif Path(".env").is_file():
-        print(f"  ✔ .env local (projeto)")
+        print("  ✔ .env local (projeto)")
     else:
         env_ok = False
-        print(f"  ✗ Nenhum .env encontrado")
+        print("  ✗ Nenhum .env encontrado")
         print()
         print("  Criando .env interativamente...")
         try:
@@ -8800,8 +8800,8 @@ def run_bootstrap() -> None:
         print("  ✅ Tudo configurado! O Zotero sincroniza sozinho em segundo plano.")
         print()
         print("  Para replicar num outro PC:")
-        print(f"    1. git clone <repo>")
-        print(f"    2. cd zotero_sync_webdav")
+        print("    1. git clone <repo>")
+        print("    2. cd zotero_sync_webdav")
         print(f"    3. python3 {script_path.name} bootstrap")
     else:
         print("  ⚠️  Há itens pendentes acima. Resolva e rode bootstrap novamente.")
@@ -9102,7 +9102,7 @@ def run_recover_orphans_mode(dry_run: bool = True) -> None:
         tie_conflicts,
     )
     
-    print(f"\n✅ Recuperação concluída:")
+    print("\n✅ Recuperação concluída:")
     print(f"   Materializados: {stats['materialized_drive']}")
     print(f"   Baixados do Zotero: {stats['downloaded_zotero']}")
     print(f"   Erros: {stats['errors']}")
@@ -10615,6 +10615,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == 'watch-zotero':
         run_zotero_open_watch()
         return
+    parser.error(f'Comando não suportado: {args.command}')
+
     parser.error(f'Comando não suportado: {args.command}')
 
 
