@@ -3,6 +3,8 @@ var STATUS_MENU_ID = "zotero-sync-recognizer-status-menuitem";
 var STATUS_WINDOWS = new Map();
 var STATUS_WINDOW_NAME = "zotero-sync-recognizer-status";
 var STATUS_POLL_INTERVAL_MS = 2000;
+var STATUS_PROGRESS_LABEL_ID = "zotero-sync-progress-label";
+var VISUALLY_HIDDEN_STYLE = "position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); white-space: nowrap; border: 0;";
 var PLUGIN_AUTH_HEADER = "x-zotero-sync-token";
 var PLUGIN_AUTH_TOKEN_REL_PATH = "/.config/zotero_sync_webdav/plugin_auth_token";
 var IMPORT_STAGING_REL_PATH = "/.cache/zotero_sync_webdav/logs/desktop-import-staging";
@@ -743,23 +745,36 @@ function appendStatusElement(doc, parent, name, text) {
 	return element;
 }
 
+function updateLiveRegion(region, previousText, nextText) {
+	let normalized = nextText || "";
+	if (!region || normalized === (previousText || "")) {
+		return previousText || "";
+	}
+	region.textContent = normalized;
+	return normalized;
+}
+
 function renderStatusWindow(statusState, snapshot) {
 	let unavailable = snapshot.state == "unavailable";
+	let failed = snapshot.state == "failed";
 	let progress = snapshot.progress || {};
 	let counts = snapshot.counts || {};
 	let processed = Number(progress.processed || 0);
 	let total = Number(progress.total || 0);
 	let percent = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 0;
-
-	statusState.title.textContent = statusTitle(snapshot.state);
-	statusState.stage.textContent = unavailable
+	let titleText = statusTitle(snapshot.state);
+	let stageText = unavailable
 		? "O sincronizador ainda não publicou um status local."
 		: (snapshot.stage || "Aguardando próxima atualização.");
-	statusState.progress.hidden = unavailable;
-	statusState.progress.value = percent;
-	statusState.progressLabel.textContent = unavailable
+	let progressText = unavailable
 		? "Abra o log se o sincronizador não estiver em execução."
 		: (total > 0 ? "PDFs processados: " + processed + " de " + total + " (" + percent + "%)" : "Nenhum PDF em processamento.");
+
+	statusState.title.textContent = titleText;
+	statusState.stage.textContent = stageText;
+	statusState.progress.hidden = unavailable;
+	statusState.progress.value = percent;
+	statusState.progressLabel.textContent = progressText;
 	statusState.counts.textContent = unavailable
 		? "Motivo: " + (snapshot.message || "snapshot ausente")
 		: "Erros: " + Number(counts.errors || 0)
@@ -773,6 +788,32 @@ function renderStatusWindow(statusState, snapshot) {
 				+ "  |  Existentes: " + Number(counts.existing || 0)
 				+ "  |  Grupos duplicados: " + Number(counts.duplicateGroups || 0));
 	statusState.updated.textContent = "Atualizado: " + formatTimestamp(snapshot.updatedAt || snapshot.completedAt);
+
+	let politeMessage = "";
+	let alertMessage = "";
+	if (failed) {
+		alertMessage = snapshot.lastError
+			? titleText + ". Último erro: " + snapshot.lastError
+			: titleText + ". " + stageText;
+	}
+	else {
+		politeMessage = unavailable
+			? titleText + ". " + stageText
+			: [titleText, stageText, progressText].filter(Boolean).join(". ");
+		if (!unavailable && snapshot.lastError) {
+			alertMessage = "Último erro: " + snapshot.lastError;
+		}
+	}
+	statusState.lastPoliteAnnouncement = updateLiveRegion(
+		statusState.statusLiveRegion,
+		statusState.lastPoliteAnnouncement,
+		politeMessage
+	);
+	statusState.lastAlertAnnouncement = updateLiveRegion(
+		statusState.alertLiveRegion,
+		statusState.lastAlertAnnouncement,
+		alertMessage
+	);
 }
 
 async function refreshStatusWindow(statusState) {
@@ -801,11 +842,14 @@ function buildStatusWindow(statusState) {
 	if (!body) {
 		throw new Error("Janela de status sem corpo de documento.");
 	}
+	if (doc.documentElement) {
+		doc.documentElement.lang = "pt-BR";
+	}
 	doc.title = "Status da sincronização Zotero";
 	while (body.firstChild) {
 		body.firstChild.remove();
 	}
-	body.style.cssText = "font: menu; margin: 0; min-width: 430px;";
+	body.style.cssText = "color-scheme: light dark; background-color: Canvas; color: CanvasText; font: menu; margin: 0; min-width: 430px;";
 	let main = appendStatusElement(doc, body, "main");
 	main.style.cssText = "display: grid; gap: 14px; padding: 20px;";
 	statusState.title = appendStatusElement(doc, main, "h1");
@@ -816,12 +860,26 @@ function buildStatusWindow(statusState) {
 	statusState.progress.value = 0;
 	statusState.progress.style.width = "100%";
 	statusState.progressLabel = appendStatusElement(doc, main, "p");
+	statusState.progressLabel.id = STATUS_PROGRESS_LABEL_ID;
+	statusState.progress.setAttribute("aria-labelledby", statusState.progressLabel.id);
 	statusState.counts = appendStatusElement(doc, main, "p");
 	statusState.counts.style.cssText = "margin: 0;";
 	statusState.details = appendStatusElement(doc, main, "p");
 	statusState.details.style.overflowWrap = "anywhere";
 	statusState.updated = appendStatusElement(doc, main, "p");
-	statusState.updated.style.cssText = "color: #6a6a6a; font-size: 0.9em; margin: 0;";
+	statusState.updated.style.cssText = "font-size: 0.9em; margin: 0;";
+	statusState.statusLiveRegion = appendStatusElement(doc, main, "div");
+	statusState.statusLiveRegion.setAttribute("role", "status");
+	statusState.statusLiveRegion.setAttribute("aria-live", "polite");
+	statusState.statusLiveRegion.setAttribute("aria-atomic", "true");
+	statusState.statusLiveRegion.style.cssText = VISUALLY_HIDDEN_STYLE;
+	statusState.alertLiveRegion = appendStatusElement(doc, main, "div");
+	statusState.alertLiveRegion.setAttribute("role", "alert");
+	statusState.alertLiveRegion.setAttribute("aria-live", "assertive");
+	statusState.alertLiveRegion.setAttribute("aria-atomic", "true");
+	statusState.alertLiveRegion.style.cssText = VISUALLY_HIDDEN_STYLE;
+	statusState.lastPoliteAnnouncement = "";
+	statusState.lastAlertAnnouncement = "";
 	let footer = appendStatusElement(doc, main, "footer");
 	footer.style.cssText = "display: flex; justify-content: flex-end;";
 	let closeButton = appendStatusElement(doc, footer, "button", "Fechar");
