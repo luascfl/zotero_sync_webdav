@@ -49,6 +49,7 @@ import copy
 import argparse
 import atexit
 import configparser
+import getpass
 import hashlib
 import heapq
 from collections import Counter
@@ -73,9 +74,9 @@ import urllib.error
 import urllib.request
 import zipfile
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Dict, List, Tuple
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urlparse, urlsplit
 from pyzotero import zotero
 from tqdm import tqdm
 
@@ -105,6 +106,49 @@ def load_env_file(env_path: os.PathLike[str] | str, override: bool = False) -> N
                 os.environ[key] = value
     except OSError as exc:
         logging.warning("Falha ao carregar variáveis do arquivo %s: %s", env_file, exc)
+
+
+def write_secret_env_file(
+    env_path: os.PathLike[str] | str,
+    content: str,
+    *,
+    restrict_parent_dir: bool = False,
+) -> None:
+    """Escreve um arquivo .env com credenciais de forma atômica e modo 0600."""
+    target = Path(env_path)
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if restrict_parent_dir:
+        os.chmod(parent, 0o700)
+
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+        os.chmod(target, 0o600)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _prompt_secret(prompt: str) -> str:
+    """Lê um segredo sem eco em TTY interativo, com fallback limpo para stdin não-TTY."""
+    if sys.stdin is not None and sys.stdin.isatty():
+        return getpass.getpass(prompt)
+    return input(prompt)
+
+
 LIBRARY_ID = ""
 LIBRARY_TYPE = "user"
 API_KEY = ""
@@ -1281,28 +1325,123 @@ def get_filename_from_item(item: dict) -> str:
     return ""
 
 
+SAFE_ZOTERO_KEY_RE = re.compile(r"^[A-Za-z0-9]+$")
+
+
+def is_safe_zotero_key(key: str | None) -> bool:
+    """Valida se uma chave Zotero contém apenas caracteres alfanuméricos seguros."""
+    if not key or not isinstance(key, str):
+        return False
+    return bool(SAFE_ZOTERO_KEY_RE.fullmatch(key))
+
+
+def is_safe_storage_filename(filename: str | None) -> bool:
+    """Valida se um nome de arquivo de anexo é um único componente seguro sem travessia."""
+    if not filename or not isinstance(filename, str):
+        return False
+    if "\x00" in filename:
+        return False
+    if "/" in filename or "\\" in filename:
+        return False
+    if filename in (".", "..") or ".." in filename:
+        return False
+    if PureWindowsPath(filename).drive or re.match(r"^[A-Za-z]:", filename):
+        return False
+    return True
+
+
+def resolve_confined_path(
+    base_dir: str | os.PathLike[str] | None,
+    *parts: str | os.PathLike[str],
+    allow_base: bool = False,
+) -> str | None:
+    """Resolve um caminho via Path.resolve() e garante confinamento dentro de base_dir."""
+    if not base_dir:
+        return None
+    try:
+        base_str = str(base_dir).strip()
+        if not base_str or "\x00" in base_str:
+            return None
+        base_root = Path(base_str).expanduser().resolve()
+        candidate = base_root
+        for part in parts:
+            if part is None:
+                return None
+            part_str = str(part)
+            if not part_str or "\x00" in part_str:
+                return None
+            candidate = candidate.joinpath(part_str)
+        resolved = candidate.expanduser().resolve()
+        if not resolved.is_relative_to(base_root):
+            return None
+        if parts and not allow_base and resolved == base_root:
+            return None
+        return str(resolved)
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def resolve_local_storage_key_dir(key: str | None) -> str | None:
+    """Resolve LOCAL_COPY_DIR/<key> validando a chave e garantindo confinamento."""
+    if not is_safe_zotero_key(key):
+        return None
+    return resolve_confined_path(LOCAL_COPY_DIR, key)
+
+
+def _parse_file_uri_path(path_str: str) -> str | None:
+    """Extrai o caminho local de uma URI file: rejeitando hosts remotos e bytes nulos."""
+    parsed = urlparse(path_str)
+    if parsed.scheme.lower() != "file":
+        return None
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        return None
+    decoded = unquote(parsed.path)
+    if not decoded or "\x00" in decoded:
+        return None
+    return decoded
+
+
 def get_attachment_file_path(item: dict) -> str | None:
-    """Resolve o caminho local de um anexo a partir do campo path."""
+    """Resolve o caminho local de um anexo a partir do campo path, confinado aos diretórios permitidos."""
     data = item.get('data', {})
     path = data.get('path')
     if not path:
         return None
     path_str = str(path).strip()
-    if not path_str:
+    if not path_str or "\x00" in path_str:
         return None
     if path_str.startswith("storage:"):
         filename = path_str.split(":", 1)[-1]
         key = item.get('key') or data.get('key')
-        if not key or not filename:
+        if not is_safe_zotero_key(key):
+            logging.warning("[PATH] Chave Zotero inválida rejeitada para anexo storage: key=%r", key)
             return None
-        return os.path.join(LOCAL_COPY_DIR, key, filename)
-    if path_str.startswith("file:///"):
-        path_str = path_str[8:]
-    elif path_str.startswith("file://"):
-        path_str = path_str[7:]
-    elif path_str.startswith("file:"):
-        path_str = path_str[5:]
-    return os.path.abspath(unquote(path_str))
+        if not is_safe_storage_filename(filename):
+            logging.warning("[PATH] Nome de arquivo storage inválido rejeitado: key=%s path=%r", key, path_str)
+            return None
+        key_dir = resolve_local_storage_key_dir(key)
+        if not key_dir:
+            logging.warning("[PATH] Diretório de storage fora do limite permitido: key=%s", key)
+            return None
+        resolved = resolve_confined_path(key_dir, filename)
+        if not resolved:
+            logging.warning("[PATH] Caminho de anexo storage escapa de LOCAL_COPY_DIR/%s: path=%r", key, path_str)
+            return None
+        return resolved
+
+    if path_str.lower().startswith("file:"):
+        candidate = _parse_file_uri_path(path_str)
+        if not candidate:
+            logging.warning("[PATH] URI file: inválida rejeitada: path=%r", path_str)
+            return None
+    else:
+        candidate = path_str
+
+    resolved = resolve_confined_path(TARGET_FOLDER, candidate)
+    if not resolved:
+        logging.warning("[PATH] Caminho de anexo vinculado fora de TARGET_FOLDER rejeitado: path=%r", path_str)
+        return None
+    return resolved
 
 
 def parse_zotero_date(date_str: str) -> datetime | None:
@@ -2577,8 +2716,14 @@ def collect_all_bibliographic_items(zot: zotero.Zotero, stats: dict) -> List[dic
 
 def extract_pdf_content_preview(key: str, filename: str, max_lines: int = 5) -> str:
     """Extrai as primeiras linhas de texto de um PDF no storage local para preview."""
-    pdf_path = os.path.join(LOCAL_COPY_DIR, key, filename)
-    if not os.path.isfile(pdf_path):
+    if not is_safe_zotero_key(key) or not is_safe_storage_filename(filename):
+        logging.warning("[PREVIEW] Caminho de preview rejeitado: key=%r filename=%r", key, filename)
+        return "(arquivo não encontrado no storage local)"
+    key_dir = resolve_local_storage_key_dir(key)
+    pdf_path = resolve_confined_path(key_dir, filename) if key_dir else None
+    if not pdf_path or not os.path.isfile(pdf_path):
+        if not pdf_path:
+            logging.warning("[PREVIEW] Caminho de preview fora de LOCAL_COPY_DIR/%s: filename=%r", key, filename)
         return "(arquivo não encontrado no storage local)"
     try:
         result = subprocess.run(
@@ -4107,17 +4252,27 @@ PY
 }
 
 write_env_file() {
-  mkdir -p "$CONFIG_DIR"
-  : >"$ENV_FILE"
-  local key value
-  {
-    echo "# Arquivo gerado automaticamente por setup_autostart.sh"
-    echo "# Modifique com cuidado."
-    for key in "${!ENV_VARS[@]}"; do
-      value="${ENV_VARS[$key]}"
-      printf '%s=%q\n' "$key" "$value"
-    done
-  } >>"$ENV_FILE"
+  (
+    umask 077
+    mkdir -p "$CONFIG_DIR"
+    chmod 700 "$CONFIG_DIR"
+    local tmp_file key value
+    tmp_file="$(mktemp "$CONFIG_DIR/.zotero_sync.env.XXXXXX")"
+    trap 'rm -f "${tmp_file:-}"' EXIT
+    chmod 600 "$tmp_file"
+    {
+      echo "# Arquivo gerado automaticamente por setup_autostart.sh"
+      echo "# Modifique com cuidado."
+      for key in "${!ENV_VARS[@]}"; do
+        value="${ENV_VARS[$key]}"
+        printf '%s=%q\n' "$key" "$value"
+      done
+    } >"$tmp_file"
+    chmod 600 "$tmp_file"
+    mv -f "$tmp_file" "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+    trap - EXIT
+  )
 }
 
 install_helper_script() {
@@ -5180,14 +5335,16 @@ atexit.register(save_hash_cache, HASH_CACHE)
 
 def get_latest_pdf_path(directory: str) -> str | None:
     """Retorna o PDF mais recente dentro de um diretório."""
-    if not os.path.isdir(directory):
+    if not directory or not os.path.isdir(directory):
         return None
     try:
-        candidates = [
-            os.path.join(directory, name)
-            for name in os.listdir(directory)
-            if name.lower().endswith('.pdf')
-        ]
+        candidates = []
+        for name in os.listdir(directory):
+            if not name.lower().endswith('.pdf'):
+                continue
+            confined = resolve_confined_path(directory, name)
+            if confined and os.path.isfile(confined):
+                candidates.append(confined)
     except OSError as exc:
         logging.warning("[HASH] Falha ao listar '%s': %s", directory, exc)
         return None
@@ -5333,7 +5490,7 @@ def update_zotero_attachment_filename(
     linked_path: str | None = None,
 ) -> bool:
     """Atualiza title/filename do anexo no Zotero."""
-    if not key or not new_filename:
+    if not key or not is_safe_storage_filename(new_filename):
         return False
     try:
         zotero_item = item if item and item.get('data') else zot.item(key)
@@ -5341,22 +5498,39 @@ def update_zotero_attachment_filename(
         current_name = os.path.basename(get_filename_from_item({'data': item_data}))
         current_title = item_data.get('title')
         if item_data.get('linkMode') == 'linked_file':
-            resolved_linked_path = linked_path
-            if not resolved_linked_path:
+            if linked_path is not None:
+                resolved_linked_path = resolve_confined_path(TARGET_FOLDER, linked_path)
+            else:
+                raw_existing_path = str(item_data.get('path') or '').strip()
                 current_path = get_attachment_file_path({'data': item_data, 'key': key})
+                if raw_existing_path and not current_path:
+                    logging.warning(
+                        "[RENOMEIO] Recusada atualização de linked_file %s com caminho externo '%s'.",
+                        key,
+                        raw_existing_path,
+                    )
+                    return False
                 if current_path:
-                    resolved_linked_path = os.path.join(os.path.dirname(current_path), new_filename)
+                    resolved_linked_path = resolve_confined_path(
+                        TARGET_FOLDER, os.path.dirname(current_path), new_filename
+                    )
                 else:
-                    resolved_linked_path = os.path.join(TARGET_FOLDER, new_filename)
+                    resolved_linked_path = resolve_confined_path(TARGET_FOLDER, new_filename)
+            if not resolved_linked_path:
+                logging.warning(
+                    "[RENOMEIO] Caminho linked_file fora de TARGET_FOLDER rejeitado para anexo %s.",
+                    key,
+                )
+                return False
             if (
                 current_name == new_filename
                 and current_title == new_filename
-                and os.path.abspath(item_data.get('path') or "") == os.path.abspath(resolved_linked_path)
+                and os.path.abspath(item_data.get('path') or "") == resolved_linked_path
             ):
                 return False
             item_data.pop('filename', None)
             item_data['title'] = new_filename
-            item_data['path'] = os.path.abspath(resolved_linked_path)
+            item_data['path'] = resolved_linked_path
         else:
             if current_name == new_filename and current_title == new_filename:
                 return False
@@ -5395,10 +5569,21 @@ def rename_local_attachment(
     new_filename: str,
 ) -> str:
     """Renomeia o anexo local do Zotero e atualiza metadados via API."""
-    if not key or not current_path or not os.path.exists(current_path) or not new_filename:
+    if not is_safe_zotero_key(key) or not current_path or not is_safe_storage_filename(new_filename):
         return current_path
 
-    current_name = os.path.basename(current_path)
+    key_dir = resolve_local_storage_key_dir(key)
+    confined_current = resolve_confined_path(key_dir, current_path) if key_dir else None
+    if not confined_current or not os.path.exists(confined_current):
+        if key_dir and not confined_current:
+            logging.warning(
+                "[RENOMEIO] Recusado rename local fora de LOCAL_COPY_DIR/%s: '%s'.",
+                key,
+                current_path,
+            )
+        return current_path
+
+    current_name = os.path.basename(confined_current)
     try:
         item = zot.item(key)
     except Exception as exc:
@@ -5407,9 +5592,16 @@ def rename_local_attachment(
 
     if current_name == new_filename:
         update_zotero_attachment_filename(zot, key, new_filename, item)
-        return current_path
+        return confined_current
 
-    dest_path = os.path.join(os.path.dirname(current_path), new_filename)
+    dest_path = resolve_confined_path(key_dir, os.path.dirname(confined_current), new_filename)
+    if not dest_path:
+        logging.warning(
+            "[RENOMEIO] Destino fora de LOCAL_COPY_DIR/%s rejeitado: '%s'.",
+            key,
+            new_filename,
+        )
+        return current_path
     if os.path.exists(dest_path):
         logging.warning(
             "[RENOMEIO] Já existe '%s' ao renomear anexo %s. Mantido nome '%s'.",
@@ -5421,7 +5613,7 @@ def rename_local_attachment(
 
 
     try:
-        os.rename(current_path, dest_path)
+        os.rename(confined_current, dest_path)
     except OSError as exc:
         logging.warning(
             "[RENOMEIO] Não foi possível renomear arquivo local '%s' para '%s': %s",
@@ -5431,10 +5623,10 @@ def rename_local_attachment(
         )
         return current_path
 
-    rename_cache_entry(HASH_CACHE, current_path, dest_path)
+    rename_cache_entry(HASH_CACHE, confined_current, dest_path)
     if not update_zotero_attachment_filename(zot, key, new_filename, item):
-        os.rename(dest_path, current_path)
-        rename_cache_entry(HASH_CACHE, dest_path, current_path)
+        os.rename(dest_path, confined_current)
+        rename_cache_entry(HASH_CACHE, dest_path, confined_current)
         logging.warning(
             "[RENOMEIO] Revertido rename local do anexo %s porque o Zotero não confirmou '%s'.",
             key,
@@ -5451,10 +5643,21 @@ def rename_linked_attachment_file(
     new_filename: str,
 ) -> str:
     """Renomeia o arquivo real de um linked_file e atualiza o Zotero."""
-    if not key or not current_path or not os.path.exists(current_path) or not new_filename:
+    if not key or not current_path or not is_safe_storage_filename(new_filename):
         return current_path
 
-    current_name = os.path.basename(current_path)
+    confined_current = resolve_confined_path(TARGET_FOLDER, current_path)
+    if not confined_current:
+        logging.warning(
+            "[RENOMEIO] Recusado rename de linked_file %s fora de TARGET_FOLDER: '%s'.",
+            key,
+            current_path,
+        )
+        return current_path
+    if not os.path.exists(confined_current):
+        return current_path
+
+    current_name = os.path.basename(confined_current)
     try:
         item = zot.item(key)
     except Exception as exc:
@@ -5462,10 +5665,17 @@ def rename_linked_attachment_file(
         return current_path
 
     if current_name == new_filename:
-        update_zotero_attachment_filename(zot, key, new_filename, item, linked_path=current_path)
-        return current_path
+        update_zotero_attachment_filename(zot, key, new_filename, item, linked_path=confined_current)
+        return confined_current
 
-    dest_path = os.path.join(os.path.dirname(current_path), new_filename)
+    dest_path = resolve_confined_path(TARGET_FOLDER, os.path.dirname(confined_current), new_filename)
+    if not dest_path:
+        logging.warning(
+            "[RENOMEIO] Destino de linked_file %s fora de TARGET_FOLDER rejeitado: '%s'.",
+            key,
+            new_filename,
+        )
+        return current_path
     if os.path.exists(dest_path):
         logging.warning(
             "[RENOMEIO] Já existe '%s' ao renomear linked_file %s. Mantido nome '%s'.",
@@ -5476,7 +5686,7 @@ def rename_linked_attachment_file(
         return current_path
 
     try:
-        os.rename(current_path, dest_path)
+        os.rename(confined_current, dest_path)
     except OSError as exc:
         logging.warning(
             "[RENOMEIO] Não foi possível renomear linked_file '%s' para '%s': %s",
@@ -5486,10 +5696,10 @@ def rename_linked_attachment_file(
         )
         return current_path
 
-    rename_cache_entry(HASH_CACHE, current_path, dest_path)
+    rename_cache_entry(HASH_CACHE, confined_current, dest_path)
     if not update_zotero_attachment_filename(zot, key, new_filename, item, linked_path=dest_path):
-        os.rename(dest_path, current_path)
-        rename_cache_entry(HASH_CACHE, dest_path, current_path)
+        os.rename(dest_path, confined_current)
+        rename_cache_entry(HASH_CACHE, dest_path, confined_current)
         logging.warning(
             "[RENOMEIO] Revertido rename do linked_file %s porque o Zotero não confirmou '%s'.",
             key,
@@ -5538,6 +5748,52 @@ def build_desktop_recognizer_xpi() -> bytes:
             zinfo = zipfile.ZipInfo(relative, (2026, 1, 1, 0, 0, 0))
             archive.writestr(zinfo, source.read_text(encoding="utf-8"))
     return buffer.getvalue()
+
+
+def _atomic_write_bytes(target_path: Path, data: bytes, mode: int = 0o644) -> None:
+    """Grava bytes de forma atômica no mesmo diretório do arquivo de destino."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            delete=False,
+            dir=target_path.parent,
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+        ) as handle:
+            handle.write(data)
+            temp_path = Path(handle.name)
+        os.chmod(temp_path, mode)
+        os.replace(temp_path, target_path)
+    except Exception:
+        if temp_path is not None and temp_path.exists():
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def write_desktop_recognizer_xpi(output_path: Path | None = None) -> tuple[Path, Path, str]:
+    """Gera de forma determinística e atômica o XPI do plugin e seu arquivo .sha256."""
+    xpi_path = Path(output_path) if output_path is not None else SCRIPT_DIR / "zotero-sync-recognizer.xpi"
+    sha256_path = xpi_path.with_name(f"{xpi_path.name}.sha256")
+
+    payload = build_desktop_recognizer_xpi()
+    digest = hashlib.sha256(payload).hexdigest()
+    checksum_line = f"{digest}  {xpi_path.name}\n"
+
+    _atomic_write_bytes(xpi_path, payload)
+    _atomic_write_bytes(sha256_path, checksum_line.encode("utf-8"))
+    return xpi_path, sha256_path, digest
+
+
+def run_build_xpi_mode() -> int:
+    """Reconstrói zotero-sync-recognizer.xpi e zotero-sync-recognizer.xpi.sha256."""
+    xpi_path, sha256_path, digest = write_desktop_recognizer_xpi()
+    print(f"{digest}  {xpi_path.name}")
+    logging.info("[DESKTOP] XPI gerado em '%s' e checksum em '%s'.", xpi_path, sha256_path)
+    return 0
 
 
 def install_desktop_recognizer_plugin(stats: dict) -> tuple[bool, bool]:
@@ -5804,14 +6060,18 @@ def normalize_standalone_attachment_names(
         current_name = os.path.basename(get_filename_from_item(item) or data.get('title') or '')
         changed_this_item = False
         if data.get('linkMode') == 'linked_file':
+            raw_path = str(data.get('path') or '').strip()
             linked_path = get_attachment_file_path(item)
+            if raw_path and not linked_path:
+                continue
             if linked_path and os.path.exists(linked_path):
                 updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name)
                 changed_this_item = updated_path != linked_path
             else:
                 changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
         else:
-            local_path = get_latest_pdf_path(os.path.join(LOCAL_COPY_DIR, key))
+            key_dir = resolve_local_storage_key_dir(key)
+            local_path = get_latest_pdf_path(key_dir) if key_dir else None
             if local_path and os.path.exists(local_path):
                 updated_path = rename_local_attachment(zot, key, local_path, desired_name)
                 changed_this_item = updated_path != local_path
@@ -5963,7 +6223,10 @@ def enforce_attachment_metadata_filenames(
 
         changed_this_item = False
         if data.get('linkMode') == 'linked_file':
+            raw_path = str(data.get('path') or '').strip()
             linked_path = get_attachment_file_path(item)
+            if raw_path and not linked_path:
+                continue
             if linked_path and os.path.exists(linked_path):
                 updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name)
                 if updated_path != linked_path:
@@ -5971,7 +6234,8 @@ def enforce_attachment_metadata_filenames(
             else:
                 changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
         else:
-            local_path = get_latest_pdf_path(os.path.join(LOCAL_COPY_DIR, key))
+            key_dir = resolve_local_storage_key_dir(key)
+            local_path = get_latest_pdf_path(key_dir) if key_dir else None
             if local_path and os.path.exists(local_path):
                 local_name = os.path.basename(local_path)
                 if local_name != desired_name:
@@ -6100,16 +6364,25 @@ def web_cache_enabled() -> bool:
 
 
 def get_web_cache_source_path(item: dict) -> str | None:
-    """Resolve somente uma cópia local já existente, sem baixar conteúdo para o cache."""
+    """Resolve somente uma cópia local já existente dentro dos diretórios permitidos."""
+    data = item.get("data", {})
+    raw_path = str(data.get("path") or "").strip()
     path = get_attachment_file_path(item)
     if path and os.path.isfile(path):
         return path
-    data = item.get("data", {})
-    key = item.get("key") or data.get("key")
-    if not key:
+    if raw_path and not path:
         return None
-    fallback = get_latest_pdf_path(os.path.join(LOCAL_COPY_DIR, key))
-    return fallback if fallback and os.path.isfile(fallback) else None
+    if data.get("linkMode") == "linked_file":
+        return None
+    key = item.get("key") or data.get("key")
+    key_dir = resolve_local_storage_key_dir(key)
+    if not key_dir:
+        return None
+    fallback = get_latest_pdf_path(key_dir)
+    if not fallback:
+        return None
+    confined_fallback = resolve_confined_path(key_dir, fallback)
+    return confined_fallback if confined_fallback and os.path.isfile(confined_fallback) else None
 
 
 def build_web_cache_candidates(
@@ -6955,6 +7228,8 @@ def write_json_file(path: Path, payload: dict, dry_run: bool) -> None:
 
 
 def backup_existing_path(path: Path, dry_run: bool) -> Path | None:
+    if path.is_symlink():
+        obsidian_fail(f"Symlink não permitido em destino: {path}")
     if not path.exists():
         return None
     backup = path.parent / f"{path.name}.backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
@@ -6995,9 +7270,58 @@ def copy_tree_checked(src: Path, dst: Path, dry_run: bool) -> None:
     shutil.copytree(src, dst, dirs_exist_ok=True)
 
 
-def copy_file_checked(src: Path, dst: Path, dry_run: bool) -> None:
+def _validate_path_parents_no_symlinks(
+    path: Path,
+    label: str,
+    allowed_root: Path | None = None,
+) -> None:
+    if allowed_root is not None and allowed_root.is_symlink():
+        obsidian_fail(f"Symlink não permitido em {label}: {allowed_root}")
+    resolved_root = allowed_root.resolve() if allowed_root is not None else None
+    for parent in path.parents:
+        if parent.is_symlink():
+            obsidian_fail(f"Symlink não permitido em {label}: {parent}")
+        if resolved_root is not None and (
+            parent == allowed_root or (parent.exists() and parent.resolve() == resolved_root)
+        ):
+            break
+
+
+def copy_file_checked(
+    src: Path,
+    dst: Path,
+    dry_run: bool,
+    allowed_src_root: Path | None = None,
+    allowed_dst_root: Path | None = None,
+) -> None:
+    if src.is_symlink():
+        obsidian_fail(f"Symlink não permitido em origem: {src}")
+    if dst.is_symlink():
+        obsidian_fail(f"Symlink não permitido em destino: {dst}")
+    _validate_path_parents_no_symlinks(src, "origem", allowed_src_root)
+    _validate_path_parents_no_symlinks(dst, "destino", allowed_dst_root)
     if not src.exists():
         obsidian_fail(f"Arquivo origem não encontrado: {src}")
+    if not src.is_file():
+        obsidian_fail(f"Arquivo origem inválido (não é arquivo regular): {src}")
+
+    if allowed_src_root is not None:
+        resolved_src_root = allowed_src_root.resolve()
+        resolved_src = src.resolve()
+        if not resolved_src.is_relative_to(resolved_src_root):
+            obsidian_fail(
+                f"Arquivo origem ({resolved_src}) escapa da raiz permitida ({resolved_src_root})"
+            )
+
+    if allowed_dst_root is not None:
+        resolved_dst_root = allowed_dst_root.resolve()
+        resolved_dst_parent = dst.parent.resolve()
+        resolved_dst = dst.resolve()
+        if not resolved_dst_parent.is_relative_to(resolved_dst_root) or not resolved_dst.is_relative_to(resolved_dst_root):
+            obsidian_fail(
+                f"Arquivo destino ({resolved_dst}) escapa da raiz permitida ({resolved_dst_root})"
+            )
+
     if dry_run:
         obsidian_log(f"[dry-run] copiar arquivo {src} -> {dst}")
         return
@@ -8261,19 +8585,27 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
     dry_run = resolve_cli_dry_run(args)
     obsidian_log(f"Modo (export): {'DRY-RUN (simulação)' if dry_run else 'APPLY (execução real)'}")
     source_kind, app_dir = resolve_obsidian_app_dir(args.source, args.app_dir)
+    if app_dir.is_symlink():
+        obsidian_fail(f"Symlink não permitido em origem: {app_dir}")
     source_report = inspect_obsidian_config(source_kind, app_dir)
     print_obsidian_report("Pré-verificação (export)", source_report)
     if not source_report["ready"]:
         obsidian_fail("Configuração de origem inválida para exportar")
 
     obsidian_json_path = app_dir / "obsidian.json"
+    if obsidian_json_path.is_symlink():
+        obsidian_fail(f"Symlink não permitido em origem: {obsidian_json_path}")
     obsidian_json = read_json_file(obsidian_json_path)
     vaults_info = obsidian_json.get("vaults", {})
     if not isinstance(vaults_info, dict):
         obsidian_fail("campo 'vaults' não é objeto no obsidian.json de origem")
 
     out_dir = Path(args.out).expanduser()
+    if out_dir.is_symlink():
+        obsidian_fail(f"Symlink não permitido em destino: {out_dir}")
     app_bundle = out_dir / "app"
+    if app_bundle.is_symlink():
+        obsidian_fail(f"Symlink não permitido em destino: {app_bundle}")
     vaults_bundle = out_dir / "vaults"
     validated_vaults: list[tuple[str, dict, Path]] = []
     for vault_id, info in vaults_info.items():
@@ -8290,8 +8622,16 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
     if out_dir.exists() and args.force and not dry_run:
         shutil.rmtree(out_dir)
 
-    for candidate in app_dir.glob("*.json"):
-        copy_file_checked(candidate, app_bundle / candidate.name, dry_run)
+    resolved_app_dir = app_dir.resolve()
+    resolved_app_bundle = app_bundle.resolve()
+    for candidate in sorted(app_dir.glob("*.json")):
+        copy_file_checked(
+            candidate,
+            app_bundle / candidate.name,
+            dry_run,
+            allowed_src_root=resolved_app_dir,
+            allowed_dst_root=resolved_app_bundle,
+        )
 
     exported = 0
     skipped = 0
@@ -8377,17 +8717,28 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
     obsidian_log(f"Modo (apply): {'DRY-RUN (simulação)' if dry_run else 'APPLY (execução real)'}")
 
     bundle_dir = Path(args.bundle).expanduser()
+    if bundle_dir.is_symlink():
+        obsidian_fail(f"Symlink não permitido em origem: {bundle_dir}")
     if not bundle_dir.exists():
         obsidian_fail(f"Bundle não encontrado: {bundle_dir}")
     app_bundle = bundle_dir / "app"
+    if app_bundle.is_symlink():
+        obsidian_fail(f"Symlink não permitido em origem: {app_bundle}")
     vaults_bundle = bundle_dir / "vaults"
-    source_obsidian_json = read_json_file(app_bundle / "obsidian.json")
+    source_obsidian_json_path = app_bundle / "obsidian.json"
+    if source_obsidian_json_path.is_symlink():
+        obsidian_fail(f"Symlink não permitido em origem: {source_obsidian_json_path}")
+    source_obsidian_json = read_json_file(source_obsidian_json_path)
 
     target_kind, target_app_dir = resolve_obsidian_app_dir(args.target, args.app_dir)
+    if target_app_dir.is_symlink():
+        obsidian_fail(f"Symlink não permitido em destino: {target_app_dir}")
     map_pairs = parse_path_map_entries(args.map)
     pre_report = inspect_obsidian_config(target_kind, target_app_dir)
     print_obsidian_report("Pré-verificação (apply)", pre_report)
     target_obsidian_json_path = target_app_dir / "obsidian.json"
+    if target_obsidian_json_path.is_symlink():
+        obsidian_fail(f"Symlink não permitido em destino: {target_obsidian_json_path}")
     existing_vaults: dict[str, dict] = {}
     if target_obsidian_json_path.exists():
         existing_payload = read_json_file(target_obsidian_json_path)
@@ -8473,13 +8824,21 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
         prepared_vaults.append((vault_id, vault_info, mapped_path, local_vault_path, source_obsidian_dir))
 
     if target_app_dir.exists():
-        for existing_json in target_app_dir.glob("*.json"):
+        for existing_json in sorted(target_app_dir.glob("*.json")):
             backup_existing_path(existing_json, dry_run)
 
-    for bundled_json in app_bundle.glob("*.json"):
+    resolved_app_bundle = app_bundle.resolve()
+    resolved_target_app_dir = target_app_dir.resolve()
+    for bundled_json in sorted(app_bundle.glob("*.json")):
         if bundled_json.name == "obsidian.json":
             continue
-        copy_file_checked(bundled_json, target_app_dir / bundled_json.name, dry_run)
+        copy_file_checked(
+            bundled_json,
+            target_app_dir / bundled_json.name,
+            dry_run,
+            allowed_src_root=resolved_app_bundle,
+            allowed_dst_root=resolved_target_app_dir,
+        )
 
     target_vaults: dict[str, dict] = copy.deepcopy(existing_vaults)
     for vault_id, vault_info, mapped_path, local_vault_path, _ in prepared_vaults:
@@ -8683,20 +9042,19 @@ def run_bootstrap() -> None:
         print("  Criando .env interativamente...")
         try:
             lib_id = input("    ZOTERO_LIBRARY_ID (número): ").strip()
-            api_key = input("    ZOTERO_API_KEY: ").strip()
+            api_key = _prompt_secret("    ZOTERO_API_KEY: ").strip()
             target = input(
                 f"    Pasta de sync [{drive_path}]: "
             ).strip() or str(drive_path)
-            config_dir.mkdir(parents=True, exist_ok=True)
             env_content = (
                 f"ZOTERO_LIBRARY_ID={lib_id}\n"
                 f"ZOTERO_LIBRARY_TYPE=user\n"
                 f"ZOTERO_API_KEY={api_key}\n"
                 f'ZOTERO_SYNC_TARGET_FOLDER="{target}"\n'
             )
-            env_file.write_text(env_content, encoding="utf-8")
+            write_secret_env_file(env_file, env_content, restrict_parent_dir=True)
             print(f"  ✔ Salvo em {env_file}")
-            Path(".env").write_text(env_content, encoding="utf-8")
+            write_secret_env_file(Path(".env"), env_content)
             print(f"  ✔ Salvo em .env (local)")
             env_ok = True
         except EOFError:
@@ -8923,6 +9281,10 @@ def build_cli_parser() -> argparse.ArgumentParser:
         'setup_args',
         nargs=argparse.REMAINDER,
         help='Argumentos extras repassados ao configurador embutido',
+    )
+    subparsers.add_parser(
+        'build-xpi',
+        help='Reconstrói zotero-sync-recognizer.xpi e zotero-sync-recognizer.xpi.sha256',
     )
     recovery_parser = subparsers.add_parser(
         'recover-orphans',
@@ -10299,6 +10661,8 @@ def main(argv: List[str] | None = None) -> int:
     if args.command == 'setup-autostart':
         run_setup_autostart_mode(args.setup_args)
         return
+    if args.command == 'build-xpi':
+        return run_build_xpi_mode()
     if args.command == 'obsidian-verify':
         run_obsidian_verify_mode(args)
         return

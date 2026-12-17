@@ -15,6 +15,18 @@ This repository contains automation scripts for a personal Linux Zotero/WebDAV w
   ```bash
   python3 -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py
   ```
+- Run unit tests:
+  ```bash
+  python3 -m unittest discover -s tests
+  ```
+- Rebuild desktop recognizer XPI and SHA-256 checksum (required whenever `zotero_sync_recognizer/` changes):
+  ```bash
+  python3 zotero_sync_webdav.py build-xpi
+  ```
+- Verify tracked XPI checksum:
+  ```bash
+  sha256sum -c zotero-sync-recognizer.xpi.sha256
+  ```
 - Main sync:
   ```bash
   python3 zotero_sync_webdav.py
