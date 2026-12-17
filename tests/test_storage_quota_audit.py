@@ -76,7 +76,12 @@ class StorageQuotaAuditTests(unittest.TestCase):
                     "title": "arquivo.pdf",
                 },
             }
-            self.assertEqual(audit.resolve_attachment_local_path(item), str(file_path))
+            original_target = audit.zsync.TARGET_FOLDER
+            audit.zsync.TARGET_FOLDER = temp_dir
+            try:
+                self.assertEqual(audit.resolve_attachment_local_path(item), str(file_path.resolve()))
+            finally:
+                audit.zsync.TARGET_FOLDER = original_target
 
     def test_build_attachment_audit_row_inherits_parent_metadata(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -102,7 +107,12 @@ class StorageQuotaAuditTests(unittest.TestCase):
                     }
                 }
             }
-            row = audit.build_attachment_audit_row(item, parents, {"protocol": "webdav"})
+            original_target = audit.zsync.TARGET_FOLDER
+            audit.zsync.TARGET_FOLDER = temp_dir
+            try:
+                row = audit.build_attachment_audit_row(item, parents, {"protocol": "webdav"})
+            finally:
+                audit.zsync.TARGET_FOLDER = original_target
             self.assertEqual(row["parent_title"], "Artigo X")
             self.assertEqual(row["collections"], ["COL1"])
             self.assertTrue(row["local_exists"])
