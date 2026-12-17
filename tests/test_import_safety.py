@@ -1,9 +1,7 @@
 """Tests for US-001: import-safety and testability of zotero_sync_webdav."""
-import importlib
 import os
 import tempfile
 import unittest
-from pathlib import Path
 
 
 class ImportSafetyTests(unittest.TestCase):

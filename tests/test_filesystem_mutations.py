@@ -1,6 +1,5 @@
 """Tests for US-002: filesystem mutation helpers."""
 import os
-import shutil
 import tempfile
 import time
 import unittest

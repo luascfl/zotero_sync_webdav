@@ -55,7 +55,6 @@ import heapq
 from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from operator import itemgetter
 import io
 import json
 import logging
@@ -3655,7 +3654,7 @@ def run_diagnostic_mode() -> None:
 def _is_dir_empty(path: str) -> bool:
     """Verifica se um diretório está vazio (sem arquivos nem subpastas com conteúdo)."""
     try:
-        for current, dirnames, filenames in os.walk(path):
+        for _current, dirnames, filenames in os.walk(path):
             if filenames:
                 return False
             # Filter out hidden/protected dirs
@@ -8681,7 +8680,6 @@ def run_bootstrap() -> None:
     py_deps = ["pyzotero", "python-dotenv"]
     missing_py = []
     for pkg in py_deps:
-        mod_name = pkg.replace("-", "_")
         try:
             import_name = "dotenv" if pkg == "python-dotenv" else pkg
             importlib.import_module(import_name)
@@ -9091,8 +9089,6 @@ def run_recover_orphans_mode(dry_run: bool = True) -> None:
     # Find orphaned attachments
     orphan_count = 0
     for item in all_attachments:
-        data = item.get('data', {})
-        key = item.get('key')
         filename = get_filename_from_item(item)
         if not filename or not filename.lower().endswith('.pdf'):
             continue
@@ -9300,7 +9296,7 @@ def preprocess_drive_duplicate_folders(
             core = _get_core_name(d)
             if core:
                 groups.setdefault(core, []).append(d)
-        for core, dup_dirs in groups.items():
+        for dup_dirs in groups.values():
             if len(dup_dirs) > 1:
                 canon_dir = None
                 canon_score = -1
@@ -9817,7 +9813,6 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                 )
                 desired_relpath = nome_info.get('relative_path') or desired_location['relative_path']
                 desired_drive_path = os.path.join(TARGET_FOLDER, *desired_relpath.split('/'))
-                desired_collection_key = desired_location['collection_key']
                 local_file = key_to_path.get(zotero_key)
                 if not local_file or not os.path.exists(local_file):
                     local_file = get_latest_pdf_path(local_dir)
