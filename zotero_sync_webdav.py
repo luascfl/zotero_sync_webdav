@@ -49,11 +49,12 @@ import copy
 import argparse
 import atexit
 import configparser
+import getpass
 import hashlib
 import heapq
 from collections import Counter
+from dataclasses import dataclass
 from difflib import SequenceMatcher
-from operator import itemgetter
 import io
 import json
 import logging
@@ -72,11 +73,11 @@ import unicodedata
 import urllib.error
 import urllib.request
 import zipfile
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from typing import Dict, List, Tuple
-from urllib.parse import unquote, urlsplit
-from pyzotero import zotero
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path, PureWindowsPath
+from urllib.parse import unquote, urlparse, urlsplit
+from pyzotero import zotero, zotero_errors
 from tqdm import tqdm
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -105,6 +106,49 @@ def load_env_file(env_path: os.PathLike[str] | str, override: bool = False) -> N
                 os.environ[key] = value
     except OSError as exc:
         logging.warning("Falha ao carregar variáveis do arquivo %s: %s", env_file, exc)
+
+
+def write_secret_env_file(
+    env_path: os.PathLike[str] | str,
+    content: str,
+    *,
+    restrict_parent_dir: bool = False,
+) -> None:
+    """Escreve um arquivo .env com credenciais de forma atômica e modo 0600."""
+    target = Path(env_path)
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if restrict_parent_dir:
+        os.chmod(parent, 0o700)
+
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+        os.chmod(target, 0o600)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _prompt_secret(prompt: str) -> str:
+    """Lê um segredo sem eco em TTY interativo, com fallback limpo para stdin não-TTY."""
+    if sys.stdin is not None and sys.stdin.isatty():
+        return getpass.getpass(prompt)
+    return input(prompt)
+
+
 LIBRARY_ID = ""
 LIBRARY_TYPE = "user"
 API_KEY = ""
@@ -185,10 +229,6 @@ def resolve_target_folder(raw_path: str | None) -> str:
     return expanded
 TARGET_FOLDER = resolve_target_folder(TARGET_FOLDER_RAW)
 
-def get_target_folder() -> str:
-    check_environment_requirements()
-    return TARGET_FOLDER
-
 
 # Pasta onde o Zotero Desktop espera encontrar os anexos importados.
 # Esta cópia local em ~/Zotero/storage é necessária para o workflow prático do projeto:
@@ -210,6 +250,12 @@ REVIEW_DUPLICATE_TAG = "zotero-sync: revisar duplicata"
 ZOTERO_READONLY_UPDATE_FIELDS = {"lastRead", "dateAdded", "dateModified", "library"}
 PENDING_QUEUE_NOTIFICATION_SUMMARY = "Zotero fechado"
 COMPLETION_NOTIFICATION_SUMMARY = "Sync concluído"
+FAILURE_NOTIFICATION_SUMMARY = "Sync falhou"
+NOTIFICATION_URGENCY_BYTES = {
+    "low": 0,
+    "normal": 1,
+    "critical": 2,
+}
 
 LOG_DIR = os.path.join(CACHE_DIR, "logs")
 LOG_FILE_NAME = "zotero_sync_today.log"
@@ -217,14 +263,6 @@ SYNC_PROGRESS_NOTIFICATION_SUMMARY = "Sync em andamento"
 PENDING_IMPORTS_LOG_FILE_NAME = "zotero_pending_imports_today.log"
 PENDING_IMPORTS_LOG_DATE_FILE = os.path.join(LOG_DIR, ".last_pending_imports_log_date")
 LOG_DATE_FILE = os.path.join(LOG_DIR, ".last_log_date")
-LOG_DESKTOP_ID = "zotero-sync-log"
-LOG_DESKTOP_FILE = os.path.join(
-    os.path.expanduser("~"),
-    ".local",
-    "share",
-    "applications",
-    f"{LOG_DESKTOP_ID}.desktop",
-)
 
 SYNC_STATUS_FILE = os.path.join(CACHE_DIR, "sync_status.json")
 SYNC_STATUS_SCHEMA_VERSION = 1
@@ -233,7 +271,7 @@ SYNC_STATUS_PROGRESS_INTERVAL = 5
 WEB_CACHE_TAG = "zotero-sync:web-cache"
 WEB_CACHE_SOURCE_EXTRA_PREFIX = "Zotero Sync Web Cache source attachment: "
 
-HASH_CACHE: Dict[str, dict] = {}
+HASH_CACHE: dict[str, dict] = {}
 # Processo que o sync iniciou apenas quando o Zotero Desktop estava fechado.
 # Precisa existir também quando o Desktop já estava aberto: a importação decide
 # se pede reconhecimento automático com base neste sentinela.
@@ -296,10 +334,11 @@ def resolve_desktop_recognizer_plugin_dir(
     return script_dir / "zotero_sync_recognizer"
 
 
-def stage_desktop_recognizer_assets() -> Path | None:
-    """Instala os assets do plugin em local estável para o script copiado em ~/.local/bin."""
+def stage_desktop_recognizer_assets(home_dir: Path | None = None) -> Path | None:
+    """Instala os assets do plugin em local estável para uso pelos serviços systemd."""
     source = SCRIPT_DIR / "zotero_sync_recognizer"
-    destination = Path.home() / ".local" / "share" / "zotero_sync_webdav" / "zotero_sync_recognizer"
+    base_home = Path(home_dir) if home_dir is not None else Path.home()
+    destination = base_home / ".local" / "share" / "zotero_sync_webdav" / "zotero_sync_recognizer"
     if not source.is_dir():
         return None
     if source.resolve() != destination.resolve():
@@ -507,8 +546,8 @@ ERROR_CATALOG: dict[str, dict] = {
         "severity": "error",
         "title": "Falha ao importar o PDF pelo Zotero Desktop",
         "cause": "O plugin recognizer não respondeu ou recusou a importação.",
-        "action": "Confira se o Zotero está aberto ou em headless e se o plugin responde em "
-                  "http://127.0.0.1:23119/zoteroSyncRecognize/ping.",
+        "action": "Confira se o Zotero está aberto ou em headless e teste o plugin com "
+                  "'python3 zotero_sync_webdav.py plugin-ping'.",
     },
     "ZSW-SYS-001": {
         "severity": "warning",
@@ -639,7 +678,7 @@ def log_event(
     text = message % args if args else message
     logging.log(_SEVERITY_LEVEL[severity], "[%s] %s", code, text)
     record = {
-        "ts": datetime.now(timezone.utc).isoformat(),
+        "ts": datetime.now(UTC).isoformat(),
         "run_id": RUN.run_id,
         "level": logging.getLevelName(_SEVERITY_LEVEL[severity]),
         "severity": severity,
@@ -797,7 +836,7 @@ def prepare_daily_log_file() -> str | None:
 
 LOG_FILE_PATH = prepare_daily_log_file()
 
-handlers: List[logging.Handler] = [logging.StreamHandler()]
+handlers: list[logging.Handler] = [logging.StreamHandler()]
 if LOG_FILE_PATH:
     try:
         file_handler = logging.FileHandler(LOG_FILE_PATH, encoding="utf-8")
@@ -831,45 +870,6 @@ else:
     logging.info("Log diário indisponível (falha ao criar arquivo).")
 
 
-def ensure_log_desktop_entry(log_path: str) -> str | None:
-    """Garante um .desktop que abre o log diário em um clique."""
-    if not log_path:
-        return None
-
-    desktop_dir = os.path.dirname(LOG_DESKTOP_FILE)
-    try:
-        os.makedirs(desktop_dir, exist_ok=True)
-    except OSError as exc:
-        logging.warning("[LOG] Não foi possível preparar pasta de desktop entries: %s", exc)
-        return None
-
-    exec_cmd = f"xdg-open {shlex.quote(os.path.abspath(log_path))}"
-    desktop_content = "\n".join(
-        [
-            "[Desktop Entry]",
-            "Type=Application",
-            "Terminal=false",
-            "Name=Zotero Sync - Log de hoje",
-            "Comment=Abre o log diário do sincronizador Zotero/WebDAV",
-            f"Exec={exec_cmd}",
-            "Icon=text-x-log",
-            "Categories=Utility;",
-        ]
-    ) + "\n"
-
-    try:
-        if os.path.exists(LOG_DESKTOP_FILE):
-            existing = Path(LOG_DESKTOP_FILE).read_text(encoding="utf-8")
-            if existing == desktop_content:
-                return LOG_DESKTOP_ID
-        Path(LOG_DESKTOP_FILE).write_text(desktop_content, encoding="utf-8")
-    except OSError as exc:
-        logging.warning("[LOG] Não foi possível atualizar desktop entry: %s", exc)
-        return None
-
-    return LOG_DESKTOP_ID
-
-
 def send_desktop_notification_action(
     summary: str,
     body: str,
@@ -877,16 +877,18 @@ def send_desktop_notification_action(
     action_name: str,
     action_label: str,
     command: list[str],
+    urgency: str | None = None,
 ) -> bool:
     """Envia uma notificação cujo clique executa o comando fornecido."""
     dunstify = shutil.which("dunstify")
     if not dunstify or not command:
         return False
 
+    resolved_urgency = urgency if urgency in NOTIFICATION_URGENCY_BYTES else "normal"
     action_runner = """\
-action="$("$1" -a "$2" -i "$3" -A "$4,$5" --block "$6" "$7" 2>/dev/null || true)"
+action="$("$1" -a "$2" -i "$3" -A "$4,$5" -u "$8" --block "$6" "$7" 2>/dev/null || true)"
 if [ "$action" = "$4" ]; then
-    shift 7
+    shift 8
     exec "$@"
 fi
 """
@@ -904,6 +906,7 @@ fi
                 action_label,
                 summary,
                 body,
+                resolved_urgency,
                 *command,
             ],
             stdin=subprocess.DEVNULL,
@@ -922,10 +925,14 @@ def send_desktop_notification(
     body: str,
     icon: str = "zotero",
     desktop_hint: str | None = None,
+    urgency: str | None = None,
 ) -> bool:
     """Envia notificação por notify-send, com fallback para gdbus."""
+    valid_urgency = urgency if urgency in NOTIFICATION_URGENCY_BYTES else None
     if shutil.which("notify-send"):
         cmd = ["notify-send", "-a", "Zotero Sync", "-i", icon]
+        if valid_urgency:
+            cmd.extend(["-u", valid_urgency])
         if desktop_hint:
             cmd.extend(["-h", f"string:desktop-entry:{desktop_hint}"])
         cmd.extend([summary, body])
@@ -937,6 +944,11 @@ def send_desktop_notification(
             logging.warning("[NOTIFY] Falha ao enviar via notify-send: %s", exc)
 
     if shutil.which("gdbus"):
+        hints = (
+            f"{{'urgency': <byte {NOTIFICATION_URGENCY_BYTES[valid_urgency]}>}}"
+            if valid_urgency
+            else "{}"
+        )
         cmd = [
             "gdbus",
             "call",
@@ -953,7 +965,7 @@ def send_desktop_notification(
             summary,
             body,
             "[]",
-            "{}",
+            hints,
             "5000",
         ]
         try:
@@ -977,11 +989,6 @@ def build_pending_queue_notification_body(pending_count: int) -> str:
 def build_first_open_sync_notification_body() -> str:
     """Monta texto da primeira sync disparada ao abrir o Zotero."""
     return "Zotero aberto detectado. Primeira sync iniciada."
-
-
-def build_sync_stage_notification_body(stage_name: str) -> str:
-    """Monta texto de progresso de etapa da sync."""
-    return f"Etapa: {stage_name}."
 
 
 def send_sync_progress_notification(body: str) -> None:
@@ -1047,7 +1054,7 @@ def build_sync_status_snapshot(
         "schemaVersion": SYNC_STATUS_SCHEMA_VERSION,
         "state": state,
         "stage": stage,
-        "updatedAt": datetime.now(timezone.utc).isoformat(),
+        "updatedAt": datetime.now(UTC).isoformat(),
         "startedAt": stats.get("sync_started_at"),
         "progress": {
             "processed": processed,
@@ -1092,14 +1099,85 @@ def publish_sync_status(
         logging.warning("[STATUS] Não foi possível publicar o status da sync: %s", exc)
 
 
+@dataclass(frozen=True)
+class SyncOutcome:
+    """Contrato unificado de resultado terminal de uma execução do sync."""
+
+    terminal_state: str
+    exit_code: int
+    stage: str
+    error_message: str | None = None
+    notification_urgency: str = "normal"
+
+
+class SyncAbortError(Exception):
+    """Falha fatal que interrompe o ciclo de sync e exige encerramento com erro."""
+
+    def __init__(
+        self,
+        error_message: str,
+        *,
+        stage: str = "Falha na sincronização",
+        exit_code: int = 1,
+        terminal_state: str = "failed",
+        notification_urgency: str = "critical",
+    ) -> None:
+        super().__init__(error_message)
+        self.error_message = error_message
+        self.stage = stage
+        self.exit_code = exit_code
+        self.terminal_state = terminal_state
+        self.notification_urgency = notification_urgency
+
+    def to_outcome(self) -> SyncOutcome:
+        return SyncOutcome(
+            terminal_state=self.terminal_state,
+            exit_code=self.exit_code,
+            stage=self.stage,
+            error_message=self.error_message,
+            notification_urgency=self.notification_urgency,
+        )
+
+
+def derive_sync_outcome(
+    stats: dict,
+    terminal_state: str | None = None,
+    stage: str | None = None,
+) -> SyncOutcome:
+    """Deriva um SyncOutcome consistente a partir de stats e estado terminal."""
+    errors = int(stats.get("errors", 0) or 0)
+    resolved_state = terminal_state or ("failed" if errors > 0 else "completed")
+    is_failed = resolved_state == "failed" or errors > 0
+    if is_failed:
+        resolved_state = "failed"
+    last_error = str(stats["last_error"]) if stats.get("last_error") else None
+    default_stage = "Sincronização falhou" if is_failed else "Sincronização finalizada"
+    return SyncOutcome(
+        terminal_state=resolved_state,
+        exit_code=1 if is_failed else 0,
+        stage=stage or default_stage,
+        error_message=last_error if is_failed else None,
+        notification_urgency="critical" if is_failed else "normal",
+    )
+
+
 def record_sync_error(stats: dict, message: str) -> None:
     """Registra a última falha relevante exibida pelo painel sem esconder o log."""
     stats["errors"] = int(stats.get("errors", 0) or 0) + 1
     stats["last_error"] = message
 
 
-def build_completion_notification_body(stats: dict, log_path: str | None) -> str:
+def build_completion_notification_body(
+    stats: dict,
+    log_path: str | None,
+    outcome: SyncOutcome | None = None,
+) -> str:
     """Monta o corpo da notificação de conclusão."""
+    resolved_outcome = outcome or derive_sync_outcome(stats)
+    is_failed = (
+        resolved_outcome.terminal_state == "failed"
+        or int(stats.get("errors", 0) or 0) > 0
+    )
     body_parts = [
         f"Adicionados: {stats.get('added', 0)}",
         f"Existentes: {stats.get('skipped', 0)}",
@@ -1122,29 +1200,46 @@ def build_completion_notification_body(stats: dict, log_path: str | None) -> str
             f"\nRevisar duplicatas: {review_count}. "
             f"Abra o Zotero e pesquise a tag '{REVIEW_DUPLICATE_TAG}'."
         )
+    if is_failed:
+        error_detail = resolved_outcome.error_message or stats.get("last_error")
+        if error_detail:
+            body += f"\nErro: {error_detail}"
     if log_path:
         body += "\nClique para abrir o log de hoje."
     return body
 
 
-def send_completion_notification(stats: dict, log_path: str | None) -> None:
+def send_completion_notification(
+    stats: dict,
+    log_path: str | None,
+    outcome: SyncOutcome | None = None,
+) -> None:
     """Envia notificação sobre a execução e abre o log quando acionada."""
-    body = build_completion_notification_body(stats, log_path)
+    resolved_outcome = outcome or derive_sync_outcome(stats)
+    is_failed = (
+        resolved_outcome.terminal_state == "failed"
+        or int(stats.get("errors", 0) or 0) > 0
+    )
+    summary = FAILURE_NOTIFICATION_SUMMARY if is_failed else COMPLETION_NOTIFICATION_SUMMARY
+    urgency = "critical" if is_failed else resolved_outcome.notification_urgency
+    body = build_completion_notification_body(stats, log_path, outcome=resolved_outcome)
     if log_path and send_desktop_notification_action(
-        COMPLETION_NOTIFICATION_SUMMARY,
+        summary,
         body,
         "text-x-log",
         "open-log",
         "Abrir log",
         ["xdg-open", os.path.abspath(log_path)],
+        urgency=urgency,
     ):
         return
 
     send_desktop_notification(
-        COMPLETION_NOTIFICATION_SUMMARY,
-        build_completion_notification_body(stats, None),
+        summary,
+        build_completion_notification_body(stats, None, outcome=resolved_outcome),
         icon="text-x-log",
         desktop_hint=None,
+        urgency=urgency,
     )
 
 
@@ -1153,7 +1248,8 @@ def finalize_execution(
     summary_text: str | None = None,
     notify_completion: bool = True,
     terminal_state: str | None = None,
-) -> None:
+    outcome: SyncOutcome | None = None,
+) -> SyncOutcome:
     """Atualiza o log diário e dispara a notificação."""
     global _HEADLESS_ZOTERO_PROC
     if '_HEADLESS_ZOTERO_PROC' in globals() and _HEADLESS_ZOTERO_PROC is not None:
@@ -1165,13 +1261,17 @@ def finalize_execution(
             _HEADLESS_ZOTERO_PROC.kill()
         _HEADLESS_ZOTERO_PROC = None
 
+    resolved_outcome = outcome or derive_sync_outcome(stats, terminal_state=terminal_state)
+    if resolved_outcome.error_message and not stats.get("last_error"):
+        stats["last_error"] = resolved_outcome.error_message
+
     update_pending_import_queue_files(stats.get('pending_desktop_imports', []))
 
-    completed_at = datetime.now(timezone.utc).isoformat()
+    completed_at = datetime.now(UTC).isoformat()
     publish_sync_status(
         stats,
-        terminal_state or ("failed" if stats.get("errors", 0) else "completed"),
-        "Sincronização finalizada",
+        resolved_outcome.terminal_state,
+        resolved_outcome.stage,
         completed_at,
     )
 
@@ -1187,7 +1287,9 @@ def finalize_execution(
             logging.warning("[LOG] Não foi possível gravar o resumo no log diário: %s", exc)
 
     if notify_completion:
-        send_completion_notification(stats, LOG_FILE_PATH)
+        send_completion_notification(stats, LOG_FILE_PATH, outcome=resolved_outcome)
+
+    return resolved_outcome
 
 
 # Logging de configuração movido para load_config() para import-safety.
@@ -1247,28 +1349,123 @@ def get_filename_from_item(item: dict) -> str:
     return ""
 
 
+SAFE_ZOTERO_KEY_RE = re.compile(r"^[A-Za-z0-9]+$")
+
+
+def is_safe_zotero_key(key: str | None) -> bool:
+    """Valida se uma chave Zotero contém apenas caracteres alfanuméricos seguros."""
+    if not key or not isinstance(key, str):
+        return False
+    return bool(SAFE_ZOTERO_KEY_RE.fullmatch(key))
+
+
+def is_safe_storage_filename(filename: str | None) -> bool:
+    """Valida se um nome de arquivo de anexo é um único componente seguro sem travessia."""
+    if not filename or not isinstance(filename, str):
+        return False
+    if "\x00" in filename:
+        return False
+    if "/" in filename or "\\" in filename:
+        return False
+    if filename in (".", "..") or ".." in filename:
+        return False
+    if PureWindowsPath(filename).drive or re.match(r"^[A-Za-z]:", filename):
+        return False
+    return True
+
+
+def resolve_confined_path(
+    base_dir: str | os.PathLike[str] | None,
+    *parts: str | os.PathLike[str],
+    allow_base: bool = False,
+) -> str | None:
+    """Resolve um caminho via Path.resolve() e garante confinamento dentro de base_dir."""
+    if not base_dir:
+        return None
+    try:
+        base_str = str(base_dir).strip()
+        if not base_str or "\x00" in base_str:
+            return None
+        base_root = Path(base_str).expanduser().resolve()
+        candidate = base_root
+        for part in parts:
+            if part is None:
+                return None
+            part_str = str(part)
+            if not part_str or "\x00" in part_str:
+                return None
+            candidate = candidate.joinpath(part_str)
+        resolved = candidate.expanduser().resolve()
+        if not resolved.is_relative_to(base_root):
+            return None
+        if parts and not allow_base and resolved == base_root:
+            return None
+        return str(resolved)
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def resolve_local_storage_key_dir(key: str | None) -> str | None:
+    """Resolve LOCAL_COPY_DIR/<key> validando a chave e garantindo confinamento."""
+    if not is_safe_zotero_key(key):
+        return None
+    return resolve_confined_path(LOCAL_COPY_DIR, key)
+
+
+def _parse_file_uri_path(path_str: str) -> str | None:
+    """Extrai o caminho local de uma URI file: rejeitando hosts remotos e bytes nulos."""
+    parsed = urlparse(path_str)
+    if parsed.scheme.lower() != "file":
+        return None
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        return None
+    decoded = unquote(parsed.path)
+    if not decoded or "\x00" in decoded:
+        return None
+    return decoded
+
+
 def get_attachment_file_path(item: dict) -> str | None:
-    """Resolve o caminho local de um anexo a partir do campo path."""
+    """Resolve o caminho local de um anexo a partir do campo path, confinado aos diretórios permitidos."""
     data = item.get('data', {})
     path = data.get('path')
     if not path:
         return None
     path_str = str(path).strip()
-    if not path_str:
+    if not path_str or "\x00" in path_str:
         return None
     if path_str.startswith("storage:"):
         filename = path_str.split(":", 1)[-1]
         key = item.get('key') or data.get('key')
-        if not key or not filename:
+        if not is_safe_zotero_key(key):
+            logging.warning("[PATH] Chave Zotero inválida rejeitada para anexo storage: key=%r", key)
             return None
-        return os.path.join(LOCAL_COPY_DIR, key, filename)
-    if path_str.startswith("file:///"):
-        path_str = path_str[8:]
-    elif path_str.startswith("file://"):
-        path_str = path_str[7:]
-    elif path_str.startswith("file:"):
-        path_str = path_str[5:]
-    return os.path.abspath(unquote(path_str))
+        if not is_safe_storage_filename(filename):
+            logging.warning("[PATH] Nome de arquivo storage inválido rejeitado: key=%s path=%r", key, path_str)
+            return None
+        key_dir = resolve_local_storage_key_dir(key)
+        if not key_dir:
+            logging.warning("[PATH] Diretório de storage fora do limite permitido: key=%s", key)
+            return None
+        resolved = resolve_confined_path(key_dir, filename)
+        if not resolved:
+            logging.warning("[PATH] Caminho de anexo storage escapa de LOCAL_COPY_DIR/%s: path=%r", key, path_str)
+            return None
+        return resolved
+
+    if path_str.lower().startswith("file:"):
+        candidate = _parse_file_uri_path(path_str)
+        if not candidate:
+            logging.warning("[PATH] URI file: inválida rejeitada: path=%r", path_str)
+            return None
+    else:
+        candidate = path_str
+
+    resolved = resolve_confined_path(TARGET_FOLDER, candidate)
+    if not resolved:
+        logging.warning("[PATH] Caminho de anexo vinculado fora de TARGET_FOLDER rejeitado: path=%r", path_str)
+        return None
+    return resolved
 
 
 def parse_zotero_date(date_str: str) -> datetime | None:
@@ -1467,7 +1664,7 @@ def canonical_standalone_attachment_filename(item: dict) -> str | None:
 
 
 
-def filename_title_candidates(filename: str) -> List[str]:
+def filename_title_candidates(filename: str) -> list[str]:
     """Gera candidatos de título a partir de um nome de PDF no padrão Zotero."""
     stem = Path(os.path.basename(filename)).stem
     duplicate_stem = Path(canonical_duplicate_filename(filename)).stem
@@ -1527,11 +1724,6 @@ def _split_terminal_sequence_marker_normalized(normalized: str) -> tuple[str, st
     return base, marker
 
 
-def split_terminal_sequence_marker(value: str) -> tuple[str, str] | None:
-    """Separa marcador terminal de série, como I, II, III ou parte 1."""
-    return _split_terminal_sequence_marker_normalized(normalize_bibliographic_text(value))
-
-
 def _terminal_sequence_markers_conflict_parsed(
     left_marker: tuple[str, str] | None,
     right_marker: tuple[str, str] | None,
@@ -1540,14 +1732,6 @@ def _terminal_sequence_markers_conflict_parsed(
     if not left_marker or not right_marker:
         return False
     return left_marker[0] == right_marker[0] and left_marker[1] != right_marker[1]
-
-
-def terminal_sequence_markers_conflict(left: str, right: str) -> bool:
-    """Detecta títulos de uma série que diferem apenas pelo marcador final."""
-    return _terminal_sequence_markers_conflict_parsed(
-        split_terminal_sequence_marker(left),
-        split_terminal_sequence_marker(right),
-    )
 
 
 def _title_match_score_normalized(
@@ -1603,22 +1787,6 @@ def _title_match_score_normalized(
     return 0.0
 
 
-def title_match_score(candidate_title: str, item_title: str) -> float:
-    """Pontua uma possível correspondência de título sem aceitar palpites fracos."""
-    candidate = normalize_bibliographic_text(candidate_title)
-    title = normalize_bibliographic_text(item_title)
-    if len(candidate) < 20 or len(title) < 20:
-        return 0.0
-    return _title_match_score_normalized(
-        candidate,
-        title,
-        _split_terminal_sequence_marker_normalized(candidate),
-        _split_terminal_sequence_marker_normalized(title),
-        Counter(candidate),
-        Counter(title),
-    )
-
-
 def bibliographic_item_entry(item: dict) -> dict | None:
     """Converte um item bibliográfico Zotero em entrada pesquisável para parent matching."""
     data = item.get('data', {})
@@ -1645,7 +1813,7 @@ def bibliographic_item_entry(item: dict) -> dict | None:
     }
 
 
-def build_bibliographic_parent_index(items: List[dict]) -> List[dict]:
+def build_bibliographic_parent_index(items: list[dict]) -> list[dict]:
     """Cria índice de itens bibliográficos que podem receber anexos novos."""
     entries: list[dict] = []
     seen_keys: set[str] = set()
@@ -1661,9 +1829,9 @@ def build_bibliographic_parent_index(items: List[dict]) -> List[dict]:
 
 def find_parent_candidates_for_pdf(
     filename: str,
-    parent_index: List[dict],
+    parent_index: list[dict],
     min_score: float = 0.82,
-) -> List[dict]:
+) -> list[dict]:
     """Encontra itens bibliográficos candidatos a pai de um PDF novo."""
     title_candidates = filename_title_candidates(filename)
     if not title_candidates:
@@ -1723,7 +1891,7 @@ def find_parent_candidates_for_pdf(
     return matches
 
 
-def top_parent_candidates_are_different_item_types(candidates: List[dict]) -> bool:
+def top_parent_candidates_are_different_item_types(candidates: list[dict]) -> bool:
     """Detecta empate de título explicado por tipos bibliográficos diferentes."""
     item_types = {
         (candidate.get('itemType') or '').strip()
@@ -1735,9 +1903,9 @@ def top_parent_candidates_are_different_item_types(candidates: List[dict]) -> bo
 
 def select_parent_for_new_attachment(
     filename: str,
-    parent_index: List[dict],
+    parent_index: list[dict],
     tie_margin: float = 0.03,
-) -> tuple[dict | None, List[dict]]:
+) -> tuple[dict | None, list[dict]]:
     """Seleciona pai único e seguro para anexar PDF novo, ou bloqueia ambiguidade."""
     candidates = find_parent_candidates_for_pdf(filename, parent_index)
     if not candidates:
@@ -1769,7 +1937,7 @@ def bibliographic_duplicate_identity(entry: dict) -> tuple[str, str] | None:
     return None
 
 
-def build_bibliographic_duplicate_groups(parent_index: List[dict]) -> List[dict]:
+def build_bibliographic_duplicate_groups(parent_index: list[dict]) -> list[dict]:
     """Agrupa itens bibliográficos duplicados por DOI ou título normalizado exato."""
     grouped: dict[tuple[str, str], list[dict]] = {}
     for entry in parent_index:
@@ -1851,8 +2019,8 @@ def describe_unsafe_duplicate_children(summary: dict) -> str:
 
 
 def summarize_duplicate_children(
-    children: List[dict],
-    key_to_path: Dict[str, str] | None = None,
+    children: list[dict],
+    key_to_path: dict[str, str] | None = None,
 ) -> dict:
     """Resume children de item duplicado sem permitir deleção quando há dados únicos."""
     key_to_path = key_to_path or {}
@@ -1896,8 +2064,8 @@ def _entry_timestamp(entry: dict) -> float:
 
 
 def choose_bibliographic_duplicate_keeper(
-    entries: List[dict],
-    child_summaries: Dict[str, dict],
+    entries: list[dict],
+    child_summaries: dict[str, dict],
 ) -> dict:
     """Escolhe item mestre preservando PDFs antes de preferir antiguidade."""
     def score(entry: dict) -> tuple[int, int, float, str]:
@@ -2057,9 +2225,10 @@ def remove_review_tag_from_item(
 
 def clear_stale_review_duplicate_tags(
     zot: zotero.Zotero,
-    parent_index: List[dict],
+    parent_index: list[dict],
     stats: dict,
     tag_name: str = REVIEW_DUPLICATE_TAG,
+    mutate_items: bool = True,
 ) -> None:
     """Remove tags antigas dos itens que não foram marcados como risco nesta execução."""
     current_keys = stats.setdefault('current_review_duplicate_keys', set())
@@ -2071,7 +2240,8 @@ def clear_stale_review_duplicate_tags(
         tags = ((entry.get('item') or {}).get('data') or {}).get('tags') or []
         if not any(isinstance(tag, dict) and tag.get("tag") == tag_name for tag in tags):
             continue
-        if remove_review_tag_from_item(zot, item_key, item=entry.get('item'), tag_name=tag_name):
+        item_arg = entry.get('item') if mutate_items else copy.deepcopy(entry.get('item'))
+        if remove_review_tag_from_item(zot, item_key, item=item_arg, tag_name=tag_name):
             stats['review_tags_removed'] += 1
 
 
@@ -2116,30 +2286,35 @@ class DriveScan:
         self.root = root
         self.stats = stats
         self.scans = 0
-        self._paths: List[str] | None = None
+        self._paths: list[str] | None = None
 
-    def paths(self) -> List[str]:
+    def paths(self) -> list[str]:
         if self._paths is None:
             self._paths = collect_all_pdfs(self.root, self.stats)
             self.scans += 1
         return self._paths
 
-    def replace(self, paths: List[str]) -> None:
+    def replace(self, paths: list[str]) -> None:
         self._paths = list(paths)
 
     def invalidate(self) -> None:
         self._paths = None
 
 
-def collect_all_pdfs(directory: str, stats: dict) -> List[str]:
+def _is_skipped_drive_dir(name: str) -> bool:
+    """Retorna True para diretórios ocultos ou auxiliares que nunca devem ser percorridos no drive."""
+    return name.startswith('.') or name in {'__pycache__', 'trash'}
+
+
+def collect_all_pdfs(directory: str, stats: dict) -> list[str]:
     """Retorna todos os PDFs da pasta, incluindo subpastas, ordenados do mais recente ao mais antigo."""
     logging.info("[SCAN] Iniciando varredura recursiva de PDFs em %s", directory)
 
-    entries: List[Tuple[float, str]] = []
+    entries: list[tuple[float, str]] = []
 
     try:
         for root, dirnames, filenames in os.walk(directory):
-            dirnames[:] = [name for name in dirnames if name not in {'.git', '.obsidian', '__pycache__'}]
+            dirnames[:] = [name for name in dirnames if not _is_skipped_drive_dir(name)]
             for name in filenames:
                 if not name.lower().endswith('.pdf'):
                     continue
@@ -2174,18 +2349,26 @@ def collect_all_pdfs(directory: str, stats: dict) -> List[str]:
     return [path for _, path in entries]
 
 
-def preprocess_drive_copy_variants(file_paths: List[str], stats: dict) -> List[str]:
+def preprocess_drive_copy_variants(
+    file_paths: list[str],
+    stats: dict,
+    trust_existing: bool = False,
+) -> list[str]:
     """Normaliza nomes com marcador de cópia antes do loop principal do sync."""
     stats.setdefault('preprocessed_drive_copy_variants', 0)
     stats.setdefault('blocked_drive_copy_variants', 0)
     seen_paths: set[str] = set()
     normalized_paths: list[str] = []
     for file_path in file_paths:
-        if not file_path or not os.path.exists(file_path):
+        if not file_path:
             continue
         current_path = file_path
         file_name = os.path.basename(file_path)
-        if is_copy_variant_filename(file_name):
+        is_copy = is_copy_variant_filename(file_name)
+        if not trust_existing or is_copy:
+            if not os.path.exists(file_path):
+                continue
+        if is_copy:
             desired_name = canonical_duplicate_filename(file_name)
             desired_path = os.path.join(os.path.dirname(file_path), desired_name)
             new_path = relocate_drive_file(file_path, desired_path, None, stats)
@@ -2203,8 +2386,8 @@ def preprocess_drive_copy_variants(file_paths: List[str], stats: dict) -> List[s
                     "[PRE-COPY] Não foi possível consolidar o marcador de cópia de '%s'.",
                     file_path,
                 )
-        if not os.path.exists(current_path):
-            continue
+            if not os.path.exists(current_path):
+                continue
         abs_path = os.path.abspath(current_path)
         if abs_path in seen_paths:
             continue
@@ -2243,13 +2426,22 @@ class ZoteroLibraryCache:
         self.full_refresh_days = (
             LIBRARY_SNAPSHOT_FULL_REFRESH_DAYS if full_refresh_days is None else full_refresh_days
         )
-        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._now = now or (lambda: datetime.now(UTC))
         self.library = f"{zot.library_type}/{zot.library_id}"
         self.version = 0
         self.full_at: datetime | None = None
         self.items: dict[str, dict] = {}
         self.last_mode = "none"
         self._loaded = False
+        self._revision = 0
+        self._views: dict[str, tuple[int, list[dict]]] = {}
+
+    def _bump_revision(self) -> None:
+        self._revision += 1
+        self._views.clear()
+
+    def has_snapshot(self) -> bool:
+        return self._loaded and (self.last_mode != "none" or self.version > 0 or self._revision > 0)
 
     def _load(self) -> None:
         """Lê o snapshot do disco; qualquer inconsistência descarta tudo e força recarga completa."""
@@ -2272,6 +2464,7 @@ class ZoteroLibraryCache:
             logging.warning("[SNAPSHOT] Snapshot ignorado (%s); será feita recarga completa.", exc)
             return
         self.items, self.version, self.full_at = items, version, full_at
+        self._bump_revision()
 
     def _save(self) -> None:
         payload = {
@@ -2301,6 +2494,7 @@ class ZoteroLibraryCache:
         self.version = version
         self.full_at = self._now()
         self.last_mode = "full"
+        self._bump_revision()
         self._save()
         logging.info("[SNAPSHOT] Recarga completa: %d itens na versão %d.", len(self.items), version)
 
@@ -2324,6 +2518,7 @@ class ZoteroLibraryCache:
             removed += self.items.pop(key, None) is not None
         self.version = version
         self.last_mode = "incremental"
+        self._bump_revision()
         self._save()
         logging.info(
             "[SNAPSHOT] Incremental: %d alterados, %d removidos, %d itens na versão %d.",
@@ -2355,31 +2550,69 @@ class ZoteroLibraryCache:
         self._fetch_full(current)
         return self.last_mode
 
-    def attachments(self) -> List[dict]:
-        """Anexos do mais recente ao mais antigo, como cópias independentes do snapshot."""
-        found = [item for item in self.items.values() if (item.get("data") or {}).get("itemType") == "attachment"]
-        return self._sorted_copies(found)
+    def attachments(self, read_only: bool = False) -> list[dict]:
+        """Anexos do mais recente ao mais antigo; por padrão devolve cópias independentes do snapshot."""
+        view = self._get_view(
+            "attachments",
+            lambda: [item for item in self.items.values() if (item.get("data") or {}).get("itemType") == "attachment"],
+        )
+        return view if read_only else copy.deepcopy(view)
 
-    def bibliographic_items(self) -> List[dict]:
+    def bibliographic_items(self, read_only: bool = False) -> list[dict]:
         """Itens top-level não-anexo com título, do mais recente ao mais antigo."""
-        found = [
-            item for item in self.items.values()
-            if not (item.get("data") or {}).get("parentItem")
-            and (item.get("data") or {}).get("itemType") != "attachment"
-            and (item.get("data") or {}).get("title")
-        ]
-        return self._sorted_copies(found)
+        view = self._get_view(
+            "bibliographic_items",
+            lambda: [
+                item for item in self.items.values()
+                if not (item.get("data") or {}).get("parentItem")
+                and (item.get("data") or {}).get("itemType") != "attachment"
+                and (item.get("data") or {}).get("title")
+            ],
+        )
+        return view if read_only else copy.deepcopy(view)
 
-    def all_items(self) -> List[dict]:
-        """Todos os itens do snapshot, sem anotações, como cópias independentes."""
-        return self._sorted_copies(list(self.items.values()))
+    def all_items(self, read_only: bool = False) -> list[dict]:
+        """Todos os itens do snapshot, sem anotações; por padrão devolve cópias independentes."""
+        view = self._get_view("all_items", lambda: list(self.items.values()))
+        return view if read_only else copy.deepcopy(view)
+
+    def _get_view(self, view_name: str, builder) -> list[dict]:
+        cached = self._views.get(view_name)
+        if cached is not None and cached[0] == self._revision:
+            return cached[1]
+        ordered = self._sort_items(builder())
+        self._views[view_name] = (self._revision, ordered)
+        return ordered
 
     @staticmethod
-    def _sorted_copies(items: List[dict]) -> List[dict]:
-        # Os chamadores alteram os itens que recebem; cópias impedem que isso vaze para o snapshot.
+    def _sort_items(items: list[dict]) -> list[dict]:
         ordered = sorted(items, key=lambda item: item.get("key") or "")
         ordered.sort(key=lambda item: (item.get("data") or {}).get("dateAdded") or "", reverse=True)
-        return copy.deepcopy(ordered)
+        return ordered
+
+    def children_for_parents(self, parent_keys) -> dict[str, list[dict]]:
+        """Agrupa filhos não apagados dos pais pedidos em uma única varredura, como cópias independentes."""
+        requested = {key for key in parent_keys if key}
+        if not requested:
+            return {}
+        grouped: dict[str, list[dict]] = {key: [] for key in requested}
+        for item in self.items.values():
+            data = item.get("data") or {}
+            parent_key = data.get("parentItem")
+            if not parent_key or parent_key not in grouped:
+                continue
+            if data.get("deleted"):
+                continue
+            grouped[parent_key].append(item)
+        return {
+            parent_key: self._sorted_copies(children)
+            for parent_key, children in grouped.items()
+        }
+
+    @staticmethod
+    def _sorted_copies(items: list[dict]) -> list[dict]:
+        # Os chamadores alteram os itens que recebem; cópias impedem que isso vaze para o snapshot.
+        return copy.deepcopy(ZoteroLibraryCache._sort_items(items))
 
 
 _LIBRARY_CACHE: ZoteroLibraryCache | None = None
@@ -2393,7 +2626,7 @@ def get_library_cache(zot: zotero.Zotero) -> ZoteroLibraryCache:
     return _LIBRARY_CACHE
 
 
-def index_attachment_items(items: List[dict], stats: dict) -> Tuple[List[dict], dict, dict]:
+def index_attachment_items(items: list[dict], stats: dict) -> tuple[list[dict], dict, dict]:
     """Anota datas e indexa nomes de arquivo; o primeiro nome encontrado (mais recente) vence."""
     existing_filenames: dict = {}
     existing_filenames_aggressive: dict = {}
@@ -2432,11 +2665,11 @@ def index_attachment_items(items: List[dict], stats: dict) -> Tuple[List[dict], 
 def collect_all_attachments_full(
     zot: zotero.Zotero,
     stats: dict,
-) -> Tuple[List[dict], dict, dict]:
+) -> tuple[list[dict], dict, dict]:
     """Lista TODOS os anexos paginando a API, sem snapshot. Falha de página encerra a lista."""
     page_size = 100
     start = 0
-    all_items: List[dict] = []
+    all_items: list[dict] = []
 
     logging.info("[ZOT] Iniciando varredura completa de anexos (sem limite).")
 
@@ -2469,25 +2702,39 @@ def collect_all_attachments_full(
 def collect_all_attachments(
     zot: zotero.Zotero,
     stats: dict,
-) -> Tuple[List[dict], dict, dict]:
+    refresh: bool = True,
+    read_only: bool = False,
+    include_indexes: bool = True,
+) -> tuple[list[dict], dict, dict]:
     """Anexos da biblioteca inteira, a partir do snapshot incremental.
 
     existing_filenames / existing_filenames_aggressive indexam TODOS os anexos: uma janela
     de "recentes" deixava anexos antigos fora da comparação e gerava duplicatas. Se o
     snapshot falhar de qualquer forma, volta à listagem completa pela API.
     """
+    if read_only and include_indexes:
+        raise ValueError("collect_all_attachments requer read_only=False quando include_indexes=True.")
     try:
         cache = get_library_cache(zot)
-        cache.refresh()
-        items = cache.attachments()
+        has_snapshot = (
+            cache.has_snapshot()
+            if hasattr(cache, "has_snapshot")
+            else bool(getattr(cache, "_loaded", False))
+        )
+        if refresh or not has_snapshot:
+            cache.refresh()
+        items = cache.attachments(read_only=read_only)
     except Exception as exc:
         logging.warning("[SNAPSHOT] Snapshot indisponível (%s); usando listagem completa de anexos.", exc)
         return collect_all_attachments_full(zot, stats)
     stats['library_fetch_mode'] = cache.last_mode
+    if not include_indexes:
+        stats['zotero_attachments_scanned'] = len(items)
+        return items, {}, {}
     return index_attachment_items(items, stats)
 
 
-def collect_all_bibliographic_items_full(zot: zotero.Zotero, stats: dict) -> List[dict]:
+def collect_all_bibliographic_items_full(zot: zotero.Zotero, stats: dict) -> list[dict]:
     """Lista itens bibliográficos top-level paginando a API, sem snapshot."""
     page_size = 100
     start = 0
@@ -2525,15 +2772,27 @@ def collect_all_bibliographic_items_full(zot: zotero.Zotero, stats: dict) -> Lis
     return all_items
 
 
-def collect_all_bibliographic_items(zot: zotero.Zotero, stats: dict) -> List[dict]:
+def collect_all_bibliographic_items(
+    zot: zotero.Zotero,
+    stats: dict,
+    refresh: bool = True,
+    read_only: bool = False,
+) -> list[dict]:
     """Itens bibliográficos top-level, a partir do snapshot incremental, para evitar anexos soltos duplicadores."""
     try:
         cache = get_library_cache(zot)
-        cache.refresh()
-        all_items = cache.bibliographic_items()
+        has_snapshot = (
+            cache.has_snapshot()
+            if hasattr(cache, "has_snapshot")
+            else bool(getattr(cache, "_loaded", False))
+        )
+        if refresh or not has_snapshot:
+            cache.refresh()
+        all_items = cache.bibliographic_items(read_only=read_only)
         stats['library_fetch_mode'] = cache.last_mode
     except Exception as exc:
         logging.warning("[SNAPSHOT] Snapshot indisponível (%s); usando listagem completa de itens.", exc)
+        stats['library_fetch_mode'] = 'fallback'
         all_items = collect_all_bibliographic_items_full(zot, stats)
 
     stats['zotero_bibliographic_scanned'] = len(all_items)
@@ -2543,8 +2802,14 @@ def collect_all_bibliographic_items(zot: zotero.Zotero, stats: dict) -> List[dic
 
 def extract_pdf_content_preview(key: str, filename: str, max_lines: int = 5) -> str:
     """Extrai as primeiras linhas de texto de um PDF no storage local para preview."""
-    pdf_path = os.path.join(LOCAL_COPY_DIR, key, filename)
-    if not os.path.isfile(pdf_path):
+    if not is_safe_zotero_key(key) or not is_safe_storage_filename(filename):
+        logging.warning("[PREVIEW] Caminho de preview rejeitado: key=%r filename=%r", key, filename)
+        return "(arquivo não encontrado no storage local)"
+    key_dir = resolve_local_storage_key_dir(key)
+    pdf_path = resolve_confined_path(key_dir, filename) if key_dir else None
+    if not pdf_path or not os.path.isfile(pdf_path):
+        if not pdf_path:
+            logging.warning("[PREVIEW] Caminho de preview fora de LOCAL_COPY_DIR/%s: filename=%r", key, filename)
         return "(arquivo não encontrado no storage local)"
     try:
         result = subprocess.run(
@@ -2561,12 +2826,12 @@ def extract_pdf_content_preview(key: str, filename: str, max_lines: int = 5) -> 
         return "(erro ao extrair texto)"
 
 
-def build_duplicate_groups(attachments: List[dict]) -> List[dict]:
+def build_duplicate_groups(attachments: list[dict]) -> list[dict]:
     """Agrupa anexos PDF duplicados por nome normalizado."""
-    by_basic: Dict[str, List[dict]] = {}
-    by_aggressive: Dict[str, List[dict]] = {}
+    by_basic: dict[str, list[dict]] = {}
+    by_aggressive: dict[str, list[dict]] = {}
 
-    def push(bucket: Dict[str, List[dict]], norm_name: str, info: dict) -> None:
+    def push(bucket: dict[str, list[dict]], norm_name: str, info: dict) -> None:
         bucket.setdefault(norm_name, []).append(info)
 
     for item in attachments:
@@ -2587,10 +2852,10 @@ def build_duplicate_groups(attachments: List[dict]) -> List[dict]:
         if norm_aggressive and norm_aggressive != norm_basic:
             push(by_aggressive, norm_aggressive, info)
 
-    groups: List[dict] = []
+    groups: list[dict] = []
     seen_key_pairs: set[frozenset[str]] = set()
 
-    def add_group(norm_name: str, items: List[dict], method: str) -> None:
+    def add_group(norm_name: str, items: list[dict], method: str) -> None:
         keys = frozenset(entry['key'] for entry in items)
         if len(keys) < 2 or keys in seen_key_pairs:
             return
@@ -2613,7 +2878,7 @@ def build_duplicate_groups(attachments: List[dict]) -> List[dict]:
 
 
 def find_missing_drive_pdfs_in_zotero(
-    attachments: List[dict],
+    attachments: list[dict],
     folder: str,
     ) -> dict:
     """Lista PDFs do drive que ainda não têm correspondência nominal no Zotero."""
@@ -2627,8 +2892,8 @@ def find_missing_drive_pdfs_in_zotero(
         zotero_names_basic.add(normalize_filename(filename))
         zotero_names_aggressive.add(normalize_aggressive(filename))
 
-    missing: List[dict] = []
-    errors: List[str] = []
+    missing: list[dict] = []
+    errors: list[str] = []
     if not os.path.isdir(folder):
         return {'scan_ok': False, 'missing': [], 'errors': [f'Pasta não encontrada: {folder}'], 'folder': folder}
 
@@ -2661,7 +2926,7 @@ def find_missing_drive_pdfs_in_zotero(
     }
 
 
-def print_diagnostic_report(duplicate_groups: List[dict], missing_result: dict) -> None:
+def print_diagnostic_report(duplicate_groups: list[dict], missing_result: dict) -> None:
     print(f"\n{'═'*60}")
     print('  RELATÓRIO DE DIAGNÓSTICO ZOTERO')
     print(f"{'═'*60}")
@@ -2733,6 +2998,8 @@ def move_item_to_zotero_trash(
     reason: str,
     kept_key: str | None = None,
     title: str = "",
+    children: list[dict] | None = None,
+    item: dict | None = None,
 ) -> list[str]:
     """Move um item e seus filhos para a lixeira do Zotero, recuperável pela interface.
 
@@ -2741,7 +3008,20 @@ def move_item_to_zotero_trash(
     Retorna as chaves dos filhos movidos. Qualquer falha propaga para o chamador.
     """
     trashed_children: list[str] = []
-    for child in zot.children(item_key):
+    if children is not None and all(
+        isinstance(child, dict)
+        and (
+            (child.get("data") or {}).get("deleted")
+            or child.get("version")
+            or (child.get("data") or {}).get("version")
+        )
+        for child in children
+    ):
+        child_items = children
+    else:
+        child_items = zot.children(item_key)
+
+    for child in child_items:
         child_data = child.get("data") or {}
         if child_data.get("deleted"):
             continue
@@ -2757,8 +3037,16 @@ def move_item_to_zotero_trash(
         "children_trashed": trashed_children,
     }
     try:
-        item = zot.item(item_key)
-        patch_item_deleted_flag(zot, item_key, item.get("version") or (item.get("data") or {}).get("version"))
+        target_item = item
+        item_version = (
+            target_item.get("version") or (target_item.get("data") or {}).get("version")
+            if isinstance(target_item, dict)
+            else None
+        )
+        if not item_version:
+            target_item = zot.item(item_key)
+            item_version = target_item.get("version") or (target_item.get("data") or {}).get("version")
+        patch_item_deleted_flag(zot, item_key, item_version)
     except Exception:
         record_duplicate_action({**record, "action": f"{action}_partial"})
         raise
@@ -2766,7 +3054,7 @@ def move_item_to_zotero_trash(
     return trashed_children
 
 
-def delete_attachment_keys(zot: zotero.Zotero, keys: List[str], dry_run: bool) -> tuple[int, int]:
+def delete_attachment_keys(zot: zotero.Zotero, keys: list[str], dry_run: bool) -> tuple[int, int]:
     """Move anexos para a lixeira do Zotero pela chave, com dry-run opcional."""
     deleted_ok = 0
     deleted_err = 0
@@ -2794,7 +3082,8 @@ def delete_attachment_keys(zot: zotero.Zotero, keys: List[str], dry_run: bool) -
 def run_safe_bibliographic_duplicate_cleanup(
     zot: zotero.Zotero,
     stats: dict,
-    key_to_path: Dict[str, str],
+    key_to_path: dict[str, str],
+    refresh: bool = True,
 ) -> bool:
     """Remove automaticamente duplicatas bibliográficas comprovadamente redundantes."""
     stats.setdefault('bibliographic_duplicate_groups', 0)
@@ -2804,7 +3093,12 @@ def run_safe_bibliographic_duplicate_cleanup(
     stats.setdefault('review_tags_applied', 0)
 
     try:
-        bibliographic_items = collect_all_bibliographic_items(zot, stats)
+        bibliographic_items = collect_all_bibliographic_items(
+            zot,
+            stats,
+            refresh=refresh,
+            read_only=True,
+        )
         parent_index = build_bibliographic_parent_index(bibliographic_items)
     except Exception as exc:
         stats['errors'] += 1
@@ -2820,19 +3114,39 @@ def run_safe_bibliographic_duplicate_cleanup(
     logging.info("[DUP-BIB] %d grupo(s) de duplicatas bibliográficas detectado(s).", len(groups))
     changed = False
 
+    cached_children_by_parent: dict[str, list[dict]] | None = None
+    if stats.get('library_fetch_mode') in {'full', 'incremental', 'unchanged'}:
+        try:
+            cache = get_library_cache(zot)
+            if cache.last_mode in {'full', 'incremental', 'unchanged'}:
+                all_group_keys = {
+                    entry['key']
+                    for group in groups
+                    for entry in group['items']
+                    if entry.get('key')
+                }
+                cached_children_by_parent = cache.children_for_parents(all_group_keys)
+        except Exception as exc:
+            logging.warning("[DUP-BIB] Falha ao ler filhos do snapshot (%s); usando zot.children().", exc)
+
     for group in groups:
         child_summaries: dict[str, dict] = {}
+        children_by_key: dict[str, list[dict]] = {}
         failed_children = False
         for entry in group['items']:
             key = entry['key']
-            try:
-                children = zot.children(key)
-            except Exception as exc:
-                stats['errors'] += 1
-                stats['auto_duplicate_cleanup_skipped'] += 1
-                failed_children = True
-                logging.warning("[DUP-BIB] Falha ao buscar filhos de %s: %s", key, exc)
-                break
+            if cached_children_by_parent is not None and key in cached_children_by_parent:
+                children = cached_children_by_parent[key]
+            else:
+                try:
+                    children = zot.children(key)
+                except Exception as exc:
+                    stats['errors'] += 1
+                    stats['auto_duplicate_cleanup_skipped'] += 1
+                    failed_children = True
+                    logging.warning("[DUP-BIB] Falha ao buscar filhos de %s: %s", key, exc)
+                    break
+            children_by_key[key] = children
             child_summaries[key] = summarize_duplicate_children(children, key_to_path)
 
         if failed_children:
@@ -2871,7 +3185,7 @@ def run_safe_bibliographic_duplicate_cleanup(
                     zot,
                     duplicate_key,
                     f"duplicata bibliográfica preservada: {reason}",
-                    item=duplicate.get('item'),
+                    item=copy.deepcopy(duplicate.get('item')),
                 ):
                     stats['review_tags_applied'] += 1
                 logging.warning(
@@ -2882,17 +3196,20 @@ def run_safe_bibliographic_duplicate_cleanup(
                 continue
 
             try:
-                before_collections = set((keeper.get('item') or {}).get('data', {}).get('collections') or [])
+                keeper_copy = dict(keeper)
+                if keeper.get('item') is not None:
+                    keeper_copy['item'] = copy.deepcopy(keeper['item'])
+                before_collections = set((keeper_copy.get('item') or {}).get('data', {}).get('collections') or [])
                 before_tags = {
                     tag.get('tag')
-                    for tag in (keeper.get('item') or {}).get('data', {}).get('tags', [])
+                    for tag in (keeper_copy.get('item') or {}).get('data', {}).get('tags', [])
                     if tag.get('tag')
                 }
-                merge_duplicate_metadata_into_keeper(zot, keeper, duplicate)
-                after_collections = set((keeper.get('item') or {}).get('data', {}).get('collections') or [])
+                merge_duplicate_metadata_into_keeper(zot, keeper_copy, duplicate)
+                after_collections = set((keeper_copy.get('item') or {}).get('data', {}).get('collections') or [])
                 after_tags = {
                     tag.get('tag')
-                    for tag in (keeper.get('item') or {}).get('data', {}).get('tags', [])
+                    for tag in (keeper_copy.get('item') or {}).get('data', {}).get('tags', [])
                     if tag.get('tag')
                 }
                 if before_collections != after_collections or before_tags != after_tags:
@@ -2905,6 +3222,8 @@ def run_safe_bibliographic_duplicate_cleanup(
                     reason=f"duplicata por DOI; mestre={keeper_key}",
                     kept_key=keeper_key,
                     title=duplicate.get('title', ''),
+                    children=children_by_key.get(duplicate_key),
+                    item=duplicate.get('item'),
                 )
                 stats['auto_removed_bibliographic_duplicates'] += 1
                 changed = True
@@ -2930,7 +3249,7 @@ def bibliographic_group_auto_delete_block_reason(identity: tuple[str, str] | Non
     return "duplicata identificada só pelo título; revisão manual necessária"
 
 
-def classify_duplicate_copies(copies: List[str], owners: List[dict]) -> dict:
+def classify_duplicate_copies(copies: list[str], owners: list[dict]) -> dict:
     """Classifica cópias de conteúdo idêntico contra as coleções dos itens Zotero que as usam.
 
     `copies` são caminhos relativos ao drive. `owners` são itens Zotero com `collections`
@@ -2973,13 +3292,13 @@ def classify_duplicate_copies(copies: List[str], owners: List[dict]) -> dict:
 
 
 def build_duplicates_report(
-    pdf_paths: List[str],
+    pdf_paths: list[str],
     drive_root: str,
-    attachments: List[dict],
+    attachments: list[dict],
     parent_items_by_key: dict[str, dict],
     collection_by_key: dict[str, dict],
     hash_fn=None,
-) -> List[dict]:
+) -> list[dict]:
     """Agrupa PDFs do drive por conteúdo e por nome e classifica cada grupo. Não altera nada."""
     from collections import defaultdict
 
@@ -3008,7 +3327,7 @@ def build_duplicates_report(
             ],
         }
 
-    def owners_for(paths: List[str]) -> List[dict]:
+    def owners_for(paths: list[str]) -> list[dict]:
         merged: dict[str, dict] = {}
         for path in paths:
             merged.update(owners_by_name.get(normalize_aggressive(os.path.basename(path)), {}))
@@ -3070,7 +3389,7 @@ def build_duplicates_report(
     return groups
 
 
-def summarize_bibliographic_duplicate_groups(groups: List[dict]) -> List[dict]:
+def summarize_bibliographic_duplicate_groups(groups: list[dict]) -> list[dict]:
     """Resume grupos de duplicatas bibliográficas e indica se a limpeza automática os tocaria."""
     return [
         {
@@ -3082,7 +3401,7 @@ def summarize_bibliographic_duplicate_groups(groups: List[dict]) -> List[dict]:
     ]
 
 
-def print_duplicates_report(groups: List[dict], bibliographic_groups: List[dict]) -> None:
+def print_duplicates_report(groups: list[dict], bibliographic_groups: list[dict]) -> None:
     verdict_labels = {
         'stray': 'SOBRA IDENTIFICADA',
         'conflict': 'CONFLITO, decisão manual',
@@ -3120,8 +3439,8 @@ def run_duplicates_report_mode() -> None:
     if not os.path.isdir(TARGET_FOLDER):
         raise SystemExit(f'Pasta alvo não encontrada: {TARGET_FOLDER}')
     stats: dict = defaultdict(int)
-    attachments, _, _ = collect_all_attachments(zot, stats)
-    bibliographic_items = collect_all_bibliographic_items(zot, stats)
+    attachments, _, _ = collect_all_attachments(zot, stats, read_only=True, include_indexes=False)
+    bibliographic_items = collect_all_bibliographic_items(zot, stats, refresh=False, read_only=True)
     parent_items_by_key = build_item_by_key(bibliographic_items)
     collection_by_key, _, _ = build_collection_path_model(fetch_zotero_collections(zot))
     pdf_paths = collect_all_pdfs(TARGET_FOLDER, stats)
@@ -3150,7 +3469,7 @@ def connect_zotero_client(require_target: bool = True) -> zotero.Zotero:
     return client
 
 
-def build_library_health_report(items: List[dict], collections: List[dict]) -> dict:
+def build_library_health_report(items: list[dict], collections: list[dict]) -> dict:
     """Saúde da biblioteca a partir de todos os itens e coleções: só contagens e chaves.
 
     Nunca devolve títulos, nomes de arquivo nem nomes de coleção. O relatório pode rodar em
@@ -3267,7 +3586,11 @@ def run_library_health_mode() -> None:
         zot = connect_zotero_client(require_target=False)
         cache = get_library_cache(zot)
         cache.refresh()
-        report = build_library_health_report(cache.all_items(), fetch_zotero_collections(zot))
+        try:
+            health_items = cache.all_items(read_only=True)
+        except TypeError:
+            health_items = cache.all_items()
+        report = build_library_health_report(health_items, fetch_zotero_collections(zot))
     except Exception as exc:
         # Só o tipo do erro: a mensagem pode ecoar detalhes da requisição num log público.
         print(f"## Saúde da biblioteca Zotero\n\nFalha ao consultar a API do Zotero: {type(exc).__name__}.")
@@ -3285,7 +3608,12 @@ def run_diagnostic_mode() -> None:
         raise SystemExit(f'❌ Falha na conexão: {exc}')
 
     print('\n📥 Buscando TODOS os anexos da biblioteca...')
-    attachments, _, _ = collect_all_attachments(client, {'zotero_attachments_scanned': 0})
+    attachments, _, _ = collect_all_attachments(
+        client,
+        {'zotero_attachments_scanned': 0},
+        read_only=True,
+        include_indexes=False,
+    )
     print('\n🔍 Verificando duplicatas...')
     duplicate_groups = build_duplicate_groups(attachments)
     print(f"\n📂 Verificando PDFs ausentes no Zotero (pasta: {TARGET_FOLDER})...")
@@ -3297,7 +3625,7 @@ def run_diagnostic_mode() -> None:
 def _is_dir_empty(path: str) -> bool:
     """Verifica se um diretório está vazio (sem arquivos nem subpastas com conteúdo)."""
     try:
-        for current, dirnames, filenames in os.walk(path):
+        for _current, dirnames, filenames in os.walk(path):
             if filenames:
                 return False
             # Filter out hidden/protected dirs
@@ -3408,6 +3736,7 @@ def cleanup_empty_drive_folders(
     Retorna (removed_ok, skipped).
     """
     collections = fetch_zotero_collections(zot)
+    raw_by_key = {col['key']: col for col in collections if isinstance(col, dict) and col.get('key')}
     collection_by_key, _children, path_to_key = build_collection_path_model(collections)
 
     duplicate_groups, orphan_empties = find_empty_and_duplicate_drive_folders(
@@ -3446,8 +3775,7 @@ def cleanup_empty_drive_folders(
         if col_key:
             # Check if the Zotero collection has items
             try:
-                col_items = zot.collection_items(col_key, limit=1)
-                if col_items:
+                if _collection_has_items(zot, raw_by_key.get(col_key), key=col_key):
                     # Collection has items — skip, the folder should exist
                     skipped += 1
                     continue
@@ -3507,7 +3835,12 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
         raise SystemExit(f'❌ Falha na conexão: {exc}')
 
     print('📥 Buscando todos os anexos...')
-    attachments, _, _ = collect_all_attachments(client, {'zotero_attachments_scanned': 0})
+    attachments, _, _ = collect_all_attachments(
+        client,
+        {'zotero_attachments_scanned': 0},
+        read_only=True,
+        include_indexes=False,
+    )
     print('\n🔍 Detectando duplicatas de PDFs...')
     groups = build_duplicate_groups(attachments)
 
@@ -3588,1120 +3921,326 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
         print(f"\n{'─'*60}")
         if dry_run:
             print(f'  Pastas: {folders_removed} seria(m) removida(s) | {folders_skipped} preservada(s).')
-            print('\n  Para executar de verdade, rode:')
-            print(f'    python3 {Path(__file__).name} remove-duplicatas --executar')
         else:
             print(f'  Pastas: {folders_removed} removida(s) | {folders_skipped} preservada(s).')
         print(f"{'─'*60}")
+    if dry_run:
+        print('\n  [DRY-RUN] Simulação concluída: nenhuma alteração foi aplicada.')
+        print('  Para aplicar de fato, rode:')
+        print(f'    python3 {Path(__file__).name} remove-duplicatas --apply')
     print(f"\n{'═'*60}\n")
 
 
-SETUP_AUTOSTART_SHELL = r"""#!/usr/bin/env bash
-#
-# Configura a montagem WebDAV e o serviço de sincronização Zotero em modo usuário.
-# - Registra o script Python em ZSW_SOURCE_SCRIPT, sem copiá-lo, e instala um launcher leve
-# - Gera arquivo de configuração com variáveis compartilhadas
-# - Cria helper de montagem + unidades systemd de usuário
-# - Integra com secret-tool para guardar credenciais WebDAV
-
-set -euo pipefail
-
-readonly CONFIG_DIR="$HOME/.config/zotero_sync_webdav"
-readonly ENV_FILE="$CONFIG_DIR/zotero_sync.env"
-readonly DEFAULT_REMOTE_SUBPATH="Google Drive/zoterodb"
-
-die() {
-  echo "Erro: $*" >&2
-  exit 1
-}
-
-require_command() {
-  local cmd
-  for cmd in "$@"; do
-    if ! command -v "$cmd" >/dev/null 2>&1; then
-      die "Dependência ausente: $cmd"
-    fi
-  done
-}
-
-prompt_value() {
-  local prompt="$1"
-  local default="${2-}"
-  local allow_empty="${3:-0}"
-  local value
-  while true; do
-    if [[ -n "$default" ]]; then
-      read -r -p "$prompt [$default]: " value || exit 1
-      [[ -z "$value" ]] && value="$default"
-    else
-      read -r -p "$prompt: " value || exit 1
-    fi
-    if [[ -n "$value" || "$allow_empty" == "1" ]]; then
-      printf '%s' "$value"
-      return
-    fi
-    echo "Valor obrigatório." >&2
-  done
-}
-
-prompt_secret() {
-  local prompt="$1"
-  local secret confirm
-  while true; do
-    read -r -s -p "$prompt: " secret || exit 1
-    echo
-    if [[ -z "$secret" ]]; then
-      echo "A senha não pode ser vazia." >&2
-      continue
-    fi
-    read -r -s -p "Confirme a senha: " confirm || exit 1
-    echo
-    if [[ "$secret" != "$confirm" ]]; then
-      echo "As senhas não conferem. Tente novamente." >&2
-      continue
-    fi
-    printf '%s' "$secret"
-    return
-  done
-}
-
-prompt_yes_no() {
-  local prompt="$1"
-  local default="${2:-s}"
-  local answer default_hint
-  case "$default" in
-    [sS]|[yY]) default_hint=" [S/n]" ;;
-    [nN]) default_hint=" [s/N]" ;;
-    *) default_hint=" [s/n]"; default="" ;;
-  esac
-  while true; do
-    read -r -p "$prompt$default_hint " answer || exit 1
-    [[ -z "$answer" && -n "$default" ]] && answer="$default"
-    case "${answer,,}" in
-      s|sim|y|yes) return 0 ;;
-      n|nao|não|no) return 1 ;;
-      *) echo "Responda com 's' ou 'n'." >&2 ;;
-    esac
-  done
-}
-
-declare -a SECRET_ENTRIES=()
-declare -a MOUNTED_WEBDAV=()
-
-load_env_file_simple() {
-  local env_path="$1"
-  [[ -f "$env_path" ]] || return
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-    [[ -z "$line" || "${line:0:1}" == "#" || "$line" != *"="* ]] && continue
-    local key="${line%%=*}"
-    local value="${line#*=}"
-    key="${key#"${key%%[![:space:]]*}"}"
-    key="${key%"${key##*[![:space:]]}"}"
-    value="${value#"${value%%[![:space:]]*}"}"
-    value="${value%"${value##*[![:space:]]}"}"
-    # Remove aspas simples ou duplas ao redor do valor, se presentes.
-    if [[ "$value" == \"*\" && "$value" == *\" ]]; then
-      value="${value:1:${#value}-2}"
-    elif [[ "$value" == \'*\' && "$value" == *\' ]]; then
-      value="${value:1:${#value}-2}"
-    fi
-    export "$key=$value"
-  done <"$env_path"
-}
-
-decode_mount_entry() {
-  local entry="$1"
-  IFS='|' read -r _ label user host scheme port remote_path mount_path <<<"$entry"
-  label="$(decode_field "$label")"
-  user="$(decode_field "$user")"
-  host="$(decode_field "$host")"
-  scheme="$(decode_field "$scheme")"
-  port="$(decode_field "$port")"
-  remote_path="$(decode_field "$remote_path")"
-  mount_path="$(decode_field "$mount_path")"
-  printf '%s|%s|%s|%s|%s|%s|%s\n' "$label" "$user" "$host" "$scheme" "$port" "$remote_path" "$mount_path"
-}
-
-encode_field() {
-  local value="$1"
-  value="${value//\\/\\\\}"
-  value="${value//|/\\u007c}"
-  printf '%s' "$value"
-}
-
-decode_field() {
-  local value="$1"
-  value="${value//\\u007c/|}"
-  value="${value//\\\\/\\}"
-  printf '%s' "$value"
-}
-
-collect_secret_entries() {
-  SECRET_ENTRIES=()
-  local proto output line label user server url remote_path port attr_proto encoded
-
-  for proto in davs dav; do
-    output="$(secret-tool search --all protocol "$proto" 2>/dev/null)" || continue
-
-    label=""; user=""; server=""; url=""; remote_path=""; port=""; attr_proto="$proto"
-
-    while IFS= read -r line || [[ -n "$line" ]]; do
-      line="${line%$'\r'}"
-
-      if [[ -z "$line" ]]; then
-        if [[ -n "$label" || -n "$user" || -n "$server" || -n "$url" ]]; then
-          encoded="$(encode_field "$label")|$(encode_field "$user")|$(encode_field "$server")|$(encode_field "$url")|$(encode_field "$remote_path")|$(encode_field "$port")|$(encode_field "$attr_proto")"
-          SECRET_ENTRIES+=("$encoded")
-        fi
-        label=""; user=""; server=""; url=""; remote_path=""; port=""; attr_proto="$proto"
-        continue
-      fi
-
-      case "$line" in
-        \[*\]) continue ;;
-        secret\ =*) continue ;;
-        created\ =*) continue ;;
-        modified\ =*) continue ;;
-        schema\ =*) continue ;;
-        label\ =*)
-          label="${line#*= }"
-          ;;
-        attribute.user\ =*)
-          user="${line#*= }"
-          ;;
-        attribute.server\ =*)
-          server="${line#*= }"
-          ;;
-        attribute.url\ =*)
-          url="${line#*= }"
-          ;;
-        attribute.remote_path\ =*)
-          remote_path="${line#*= }"
-          ;;
-        attribute.port\ =*)
-          port="${line#*= }"
-          ;;
-        attribute.protocol\ =*)
-          attr_proto="${line#*= }"
-          ;;
-      esac
-    done <<<"$output"
-
-    if [[ -n "$label" || -n "$user" || -n "$server" || -n "$url" ]]; then
-      encoded="$(encode_field "$label")|$(encode_field "$user")|$(encode_field "$server")|$(encode_field "$url")|$(encode_field "$remote_path")|$(encode_field "$port")|$(encode_field "$attr_proto")"
-      SECRET_ENTRIES+=("$encoded")
-    fi
-  done
-}
-
-collect_mounted_webdav() {
-  MOUNTED_WEBDAV=()
-  local gvfs_dir="/run/user/$(id -u)/gvfs"
-  [[ -d "$gvfs_dir" ]] || return
-
-  shopt -s nullglob
-  local mount_path name part host user port ssl prefix decoded dec_user dec_prefix scheme label
-  for mount_path in "$gvfs_dir"/dav:*; do
-    name="${mount_path##*/}"
-    host=""; user=""; port=""; ssl=""; prefix=""
-    IFS=',' read -ra parts <<<"${name#dav:}"
-    for part in "${parts[@]}"; do
-      case "$part" in
-        host=*) host="${part#host=}" ;;
-        user=*) user="${part#user=}" ;;
-        port=*) port="${part#port=}" ;;
-        ssl=*) ssl="${part#ssl=}" ;;
-        prefix=*) prefix="${part#prefix=}" ;;
-      esac
-    done
-
-    mapfile -t decoded < <(U="$user" P="$prefix" python3 - <<'PY'
-import os, urllib.parse
-print(urllib.parse.unquote(os.environ.get("U","")))
-print(urllib.parse.unquote(os.environ.get("P","")))
-PY
-)
-    dec_user="${decoded[0]}"
-    dec_prefix="${decoded[1]}"
-    [[ -z "$dec_prefix" ]] && dec_prefix="/"
-    scheme="dav"
-    [[ "${ssl,,}" == "true" ]] && scheme="davs"
-    label="Mount ${name}"
-    MOUNTED_WEBDAV+=("$(encode_field "$label")|$(encode_field "$dec_user")|$(encode_field "$host")|$(encode_field "$scheme")|$(encode_field "$port")|$(encode_field "$dec_prefix")|$(encode_field "$mount_path")")
-  done
-  shopt -u nullglob
-}
-
-choose_secret_entry() {
-  local count="${#SECRET_ENTRIES[@]}"
-  [[ "$count" -eq 0 ]] && return 1
-
-  local fallback_user="" fallback_host="" fallback_scheme="" fallback_port="" fallback_remote=""
-  if [[ "${#MOUNTED_WEBDAV[@]}" -gt 0 ]]; then
-    IFS='|' read -r _ fallback_user fallback_host fallback_scheme fallback_port fallback_remote _ <<<"$(decode_mount_entry "${MOUNTED_WEBDAV[0]}")"
-  fi
-
-  echo
-  echo "Credenciais WebDAV encontradas no keyring:"
-
-  local idx=1 entry label user server url remote_path port protocol
-  for entry in "${SECRET_ENTRIES[@]}"; do
-    IFS='|' read -r label user server url remote_path port protocol <<<"$entry"
-    label="$(decode_field "$label")"
-    user="$(decode_field "$user")"
-    server="$(decode_field "$server")"
-    url="$(decode_field "$url")"
-    remote_path="$(decode_field "$remote_path")"
-    port="$(decode_field "$port")"
-    protocol="$(decode_field "$protocol")"
-
-    [[ -z "$user" && -n "$fallback_user" ]] && user="$fallback_user"
-    [[ -z "$server" && -n "$fallback_host" ]] && server="$fallback_host"
-    [[ -z "$protocol" && -n "$fallback_scheme" ]] && protocol="$fallback_scheme"
-    [[ -z "$remote_path" && -n "$fallback_remote" ]] && remote_path="$fallback_remote"
-
-    [[ -z "$label" ]] && label="(sem label)"
-    [[ -z "$user" ]] && user="(usuário desconhecido)"
-    [[ -z "$server" ]] && server="(servidor desconhecido)"
-    if [[ -z "$url" ]]; then
-      local inferred_url=""
-      if [[ -n "$server" ]]; then
-        local scheme="$protocol"
-        [[ -z "$scheme" ]] && scheme="davs"
-        if [[ "$scheme" != "dav" && "$scheme" != "davs" ]]; then
-          scheme="davs"
-        fi
-        local path="$remote_path"
-        [[ -z "$path" ]] && path="/"
-        [[ "$path" != /* ]] && path="/$path"
-        if [[ -n "$port" ]]; then
-          inferred_url="$scheme://$server:$port$path"
-        else
-          inferred_url="$scheme://$server$path"
-        fi
-      fi
-      [[ -n "$inferred_url" ]] && url="$inferred_url" || url="(URL não registrada)"
-    fi
-
-    printf "  [%d] %s -> %s@%s (%s)\n" "$idx" "$label" "$user" "$server" "$url"
-    ((idx++))
-  done
-  echo "  [0] Registrar nova credencial"
-
-  local choice
-  while true; do
-    read -r -p "Escolha uma opção [0-${count}]: " choice || exit 1
-    if [[ -z "$choice" ]]; then
-      choice=0
-    fi
-    if [[ "$choice" =~ ^[0-9]+$ && "$choice" -ge 0 && "$choice" -le "$count" ]]; then
-      break
-    fi
-    echo "Opção inválida." >&2
-  done
-
-  if [[ "$choice" -eq 0 ]]; then
-    SELECTED_SECRET_ENTRY=""
-    return 1
-  fi
-
-  SELECTED_SECRET_ENTRY="${SECRET_ENTRIES[$((choice-1))]}"
-  return 0
-}
-
-choose_mounted_entry() {
-  local count="${#MOUNTED_WEBDAV[@]}"
-  [[ "$count" -eq 0 ]] && return 1
-
-  echo
-  echo "Perfis WebDAV já montados detectados:"
-
-  local idx=1 entry label user host scheme port remote_path mount_path
-  for entry in "${MOUNTED_WEBDAV[@]}"; do
-    IFS='|' read -r label user host scheme port remote_path mount_path <<<"$entry"
-    label="$(decode_field "$label")"
-    user="$(decode_field "$user")"
-    host="$(decode_field "$host")"
-    scheme="$(decode_field "$scheme")"
-    port="$(decode_field "$port")"
-    remote_path="$(decode_field "$remote_path")"
-    mount_path="$(decode_field "$mount_path")"
-
-    [[ -z "$label" ]] && label="(sem label)"
-    [[ -z "$user" ]] && user="(usuário desconhecido)"
-    [[ -z "$host" ]] && host="(servidor desconhecido)"
-    [[ -z "$remote_path" ]] && remote_path="/"
-
-    local host_display="$host"
-    [[ -n "$port" ]] && host_display="$host_display:$port"
-    printf "  [%d] %s -> %s@%s (%s://%s%s | %s)\n" "$idx" "$label" "$user" "$host_display" "$scheme" "$host_display" "$remote_path" "$mount_path"
-    ((idx++))
-  done
-  echo "  [0] Não usar montagens existentes"
-
-  local choice
-  while true; do
-    read -r -p "Escolha uma opção [0-${count}]: " choice || exit 1
-    if [[ -z "$choice" ]]; then
-      choice=0
-    fi
-    if [[ "$choice" =~ ^[0-9]+$ && "$choice" -ge 0 && "$choice" -le "$count" ]]; then
-      break
-    fi
-    echo "Opção inválida." >&2
-  done
-
-  if [[ "$choice" -eq 0 ]]; then
-    SELECTED_MOUNT_ENTRY=""
-    return 1
-  fi
-
-  SELECTED_MOUNT_ENTRY="${MOUNTED_WEBDAV[$((choice-1))]}"
-  return 0
-}
-
-lookup_secret_exists() {
-  local scheme="$1" host="$2" port="$3" user="$4"
-  local -a args=(protocol "$scheme" server "$host" user "$user")
-  if [[ -n "$port" ]]; then
-    args+=(port "$port")
-  fi
-  if secret-tool lookup "${args[@]}" >/dev/null 2>&1; then
-    return 0
-  fi
-  return 1
-}
-
-store_secret() {
-  local scheme="$1" host="$2" port="$3" user="$4" label="$5" url="$6" remote_path="$7"
-  local password
-  password="$(prompt_secret "Senha WebDAV")"
-  local -a attrs=(protocol "$scheme" server "$host" user "$user")
-  [[ -n "$port" ]] && attrs+=(port "$port")
-  attrs+=(url "$url" remote_path "$remote_path" display "$label")
-  printf "%s" "$password" | secret-tool store --label="$label" "${attrs[@]}"
-  echo "Senha armazenada no keyring com o label '$label'."
-}
-
-compute_paths() {
-  local server_url="$1"
-  local username="$2"
-  local remote_subpath="$3"
-  local result
-
-  result="$(SERVER_URL="$server_url" WEBDAV_USER="$username" REMOTE_SUBPATH="$remote_subpath" python3 - <<'PY'
-import os
-from pathlib import PurePosixPath
-from urllib.parse import urlparse, quote
-
-server_url = os.environ["SERVER_URL"].strip()
-user = os.environ["WEBDAV_USER"]
-remote_subpath = os.environ.get("REMOTE_SUBPATH", "")
-
-if not server_url:
-    raise SystemExit("A URL base do servidor não pode ser vazia.")
-
-parsed = urlparse(server_url)
-if not parsed.scheme:
-    raise SystemExit("Informe a URL com o esquema (ex: davs://servidor/dav/).")
-
-scheme = parsed.scheme.lower()
-if scheme in ("https", "davs"):
-    scheme = "davs"
-    ssl = "true"
-elif scheme in ("http", "dav"):
-    scheme = "dav"
-    ssl = "false"
-else:
-    raise SystemExit(f"Esquema não suportado: {parsed.scheme}")
-
-host = parsed.hostname
-if not host:
-    raise SystemExit("A URL precisa conter o host.")
-
-port = parsed.port
-base_path = parsed.path or "/"
-if not base_path.startswith("/"):
-    base_path = "/" + base_path
-
-if not base_path.endswith("/"):
-    base_path = base_path + "/"
-
-remote_path = base_path.rstrip("/")
-if remote_subpath:
-    remote_path = str(PurePosixPath(remote_path or "/") / remote_subpath)
-elif not remote_path:
-    remote_path = "/"
-
-remote_path = remote_path or "/"
-
-user_enc = quote(user, safe='')
-host_display = host if port is None else f"{host}:{port}"
-remote_path_enc = quote(remote_path, safe='/')
-mount_uri = f"{scheme}://{user_enc}@{host_display}{remote_path_enc}"
-
-prefix = remote_path
-if prefix.startswith('/'):
-    prefix = '%2F' + prefix[1:]
-
-uid = os.getuid()
-parts = [f"dav:host={host}"]
-if port is not None:
-    parts.append(f"port={port}")
-parts.append(f"ssl={'true' if scheme == 'davs' else 'false'}")
-parts.append(f"user={user_enc}")
-parts.append(f"prefix={prefix}")
-target_folder = f"/run/user/{uid}/gvfs/" + ",".join(parts)
-
-print(f"SCHEME={scheme}")
-print(f"SSL={'true' if scheme == 'davs' else 'false'}")
-print(f"HOST={host}")
-print(f"PORT={port or ''}")
-print(f"BASE_PATH={base_path}")
-print(f"REMOTE_PATH={remote_path}")
-print(f"MOUNT_URI={mount_uri}")
-print(f"TARGET_FOLDER={target_folder}")
-PY
-)" || {
-    die "Falha ao processar a URL WebDAV."
-  }
-
-  declare -gA COMPUTED=()
-  local line key value
-  while IFS='=' read -r key value; do
-    [[ -z "$key" ]] && continue
-    COMPUTED["$key"]="$value"
-  done <<<"$result"
-}
-
-write_env_file() {
-  mkdir -p "$CONFIG_DIR"
-  : >"$ENV_FILE"
-  local key value
-  {
-    echo "# Arquivo gerado automaticamente por setup_autostart.sh"
-    echo "# Modifique com cuidado."
-    for key in "${!ENV_VARS[@]}"; do
-      value="${ENV_VARS[$key]}"
-      printf '%s=%q\n' "$key" "$value"
-    done
-  } >>"$ENV_FILE"
-}
-
-install_helper_script() {
-  local helper_path="$1"
-  cat <<'EOF' >"$helper_path"
-#!/usr/bin/env bash
-set -euo pipefail
-
-ENV_FILE="$HOME/.config/zotero_sync_webdav/zotero_sync.env"
-[[ -f "$ENV_FILE" ]] || { echo "Arquivo de configuração não encontrado: $ENV_FILE" >&2; exit 1; }
-
-# shellcheck disable=SC1090
-source "$ENV_FILE"
-
-GIO_BIN="${ZSW_GIO_BIN:-gio}"
-MOUNT_URI="${ZSW_GIO_MOUNT_URI:?ZSW_GIO_MOUNT_URI não definido}"
-
-cleanup() {
-  [[ -z "${TMP_FILE:-}" ]] || rm -f "$TMP_FILE"
-}
-
-already_mounted_msg() {
-  grep -qiE 'already mounted|já está montad' "$TMP_FILE"
-}
-
-not_mounted_msg() {
-  grep -qiE 'not mounted|não está montad' "$TMP_FILE"
-}
-
-case "${1:-start}" in
-  start)
-    TMP_FILE="$(mktemp)"
-    trap cleanup EXIT
-    if "$GIO_BIN" mount "$MOUNT_URI" 2>"$TMP_FILE"; then
-      exit 0
-    fi
-    if already_mounted_msg; then
-      exit 0
-    fi
-    cat "$TMP_FILE" >&2
-    exit 1
-    ;;
-  stop|unmount)
-    TMP_FILE="$(mktemp)"
-    trap cleanup EXIT
-    if "$GIO_BIN" mount -u "$MOUNT_URI" 2>"$TMP_FILE"; then
-      exit 0
-    fi
-    if not_mounted_msg; then
-      exit 0
-    fi
-    cat "$TMP_FILE" >&2
-    exit 1
-    ;;
-  status)
-    if "$GIO_BIN" mount -l | grep -F "$MOUNT_URI" >/dev/null 2>&1; then
-      exit 0
-    fi
-    exit 1
-    ;;
-  *)
-    echo "Uso: $0 [start|stop|status]" >&2
-    exit 2
-    ;;
-esac
-EOF
-  chmod 755 "$helper_path"
-}
-
-create_webdav_service() {
-  local service_path="$1"
-  local helper_path="$2"
-  local wait_net="$(dirname "$helper_path")/wait_network.sh"
-
-  cat >"$wait_net" <<'WAITEOF'
-#!/usr/bin/env bash
-source "$HOME/.config/zotero_sync_webdav/zotero_sync.env"
-i=0
-while [ $i -lt 30 ]; do
-    ping -c1 -W2 "$ZSW_HOST" >/dev/null 2>&1 && exit 0
-    sleep 2
-    i=$((i+1))
-done
-echo "Timeout: host $ZSW_HOST nao respondeu." >&2
-exit 1
-WAITEOF
-  chmod 755 "$wait_net"
-
-  cat <<EOF >"$service_path"
-[Unit]
-Description=Montar WebDAV (gio)
-After=graphical-session.target network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-EnvironmentFile=%h/.config/zotero_sync_webdav/zotero_sync.env
-ExecStartPre=$wait_net
-ExecStart=$helper_path start
-ExecStop=$helper_path stop
-
-[Install]
-WantedBy=default.target
-EOF
-}
-
-install_launcher_script() {
-  local launcher_path="$1"
-  cat <<'EOF' >"$launcher_path"
-#!/usr/bin/env bash
-set -euo pipefail
-
-ENV_FILE="$HOME/.config/zotero_sync_webdav/zotero_sync.env"
-[[ -f "$ENV_FILE" ]] || { echo "Arquivo de configuração não encontrado: $ENV_FILE" >&2; exit 1; }
-
-# shellcheck disable=SC1090
-source "$ENV_FILE"
-
-PYTHON_BIN="${ZSW_PYTHON_BIN:-python3}"
-SOURCE_SCRIPT="${ZSW_SOURCE_SCRIPT:?ZSW_SOURCE_SCRIPT não definido}"
-[[ -f "$SOURCE_SCRIPT" ]] || { echo "Script fonte não encontrado: $SOURCE_SCRIPT" >&2; exit 1; }
-
-exec "$PYTHON_BIN" "$SOURCE_SCRIPT" "$@"
-EOF
-  chmod 755 "$launcher_path"
-}
-
-create_sync_service() {
-  local service_path="$1"
-  local launcher_path="$2"
-  local wait_folder="$(dirname "$launcher_path")/wait_webdav.sh"
-
-  cat >"$wait_folder" <<'WAITEOF'
-#!/usr/bin/env bash
-source "$HOME/.config/zotero_sync_webdav/zotero_sync.env"
-i=0
-while [ $i -lt 20 ]; do
-    test -d "$ZSW_TARGET_FOLDER" && exit 0
-    sleep 3
-    i=$((i+1))
-done
-echo "Timeout: pasta WebDAV nao ficou disponivel." >&2
-exit 1
-WAITEOF
-  chmod 755 "$wait_folder"
-
-  cat <<EOF >"$service_path"
-[Unit]
-Description=Zotero WebDAV Sync (Python)
-After=network-online.target
-
-[Service]
-Type=oneshot
-Environment=PYTHONUNBUFFERED=1
-Environment="PATH=$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-EnvironmentFile=%h/.config/zotero_sync_webdav/zotero_sync.env
-ExecStartPre=$wait_folder
-ExecStart=$launcher_path
-
-[Install]
-WantedBy=default.target
-EOF
-}
-
-create_watch_service() {
-  local service_path="$1"
-  local launcher_path="$2"
-
-  cat <<EOF >"$service_path"
-[Unit]
-Description=Watcher para abertura do Zotero
-After=graphical-session.target
-Wants=graphical-session.target
-
-[Service]
-Type=simple
-Environment=PYTHONUNBUFFERED=1
-Environment="PATH=$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-EnvironmentFile=%h/.config/zotero_sync_webdav/zotero_sync.env
-Restart=always
-RestartSec=15
-ExecStart=$launcher_path watch-zotero
-
-[Install]
-WantedBy=default.target
-EOF
-}
-
-create_sync_timer() {
-  local timer_path="$1"
-
-  cat <<'EOF' >"$timer_path"
-[Unit]
-Description=Timer para Sincronização do Zotero a cada 2 horas
-
-[Timer]
-OnCalendar=*-*-* 0/2:00:00
-RandomizedDelaySec=5min
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-EOF
-}
-
-main() {
-  if [[ $EUID -eq 0 ]]; then
-    die "Execute este script como usuário normal, não como root."
-  fi
-
-  require_command python3 gio systemctl install secret-tool
-
-  local script_dir python_src python_bin gio_bin
-  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  python_src="${1:-zotero_sync_webdav.py}"
-  [[ "$python_src" == /* ]] || python_src="$script_dir/$python_src"
-  [[ -f "$python_src" ]] || die "Arquivo Python não encontrado: $python_src"
-
-  python_bin="$(command -v python3)"
-  gio_bin="$(command -v gio)"
-
-  local bin_dir="$HOME/.local/bin"
-  mkdir -p "$bin_dir"
-
-  [[ -d "$CONFIG_DIR" ]] || mkdir -p "$CONFIG_DIR"
-  if [[ -f "$ENV_FILE" ]]; then
-    # shellcheck disable=SC1091
-    source "$ENV_FILE"
-  fi
-  # Se existir um .env na pasta do script, use-o como base (ex.: já configurado manualmente).
-  local project_env="$script_dir/.env"
-  if [[ -f "$project_env" ]]; then
-    load_env_file_simple "$project_env"
-  fi
-
-  collect_secret_entries
-  collect_mounted_webdav
-  local secret_entries_count="${#SECRET_ENTRIES[@]}"
-  local default_user="${ZSW_USERNAME-}"
-  local default_label="${ZSW_SECRET_LABEL-}"
-  local default_server_url="${ZSW_SERVER_URL-}"
-  local default_remote_subpath="${ZSW_REMOTE_SUBPATH:-$DEFAULT_REMOTE_SUBPATH}"
-  local default_scheme="${ZSW_SCHEME-}"
-  local default_port="${ZSW_PORT-}"
-  local default_target_folder="${ZSW_TARGET_FOLDER-}"
-  local default_library_id="${ZOTERO_LIBRARY_ID:-10830189}"
-  local default_library_type="${ZOTERO_LIBRARY_TYPE:-user}"
-  local default_api_key="${ZOTERO_API_KEY-}"
-
-  [[ -n "$default_user" ]] || default_user="$USER"
-  [[ -n "$default_label" ]] || default_label="WebDAV Sync"
-  [[ -n "$default_server_url" ]] || default_server_url="davs://app.koofr.net/dav/"
-
-  local auto_defaults=0
-
-  if [[ "$secret_entries_count" -gt 0 ]]; then
-    if choose_secret_entry; then
-      local selected_label selected_user selected_server selected_url selected_remote selected_port selected_protocol
-      IFS='|' read -r selected_label selected_user selected_server selected_url selected_remote selected_port selected_protocol <<<"$SELECTED_SECRET_ENTRY"
-      selected_label="$(decode_field "$selected_label")"
-      selected_user="$(decode_field "$selected_user")"
-      selected_server="$(decode_field "$selected_server")"
-      selected_url="$(decode_field "$selected_url")"
-      selected_remote="$(decode_field "$selected_remote")"
-      selected_port="$(decode_field "$selected_port")"
-      selected_protocol="$(decode_field "$selected_protocol")"
-
-      # Completar campos ausentes com o primeiro mount detectado (se existir).
-      if [[ "${#MOUNTED_WEBDAV[@]}" -gt 0 ]]; then
-        IFS='|' read -r _ fallback_user fallback_host fallback_scheme fallback_port fallback_remote _ <<<"$(decode_mount_entry "${MOUNTED_WEBDAV[0]}")"
-        [[ -z "$selected_user" && -n "$fallback_user" ]] && selected_user="$fallback_user"
-        [[ -z "$selected_server" && -n "$fallback_host" ]] && selected_server="$fallback_host"
-        [[ -z "$selected_protocol" && -n "$fallback_scheme" ]] && selected_protocol="$fallback_scheme"
-        [[ -z "$selected_port" && -n "$fallback_port" ]] && selected_port="$fallback_port"
-        [[ -z "$selected_remote" && -n "$fallback_remote" ]] && selected_remote="$fallback_remote"
-      fi
-
-      [[ -n "$selected_user" ]] && default_user="$selected_user"
-      [[ -z "$selected_label" ]] && selected_label="(sem label)"
-      if [[ "$selected_label" != "(sem label)" ]]; then
-        default_label="$selected_label"
-      fi
-      [[ -n "$selected_url" ]] && default_server_url="$selected_url"
-      if [[ -n "$selected_remote" ]]; then
-        default_remote_subpath="$selected_remote"
-      fi
-      if [[ -n "$selected_protocol" ]]; then
-        default_scheme="$selected_protocol"
-      fi
-      if [[ -n "$selected_port" ]]; then
-        default_port="$selected_port"
-      fi
-
-      local display_server="$selected_server"
-      [[ -z "$display_server" ]] && display_server="(servidor desconhecido)"
-
-      echo
-      echo "Usando a credencial selecionada (${selected_label} -> ${default_user}@${display_server}) para preencher os campos padrão."
-      auto_defaults=1
-    else
-      echo
-      echo "Nenhuma credencial existente selecionada. Informe novos dados."
-    fi
-  fi
-
-  if choose_mounted_entry; then
-    local selected_label selected_user selected_host selected_scheme selected_port selected_remote_path selected_mount_path
-    IFS='|' read -r selected_label selected_user selected_host selected_scheme selected_port selected_remote_path selected_mount_path <<<"$SELECTED_MOUNT_ENTRY"
-    selected_label="$(decode_field "$selected_label")"
-    selected_user="$(decode_field "$selected_user")"
-    selected_host="$(decode_field "$selected_host")"
-    selected_scheme="$(decode_field "$selected_scheme")"
-    selected_port="$(decode_field "$selected_port")"
-    selected_remote_path="$(decode_field "$selected_remote_path")"
-    selected_mount_path="$(decode_field "$selected_mount_path")"
-
-    [[ -n "$selected_user" ]] && default_user="$selected_user"
-    [[ -n "$selected_host" ]] || selected_host="(servidor desconhecido)"
-    if [[ -n "$selected_scheme" ]]; then
-      default_scheme="$selected_scheme"
-    fi
-    if [[ -n "$selected_port" ]]; then
-      default_port="$selected_port"
-    fi
-    if [[ -n "$selected_remote_path" ]]; then
-      # Se a montagem já tem um prefixo, usamos ele como caminho base.
-      default_server_url="${selected_scheme}://${selected_host}"
-      [[ -n "$selected_port" ]] && default_server_url+=":${selected_port}"
-      default_server_url+="$selected_remote_path"
-      [[ "$default_server_url" != */ ]] && default_server_url+="/"
-      default_remote_subpath=""
-    fi
-    if [[ -n "$selected_mount_path" ]]; then
-      default_target_folder="$selected_mount_path"
-    fi
-
-    echo
-    echo "Usando dados da montagem existente (${selected_label}) como padrão:"
-    echo "  Usuário........: ${default_user}"
-    echo "  URL base.......: ${default_server_url}"
-    [[ -n "$default_target_folder" ]] && echo "  Pasta local....: ${default_target_folder}"
-    auto_defaults=1
-  fi
-
-  echo
-  echo "Informe os dados para montar o WebDAV:"
-  local webdav_user webdav_label server_url remote_subpath
-  local accepted_defaults=0
-  if [[ "$auto_defaults" -eq 1 ]]; then
-    echo "Detectei valores padrão: usuário=${default_user}, URL=${default_server_url}, subpasta='${default_remote_subpath}', pasta local='${default_target_folder:-(não definida)}'."
-    if prompt_yes_no "Usar esses valores sem alterar?" "s"; then
-      webdav_user="$default_user"
-      webdav_label="$default_label"
-      server_url="$default_server_url"
-      remote_subpath="$default_remote_subpath"
-      accepted_defaults=1
-    fi
-  fi
-  if [[ "$accepted_defaults" -ne 1 && -z "${webdav_user-}" ]]; then
-    webdav_user="$(prompt_value "Usuário WebDAV" "$default_user")"
-  fi
-  if [[ "$accepted_defaults" -ne 1 && -z "${webdav_label-}" ]]; then
-    webdav_label="$(prompt_value "Label para salvar no keyring" "$default_label")"
-  fi
-  if [[ "$accepted_defaults" -ne 1 && -z "${server_url-}" ]]; then
-    server_url="$(prompt_value "URL base do servidor WebDAV (ex: davs://servidor/dav/)" "$default_server_url")"
-  fi
-  if [[ "$accepted_defaults" -ne 1 && -z "${remote_subpath-}" ]]; then
-    remote_subpath="$(prompt_value "Subpasta remota (relativa ao caminho base ou caminho completo)" "${default_remote_subpath}" 1)"
-  fi
-
-  compute_paths "$server_url" "$webdav_user" "$remote_subpath"
-
-  echo
-  echo "Resumo da configuração sugerida:"
-  echo "  Servidor.......: ${COMPUTED[HOST]}"
-  [[ -n "${COMPUTED[PORT]}" ]] && echo "  Porta..........: ${COMPUTED[PORT]}"
-  echo "  Esquema........: ${COMPUTED[SCHEME]}"
-  echo "  Caminho base...: ${COMPUTED[BASE_PATH]}"
-  echo "  Caminho remoto.: ${COMPUTED[REMOTE_PATH]}"
-  echo "  URI de montagem: ${COMPUTED[MOUNT_URI]}"
-  echo "  Pasta local....: ${COMPUTED[TARGET_FOLDER]}"
-
-  local target_confirmed=0
-  if ! prompt_yes_no "Essas informações estão corretas?" "s"; then
-    remote_subpath="$(prompt_value "Informe novamente a subpasta/remoto (relativa ao caminho base)" "$remote_subpath" 1)"
-    compute_paths "$server_url" "$webdav_user" "$remote_subpath"
-    echo
-    echo "Ajuste aplicado:"
-    echo "  Caminho remoto.: ${COMPUTED[REMOTE_PATH]}"
-    echo "  URI de montagem: ${COMPUTED[MOUNT_URI]}"
-    echo "  Pasta local....: ${COMPUTED[TARGET_FOLDER]}"
-  else
-    target_confirmed=1
-  fi
-
-  local target_folder="${COMPUTED[TARGET_FOLDER]}"
-  if [[ -n "$default_target_folder" ]]; then
-    target_folder="$default_target_folder"
-  fi
-  if [[ "$target_confirmed" -ne 1 ]]; then
-    if ! prompt_yes_no "Pasta local inferida (${target_folder}) está correta?" "s"; then
-      target_folder="$(prompt_value "Informe o caminho local completo da pasta WebDAV" "$target_folder")"
-    fi
-  fi
-
-  echo
-  echo "Configuração Zotero:"
-  local library_id library_type api_key
-  library_id="$(prompt_value "Library ID" "$default_library_id")"
-  library_type="$(prompt_value "Library type (user/group)" "$default_library_type")"
-
-  if [[ -n "$default_api_key" ]]; then
-    local masked_api="****${default_api_key: -4}"
-    echo "API key atual (mascarada): $masked_api"
-    if prompt_yes_no "Manter API key existente?" "s"; then
-      api_key="$default_api_key"
-    else
-      api_key="$(prompt_secret "Nova API key do Zotero")"
-    fi
-  else
-    api_key="$(prompt_secret "API key do Zotero")"
-  fi
-
-  local scheme="${COMPUTED[SCHEME]}"
-  local host="${COMPUTED[HOST]}"
-  local port="${COMPUTED[PORT]}"
-  local remote_path="${COMPUTED[REMOTE_PATH]}"
-  local mount_uri="${COMPUTED[MOUNT_URI]}"
-
-  if lookup_secret_exists "$scheme" "$host" "$port" "$webdav_user"; then
-    echo "Credencial WebDAV já encontrada no keyring para $webdav_user@$host."
-  else
-    echo
-    echo "Nenhuma credencial encontrada para $webdav_user@$host. Será necessário informar a senha."
-    store_secret "$scheme" "$host" "$port" "$webdav_user" "$webdav_label" "$server_url" "$remote_path"
-  fi
-
-  declare -gA ENV_VARS=()
-  ENV_VARS[ZSW_CONFIG_VERSION]="2"
-  ENV_VARS[ZSW_GIO_BIN]="$gio_bin"
-  ENV_VARS[ZSW_USERNAME]="$webdav_user"
-  ENV_VARS[ZSW_SECRET_LABEL]="$webdav_label"
-  ENV_VARS[ZSW_SERVER_URL]="$server_url"
-  ENV_VARS[ZSW_REMOTE_SUBPATH]="$remote_subpath"
-  ENV_VARS[ZSW_REMOTE_PATH]="$remote_path"
-  ENV_VARS[ZSW_SCHEME]="$scheme"
-  ENV_VARS[ZSW_HOST]="$host"
-  ENV_VARS[ZSW_PORT]="$port"
-  ENV_VARS[ZSW_GIO_MOUNT_URI]="$mount_uri"
-  ENV_VARS[ZSW_TARGET_FOLDER]="$target_folder"
-  ENV_VARS[ZOTERO_SYNC_TARGET_FOLDER]="$target_folder"
-  ENV_VARS[ZOTERO_LIBRARY_ID]="$library_id"
-  ENV_VARS[ZOTERO_LIBRARY_TYPE]="$library_type"
-  ENV_VARS[ZOTERO_API_KEY]="$api_key"
-  ENV_VARS[ZSW_SOURCE_SCRIPT]="$python_src"
-  ENV_VARS[ZSW_PYTHON_BIN]="$python_bin"
-
-  write_env_file
-
-  local helper_path="$bin_dir/mount_webdav.sh"
-  install_helper_script "$helper_path"
-
-  local systemd_dir="$HOME/.config/systemd/user"
-  mkdir -p "$systemd_dir"
-
-  local webdav_service="$systemd_dir/webdav-koofr.service"
-  create_webdav_service "$webdav_service" "$helper_path"
-
-  local launcher_path="$bin_dir/run_zotero_sync.sh"
-  install_launcher_script "$launcher_path"
-
-  local sync_service="$systemd_dir/zotero-sync.service"
-  create_sync_service "$sync_service" "$launcher_path"
-
-  local watch_service="$systemd_dir/zotero-sync-watch.service"
-  create_watch_service "$watch_service" "$launcher_path"
-
-  local sync_timer="$systemd_dir/zotero-sync.timer"
-  create_sync_timer "$sync_timer"
-
-  systemctl --user daemon-reload
-
-  systemctl --user enable webdav-koofr.service
-  systemctl --user enable zotero-sync.service
-  systemctl --user enable zotero-sync.timer
-  systemctl --user enable zotero-sync-watch.service
-
-  local webdav_failed=0
-  if ! systemctl --user start webdav-koofr.service; then
-    webdav_failed=1
-    echo
-    echo "Aviso: webdav-koofr.service não conseguiu montar automaticamente." >&2
-    echo "Execute manualmente para testar:" >&2
-    echo "  $gio_bin mount ${COMPUTED[MOUNT_URI]}" >&2
-    echo "Confirme que a senha está salva no keyring e tente novamente com:" >&2
-    echo "  systemctl --user restart webdav-koofr.service" >&2
-  fi
-
-  if [[ "$webdav_failed" -eq 0 ]]; then
-    systemctl --user start zotero-sync.service || true
-  else
-    echo
-    echo "O serviço de sincronização será iniciado após a montagem bem-sucedida." >&2
-    echo "Comandos sugeridos:" >&2
-    echo "  systemctl --user restart webdav-koofr.service" >&2
-    echo "  systemctl --user start zotero-sync.service" >&2
-  fi
-
-  cat <<MSG
-
-Configuração concluída.
-  Script Python (sem cópia): $python_src
-  Launcher: $launcher_path
-  Arquivo de configuração: $ENV_FILE
-  Serviços habilitados: webdav-koofr.service, zotero-sync.service, zotero-sync.timer e zotero-sync-watch.service
-
-Use 'journalctl --user -u webdav-koofr -f' para acompanhar a montagem.
-Se alterar a senha WebDAV, execute novamente este script para atualizar o keyring.
-MSG
-}
-
-main "$@"
-"""
-
-
-def run_setup_autostart_mode(extra_args: List[str]) -> None:
-    """Executa o configurador de autostart integrado sem depender de arquivo separado."""
-    import tempfile
-    stage_desktop_recognizer_assets()
-
-    with tempfile.TemporaryDirectory(prefix="zsw-autostart-") as temp_dir:
-        temp_script = Path(temp_dir) / 'setup_autostart.sh'
-        temp_script.write_text(SETUP_AUTOSTART_SHELL, encoding='utf-8')
-        temp_script.chmod(0o755)
-        cmd = ['bash', str(temp_script), str(Path(__file__).resolve()), *extra_args]
-        raise SystemExit(subprocess.run(cmd, check=False).returncode)
-
-
-
-def _coerce_response_items(items):
-    """Normaliza estruturas retornadas pela Pyzotero em listas de anexos."""
-    if not items:
-        return []
-    if isinstance(items, dict):
-        return list(items.values())
-    if isinstance(items, list):
-        return items
-    return [items]
-
-
-def cleanup_failed_attachment_upload(zot: zotero.Zotero, source_path: str) -> int:
-    """Remove anexos preliminares quebrados após falha de upload Pyzotero.
-
-    Quando o Pyzotero cria o item preliminar no Zotero, mas o upload S3 falha,
-    podem sobrar anexos sem conteúdo, com ou sem pai, e com `filename` derivado do
-    caminho absoluto local. Esses itens não representam um anexo funcional e
-    causam duplicatas em execuções futuras.
-    """
-    basename = os.path.basename(source_path)
-    path_filename = os.path.abspath(source_path).replace(os.sep, "_")
-    deleted = 0
-
+def _sanitize_env_value(value: str) -> str:
+    return value.replace("\r", "").replace("\n", "").strip()
+
+
+def write_zotero_env_file(
+    env_file: Path,
+    library_id: str,
+    api_key: str,
+    target_folder: str,
+    library_type: str = "user",
+) -> Path:
+    """Escreve o arquivo zotero_sync.env com permissões restritas (0o700 dir / 0o600 arquivo)."""
+    clean_lib_id = _sanitize_env_value(library_id)
+    clean_lib_type = _sanitize_env_value(library_type) or "user"
+    clean_api_key = _sanitize_env_value(api_key)
+    clean_target = _sanitize_env_value(target_folder).replace("\\", "\\\\").replace('"', '\\"')
+
+    env_content = (
+        f"ZOTERO_LIBRARY_ID={clean_lib_id}\n"
+        f"ZOTERO_LIBRARY_TYPE={clean_lib_type}\n"
+        f"ZOTERO_API_KEY={clean_api_key}\n"
+        f'ZOTERO_SYNC_TARGET_FOLDER="{clean_target}"\n'
+    )
+    write_secret_env_file(env_file, env_content, restrict_parent_dir=True)
+    return env_file
+
+
+def _parse_env_file_values(env_file: Path) -> dict[str, str]:
+    """Lê pares chave=valor de um arquivo .env sem modificar os.environ."""
+    values: dict[str, str] = {}
+    if not env_file.is_file():
+        return values
     try:
-        candidates = zot.items(
-            itemType="attachment",
-            limit=100,
-            start=0,
-            sort="dateAdded",
-            direction="desc",
+        for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key:
+                values[key] = value
+    except OSError as exc:
+        logging.warning("Falha ao ler %s: %s", env_file, exc)
+    return values
+
+
+def render_launcher_script(source_script: Path, python_bin: str) -> str:
+    """Gera o script launcher ~/.local/bin/run_zotero_sync.sh sem copiar o script principal."""
+    resolved_script = Path(source_script).resolve()
+    quoted_python = shlex.quote(python_bin)
+    quoted_script = shlex.quote(str(resolved_script))
+    return (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "\n"
+        'ENV_FILE="$HOME/.config/zotero_sync_webdav/zotero_sync.env"\n'
+        '[[ -f "$ENV_FILE" ]] || { echo "Arquivo de configuração não encontrado: $ENV_FILE" >&2; exit 1; }\n'
+        "\n"
+        "# shellcheck disable=SC1090\n"
+        'source "$ENV_FILE"\n'
+        "\n"
+        f"PYTHON_BIN={quoted_python}\n"
+        f"SOURCE_SCRIPT={quoted_script}\n"
+        '[[ -f "$SOURCE_SCRIPT" ]] || { echo "Script fonte não encontrado: $SOURCE_SCRIPT" >&2; exit 1; }\n'
+        "\n"
+        'exec "$PYTHON_BIN" "$SOURCE_SCRIPT" "$@"\n'
+    )
+
+
+def render_sync_service_unit(launcher_path: Path, bin_dir: Path) -> str:
+    """Gera o unit systemd zotero-sync.service aguardando rclone-google-drive.service."""
+    return (
+        "[Unit]\n"
+        "Description=Zotero WebDAV Sync (Python)\n"
+        "After=network-online.target rclone-google-drive.service\n"
+        "Wants=network-online.target rclone-google-drive.service\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "Environment=PYTHONUNBUFFERED=1\n"
+        f'Environment="PATH={bin_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
+        "EnvironmentFile=%h/.config/zotero_sync_webdav/zotero_sync.env\n"
+        'ExecStartPre=/usr/bin/env test -d "${ZOTERO_SYNC_TARGET_FOLDER}"\n'
+        f"ExecStart={launcher_path}\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def render_sync_timer_unit() -> str:
+    """Gera o unit systemd zotero-sync.timer (execução a cada 2 horas)."""
+    return (
+        "[Unit]\n"
+        "Description=Timer para Sincronização do Zotero a cada 2 horas\n"
+        "\n"
+        "[Timer]\n"
+        "OnCalendar=*-*-* 0/2:00:00\n"
+        "RandomizedDelaySec=5min\n"
+        "Persistent=true\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n"
+    )
+
+
+def render_watch_service_unit(launcher_path: Path, bin_dir: Path) -> str:
+    """Gera o unit systemd zotero-sync-watch.service."""
+    return (
+        "[Unit]\n"
+        "Description=Watcher para abertura do Zotero\n"
+        "After=graphical-session.target\n"
+        "Wants=graphical-session.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        "Environment=PYTHONUNBUFFERED=1\n"
+        f'Environment="PATH={bin_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
+        "EnvironmentFile=%h/.config/zotero_sync_webdav/zotero_sync.env\n"
+        "Restart=always\n"
+        "RestartSec=15\n"
+        f"ExecStart={launcher_path} watch-zotero\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def generate_autostart_units(
+    home_dir: Path | None = None,
+    source_script: Path | None = None,
+    python_bin: str | None = None,
+) -> dict[str, Path]:
+    """Gera launcher e units systemd de usuário em Python puro, sem copiar o script principal."""
+    home = Path(home_dir) if home_dir is not None else Path.home()
+    resolved_script = Path(source_script).resolve() if source_script is not None else Path(__file__).resolve()
+    resolved_python = python_bin or sys.executable or shutil.which("python3") or "python3"
+
+    bin_dir = home / ".local" / "bin"
+    systemd_dir = home / ".config" / "systemd" / "user"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    systemd_dir.mkdir(parents=True, exist_ok=True)
+
+    launcher_path = bin_dir / "run_zotero_sync.sh"
+    launcher_path.write_text(
+        render_launcher_script(resolved_script, resolved_python),
+        encoding="utf-8",
+    )
+    os.chmod(launcher_path, 0o755)
+
+    sync_service_path = systemd_dir / "zotero-sync.service"
+    sync_service_path.write_text(
+        render_sync_service_unit(launcher_path, bin_dir),
+        encoding="utf-8",
+    )
+
+    sync_timer_path = systemd_dir / "zotero-sync.timer"
+    sync_timer_path.write_text(
+        render_sync_timer_unit(),
+        encoding="utf-8",
+    )
+
+    watch_service_path = systemd_dir / "zotero-sync-watch.service"
+    watch_service_path.write_text(
+        render_watch_service_unit(launcher_path, bin_dir),
+        encoding="utf-8",
+    )
+
+    return {
+        "launcher": launcher_path,
+        "sync_service": sync_service_path,
+        "sync_timer": sync_timer_path,
+        "watch_service": watch_service_path,
+    }
+
+
+def _query_systemd_user_unit(subcommand: str, unit: str) -> str:
+    """Consulta o estado de uma unidade systemd --user, retornando stdout limpo ou vazio."""
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", subcommand, unit],
+            capture_output=True,
+            text=True,
+            check=False,
         )
-    except Exception as exc:
-        logging.warning(
-            "[ZOT-UPLOAD] Não foi possível buscar anexos recentes para limpar falha de upload de '%s': %s",
-            basename,
-            exc,
-        )
+    except FileNotFoundError:
+        return ""
+    return (result.stdout or "").strip()
+
+
+def run_setup_autostart_mode(
+    extra_args: list[str] | None = None,
+    *,
+    home_dir: Path | None = None,
+    source_script: Path | None = None,
+    python_bin: str | None = None,
+) -> int:
+    """Configura launcher e unidades systemd de usuário em Python puro.
+
+    Retorna código de saída inteiro (0 em sucesso, != 0 em erro) sem lançar SystemExit,
+    permitindo chamada direta pelo `run_bootstrap` e pelo subcomando `setup-autostart`.
+    """
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        print("Erro: Execute este comando como usuário normal, não como root.", file=sys.stderr)
+        return 1
+
+    args_list = list(extra_args or [])
+    dry_run = "--dry-run" in args_list
+
+    home = Path(home_dir) if home_dir is not None else Path.home()
+    resolved_script = Path(source_script).resolve() if source_script is not None else Path(__file__).resolve()
+    if not resolved_script.is_file():
+        print(f"Erro: Arquivo Python não encontrado: {resolved_script}", file=sys.stderr)
+        return 1
+
+    env_file = home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+    default_drive_path = home / "Google Drive" / "zoterodb"
+
+    existing_values = _parse_env_file_values(env_file)
+    if env_file.is_file():
+        try:
+            os.chmod(env_file.parent, 0o700)
+            os.chmod(env_file, 0o600)
+        except OSError:
+            pass
+        if not existing_values.get("ZOTERO_LIBRARY_ID"):
+            print(
+                f"Erro: ZOTERO_LIBRARY_ID não definido em {env_file}. "
+                "Informe explicitamente o ID da biblioteca.",
+                file=sys.stderr,
+            )
+            return 1
+    else:
+        lib_id = _sanitize_env_value(os.environ.get("ZOTERO_LIBRARY_ID", ""))
+        lib_type = _sanitize_env_value(os.environ.get("ZOTERO_LIBRARY_TYPE", "user")) or "user"
+        api_key = _sanitize_env_value(os.environ.get("ZOTERO_API_KEY", ""))
+        target_folder = _sanitize_env_value(os.environ.get("ZOTERO_SYNC_TARGET_FOLDER", ""))
+
+        try:
+            if not lib_id:
+                lib_id = _sanitize_env_value(input("ZOTERO_LIBRARY_ID (número): "))
+            if not api_key:
+                api_key = _sanitize_env_value(_prompt_secret("ZOTERO_API_KEY: "))
+            if not target_folder:
+                entered_target = _sanitize_env_value(
+                    input(f"Pasta de sync [{default_drive_path}]: ")
+                )
+                target_folder = entered_target or str(default_drive_path)
+        except (EOFError, KeyboardInterrupt):
+            print("Erro: Entrada interrompida ao configurar credenciais.", file=sys.stderr)
+            return 1
+
+        if not lib_id:
+            print("Erro: ZOTERO_LIBRARY_ID é obrigatório.", file=sys.stderr)
+            return 1
+        if not api_key:
+            print("Erro: ZOTERO_API_KEY é obrigatória.", file=sys.stderr)
+            return 1
+
+        if not dry_run:
+            write_zotero_env_file(
+                env_file=env_file,
+                library_id=lib_id,
+                api_key=api_key,
+                target_folder=target_folder,
+                library_type=lib_type,
+            )
+
+    if dry_run:
+        print("Simulação (--dry-run): nenhum arquivo ou serviço systemd foi alterado.")
         return 0
 
-    for item in candidates:
-        data = item.get("data", {})
-        if data.get("title") != basename:
-            continue
-        if data.get("filename") != path_filename:
-            continue
-        if data.get("contentType"):
-            continue
-        if data.get("linkMode") != "imported_file":
-            continue
+    stage_desktop_recognizer_assets(home_dir=home)
+    generated = generate_autostart_units(
+        home_dir=home,
+        source_script=resolved_script,
+        python_bin=python_bin,
+    )
 
-        key = item.get("key")
+    systemctl_commands = [
+        ["systemctl", "--user", "daemon-reload"],
+        ["systemctl", "--user", "enable", "zotero-sync.service"],
+        ["systemctl", "--user", "enable", "--now", "zotero-sync.timer"],
+        ["systemctl", "--user", "enable", "--now", "zotero-sync-watch.service"],
+    ]
+    for cmd in systemctl_commands:
         try:
-            zot.delete_item(item)
-            deleted += 1
-            logging.warning(
-                "[ZOT-UPLOAD] Anexo preliminar quebrado removido após falha de upload: key=%s filename='%s'.",
-                key,
-                data.get("filename"),
-            )
-        except Exception as exc:
-            logging.error(
-                "[ZOT-UPLOAD] Falha ao remover anexo preliminar quebrado key=%s: %s",
-                key,
-                exc,
-            )
+            res = subprocess.run(cmd, check=False)
+        except FileNotFoundError:
+            print("Erro: comando 'systemctl' não encontrado.", file=sys.stderr)
+            return 1
+        if res.returncode != 0:
+            print(f"Erro ao executar {' '.join(cmd)} (código {res.returncode}).", file=sys.stderr)
+            return res.returncode
 
-    return deleted
+    print()
+    print("Configuração concluída.")
+    print(f"  Script Python (sem cópia): {resolved_script}")
+    print(f"  Launcher: {generated['launcher']}")
+    print(f"  Arquivo de configuração: {env_file}")
+    print("  Serviços habilitados: zotero-sync.service, zotero-sync.timer e zotero-sync-watch.service")
+    return 0
 
 
 def _normalize_cache_path(path: str) -> str:
     return os.path.abspath(path)
 
 
-def load_hash_cache() -> Dict[str, dict]:
+def load_hash_cache() -> dict[str, dict]:
     """Carrega o cache de hashes persistido em disco."""
     try:
         with open(CACHE_FILE, "r", encoding="utf-8") as fh:
@@ -4722,13 +4261,13 @@ def load_hash_cache() -> Dict[str, dict]:
     return entries
 
 
-def save_hash_cache(cache: Dict[str, dict]) -> None:
+def save_hash_cache(cache: dict[str, dict]) -> None:
     """Persiste o cache de hashes em disco."""
     try:
         os.makedirs(CACHE_DIR, exist_ok=True)
         payload = {
             "version": CACHE_VERSION,
-            "updated": datetime.now(timezone.utc).isoformat(),
+            "updated": datetime.now(UTC).isoformat(),
             "entries": cache,
         }
         with open(CACHE_FILE, "w", encoding="utf-8") as fh:
@@ -4745,7 +4284,7 @@ def hash_quarantine_expired(entry: dict, now: float | None = None) -> bool:
     return ((now if now is not None else time.time()) - quarantined_at) >= HASH_QUARANTINE_TTL_HOURS * 3600
 
 
-def get_cached_hash(path: str, cache: Dict[str, dict], stat_result: os.stat_result | None = None) -> str | None:
+def get_cached_hash(path: str, cache: dict[str, dict], stat_result: os.stat_result | None = None) -> str | None:
     """Recupera um hash do cache se mtime e tamanho coincidirem."""
     abspath = _normalize_cache_path(path)
     entry = cache.get(abspath)
@@ -4784,7 +4323,7 @@ def get_cached_hash(path: str, cache: Dict[str, dict], stat_result: os.stat_resu
 def set_cached_hash(
     path: str,
     file_hash: str,
-    cache: Dict[str, dict],
+    cache: dict[str, dict],
     stat_result: os.stat_result | None = None,
     quarantined_at: float | None = None,
     timeout_count: int = 0,
@@ -4811,7 +4350,7 @@ def set_cached_hash(
     cache[abspath] = entry
 
 
-def rename_cache_entry(cache: Dict[str, dict], old_path: str, new_path: str) -> None:
+def rename_cache_entry(cache: dict[str, dict], old_path: str, new_path: str) -> None:
     """Atualiza o cache quando um arquivo é renomeado."""
     old_abs = _normalize_cache_path(old_path)
     new_abs = _normalize_cache_path(new_path)
@@ -4822,14 +4361,14 @@ def rename_cache_entry(cache: Dict[str, dict], old_path: str, new_path: str) -> 
         cache[new_abs] = entry
 
 
-def remove_cache_entry(cache: Dict[str, dict], path: str) -> None:
+def remove_cache_entry(cache: dict[str, dict], path: str) -> None:
     """Remove uma entrada do cache quando um arquivo deixa de existir."""
     cache.pop(_normalize_cache_path(path), None)
 
 
 def record_duplicate_action(entry: dict) -> bool:
     """Acrescenta uma linha JSON ao registro de auditoria de duplicatas."""
-    record = {"timestamp": datetime.now(timezone.utc).isoformat(), **entry}
+    record = {"timestamp": datetime.now(UTC).isoformat(), **entry}
     try:
         os.makedirs(os.path.dirname(DUPLICATE_ACTIONS_LOG), exist_ok=True)
         with open(DUPLICATE_ACTIONS_LOG, "a", encoding="utf-8") as handle:
@@ -5016,7 +4555,7 @@ def relocate_drive_file(
         return current_path
 
 
-def previous_timeout_attempts(cache: Dict[str, dict] | None, abspath: str, stat: os.stat_result) -> int:
+def previous_timeout_attempts(cache: dict[str, dict] | None, abspath: str, stat: os.stat_result) -> int:
     """Quantas vezes este mesmo arquivo já estourou o tempo de leitura (0 se mudou ou nunca falhou).
 
     O histórico só vale para o mesmo tamanho e a mesma data: um arquivo alterado recomeça do zero.
@@ -5049,7 +4588,7 @@ def hash_timeout_for_size(size_bytes: int, prior_attempts: int = 0) -> int:
 
 def compute_sha256(
     path: str,
-    cache: Dict[str, dict] | None = None,
+    cache: dict[str, dict] | None = None,
     timeout_seconds: int | None = None,
 ) -> str | None:
     """Calcula o hash SHA-256 do arquivo fornecido com suporte a cache e timeout."""
@@ -5149,14 +4688,16 @@ atexit.register(save_hash_cache, HASH_CACHE)
 
 def get_latest_pdf_path(directory: str) -> str | None:
     """Retorna o PDF mais recente dentro de um diretório."""
-    if not os.path.isdir(directory):
+    if not directory or not os.path.isdir(directory):
         return None
     try:
-        candidates = [
-            os.path.join(directory, name)
-            for name in os.listdir(directory)
-            if name.lower().endswith('.pdf')
-        ]
+        candidates = []
+        for name in os.listdir(directory):
+            if not name.lower().endswith('.pdf'):
+                continue
+            confined = resolve_confined_path(directory, name)
+            if confined and os.path.isfile(confined):
+                candidates.append(confined)
     except OSError as exc:
         logging.warning("[HASH] Falha ao listar '%s': %s", directory, exc)
         return None
@@ -5168,7 +4709,7 @@ def get_latest_pdf_path(directory: str) -> str | None:
     return candidates[0]
 
 
-def build_local_storage_index(existing_filenames: Dict[str, dict]) -> Tuple[Dict[str, List[dict]], Dict[str, str]]:
+def build_local_storage_index(existing_filenames: dict[str, dict]) -> tuple[dict[str, list[dict]], dict[str, str]]:
     """Indexa por hash a cópia local do Zotero em ~/Zotero/storage.
 
     O storage local funciona como espelho operacional dos anexos já conhecidos pelo
@@ -5176,8 +4717,8 @@ def build_local_storage_index(existing_filenames: Dict[str, dict]) -> Tuple[Dict
     reconstruir essa cópia. Quando drive e Zotero têm o mesmo conteúdo com nomes
     diferentes, o storage local permite comparar mtime e decidir qual lado deve ceder.
     """
-    hash_index: Dict[str, List[dict]] = {}
-    key_to_path: Dict[str, str] = {}
+    hash_index: dict[str, list[dict]] = {}
+    key_to_path: dict[str, str] = {}
     seen_keys: set[str] = set()
 
     for info in existing_filenames.values():
@@ -5209,51 +4750,28 @@ def build_local_storage_index(existing_filenames: Dict[str, dict]) -> Tuple[Dict
 
 def build_unindexed_local_storage_hashes(indexed_paths: dict[str, str]) -> set[str]:
     """Localiza anexos recém-importados que ainda não chegaram à API do Zotero."""
-    indexed = {os.path.realpath(path) for path in indexed_paths.values()}
     hashes: set[str] = set()
     if not os.path.isdir(LOCAL_COPY_DIR):
         return hashes
 
+    indexed: set[str] | None = None
     for entry in os.scandir(LOCAL_COPY_DIR):
         if not entry.is_dir():
             continue
+        if entry.name in indexed_paths:
+            continue
         local_file = get_latest_pdf_path(entry.path)
-        if not local_file or os.path.realpath(local_file) in indexed:
+        if not local_file:
+            continue
+        if indexed is None:
+            indexed = {os.path.realpath(path) for path in indexed_paths.values()}
+        if os.path.realpath(local_file) in indexed:
             continue
         file_hash = compute_sha256(local_file)
         if file_hash:
             hashes.add(file_hash)
     return hashes
 
-
-def rename_webdav_file(src_path: str, desired_name: str) -> str:
-    """Renomeia o arquivo no WebDAV para alinhar com o Zotero."""
-    current_name = os.path.basename(src_path)
-    if current_name == desired_name or not desired_name:
-        return src_path
-
-    dest_path = os.path.join(os.path.dirname(src_path), desired_name)
-    if os.path.exists(dest_path):
-        logging.warning(
-            "[RENOMEIO] Destino '%s' já existe ao tentar renomear '%s'. Mantido nome original.",
-            dest_path,
-            src_path,
-        )
-        return src_path
-
-    try:
-        os.rename(src_path, dest_path)
-        logging.info("[RENOMEIO] '%s' renomeado para '%s'.", current_name, desired_name)
-        rename_cache_entry(HASH_CACHE, src_path, dest_path)
-        return dest_path
-    except OSError as exc:
-        logging.warning(
-            "[RENOMEIO] Falha ao renomear '%s' para '%s': %s",
-            current_name,
-            desired_name,
-            exc,
-        )
-        return src_path
 
 def enforce_drive_canonical_name(
     file_path: str,
@@ -5268,10 +4786,32 @@ def enforce_drive_canonical_name(
     return relocate_drive_file(file_path, dest_path, file_hash, stats)
 
 
+def _canonicalize_caso3_drive_file(
+    file_path: str,
+    file_name: str,
+    desired_name: str,
+    file_hash: str,
+    stats: dict,
+    log_message: str | None = None,
+    *,
+    drive_scan: DriveScan | None = None,
+) -> tuple[str, str]:
+    """Aplica o nome canônico no drive no CASO 3 e retorna o par (file_path, file_name)."""
+    new_path = enforce_drive_canonical_name(file_path, desired_name, file_hash, stats)
+    if new_path != file_path:
+        file_path = new_path
+        file_name = os.path.basename(new_path)
+        if drive_scan is not None:
+            drive_scan.invalidate()
+        if log_message:
+            logging.info(log_message, desired_name)
+    return file_path, file_name
+
+
 
 def register_local_hash(
-    hash_index: Dict[str, List[dict]],
-    key_to_path: Dict[str, str],
+    hash_index: dict[str, list[dict]],
+    key_to_path: dict[str, str],
     key: str,
     file_path: str,
     info: dict,
@@ -5294,6 +4834,129 @@ def register_local_hash(
     key_to_path[key] = file_path
 
 
+def _has_item_data(item: dict | None) -> bool:
+    """Retorna True quando item já possui um dicionário 'data' não vazio."""
+    return isinstance(item, dict) and isinstance(item.get('data'), dict) and bool(item['data'])
+
+
+def _prepare_attachment_filename_update(
+    zotero_item: dict,
+    key: str,
+    new_filename: str,
+    linked_path: str | None = None,
+) -> dict | bool | None:
+    """Prepara item_data com os novos campos de nome/título/caminho, None se já igual, ou False se inválido."""
+    item_data = dict(zotero_item.get('data') or zotero_item)
+    current_name = os.path.basename(get_filename_from_item({'data': item_data}))
+    current_title = item_data.get('title')
+    if item_data.get('linkMode') == 'linked_file':
+        if linked_path is not None:
+            resolved_linked_path = resolve_confined_path(TARGET_FOLDER, linked_path)
+        else:
+            raw_existing_path = str(item_data.get('path') or '').strip()
+            current_path = get_attachment_file_path({'data': item_data, 'key': key})
+            if raw_existing_path and not current_path:
+                logging.warning(
+                    "[RENOMEIO] Recusada atualização de linked_file %s com caminho externo '%s'.",
+                    key,
+                    raw_existing_path,
+                )
+                return False
+            if current_path:
+                resolved_linked_path = resolve_confined_path(
+                    TARGET_FOLDER, os.path.dirname(current_path), new_filename
+                )
+            else:
+                resolved_linked_path = resolve_confined_path(TARGET_FOLDER, new_filename)
+        if not resolved_linked_path:
+            logging.warning(
+                "[RENOMEIO] Caminho linked_file fora de TARGET_FOLDER rejeitado para anexo %s.",
+                key,
+            )
+            return False
+        if (
+            current_name == new_filename
+            and current_title == new_filename
+            and os.path.abspath(item_data.get('path') or "") == resolved_linked_path
+        ):
+            return None
+        item_data.pop('filename', None)
+        item_data['title'] = new_filename
+        item_data['path'] = resolved_linked_path
+    else:
+        if current_name == new_filename and current_title == new_filename:
+            return None
+        item_data['filename'] = new_filename
+        item_data['title'] = new_filename
+        if item_data.get('path', '').startswith('storage:'):
+            item_data['path'] = f"storage:{new_filename}"
+    return item_data
+
+
+def _is_zotero_precondition_failed(exc: BaseException) -> bool:
+    """Identifica conflito de concorrência otimista (HTTP 412 / PreConditionFailedError)."""
+    if isinstance(exc, zotero_errors.PreConditionFailedError):
+        return True
+    if getattr(exc, 'status_code', None) == 412:
+        return True
+    response = getattr(exc, 'response', None)
+    if getattr(response, 'status_code', None) == 412:
+        return True
+    if exc.__class__.__name__ == 'PreConditionFailedError':
+        return True
+    msg = str(exc).lower()
+    return bool(re.search(r'\b412\b', msg)) and any(
+        token in msg for token in ('precondition', 'http 412', 'code: 412', 'version')
+    )
+
+
+def _extract_last_modified_version(zot: object) -> int | None:
+    """Extrai o cabeçalho inteiro Last-Modified-Version de zot.request, quando disponível."""
+    request = getattr(zot, 'request', None)
+    headers = getattr(request, 'headers', None)
+    if not headers or not hasattr(headers, 'get'):
+        return None
+    raw_version = headers.get('Last-Modified-Version')
+    if raw_version is None:
+        raw_version = headers.get('last-modified-version')
+    if raw_version is None and hasattr(headers, 'items'):
+        for header_name, header_value in headers.items():
+            if str(header_name).lower() == 'last-modified-version':
+                raw_version = header_value
+                break
+    if raw_version is None:
+        return None
+    try:
+        return int(raw_version)
+    except (TypeError, ValueError):
+        return None
+
+
+def _sync_in_memory_attachment_item(
+    item: dict | None,
+    applied_data: dict,
+    new_version: int | None = None,
+) -> None:
+    """Sincroniza campos atualizados no dicionário em memória do chamador."""
+    if item is None:
+        return
+    target_data = item.setdefault('data', {})
+    if 'filename' in applied_data:
+        target_data['filename'] = applied_data['filename']
+    else:
+        target_data.pop('filename', None)
+    target_data['title'] = applied_data.get('title')
+    if 'path' in applied_data:
+        target_data['path'] = applied_data['path']
+    if new_version is not None:
+        item['version'] = new_version
+        target_data['version'] = new_version
+    elif 'version' in applied_data:
+        target_data['version'] = applied_data['version']
+        if 'version' in item:
+            item['version'] = applied_data['version']
+
+
 def update_zotero_attachment_filename(
     zot: zotero.Zotero,
     key: str,
@@ -5302,54 +4965,56 @@ def update_zotero_attachment_filename(
     linked_path: str | None = None,
 ) -> bool:
     """Atualiza title/filename do anexo no Zotero."""
-    if not key or not new_filename:
+    if not key or not is_safe_storage_filename(new_filename):
         return False
     try:
-        zotero_item = item if item and item.get('data') else zot.item(key)
-        item_data = dict(zotero_item.get('data') or zotero_item)
-        current_name = os.path.basename(get_filename_from_item({'data': item_data}))
-        current_title = item_data.get('title')
-        if item_data.get('linkMode') == 'linked_file':
-            resolved_linked_path = linked_path
-            if not resolved_linked_path:
-                current_path = get_attachment_file_path({'data': item_data, 'key': key})
-                if current_path:
-                    resolved_linked_path = os.path.join(os.path.dirname(current_path), new_filename)
-                else:
-                    resolved_linked_path = os.path.join(TARGET_FOLDER, new_filename)
-            if (
-                current_name == new_filename
-                and current_title == new_filename
-                and os.path.abspath(item_data.get('path') or "") == os.path.abspath(resolved_linked_path)
-            ):
-                return False
-            item_data.pop('filename', None)
-            item_data['title'] = new_filename
-            item_data['path'] = os.path.abspath(resolved_linked_path)
-        else:
-            if current_name == new_filename and current_title == new_filename:
-                return False
-            item_data['filename'] = new_filename
-            item_data['title'] = new_filename
-            if item_data.get('path', '').startswith('storage:'):
-                item_data['path'] = f"storage:{new_filename}"
-        zot.update_item(sanitize_zotero_update_payload(item_data))
-        latest = zot.item(key)
-        latest_name = os.path.basename(get_filename_from_item(latest))
-        latest_title = latest.get('data', {}).get('title')
-        if latest_name != new_filename and latest_title != new_filename:
-            logging.warning(
-                "[RENOMEIO] Zotero aceitou atualização do anexo %s, mas o nome retornado ainda é '%s'.",
-                key,
-                latest_name or latest_title,
-            )
+        used_passed_item = _has_item_data(item)
+        zotero_item = item if used_passed_item else zot.item(key)
+        item_data = _prepare_attachment_filename_update(
+            zotero_item,
+            key,
+            new_filename,
+            linked_path=linked_path,
+        )
+        if not isinstance(item_data, dict):
             return False
-        if item is not None:
-            target_data = item.setdefault('data', {})
-            target_data['filename'] = latest.get('data', {}).get('filename')
-            target_data['title'] = latest.get('data', {}).get('title')
-            target_data['path'] = latest.get('data', {}).get('path')
-            target_data['dateModified'] = latest.get('data', {}).get('dateModified')
+
+        try:
+            result = zot.update_item(sanitize_zotero_update_payload(item_data))
+        except Exception as exc:
+            if not (used_passed_item and _is_zotero_precondition_failed(exc)):
+                raise
+            logging.info(
+                "[RENOMEIO] Conflito de versão (HTTP 412) ao atualizar anexo %s; recarregando item e tentando novamente.",
+                key,
+            )
+            fresh_item = zot.item(key)
+            if not _has_item_data(fresh_item):
+                logging.warning("[RENOMEIO] Recarga do anexo %s após HTTP 412 não retornou dados válidos.", key)
+                return False
+            retry_data = _prepare_attachment_filename_update(
+                fresh_item,
+                key,
+                new_filename,
+                linked_path=linked_path,
+            )
+            if retry_data is False:
+                return False
+            if retry_data is None:
+                fresh_data = fresh_item.get('data') or {}
+                fresh_version = fresh_item.get('version', fresh_data.get('version'))
+                _sync_in_memory_attachment_item(item, fresh_data, new_version=fresh_version)
+                logging.info("[RENOMEIO] Anexo %s já estava atualizado para '%s' no Zotero.", key, new_filename)
+                return True
+            item_data = retry_data
+            result = zot.update_item(sanitize_zotero_update_payload(item_data))
+
+        if result is False:
+            logging.warning("[RENOMEIO] Zotero não confirmou atualização do anexo %s.", key)
+            return False
+
+        new_version = _extract_last_modified_version(zot)
+        _sync_in_memory_attachment_item(item, item_data, new_version=new_version)
         logging.info("[RENOMEIO] Anexo %s atualizado para '%s'.", key, new_filename)
         return True
     except Exception as exc:
@@ -5362,23 +5027,43 @@ def rename_local_attachment(
     key: str,
     current_path: str,
     new_filename: str,
+    item: dict | None = None,
 ) -> str:
     """Renomeia o anexo local do Zotero e atualiza metadados via API."""
-    if not key or not current_path or not os.path.exists(current_path) or not new_filename:
+    if not is_safe_zotero_key(key) or not current_path or not is_safe_storage_filename(new_filename):
         return current_path
 
-    current_name = os.path.basename(current_path)
-    try:
-        item = zot.item(key)
-    except Exception as exc:
-        logging.warning("[RENOMEIO] Falha ao obter anexo %s: %s", key, exc)
+    key_dir = resolve_local_storage_key_dir(key)
+    confined_current = resolve_confined_path(key_dir, current_path) if key_dir else None
+    if not confined_current or not os.path.exists(confined_current):
+        if key_dir and not confined_current:
+            logging.warning(
+                "[RENOMEIO] Recusado rename local fora de LOCAL_COPY_DIR/%s: '%s'.",
+                key,
+                current_path,
+            )
         return current_path
+
+    current_name = os.path.basename(confined_current)
+    if not _has_item_data(item):
+        try:
+            item = zot.item(key)
+        except Exception as exc:
+            logging.warning("[RENOMEIO] Falha ao obter anexo %s: %s", key, exc)
+            return current_path
 
     if current_name == new_filename:
         update_zotero_attachment_filename(zot, key, new_filename, item)
-        return current_path
+        return confined_current
 
-    dest_path = os.path.join(os.path.dirname(current_path), new_filename)
+    dest_path = resolve_confined_path(key_dir, os.path.dirname(confined_current), new_filename)
+    if not dest_path:
+        logging.warning(
+            "[RENOMEIO] Destino fora de LOCAL_COPY_DIR/%s rejeitado: '%s'.",
+            key,
+            new_filename,
+        )
+        return current_path
     if os.path.exists(dest_path):
         logging.warning(
             "[RENOMEIO] Já existe '%s' ao renomear anexo %s. Mantido nome '%s'.",
@@ -5390,7 +5075,7 @@ def rename_local_attachment(
 
 
     try:
-        os.rename(current_path, dest_path)
+        os.rename(confined_current, dest_path)
     except OSError as exc:
         logging.warning(
             "[RENOMEIO] Não foi possível renomear arquivo local '%s' para '%s': %s",
@@ -5400,10 +5085,10 @@ def rename_local_attachment(
         )
         return current_path
 
-    rename_cache_entry(HASH_CACHE, current_path, dest_path)
+    rename_cache_entry(HASH_CACHE, confined_current, dest_path)
     if not update_zotero_attachment_filename(zot, key, new_filename, item):
-        os.rename(dest_path, current_path)
-        rename_cache_entry(HASH_CACHE, dest_path, current_path)
+        os.rename(dest_path, confined_current)
+        rename_cache_entry(HASH_CACHE, dest_path, confined_current)
         logging.warning(
             "[RENOMEIO] Revertido rename local do anexo %s porque o Zotero não confirmou '%s'.",
             key,
@@ -5413,28 +5098,83 @@ def rename_local_attachment(
     return dest_path
 
 
+def _rename_caso3_local_attachment(
+    zot: zotero.Zotero,
+    canonical_key: str,
+    canonical_path: str,
+    target_name: str,
+    entry: dict,
+    key_to_path: dict[str, str],
+    stats: dict,
+    *,
+    item: dict | None = None,
+    entry_info: dict | None = None,
+    update_entry_info: bool = False,
+    log_message: str | None = None,
+) -> str:
+    """Renomeia o anexo local no CASO 3 e atualiza metadados locais e estatísticas."""
+    updated_path = rename_local_attachment(
+        zot,
+        canonical_key,
+        canonical_path,
+        target_name,
+        item=item,
+    )
+    if updated_path != canonical_path:
+        entry['path'] = updated_path
+        entry['filename'] = target_name
+        key_to_path[canonical_key] = updated_path
+        if update_entry_info and entry_info is not None:
+            entry_info['original'] = target_name
+            entry_info['dateModified'] = datetime.now(UTC).isoformat().replace('+00:00', 'Z')
+        stats['renamed_local'] += 1
+        if log_message:
+            logging.info(log_message, target_name)
+    return updated_path
+
+
 def rename_linked_attachment_file(
     zot: zotero.Zotero,
     key: str,
     current_path: str,
     new_filename: str,
+    item: dict | None = None,
 ) -> str:
     """Renomeia o arquivo real de um linked_file e atualiza o Zotero."""
-    if not key or not current_path or not os.path.exists(current_path) or not new_filename:
+    if not key or not current_path or not is_safe_storage_filename(new_filename):
         return current_path
 
-    current_name = os.path.basename(current_path)
-    try:
-        item = zot.item(key)
-    except Exception as exc:
-        logging.warning("[RENOMEIO] Falha ao obter linked_file %s: %s", key, exc)
+    confined_current = resolve_confined_path(TARGET_FOLDER, current_path)
+    if not confined_current:
+        logging.warning(
+            "[RENOMEIO] Recusado rename de linked_file %s fora de TARGET_FOLDER: '%s'.",
+            key,
+            current_path,
+        )
         return current_path
+    if not os.path.exists(confined_current):
+        return current_path
+
+    current_name = os.path.basename(confined_current)
+    if not _has_item_data(item):
+        try:
+            item = zot.item(key)
+        except Exception as exc:
+            logging.warning("[RENOMEIO] Falha ao obter linked_file %s: %s", key, exc)
+            return current_path
 
     if current_name == new_filename:
-        update_zotero_attachment_filename(zot, key, new_filename, item, linked_path=current_path)
-        return current_path
+        update_zotero_attachment_filename(zot, key, new_filename, item, linked_path=confined_current)
+        return confined_current
 
-    dest_path = os.path.join(os.path.dirname(current_path), new_filename)
+    dest_path = resolve_confined_path(TARGET_FOLDER, os.path.dirname(confined_current), new_filename)
+    if not dest_path:
+        logging.warning(
+            "[RENOMEIO] Destino de linked_file %s fora de TARGET_FOLDER rejeitado: '%s'.",
+            key,
+            new_filename,
+        )
+        return current_path
     if os.path.exists(dest_path):
         logging.warning(
             "[RENOMEIO] Já existe '%s' ao renomear linked_file %s. Mantido nome '%s'.",
@@ -5445,7 +5185,7 @@ def rename_linked_attachment_file(
         return current_path
 
     try:
-        os.rename(current_path, dest_path)
+        os.rename(confined_current, dest_path)
     except OSError as exc:
         logging.warning(
             "[RENOMEIO] Não foi possível renomear linked_file '%s' para '%s': %s",
@@ -5455,10 +5195,10 @@ def rename_linked_attachment_file(
         )
         return current_path
 
-    rename_cache_entry(HASH_CACHE, current_path, dest_path)
+    rename_cache_entry(HASH_CACHE, confined_current, dest_path)
     if not update_zotero_attachment_filename(zot, key, new_filename, item, linked_path=dest_path):
-        os.rename(dest_path, current_path)
-        rename_cache_entry(HASH_CACHE, dest_path, current_path)
+        os.rename(dest_path, confined_current)
+        rename_cache_entry(HASH_CACHE, dest_path, confined_current)
         logging.warning(
             "[RENOMEIO] Revertido rename do linked_file %s porque o Zotero não confirmou '%s'.",
             key,
@@ -5507,6 +5247,52 @@ def build_desktop_recognizer_xpi() -> bytes:
             zinfo = zipfile.ZipInfo(relative, (2026, 1, 1, 0, 0, 0))
             archive.writestr(zinfo, source.read_text(encoding="utf-8"))
     return buffer.getvalue()
+
+
+def _atomic_write_bytes(target_path: Path, data: bytes, mode: int = 0o644) -> None:
+    """Grava bytes de forma atômica no mesmo diretório do arquivo de destino."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            delete=False,
+            dir=target_path.parent,
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+        ) as handle:
+            handle.write(data)
+            temp_path = Path(handle.name)
+        os.chmod(temp_path, mode)
+        os.replace(temp_path, target_path)
+    except Exception:
+        if temp_path is not None and temp_path.exists():
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def write_desktop_recognizer_xpi(output_path: Path | None = None) -> tuple[Path, Path, str]:
+    """Gera de forma determinística e atômica o XPI do plugin e seu arquivo .sha256."""
+    xpi_path = Path(output_path) if output_path is not None else SCRIPT_DIR / "zotero-sync-recognizer.xpi"
+    sha256_path = xpi_path.with_name(f"{xpi_path.name}.sha256")
+
+    payload = build_desktop_recognizer_xpi()
+    digest = hashlib.sha256(payload).hexdigest()
+    checksum_line = f"{digest}  {xpi_path.name}\n"
+
+    _atomic_write_bytes(xpi_path, payload)
+    _atomic_write_bytes(sha256_path, checksum_line.encode("utf-8"))
+    return xpi_path, sha256_path, digest
+
+
+def run_build_xpi_mode() -> int:
+    """Reconstrói zotero-sync-recognizer.xpi e zotero-sync-recognizer.xpi.sha256."""
+    xpi_path, sha256_path, digest = write_desktop_recognizer_xpi()
+    print(f"{digest}  {xpi_path.name}")
+    logging.info("[DESKTOP] XPI gerado em '%s' e checksum em '%s'.", xpi_path, sha256_path)
+    return 0
 
 
 def install_desktop_recognizer_plugin(stats: dict) -> tuple[bool, bool]:
@@ -5753,7 +5539,7 @@ def import_attachment_via_desktop(
 
 def normalize_standalone_attachment_names(
     zot: zotero.Zotero,
-    attachments: List[dict],
+    attachments: list[dict],
     stats: dict,
 ) -> bool:
     """Remove marcadores de cópia de anexos PDF standalone."""
@@ -5773,16 +5559,20 @@ def normalize_standalone_attachment_names(
         current_name = os.path.basename(get_filename_from_item(item) or data.get('title') or '')
         changed_this_item = False
         if data.get('linkMode') == 'linked_file':
+            raw_path = str(data.get('path') or '').strip()
             linked_path = get_attachment_file_path(item)
+            if raw_path and not linked_path:
+                continue
             if linked_path and os.path.exists(linked_path):
-                updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name)
+                updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name, item=item)
                 changed_this_item = updated_path != linked_path
             else:
                 changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
         else:
-            local_path = get_latest_pdf_path(os.path.join(LOCAL_COPY_DIR, key))
+            key_dir = resolve_local_storage_key_dir(key)
+            local_path = get_latest_pdf_path(key_dir) if key_dir else None
             if local_path and os.path.exists(local_path):
-                updated_path = rename_local_attachment(zot, key, local_path, desired_name)
+                updated_path = rename_local_attachment(zot, key, local_path, desired_name, item=item)
                 changed_this_item = updated_path != local_path
             else:
                 changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
@@ -5800,7 +5590,7 @@ def normalize_standalone_attachment_names(
 
 
 def recognize_standalone_pdf_attachments(
-    attachments: List[dict],
+    attachments: list[dict],
     stats: dict,
 ) -> bool:
     """Aciona o Zotero Desktop para reconhecer PDFs standalone."""
@@ -5851,7 +5641,7 @@ def recognize_standalone_pdf_attachments(
     return processed > 0 or fallback_parents > 0
 
 
-def build_item_by_key(items: List[dict]) -> dict[str, dict]:
+def build_item_by_key(items: list[dict]) -> dict[str, dict]:
     """Indexa itens Zotero por key."""
     indexed: dict[str, dict] = {}
     for item in items:
@@ -5907,7 +5697,7 @@ def choose_hash_match_entry(
 
 def enforce_attachment_metadata_filenames(
     zot: zotero.Zotero,
-    attachments: List[dict],
+    attachments: list[dict],
     parent_items_by_key: dict[str, dict],
     stats: dict,
 ) -> bool:
@@ -5932,24 +5722,28 @@ def enforce_attachment_metadata_filenames(
 
         changed_this_item = False
         if data.get('linkMode') == 'linked_file':
+            raw_path = str(data.get('path') or '').strip()
             linked_path = get_attachment_file_path(item)
+            if raw_path and not linked_path:
+                continue
             if linked_path and os.path.exists(linked_path):
-                updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name)
+                updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name, item=item)
                 if updated_path != linked_path:
                     changed_this_item = True
             else:
                 changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
         else:
-            local_path = get_latest_pdf_path(os.path.join(LOCAL_COPY_DIR, key))
+            key_dir = resolve_local_storage_key_dir(key)
+            local_path = get_latest_pdf_path(key_dir) if key_dir else None
             if local_path and os.path.exists(local_path):
                 local_name = os.path.basename(local_path)
                 if local_name != desired_name:
-                    updated_path = rename_local_attachment(zot, key, local_path, desired_name)
+                    updated_path = rename_local_attachment(zot, key, local_path, desired_name, item=item)
                     if updated_path != local_path:
                         stats['renamed_local'] += 1
                         changed_this_item = True
                 else:
-                    changed_this_item = update_zotero_attachment_filename(zot, key, desired_name)
+                    changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
             else:
                 changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
 
@@ -6069,16 +5863,25 @@ def web_cache_enabled() -> bool:
 
 
 def get_web_cache_source_path(item: dict) -> str | None:
-    """Resolve somente uma cópia local já existente, sem baixar conteúdo para o cache."""
+    """Resolve somente uma cópia local já existente dentro dos diretórios permitidos."""
+    data = item.get("data", {})
+    raw_path = str(data.get("path") or "").strip()
     path = get_attachment_file_path(item)
     if path and os.path.isfile(path):
         return path
-    data = item.get("data", {})
-    key = item.get("key") or data.get("key")
-    if not key:
+    if raw_path and not path:
         return None
-    fallback = get_latest_pdf_path(os.path.join(LOCAL_COPY_DIR, key))
-    return fallback if fallback and os.path.isfile(fallback) else None
+    if data.get("linkMode") == "linked_file":
+        return None
+    key = item.get("key") or data.get("key")
+    key_dir = resolve_local_storage_key_dir(key)
+    if not key_dir:
+        return None
+    fallback = get_latest_pdf_path(key_dir)
+    if not fallback:
+        return None
+    confined_fallback = resolve_confined_path(key_dir, fallback)
+    return confined_fallback if confined_fallback and os.path.isfile(confined_fallback) else None
 
 
 def build_web_cache_candidates(
@@ -6122,21 +5925,183 @@ def select_recent_web_cache_candidates(
     budget_bytes: int,
 ) -> tuple[list[dict], int]:
     """Seleciona PDFs recentes por data de adição sem ultrapassar o orçamento."""
+    if budget_bytes <= 0 or not candidates:
+        return [], 0
+
     selected: list[dict] = []
-    selected_bytes = 0
-    for candidate in sorted(
-        candidates,
-        key=itemgetter("date_added", "source_attachment_key"),
-        reverse=True,
-    ):
-        size_bytes = candidate["size_bytes"]
-        if size_bytes <= 0 or size_bytes > budget_bytes:
-            continue
-        if selected_bytes + size_bytes > budget_bytes:
-            continue
-        selected.append(candidate)
-        selected_bytes += size_bytes
-    return selected, selected_bytes
+    remaining_bytes = budget_bytes
+    heappush = heapq.heappush
+    heapreplace = heapq.heapreplace
+    batch_size = 32
+    direct_sort_threshold = 256
+    pool: list[tuple[int, dict]] | None = None
+
+    while True:
+        heap: list[tuple[str, str, int, dict]] = []
+        heap_len = 0
+        min_unseen_size = remaining_bytes + 1
+        root_date = ""
+        root_key = ""
+        root_neg_index = 0
+
+        if pool is None:
+            for index, candidate in enumerate(candidates):
+                size_bytes = candidate["size_bytes"]
+                if size_bytes <= 0 or size_bytes > remaining_bytes:
+                    continue
+                date_added = candidate["date_added"]
+                if heap_len == batch_size:
+                    if date_added < root_date:
+                        if size_bytes < min_unseen_size:
+                            min_unseen_size = size_bytes
+                    elif date_added > root_date:
+                        evicted = heapreplace(
+                            heap,
+                            (date_added, candidate["source_attachment_key"], -index, candidate),
+                        )
+                        evicted_size = evicted[3]["size_bytes"]
+                        if evicted_size < min_unseen_size:
+                            min_unseen_size = evicted_size
+                        root_date, root_key, root_neg_index, _ = heap[0]
+                    else:
+                        source_key = candidate["source_attachment_key"]
+                        neg_index = -index
+                        if source_key > root_key or (
+                            source_key == root_key and neg_index > root_neg_index
+                        ):
+                            evicted = heapreplace(
+                                heap,
+                                (date_added, source_key, neg_index, candidate),
+                            )
+                            evicted_size = evicted[3]["size_bytes"]
+                            if evicted_size < min_unseen_size:
+                                min_unseen_size = evicted_size
+                            root_date, root_key, root_neg_index, _ = heap[0]
+                        elif size_bytes < min_unseen_size:
+                            min_unseen_size = size_bytes
+                else:
+                    heappush(
+                        heap,
+                        (date_added, candidate["source_attachment_key"], -index, candidate),
+                    )
+                    heap_len += 1
+                    if heap_len == batch_size:
+                        root_date, root_key, root_neg_index, _ = heap[0]
+        else:
+            for neg_index, candidate in pool:
+                size_bytes = candidate["size_bytes"]
+                if size_bytes <= 0 or size_bytes > remaining_bytes:
+                    continue
+                date_added = candidate["date_added"]
+                if heap_len == batch_size:
+                    if date_added < root_date:
+                        if size_bytes < min_unseen_size:
+                            min_unseen_size = size_bytes
+                    elif date_added > root_date:
+                        evicted = heapreplace(
+                            heap,
+                            (date_added, candidate["source_attachment_key"], neg_index, candidate),
+                        )
+                        evicted_size = evicted[3]["size_bytes"]
+                        if evicted_size < min_unseen_size:
+                            min_unseen_size = evicted_size
+                        root_date, root_key, root_neg_index, _ = heap[0]
+                    else:
+                        source_key = candidate["source_attachment_key"]
+                        if source_key > root_key or (
+                            source_key == root_key and neg_index > root_neg_index
+                        ):
+                            evicted = heapreplace(
+                                heap,
+                                (date_added, source_key, neg_index, candidate),
+                            )
+                            evicted_size = evicted[3]["size_bytes"]
+                            if evicted_size < min_unseen_size:
+                                min_unseen_size = evicted_size
+                            root_date, root_key, root_neg_index, _ = heap[0]
+                        elif size_bytes < min_unseen_size:
+                            min_unseen_size = size_bytes
+                else:
+                    heappush(
+                        heap,
+                        (date_added, candidate["source_attachment_key"], neg_index, candidate),
+                    )
+                    heap_len += 1
+                    if heap_len == batch_size:
+                        root_date, root_key, root_neg_index, _ = heap[0]
+
+        if not heap:
+            return selected, budget_bytes - remaining_bytes
+
+        heap.sort(reverse=True)
+        for _, _, _, candidate in heap:
+            size_bytes = candidate["size_bytes"]
+            if size_bytes <= remaining_bytes:
+                selected.append(candidate)
+                remaining_bytes -= size_bytes
+                if remaining_bytes == 0:
+                    return selected, budget_bytes
+
+        if remaining_bytes < min_unseen_size:
+            return selected, budget_bytes - remaining_bytes
+
+        cutoff_date, cutoff_key, cutoff_neg_index, _ = heap[-1]
+        next_pool: list[tuple[int, dict]] = []
+        if pool is None:
+            for index, candidate in enumerate(candidates):
+                size_bytes = candidate["size_bytes"]
+                if size_bytes <= 0 or size_bytes > remaining_bytes:
+                    continue
+                date_added = candidate["date_added"]
+                if date_added < cutoff_date:
+                    next_pool.append((-index, candidate))
+                elif date_added == cutoff_date:
+                    source_key = candidate["source_attachment_key"]
+                    neg_index = -index
+                    if source_key < cutoff_key or (
+                        source_key == cutoff_key and neg_index < cutoff_neg_index
+                    ):
+                        next_pool.append((neg_index, candidate))
+        else:
+            for neg_index, candidate in pool:
+                size_bytes = candidate["size_bytes"]
+                if size_bytes <= 0 or size_bytes > remaining_bytes:
+                    continue
+                date_added = candidate["date_added"]
+                if date_added < cutoff_date:
+                    next_pool.append((neg_index, candidate))
+                elif date_added == cutoff_date:
+                    source_key = candidate["source_attachment_key"]
+                    if source_key < cutoff_key or (
+                        source_key == cutoff_key and neg_index < cutoff_neg_index
+                    ):
+                        next_pool.append((neg_index, candidate))
+
+        pool = next_pool
+        if not pool:
+            return selected, budget_bytes - remaining_bytes
+
+        if len(pool) <= direct_sort_threshold:
+            tail = [
+                (
+                    candidate["date_added"],
+                    candidate["source_attachment_key"],
+                    neg_index,
+                    candidate,
+                )
+                for neg_index, candidate in pool
+            ]
+            tail.sort(reverse=True)
+            for _, _, _, candidate in tail:
+                size_bytes = candidate["size_bytes"]
+                if size_bytes <= remaining_bytes:
+                    selected.append(candidate)
+                    remaining_bytes -= size_bytes
+                    if remaining_bytes == 0:
+                        break
+            return selected, budget_bytes - remaining_bytes
+
+        batch_size *= 2
 
 
 def web_cache_source_marker(item: dict) -> tuple[str, str]:
@@ -6341,38 +6306,23 @@ def reconcile_zotero_web_cache(
                         parent_key,
                         cleanup_exc,
                     )
-def build_drive_pdf_index(directory: str, stats: dict | None = None) -> tuple[dict, dict, dict, dict, dict]:
-    """Indexa PDFs atuais do drive por nome, caminho relativo e hash."""
-    name_index: dict[str, str] = {}
-    aggressive_index: dict[str, str] = {}
-    path_index: dict[str, str] = {}
-    path_aggressive_index: dict[str, str] = {}
+def build_drive_hash_index(
+    directory: str,
+    pdf_paths: list[str],
+    stats: dict | None = None,
+) -> dict[str, list[dict]]:
+    """Indexa PDFs do drive por hash SHA-256 a partir de uma lista já coletada."""
     hash_index: dict[str, list[dict]] = {}
-
-    temp_stats = {'folder_total_pdfs': 0, 'folder_checked_pdfs': 0}
-    for path in collect_all_pdfs(directory, temp_stats):
-        filename = os.path.basename(path)
-        relative_path = relpath_from_root(directory, path)
-        norm = normalize_filename(filename)
-        norm_aggressive = normalize_aggressive(filename)
-        rel_norm = normalize_relative_path_key(relative_path)
-        rel_agg = normalize_relative_path_aggressive_key(relative_path)
-        if norm and norm not in name_index:
-            name_index[norm] = path
-        if norm_aggressive and norm_aggressive not in aggressive_index:
-            aggressive_index[norm_aggressive] = path
-        if rel_norm and rel_norm not in path_index:
-            path_index[rel_norm] = path
-        if rel_agg and rel_agg not in path_aggressive_index:
-            path_aggressive_index[rel_agg] = path
-
+    for path in pdf_paths:
         file_hash = compute_sha256(path)
         if not file_hash:
             if stats is not None:
-                stats['recoverable_hash_skips'] += 1
+                stats['recoverable_hash_skips'] = stats.get('recoverable_hash_skips', 0) + 1
             logging.warning("[ZOT->DRIVE] Hash skip recuperável durante índice final: %s", path)
             continue
 
+        filename = os.path.basename(path)
+        relative_path = relpath_from_root(directory, path)
         try:
             mtime = os.path.getmtime(path)
         except OSError:
@@ -6383,6 +6333,20 @@ def build_drive_pdf_index(directory: str, stats: dict | None = None) -> tuple[di
             'relative_path': relative_path,
             'mtime': mtime,
         })
+    return hash_index
+
+
+def build_drive_pdf_index(directory: str, stats: dict | None = None) -> tuple[dict, dict, dict, dict, dict]:
+    """Indexa PDFs atuais do drive por nome, caminho relativo e hash."""
+    temp_stats = {'folder_total_pdfs': 0, 'folder_checked_pdfs': 0}
+    pdf_paths = collect_all_pdfs(directory, temp_stats)
+    (
+        name_index,
+        aggressive_index,
+        path_index,
+        path_aggressive_index,
+    ) = build_drive_name_path_indexes(directory, pdf_paths)
+    hash_index = build_drive_hash_index(directory, pdf_paths, stats)
 
     logging.info(
         "[ZOT->DRIVE] Índice final do drive: %d nomes | %d caminhos | %d hashes únicos.",
@@ -6395,7 +6359,7 @@ def build_drive_pdf_index(directory: str, stats: dict | None = None) -> tuple[di
 
 def build_drive_name_path_indexes(
     directory: str,
-    pdf_paths: List[str] | None = None,
+    pdf_paths: list[str] | None = None,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
     """Indexa o drive por nome e caminho relativo sem calcular hash."""
     name_index: dict[str, str] = {}
@@ -6425,19 +6389,27 @@ def build_drive_name_path_indexes(
 
 def materialize_zotero_attachments_to_drive(
     zot: zotero.Zotero,
-    attachments: List[dict],
+    attachments: list[dict],
     parent_items_by_key: dict[str, dict],
     collection_by_key: dict[str, dict],
     drive_name_index: dict,
     drive_aggressive_index: dict,
     drive_path_index: dict,
     drive_path_aggressive_index: dict,
-    drive_hash_index: dict,
-    key_to_path: Dict[str, str],
+    drive_hash_index: dict | Callable[[], dict],
+    key_to_path: dict[str, str],
     stats: dict,
     tie_conflicts: list[dict[str, str]],
     ) -> None:
     """Materializa no drive PDFs conhecidos pelo Zotero respeitando caminhos de coleção."""
+    resolved_drive_hash_index: dict | None = None if callable(drive_hash_index) else drive_hash_index
+
+    def get_drive_hash_index() -> dict:
+        nonlocal resolved_drive_hash_index
+        if resolved_drive_hash_index is None:
+            resolved_drive_hash_index = drive_hash_index()
+        return resolved_drive_hash_index
+
     seen_keys: set[str] = set()
     protected_canonical_names: set[str] = set()
     for attachment in attachments:
@@ -6502,7 +6474,8 @@ def materialize_zotero_attachments_to_drive(
             logging.warning("[ZOT->DRIVE] Não foi possível calcular hash da origem local para anexo %s.", key)
             continue
 
-        hash_matches = drive_hash_index.get(local_hash, [])
+        active_drive_hash_index = get_drive_hash_index()
+        hash_matches = active_drive_hash_index.get(local_hash, [])
         if hash_matches:
             drive_entry = max(hash_matches, key=lambda entry: entry.get('mtime', 0.0))
             drive_path = drive_entry['path']
@@ -6543,7 +6516,7 @@ def materialize_zotero_attachments_to_drive(
                     metadata_norm_aggressive = normalize_aggressive(metadata_filename)
                     drive_name_index[metadata_norm] = dest_path
                     drive_aggressive_index[metadata_norm_aggressive] = dest_path
-                    drive_hash_index.setdefault(local_hash, []).append({
+                    active_drive_hash_index.setdefault(local_hash, []).append({
                         'path': dest_path,
                         'filename': metadata_filename,
                         'mtime': os.path.getmtime(dest_path),
@@ -6571,7 +6544,7 @@ def materialize_zotero_attachments_to_drive(
                     data['filename'] = metadata_filename
                     data['title'] = metadata_filename
                 if os.path.basename(local_path) != metadata_filename:
-                    updated_path = rename_local_attachment(zot, key, local_path, metadata_filename)
+                    updated_path = rename_local_attachment(zot, key, local_path, metadata_filename, item=item)
                     if updated_path != local_path:
                         key_to_path[key] = updated_path
                         local_path = updated_path
@@ -6593,7 +6566,7 @@ def materialize_zotero_attachments_to_drive(
                     data['filename'] = drive_name
                     data['title'] = drive_name
                 if os.path.basename(local_path) != drive_name:
-                    updated_path = rename_local_attachment(zot, key, local_path, drive_name)
+                    updated_path = rename_local_attachment(zot, key, local_path, drive_name, item=item)
                     if updated_path != local_path:
                         key_to_path[key] = updated_path
                         local_path = updated_path
@@ -6614,7 +6587,7 @@ def materialize_zotero_attachments_to_drive(
                     drive_aggressive_index[norm_aggressive] = new_path
                     logging.info("[ZOT->DRIVE] Nome de cópia no drive consolidado pelo canônico Zotero: '%s'.", filename)
             elif copy_preferred_name == drive_name:
-                updated_path = rename_local_attachment(zot, key, local_path, drive_name)
+                updated_path = rename_local_attachment(zot, key, local_path, drive_name, item=item)
                 if updated_path != local_path:
                     key_to_path[key] = updated_path
                     stats['renamed_local'] += 1
@@ -6629,7 +6602,7 @@ def materialize_zotero_attachments_to_drive(
                     drive_aggressive_index[norm_aggressive] = new_path
                     logging.info("[ZOT->DRIVE] Drive renomeado pelo Zotero mais recente: '%s'.", filename)
             elif drive_mtime > zotero_mtime:
-                updated_path = rename_local_attachment(zot, key, local_path, drive_name)
+                updated_path = rename_local_attachment(zot, key, local_path, drive_name, item=item)
                 if updated_path != local_path:
                     key_to_path[key] = updated_path
                     stats['renamed_local'] += 1
@@ -6667,7 +6640,7 @@ def materialize_zotero_attachments_to_drive(
                 drive_path_index[rel_norm] = dest_path
             if rel_aggressive:
                 drive_path_aggressive_index[rel_aggressive] = dest_path
-            drive_hash_index.setdefault(local_hash, []).append({
+            active_drive_hash_index.setdefault(local_hash, []).append({
                 'path': dest_path,
                 'filename': filename,
                 'relative_path': desired_relpath,
@@ -6680,7 +6653,7 @@ def materialize_zotero_attachments_to_drive(
             logging.error("[ZOT->DRIVE] Falha ao materializar anexo %s em '%s': %s", key, dest_path, exc)
 
 
-def find_ambiguous_drive_names(pdf_paths: List[str], drive_root: str) -> set[str]:
+def find_ambiguous_drive_names(pdf_paths: list[str], drive_root: str) -> set[str]:
     """Nomes de PDF (normalização agressiva) presentes em mais de uma pasta do drive.
 
     Para esses nomes o caminho físico não identifica a coleção do item: a mesma
@@ -6698,16 +6671,17 @@ def find_ambiguous_drive_names(pdf_paths: List[str], drive_root: str) -> set[str
 
 def reconcile_drive_collection_paths(
     zot: zotero.Zotero,
-    attachments: List[dict],
+    attachments: list[dict],
     parent_items_by_key: dict[str, dict],
     collection_by_key: dict[str, dict],
     collection_path_to_key: dict[str, str],
     drive_name_index: dict[str, str],
     drive_aggressive_index: dict[str, str],
-    key_to_path: Dict[str, str],
+    key_to_path: dict[str, str],
     stats: dict,
     ambiguous_drive_names: set[str],
     move_evidence: dict[tuple[str, str], set] | None = None,
+    mutate_items: bool = True,
 ) -> None:
     """Alinha a coleção do Zotero ao caminho real já existente no drive quando houver conteúdo."""
     stats.setdefault('drive_authoritative_collection_updates', 0)
@@ -6765,6 +6739,7 @@ def reconcile_drive_collection_paths(
             drive_collection_key,
             collection_by_key,
             item=target_item,
+            mutate_item=mutate_items,
         ):
             stats['drive_authoritative_collection_updates'] += 1
             if move_evidence is not None:
@@ -6825,7 +6800,7 @@ def obsidian_is_windows_noop(kind: str) -> bool:
     return kind == "windows" and os.name != "nt"
 
 
-def parse_path_map_entries(entries: List[str] | None) -> List[Tuple[str, str]]:
+def parse_path_map_entries(entries: list[str] | None) -> list[tuple[str, str]]:
     pairs: list[tuple[str, str]] = []
     for raw in entries or []:
         if "=" not in raw:
@@ -6839,7 +6814,7 @@ def parse_path_map_entries(entries: List[str] | None) -> List[Tuple[str, str]]:
     return pairs
 
 
-def _match_path_prefix(text: str, pairs: List[Tuple[str, str]]) -> Tuple[str, str | None]:
+def _match_path_prefix(text: str, pairs: list[tuple[str, str]]) -> tuple[str, str | None]:
     if path_has_parent_traversal(text):
         raise ValueError(f"Caminho contém segmento '..' ou caractere inválido: {text!r}")
     normalized_text = text.replace("\\", "/")
@@ -6863,11 +6838,6 @@ def _match_path_prefix(text: str, pairs: List[Tuple[str, str]]) -> Tuple[str, st
     return text, None
 
 
-def replace_path_prefix(text: str, pairs: List[Tuple[str, str]]) -> str:
-    mapped, _ = _match_path_prefix(text, pairs)
-    return mapped
-
-
 def default_windows_obsidian_app_dir() -> Path:
     if os.name != "nt":
         obsidian_fail("Diretório padrão do Windows só é resolvido no próprio Windows")
@@ -6881,7 +6851,7 @@ def windows_style_path(path: str) -> str:
     return path.replace("/", "\\\\")
 
 
-def resolve_obsidian_app_dir(kind: str, explicit_app_dir: str | None) -> Tuple[str, Path]:
+def resolve_obsidian_app_dir(kind: str, explicit_app_dir: str | None) -> tuple[str, Path]:
     if explicit_app_dir:
         return kind, Path(explicit_app_dir).expanduser()
 
@@ -6929,6 +6899,8 @@ def write_json_file(path: Path, payload: dict, dry_run: bool) -> None:
 
 
 def backup_existing_path(path: Path, dry_run: bool) -> Path | None:
+    if path.is_symlink():
+        obsidian_fail(f"Symlink não permitido em destino: {path}")
     if not path.exists():
         return None
     backup = path.parent / f"{path.name}.backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
@@ -6969,9 +6941,58 @@ def copy_tree_checked(src: Path, dst: Path, dry_run: bool) -> None:
     shutil.copytree(src, dst, dirs_exist_ok=True)
 
 
-def copy_file_checked(src: Path, dst: Path, dry_run: bool) -> None:
+def _validate_path_parents_no_symlinks(
+    path: Path,
+    label: str,
+    allowed_root: Path | None = None,
+) -> None:
+    if allowed_root is not None and allowed_root.is_symlink():
+        obsidian_fail(f"Symlink não permitido em {label}: {allowed_root}")
+    resolved_root = allowed_root.resolve() if allowed_root is not None else None
+    for parent in path.parents:
+        if parent.is_symlink():
+            obsidian_fail(f"Symlink não permitido em {label}: {parent}")
+        if resolved_root is not None and (
+            parent == allowed_root or (parent.exists() and parent.resolve() == resolved_root)
+        ):
+            break
+
+
+def copy_file_checked(
+    src: Path,
+    dst: Path,
+    dry_run: bool,
+    allowed_src_root: Path | None = None,
+    allowed_dst_root: Path | None = None,
+) -> None:
+    if src.is_symlink():
+        obsidian_fail(f"Symlink não permitido em origem: {src}")
+    if dst.is_symlink():
+        obsidian_fail(f"Symlink não permitido em destino: {dst}")
+    _validate_path_parents_no_symlinks(src, "origem", allowed_src_root)
+    _validate_path_parents_no_symlinks(dst, "destino", allowed_dst_root)
     if not src.exists():
         obsidian_fail(f"Arquivo origem não encontrado: {src}")
+    if not src.is_file():
+        obsidian_fail(f"Arquivo origem inválido (não é arquivo regular): {src}")
+
+    if allowed_src_root is not None:
+        resolved_src_root = allowed_src_root.resolve()
+        resolved_src = src.resolve()
+        if not resolved_src.is_relative_to(resolved_src_root):
+            obsidian_fail(
+                f"Arquivo origem ({resolved_src}) escapa da raiz permitida ({resolved_src_root})"
+            )
+
+    if allowed_dst_root is not None:
+        resolved_dst_root = allowed_dst_root.resolve()
+        resolved_dst_parent = dst.parent.resolve()
+        resolved_dst = dst.resolve()
+        if not resolved_dst_parent.is_relative_to(resolved_dst_root) or not resolved_dst.is_relative_to(resolved_dst_root):
+            obsidian_fail(
+                f"Arquivo destino ({resolved_dst}) escapa da raiz permitida ({resolved_dst_root})"
+            )
+
     if dry_run:
         obsidian_log(f"[dry-run] copiar arquivo {src} -> {dst}")
         return
@@ -7092,12 +7113,12 @@ def relpath_from_root(root: str | Path, path: str | Path) -> str:
     return os.path.relpath(os.path.abspath(path), os.path.abspath(root)).replace(os.sep, "/")
 
 
-def fetch_zotero_collections(zot: zotero.Zotero) -> List[dict]:
+def fetch_zotero_collections(zot: zotero.Zotero) -> list[dict]:
     """Busca todas as coleções visíveis da biblioteca."""
     return zot.everything(zot.collections())
 
 
-def build_collection_path_model(collections: List[dict]) -> tuple[dict[str, dict], dict[str | None, list[str]], dict[str, str]]:
+def build_collection_path_model(collections: list[dict]) -> tuple[dict[str, dict], dict[str | None, list[str]], dict[str, str]]:
     """Monta o modelo de caminhos de coleção a partir da hierarquia do Zotero."""
     by_key: dict[str, dict] = {}
     children: dict[str | None, list[str]] = {}
@@ -7149,7 +7170,7 @@ def build_collection_path_model(collections: List[dict]) -> tuple[dict[str, dict
 
 
 def select_primary_collection_key(
-    collection_keys: List[str],
+    collection_keys: list[str],
     collection_by_key: dict[str, dict],
     preferred_key: str | None = None,
 ) -> str | None:
@@ -7165,7 +7186,7 @@ def select_primary_collection_key(
 def item_collection_keys_from_context(
     item: dict,
     parent_items_by_key: dict[str, dict],
-) -> List[str]:
+) -> list[str]:
     """Retorna coleções relevantes de um anexo, priorizando o pai bibliográfico."""
     data = item.get("data", {})
     parent_key = data.get("parentItem")
@@ -7232,26 +7253,13 @@ def ensure_unified_vault_collection_directories(
             stats["created_unified_vault_collection_dirs"] += 1
 
 
-
-def ensure_directory_exists(path: str | Path, stats: dict | None = None, counter_key: str | None = None) -> bool:
-    """Cria diretório somente quando necessário e atualiza contador opcional."""
-    path = str(path)
-    if os.path.isdir(path):
-        return False
-    os.makedirs(path, exist_ok=True)
-    if stats is not None and counter_key:
-        stats[counter_key] = stats.get(counter_key, 0) + 1
-    return True
-
-
-
-
 def sync_item_collections_to_drive_collection(
     zot: zotero.Zotero,
     item_key: str,
     drive_collection_key: str | None,
     collection_by_key: dict[str, dict],
     item: dict | None = None,
+    mutate_item: bool = True,
 ) -> bool:
     """Torna a coleção do drive a fonte de verdade entre as coleções espelhadas."""
     if not item_key or not drive_collection_key or drive_collection_key not in collection_by_key:
@@ -7285,7 +7293,7 @@ def sync_item_collections_to_drive_collection(
             return False
         item_data["collections"] = new_collections
         zot.update_item(sanitize_zotero_update_payload(item_data))
-        if item is not None:
+        if item is not None and mutate_item:
             item["data"] = item_data
         logging.info(
             "[COLLECTION] Item %s agora segue a coleção do drive %s (antes=%s, depois=%s).",
@@ -7316,6 +7324,25 @@ def normalize_duplicate_collection_core_name(name: str) -> str:
 
 def _collection_version(collection: dict) -> int | None:
     return collection.get('version') or (collection.get('data') or {}).get('version')
+
+
+def _collection_has_items(
+    zot: zotero.Zotero,
+    collection: dict | None,
+    key: str | None = None,
+) -> bool:
+    """Retorna True se a coleção tem itens, usando meta.numItems > 0 antes da API.
+
+    Só faz curto-circuito para ocupado quando ``meta.numItems`` é inteiro positivo
+    (excluindo ``bool``). Quando ``meta.numItems`` é 0, ausente ou inválido, confirma
+    com ``zot.collection_items(key, limit=1)`` antes de permitir qualquer remoção.
+    """
+    meta = collection.get('meta') if isinstance(collection, dict) else None
+    num_items = meta.get('numItems') if isinstance(meta, dict) else None
+    if isinstance(num_items, int) and not isinstance(num_items, bool) and num_items > 0:
+        return True
+    col_key = key if key is not None else (collection.get('key') if isinstance(collection, dict) else None)
+    return bool(zot.collection_items(col_key, limit=1))
 
 
 def _delete_empty_collection(
@@ -7360,7 +7387,7 @@ def _delete_empty_collection(
 
 def cleanup_empty_duplicate_zotero_collections(
     zot: zotero.Zotero,
-    collections: List[dict],
+    collections: list[dict],
     stats: dict,
 ) -> bool:
     """Apaga duplicatas vazias de uma coleção irmã, só quando o nome tem sufixo [Autor].
@@ -7389,7 +7416,7 @@ def cleanup_empty_duplicate_zotero_collections(
         occupied: list[dict] = []
         empty: list[dict] = []
         for col in members:
-            if col['key'] in parents_with_children or zot.collection_items(col['key'], limit=1):
+            if col['key'] in parents_with_children or _collection_has_items(zot, col):
                 occupied.append(col)
             else:
                 empty.append(col)
@@ -7408,7 +7435,7 @@ def cleanup_empty_duplicate_zotero_collections(
 
 def merge_drive_renamed_collections(
     zot: zotero.Zotero,
-    collections: List[dict],
+    collections: list[dict],
     drive_root: str,
     move_evidence: dict[tuple[str, str], set],
     stats: dict,
@@ -7448,7 +7475,7 @@ def merge_drive_renamed_collections(
         new_dir = os.path.join(drive_root, *path_by_key[new['key']]['relative_parts'])
         old_dir_empty = not os.path.isdir(old_dir) or not os.listdir(old_dir)
         new_dir_has_content = os.path.isdir(new_dir) and bool(os.listdir(new_dir))
-        if not old_dir_empty or not new_dir_has_content or zot.collection_items(old_key, limit=1):
+        if not old_dir_empty or not new_dir_has_content or _collection_has_items(zot, old, key=old_key):
             stats['skipped_drive_renamed_collections'] += 1
             continue
         if not _delete_empty_collection(zot, old, 'renomeada no drive', stats):
@@ -7593,7 +7620,7 @@ def _remove_empty_tree(path: str) -> bool:
     return True
 
 
-def rename_cache_prefix(cache: Dict[str, dict], old_dir: str, new_dir: str) -> int:
+def rename_cache_prefix(cache: dict[str, dict], old_dir: str, new_dir: str) -> int:
     """Move no cache de hash todas as entradas de uma pasta renomeada, sem rehashear."""
     old_prefix = _normalize_cache_path(old_dir).rstrip(os.sep) + os.sep
     new_prefix = _normalize_cache_path(new_dir).rstrip(os.sep) + os.sep
@@ -7625,7 +7652,7 @@ def drive_ledger_is_healthy(drive_root: str | Path, ledger: dict[str, str]) -> b
 
 
 def build_collection_pdf_names(
-    attachments: List[dict],
+    attachments: list[dict],
     parent_items_by_key: dict[str, dict],
 ) -> dict[str, set[str]]:
     """Nomes normalizados dos PDFs de cada coleção, pelo nome original e pelo canônico."""
@@ -7781,7 +7808,7 @@ def plan_collection_folder_actions(
 def apply_collection_folder_actions(
     zot: zotero.Zotero,
     actions: list[dict],
-    collections: List[dict],
+    collections: list[dict],
     drive_root: str | Path,
     stats: dict,
     dry_run: bool = False,
@@ -7884,7 +7911,7 @@ def apply_collection_folder_actions(
             if raw is None:
                 continue
             try:
-                occupied = bool(zot.collection_items(key, limit=1))
+                occupied = _collection_has_items(zot, raw, key=key)
             except Exception as exc:
                 stats['folder_sync_errors'] += 1
                 logging.warning("%s Não foi possível checar a coleção %s: %s", prefix, key, exc)
@@ -7913,8 +7940,8 @@ def apply_collection_folder_actions(
 
 def reconcile_collection_folder_renames(
     zot: zotero.Zotero,
-    collections: List[dict],
-    attachments: List[dict],
+    collections: list[dict],
+    attachments: list[dict],
     parent_items_by_key: dict[str, dict],
     drive_root: str | Path,
     stats: dict,
@@ -7967,7 +7994,7 @@ def reconcile_collection_folder_renames(
 
 def prune_superseded_collections(
     zot: zotero.Zotero,
-    collections: List[dict],
+    collections: list[dict],
     drive_root: str | Path,
     move_evidence: dict[tuple[str, str], set],
     stats: dict,
@@ -7997,6 +8024,24 @@ def write_folder_ledger_if_clean(
     return sync_registered_folders_state(drive_root, collection_by_key)
 
 
+def nonempty_directory_paths_from_files(root: str | Path, file_paths: list[str]) -> list[str]:
+    """Deriva diretórios relativos que contêm PDFs a partir de uma lista de caminhos já coletada."""
+    root_abs = os.path.abspath(str(root))
+    discovered: set[str] = set()
+    for file_path in file_paths:
+        if not file_path or not file_path.lower().endswith('.pdf'):
+            continue
+        parent_dir = os.path.dirname(os.path.abspath(file_path))
+        relative_dir = relpath_from_root(root_abs, parent_dir)
+        if not relative_dir or relative_dir == '.' or relative_dir == '..' or relative_dir.startswith('../'):
+            continue
+        parts = [part for part in relative_dir.split('/') if part]
+        if any(_is_skipped_drive_dir(part) for part in parts):
+            continue
+        discovered.add(relative_dir)
+    return sorted(discovered, key=lambda value: (value.count('/'), value.casefold()))
+
+
 def collect_nonempty_directory_paths(root: str | Path) -> list[str]:
     """Lista diretórios relativos que contêm PDFs, ignorando pastas ocultas e notas do vault."""
     root = os.path.abspath(str(root))
@@ -8004,7 +8049,7 @@ def collect_nonempty_directory_paths(root: str | Path) -> list[str]:
         return []
     discovered: set[str] = set()
     for current_root, dirnames, filenames in os.walk(root):
-        dirnames[:] = [name for name in dirnames if not name.startswith('.') and name not in {'__pycache__'}]
+        dirnames[:] = [name for name in dirnames if not _is_skipped_drive_dir(name)]
         relative_dir = relpath_from_root(root, current_root)
         has_pdfs = any(name.lower().endswith('.pdf') for name in filenames)
         if has_pdfs and relative_dir != '.':
@@ -8018,11 +8063,17 @@ def ensure_drive_content_collections(
     collection_by_key: dict[str, dict],
     collection_path_to_key: dict[str, str],
     stats: dict,
+    drive_scan: 'DriveScan | None' = None,
 ) -> bool:
     """Cria coleções Zotero ausentes para pastas não vazias já existentes no drive."""
     stats.setdefault('created_zotero_collections_from_drive', 0)
     changed = False
-    for relative_path in collect_nonempty_directory_paths(drive_root):
+    relative_dirs = (
+        nonempty_directory_paths_from_files(drive_root, drive_scan.paths())
+        if drive_scan is not None
+        else collect_nonempty_directory_paths(drive_root)
+    )
+    for relative_path in relative_dirs:
         normalized = normalize_relative_path_key(relative_path)
         if not normalized or normalized in collection_path_to_key:
             continue
@@ -8085,7 +8136,7 @@ def ensure_drive_content_collections(
     return changed
 
 def build_expected_attachment_path_indexes(
-    attachments: List[dict],
+    attachments: list[dict],
     parent_items_by_key: dict[str, dict],
     collection_by_key: dict[str, dict],
 ) -> tuple[dict[str, dict], dict[str, dict]]:
@@ -8119,34 +8170,6 @@ def build_expected_attachment_path_indexes(
         if rel_aggressive and rel_aggressive not in path_aggressive_index:
             path_aggressive_index[rel_aggressive] = info
     return path_index, path_aggressive_index
-
-
-
-def update_item_collection_membership(
-    zot: zotero.Zotero,
-    item_key: str,
-    collection_key: str | None,
-    item: dict | None = None,
-) -> bool:
-    """Adiciona item a uma coleção se ainda não estiver nela."""
-    if not item_key or not collection_key:
-        return False
-    try:
-        current_item = item if item and item.get("data") else zot.item(item_key)
-        item_data = dict(current_item.get("data") or current_item)
-        collections = list(item_data.get("collections") or [])
-        if collection_key in collections:
-            return False
-        item_data["collections"] = sorted(set(collections + [collection_key]))
-        zot.update_item(sanitize_zotero_update_payload(item_data))
-        if item is not None:
-            item.setdefault("data", {})["collections"] = item_data["collections"]
-        logging.info("[COLLECTION] Item %s adicionado à coleção %s.", item_key, collection_key)
-        return True
-    except Exception as exc:
-        logging.warning("[COLLECTION] Falha ao adicionar item %s à coleção %s: %s", item_key, collection_key, exc)
-        return False
-
 
 
 def resolve_unified_vault_root() -> Path:
@@ -8216,24 +8239,46 @@ def run_obsidian_verify_mode(args: argparse.Namespace) -> None:
         obsidian_fail("Verificação falhou em modo --strict")
 
 
+def resolve_cli_dry_run(args: argparse.Namespace) -> bool:
+    """Resolve se um subcomando mutável deve rodar em modo dry-run (padrão seguro).
+
+    Subcomandos registrados via `add_dry_run_apply_flags` sempre expõem `args.apply`
+    e `args.dry_run`, rodando em dry-run salvo quando `--apply` é passado.
+    Chamadores programáticos legados sem `args.apply` preservam o comportamento de `args.dry_run`.
+    """
+    if hasattr(args, "apply"):
+        return bool(getattr(args, "dry_run", False)) or not bool(getattr(args, "apply", False))
+    return bool(getattr(args, "dry_run", True))
+
+
 def run_obsidian_export_mode(args: argparse.Namespace) -> None:
     if obsidian_is_windows_noop(args.source):
         obsidian_log("source=windows em Linux, nenhuma ação executada (no-op)")
         return
+    dry_run = resolve_cli_dry_run(args)
+    obsidian_log(f"Modo (export): {'DRY-RUN (simulação)' if dry_run else 'APPLY (execução real)'}")
     source_kind, app_dir = resolve_obsidian_app_dir(args.source, args.app_dir)
+    if app_dir.is_symlink():
+        obsidian_fail(f"Symlink não permitido em origem: {app_dir}")
     source_report = inspect_obsidian_config(source_kind, app_dir)
     print_obsidian_report("Pré-verificação (export)", source_report)
     if not source_report["ready"]:
         obsidian_fail("Configuração de origem inválida para exportar")
 
     obsidian_json_path = app_dir / "obsidian.json"
+    if obsidian_json_path.is_symlink():
+        obsidian_fail(f"Symlink não permitido em origem: {obsidian_json_path}")
     obsidian_json = read_json_file(obsidian_json_path)
     vaults_info = obsidian_json.get("vaults", {})
     if not isinstance(vaults_info, dict):
         obsidian_fail("campo 'vaults' não é objeto no obsidian.json de origem")
 
     out_dir = Path(args.out).expanduser()
+    if out_dir.is_symlink():
+        obsidian_fail(f"Symlink não permitido em destino: {out_dir}")
     app_bundle = out_dir / "app"
+    if app_bundle.is_symlink():
+        obsidian_fail(f"Symlink não permitido em destino: {app_bundle}")
     vaults_bundle = out_dir / "vaults"
     validated_vaults: list[tuple[str, dict, Path]] = []
     for vault_id, info in vaults_info.items():
@@ -8247,11 +8292,19 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
 
     if out_dir.exists() and not args.force:
         obsidian_fail(f"Diretório de saída já existe: {out_dir}. Use --force para sobrescrever")
-    if out_dir.exists() and args.force and not args.dry_run:
+    if out_dir.exists() and args.force and not dry_run:
         shutil.rmtree(out_dir)
 
-    for candidate in app_dir.glob("*.json"):
-        copy_file_checked(candidate, app_bundle / candidate.name, args.dry_run)
+    resolved_app_dir = app_dir.resolve()
+    resolved_app_bundle = app_bundle.resolve()
+    for candidate in sorted(app_dir.glob("*.json")):
+        copy_file_checked(
+            candidate,
+            app_bundle / candidate.name,
+            dry_run,
+            allowed_src_root=resolved_app_dir,
+            allowed_dst_root=resolved_app_bundle,
+        )
 
     exported = 0
     skipped = 0
@@ -8263,30 +8316,36 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
         except ValueError as exc:
             obsidian_fail(str(exc))
         if obsidian_dir.exists():
-            copy_tree_checked(obsidian_dir, bundle_target, args.dry_run)
+            copy_tree_checked(obsidian_dir, bundle_target, dry_run)
             exported += 1
         else:
             skipped += 1
             obsidian_log(f"Aviso: vault '{vault_id}' sem pasta .obsidian em {obsidian_dir}")
 
     manifest = {
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": datetime.now(UTC).isoformat(),
         "source_kind": source_kind,
         "source_app_dir": str(app_dir),
         "vault_count": len(vaults_info),
         "exported_vault_count": exported,
         "skipped_vault_count": skipped,
     }
-    write_json_file(out_dir / "manifest.json", manifest, args.dry_run)
+    write_json_file(out_dir / "manifest.json", manifest, dry_run)
     obsidian_log(f"Bundle exportado em: {out_dir}")
     obsidian_log(f"Vaults exportados: {exported}, ignorados: {skipped}")
+    if dry_run:
+        obsidian_log(
+            f"[DRY-RUN] Simulação concluída: nenhum arquivo foi escrito. "
+            f"Para aplicar de fato, rode novamente com --apply "
+            f"(ex.: python3 {Path(__file__).name} obsidian-export --out {args.out} --apply)."
+        )
 
 
 def resolve_target_vault_path_with_root(
     original_path: str,
     target_kind: str,
-    map_pairs: List[Tuple[str, str]],
-) -> Tuple[str, str | None]:
+    map_pairs: list[tuple[str, str]],
+) -> tuple[str, str | None]:
     mapped, matched_root = _match_path_prefix(original_path, map_pairs)
     if target_kind == "windows":
         mapped = windows_style_path(mapped)
@@ -8294,14 +8353,6 @@ def resolve_target_vault_path_with_root(
             matched_root = windows_style_path(matched_root)
     return mapped, matched_root
 
-
-def resolve_target_vault_path(
-    original_path: str,
-    target_kind: str,
-    map_pairs: List[Tuple[str, str]],
-) -> str:
-    mapped, _ = resolve_target_vault_path_with_root(original_path, target_kind, map_pairs)
-    return mapped
 
 def ensure_unified_vault_registry_entry(
     vaults: dict[str, dict],
@@ -8317,7 +8368,7 @@ def ensure_unified_vault_registry_entry(
     vault_id = hashlib.sha256(normalized_root.encode("utf-8")).hexdigest()[:16]
     merged[vault_id] = {
         "path": normalized_root,
-        "ts": int(datetime.now(timezone.utc).timestamp() * 1000),
+        "ts": int(datetime.now(UTC).timestamp() * 1000),
     }
     return merged, True
 
@@ -8327,18 +8378,32 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
         obsidian_log("target=windows em Linux, nenhuma ação executada (no-op)")
         return
 
+    dry_run = resolve_cli_dry_run(args)
+    obsidian_log(f"Modo (apply): {'DRY-RUN (simulação)' if dry_run else 'APPLY (execução real)'}")
+
     bundle_dir = Path(args.bundle).expanduser()
+    if bundle_dir.is_symlink():
+        obsidian_fail(f"Symlink não permitido em origem: {bundle_dir}")
     if not bundle_dir.exists():
         obsidian_fail(f"Bundle não encontrado: {bundle_dir}")
     app_bundle = bundle_dir / "app"
+    if app_bundle.is_symlink():
+        obsidian_fail(f"Symlink não permitido em origem: {app_bundle}")
     vaults_bundle = bundle_dir / "vaults"
-    source_obsidian_json = read_json_file(app_bundle / "obsidian.json")
+    source_obsidian_json_path = app_bundle / "obsidian.json"
+    if source_obsidian_json_path.is_symlink():
+        obsidian_fail(f"Symlink não permitido em origem: {source_obsidian_json_path}")
+    source_obsidian_json = read_json_file(source_obsidian_json_path)
 
     target_kind, target_app_dir = resolve_obsidian_app_dir(args.target, args.app_dir)
+    if target_app_dir.is_symlink():
+        obsidian_fail(f"Symlink não permitido em destino: {target_app_dir}")
     map_pairs = parse_path_map_entries(args.map)
     pre_report = inspect_obsidian_config(target_kind, target_app_dir)
     print_obsidian_report("Pré-verificação (apply)", pre_report)
     target_obsidian_json_path = target_app_dir / "obsidian.json"
+    if target_obsidian_json_path.is_symlink():
+        obsidian_fail(f"Symlink não permitido em destino: {target_obsidian_json_path}")
     existing_vaults: dict[str, dict] = {}
     if target_obsidian_json_path.exists():
         existing_payload = read_json_file(target_obsidian_json_path)
@@ -8424,19 +8489,27 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
         prepared_vaults.append((vault_id, vault_info, mapped_path, local_vault_path, source_obsidian_dir))
 
     if target_app_dir.exists():
-        for existing_json in target_app_dir.glob("*.json"):
-            backup_existing_path(existing_json, args.dry_run)
+        for existing_json in sorted(target_app_dir.glob("*.json")):
+            backup_existing_path(existing_json, dry_run)
 
-    for bundled_json in app_bundle.glob("*.json"):
+    resolved_app_bundle = app_bundle.resolve()
+    resolved_target_app_dir = target_app_dir.resolve()
+    for bundled_json in sorted(app_bundle.glob("*.json")):
         if bundled_json.name == "obsidian.json":
             continue
-        copy_file_checked(bundled_json, target_app_dir / bundled_json.name, args.dry_run)
+        copy_file_checked(
+            bundled_json,
+            target_app_dir / bundled_json.name,
+            dry_run,
+            allowed_src_root=resolved_app_bundle,
+            allowed_dst_root=resolved_target_app_dir,
+        )
 
     target_vaults: dict[str, dict] = copy.deepcopy(existing_vaults)
     for vault_id, vault_info, mapped_path, local_vault_path, _ in prepared_vaults:
         if not local_vault_path.exists():
             if args.create_missing_vaults:
-                if args.dry_run:
+                if dry_run:
                     obsidian_log(f"[dry-run] criar vault ausente: {local_vault_path}")
                 else:
                     local_vault_path.mkdir(parents=True, exist_ok=True)
@@ -8451,13 +8524,13 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
             obsidian_fail(
                 f"Pasta .obsidian inválida ou fora do vault '{vault_id}': {target_obsidian_dir}"
             )
-        backup_existing_path(target_obsidian_dir, args.dry_run)
+        backup_existing_path(target_obsidian_dir, dry_run)
         try:
             source_obsidian_dir = resolve_obsidian_bundle_obsidian_dir(vaults_bundle, vault_id)
         except ValueError as exc:
             obsidian_fail(str(exc))
         if source_obsidian_dir.exists():
-            copy_tree_checked(source_obsidian_dir, target_obsidian_dir, args.dry_run)
+            copy_tree_checked(source_obsidian_dir, target_obsidian_dir, dry_run)
         else:
             obsidian_log(f"Aviso: bundle sem .obsidian para vault '{vault_id}'")
 
@@ -8477,24 +8550,36 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
         **source_obsidian_json,
         "vaults": target_vaults,
     }
-    write_json_file(target_obsidian_json_path, rewritten, args.dry_run)
+    write_json_file(target_obsidian_json_path, rewritten, dry_run)
     post_report = inspect_obsidian_config(target_kind, target_app_dir)
     print_obsidian_report("Pós-verificação (apply)", post_report)
     obsidian_log(f"Configuração aplicada em: {target_app_dir}")
     obsidian_log(f"Vaults configurados: {len(target_vaults)}")
+    if dry_run and not getattr(args, "_suppress_dry_run_reminder", False):
+        obsidian_log(
+            f"[DRY-RUN] Simulação concluída: nenhuma alteração foi gravada. "
+            f"Para aplicar de fato, rode novamente com --apply "
+            f"(ex.: python3 {Path(__file__).name} obsidian-apply --bundle {args.bundle} --apply)."
+        )
 
 
 def run_obsidian_mirror_mode(args: argparse.Namespace) -> None:
-    apply_changes = args.apply and not args.dry_run
+    dry_run = resolve_cli_dry_run(args)
+    apply_changes = not dry_run
     obsidian_log("Conectando ao Zotero para espelhar coleções no vault unificado...")
     zot = connect_zotero_client()
     target_root = resolve_unified_vault_root()
     mirror_zotero_collections_to_obsidian(zot, target_root, apply_changes)
+    if dry_run and not getattr(args, "_suppress_dry_run_reminder", False):
+        obsidian_log(
+            f"[DRY-RUN] Simulação concluída: nenhuma pasta foi criada. "
+            f"Para aplicar de fato, rode: python3 {Path(__file__).name} obsidian-mirror --apply"
+        )
 
 
 def run_obsidian_setup_mode(args: argparse.Namespace) -> None:
     load_config()
-    dry_run = args.dry_run or not args.apply
+    dry_run = resolve_cli_dry_run(args)
     apply_args = argparse.Namespace(
         target=args.target,
         app_dir=args.app_dir,
@@ -8502,16 +8587,25 @@ def run_obsidian_setup_mode(args: argparse.Namespace) -> None:
         map=args.map,
         create_missing_vaults=args.create_missing_vaults,
         dry_run=dry_run,
+        apply=not dry_run,
+        _suppress_dry_run_reminder=True,
     )
     mirror_args = argparse.Namespace(
         dry_run=dry_run,
-        apply=args.apply,
+        apply=not dry_run,
+        _suppress_dry_run_reminder=True,
     )
     run_obsidian_apply_mode(apply_args)
     if getattr(args, "skip_mirror", False):
         obsidian_log("Espelho de coleções ignorado (--skip-mirror).")
-        return
-    run_obsidian_mirror_mode(mirror_args)
+    else:
+        run_obsidian_mirror_mode(mirror_args)
+    if dry_run:
+        obsidian_log(
+            f"[DRY-RUN] Simulação concluída: nenhuma alteração foi aplicada. "
+            f"Para aplicar de fato, rode novamente com --apply "
+            f"(ex.: python3 {Path(__file__).name} obsidian-setup --bundle {args.bundle} --apply)."
+        )
 
 
 def run_bootstrap() -> None:
@@ -8562,7 +8656,6 @@ def run_bootstrap() -> None:
     py_deps = ["pyzotero", "python-dotenv"]
     missing_py = []
     for pkg in py_deps:
-        mod_name = pkg.replace("-", "_")
         try:
             import_name = "dotenv" if pkg == "python-dotenv" else pkg
             importlib.import_module(import_name)
@@ -8578,11 +8671,7 @@ def run_bootstrap() -> None:
     # --- Step 3: rclone mount ---
     print("3/6  Mount do Google Drive (rclone)")
     print("-" * 40)
-    rclone_svc = subprocess.run(
-        ["systemctl", "--user", "is-active", "rclone-google-drive.service"],
-        capture_output=True, text=True,
-    )
-    if rclone_svc.stdout.strip() == "active":
+    if _query_systemd_user_unit("is-active", "rclone-google-drive.service") == "active":
         print("  ✔ rclone-google-drive.service: active")
     else:
         print("  ✗ rclone-google-drive.service: não encontrado ou inativo")
@@ -8612,24 +8701,26 @@ def run_bootstrap() -> None:
         print()
         print("  Criando .env interativamente...")
         try:
-            lib_id = input("    ZOTERO_LIBRARY_ID (número): ").strip()
-            api_key = input("    ZOTERO_API_KEY: ").strip()
-            target = input(
-                f"    Pasta de sync [{drive_path}]: "
-            ).strip() or str(drive_path)
-            config_dir.mkdir(parents=True, exist_ok=True)
-            env_content = (
-                f"ZOTERO_LIBRARY_ID={lib_id}\n"
-                f"ZOTERO_LIBRARY_TYPE=user\n"
-                f"ZOTERO_API_KEY={api_key}\n"
-                f'ZOTERO_SYNC_TARGET_FOLDER="{target}"\n'
-            )
-            env_file.write_text(env_content, encoding="utf-8")
-            print(f"  ✔ Salvo em {env_file}")
-            Path(".env").write_text(env_content, encoding="utf-8")
-            print(f"  ✔ Salvo em .env (local)")
-            env_ok = True
-        except EOFError:
+            lib_id = _sanitize_env_value(input("    ZOTERO_LIBRARY_ID (número): "))
+            api_key = _sanitize_env_value(_prompt_secret("    ZOTERO_API_KEY: "))
+            target = _sanitize_env_value(
+                input(f"    Pasta de sync [{drive_path}]: ")
+            ) or str(drive_path)
+            if not lib_id:
+                print("  ✗ ZOTERO_LIBRARY_ID é obrigatório.")
+            elif not api_key:
+                print("  ✗ ZOTERO_API_KEY é obrigatória.")
+            else:
+                write_zotero_env_file(
+                    env_file=env_file,
+                    library_id=lib_id,
+                    api_key=api_key,
+                    target_folder=target,
+                    library_type="user",
+                )
+                print(f"  ✔ Salvo em {env_file}")
+                env_ok = True
+        except (EOFError, KeyboardInterrupt):
             print("  ✗ Entrada interrompida. Crie manualmente:")
             print(f"    {env_file}")
     print()
@@ -8641,7 +8732,7 @@ def run_bootstrap() -> None:
     if env_ok and not missing_py:
         try:
             from dotenv import load_dotenv as _ld
-            _ld(str(env_file) if env_file.is_file() else ".env")
+            _ld(str(env_file) if env_file.is_file() else ".env", override=True)
             from pyzotero import zotero as _z
             _lib = os.environ.get("ZOTERO_LIBRARY_ID", "")
             _key = os.environ.get("ZOTERO_API_KEY", "")
@@ -8667,18 +8758,12 @@ def run_bootstrap() -> None:
     # --- Step 6: Install systemd services ---
     print("6/6  Serviços systemd (autostart)")
     print("-" * 40)
-    timer_active = subprocess.run(
-        ["systemctl", "--user", "is-active", "zotero-sync.timer"],
-        capture_output=True, text=True,
-    ).stdout.strip() == "active"
+    timer_active = _query_systemd_user_unit("is-active", "zotero-sync.timer") == "active"
     if timer_active:
         print("  ✔ zotero-sync.timer: active")
     else:
         print("  ✗ zotero-sync.timer: não instalado ou inativo")
-    watcher_ok = subprocess.run(
-        ["systemctl", "--user", "is-enabled", "zotero-sync-watch.service"],
-        capture_output=True, text=True,
-    ).stdout.strip() == "enabled"
+    watcher_ok = _query_systemd_user_unit("is-enabled", "zotero-sync-watch.service") == "enabled"
     if watcher_ok:
         print("  ✔ zotero-sync-watch.service: enabled")
     else:
@@ -8688,7 +8773,21 @@ def run_bootstrap() -> None:
         print()
         if api_ok:
             print("  Instalando serviços...")
-            run_setup_autostart_mode([])
+            setup_rc = run_setup_autostart_mode([])
+            if setup_rc != 0:
+                print(f"  ✗ Instalação dos serviços retornou código {setup_rc}")
+            timer_active = _query_systemd_user_unit("is-active", "zotero-sync.timer") == "active"
+            watcher_ok = _query_systemd_user_unit("is-enabled", "zotero-sync-watch.service") == "enabled"
+            print(
+                "  ✔ zotero-sync.timer: active"
+                if timer_active
+                else "  ✗ zotero-sync.timer: inativo após instalação"
+            )
+            print(
+                "  ✔ zotero-sync-watch.service: enabled"
+                if watcher_ok
+                else "  ✗ zotero-sync-watch.service: desabilitado após instalação"
+            )
         else:
             print("  Resolva os passos anteriores e rode:")
             print(f"    python3 {script_path.name} setup-autostart")
@@ -8696,7 +8795,7 @@ def run_bootstrap() -> None:
 
     # --- Summary ---
     print("=" * 60)
-    all_ok = not missing_sys and not missing_py and env_ok and api_ok and timer_active
+    all_ok = not missing_sys and not missing_py and env_ok and api_ok and timer_active and watcher_ok
     if all_ok:
         print("  ✅ Tudo configurado! O Zotero sincroniza sozinho em segundo plano.")
         print()
@@ -8707,6 +8806,26 @@ def run_bootstrap() -> None:
     else:
         print("  ⚠️  Há itens pendentes acima. Resolva e rode bootstrap novamente.")
     print("=" * 60)
+def add_dry_run_apply_flags(
+    subparser: argparse.ArgumentParser,
+    *,
+    dry_run_help: str = 'Simula sem aplicar alterações (padrão)',
+    apply_help: str = 'Aplica as alterações de fato',
+    include_executar_alias: bool = False,
+) -> argparse._MutuallyExclusiveGroup:
+    """Registra o contrato padrão --dry-run / --apply (mutuamente exclusivos)."""
+    mode_group = subparser.add_mutually_exclusive_group()
+    mode_group.add_argument('--dry-run', action='store_true', help=dry_run_help)
+    mode_group.add_argument('--apply', action='store_true', help=apply_help)
+    if include_executar_alias:
+        mode_group.add_argument(
+            '--executar',
+            action='store_true',
+            help='Alias depreciado para --apply (move os anexos duplicados para a lixeira do Zotero)',
+        )
+    return mode_group
+
+
 def build_cli_parser() -> argparse.ArgumentParser:
     """Constrói a CLI unificada do workflow Zotero/WebDAV."""
     parser = argparse.ArgumentParser(
@@ -8716,15 +8835,20 @@ def build_cli_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser('sync', help='Executa a sincronização principal')
     subparsers.add_parser('diagnostico', help='Roda o diagnóstico de duplicatas e ausências')
+    subparsers.add_parser(
+        'plugin-ping',
+        help='Verifica a saúde e autenticação do plugin recognizer no Zotero Desktop',
+    )
 
     remove_parser = subparsers.add_parser(
         'remove-duplicatas',
         help='Detecta e remove duplicatas na biblioteca Zotero',
     )
-    remove_parser.add_argument(
-        '--executar',
-        action='store_true',
-        help='Move os anexos duplicados para a lixeira do Zotero',
+    add_dry_run_apply_flags(
+        remove_parser,
+        dry_run_help='Simula sem remover anexos nem pastas (padrão)',
+        apply_help='Move os anexos duplicados para a lixeira do Zotero e remove pastas vazias',
+        include_executar_alias=True,
     )
 
     subparsers.add_parser(
@@ -8769,37 +8893,51 @@ def build_cli_parser() -> argparse.ArgumentParser:
     obsidian_export_parser.add_argument('--app-dir', help='Diretório do app Obsidian (override manual)')
     obsidian_export_parser.add_argument('--out', required=True, help='Diretório de saída do bundle')
     obsidian_export_parser.add_argument('--force', action='store_true', help='Sobrescreve bundle existente')
-    obsidian_export_parser.add_argument('--dry-run', action='store_true', help='Simula sem escrever')
+    add_dry_run_apply_flags(
+        obsidian_export_parser,
+        dry_run_help='Simula sem escrever arquivos no bundle (padrão)',
+        apply_help='Escreve o bundle exportado no diretório de saída',
+    )
 
     obsidian_apply_parser = subparsers.add_parser(
         'obsidian-apply',
         help='Aplica um bundle de configuração do Obsidian',
     )
-    obsidian_apply_parser.add_argument('--target', choices=['auto', 'snap', 'deb', 'windows'], required=True)
+    obsidian_apply_parser.add_argument('--target', choices=['auto', 'snap', 'deb', 'windows'], default='auto')
     obsidian_apply_parser.add_argument('--app-dir', help='Diretório do app Obsidian (override manual)')
     obsidian_apply_parser.add_argument('--bundle', required=True, help='Diretório do bundle exportado')
     obsidian_apply_parser.add_argument('--map', action='append', help='Mapeia prefixo de path: antigo=novo')
     obsidian_apply_parser.add_argument('--create-missing-vaults', action='store_true', help='Cria vaults ausentes no destino')
-    obsidian_apply_parser.add_argument('--dry-run', action='store_true', help='Simula sem escrever')
+    add_dry_run_apply_flags(
+        obsidian_apply_parser,
+        dry_run_help='Simula sem escrever arquivos de configuração (padrão)',
+        apply_help='Aplica de fato o bundle de configuração do Obsidian',
+    )
 
     obsidian_mirror_parser = subparsers.add_parser(
         'obsidian-mirror',
         help='Espelha coleções do Zotero como pastas no Obsidian',
     )
-    obsidian_mirror_parser.add_argument('--dry-run', action='store_true', help='Só mostra o que faria, sem criar pastas')
-    obsidian_mirror_parser.add_argument('--apply', action='store_true', help='Aplica de fato a criação das pastas')
+    add_dry_run_apply_flags(
+        obsidian_mirror_parser,
+        dry_run_help='Só mostra o que faria, sem criar pastas (padrão)',
+        apply_help='Aplica de fato a criação das pastas',
+    )
 
     obsidian_setup_parser = subparsers.add_parser(
         'obsidian-setup',
         help='Aplica configuração do Obsidian e espelha coleções do Zotero',
     )
-    obsidian_setup_parser.add_argument('--target', choices=['auto', 'snap', 'deb', 'windows'], required=True)
+    obsidian_setup_parser.add_argument('--target', choices=['auto', 'snap', 'deb', 'windows'], default='auto')
     obsidian_setup_parser.add_argument('--app-dir', help='Diretório do app Obsidian (override manual)')
     obsidian_setup_parser.add_argument('--bundle', required=True, help='Diretório do bundle exportado')
     obsidian_setup_parser.add_argument('--map', action='append', help='Mapeia prefixo de path: antigo=novo')
     obsidian_setup_parser.add_argument('--create-missing-vaults', action='store_true', help='Cria vaults ausentes no destino')
-    obsidian_setup_parser.add_argument('--dry-run', action='store_true', help='Simula sem escrever')
-    obsidian_setup_parser.add_argument('--apply', action='store_true', help='Aplica de fato configuração e espelho')
+    add_dry_run_apply_flags(
+        obsidian_setup_parser,
+        dry_run_help='Simula sem escrever (padrão)',
+        apply_help='Aplica de fato configuração e espelho',
+    )
     obsidian_setup_parser.add_argument(
         '--skip-mirror',
         action='store_true',
@@ -8815,11 +8953,19 @@ def build_cli_parser() -> argparse.ArgumentParser:
         nargs=argparse.REMAINDER,
         help='Argumentos extras repassados ao configurador embutido',
     )
+    subparsers.add_parser(
+        'build-xpi',
+        help='Reconstrói zotero-sync-recognizer.xpi e zotero-sync-recognizer.xpi.sha256',
+    )
     recovery_parser = subparsers.add_parser(
         'recover-orphans',
         help='Recupera PDFs órfãos do Zotero que faltam no drive',
     )
-    recovery_parser.add_argument('--dry-run', action='store_true', help='Simula sem materializar')
+    add_dry_run_apply_flags(
+        recovery_parser,
+        dry_run_help='Simula sem materializar arquivos (padrão)',
+        apply_help='Materializa de fato os PDFs órfãos no drive',
+    )
 
     subparsers.add_parser(
         'bootstrap',
@@ -8834,8 +8980,46 @@ def build_cli_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def run_plugin_ping_mode(timeout_seconds: int = 3) -> int:
+    """Consulta o endpoint /ping do plugin recognizer com autenticação e exibe resumo legível."""
+    status, payload = request_local_json(
+        ZOTERO_DESKTOP_RECOGNIZER_PING_URL,
+        timeout_seconds=timeout_seconds,
+    )
+    if status == 200:
+        plugin_name = (
+            payload.get("plugin", "zotero-sync-recognizer")
+            if isinstance(payload, dict)
+            else "zotero-sync-recognizer"
+        )
+        print("✅ Plugin recognizer do Zotero Desktop ativo e autenticado (HTTP 200).")
+        print(f"   Endpoint: {ZOTERO_DESKTOP_RECOGNIZER_PING_URL}")
+        print(f"   Plugin: {plugin_name}")
+        return 0
+    if status == 401:
+        print("❌ Falha de autenticação no plugin recognizer do Zotero Desktop (HTTP 401).")
+        print(f"   Endpoint: {ZOTERO_DESKTOP_RECOGNIZER_PING_URL}")
+        print(
+            "   Ação: verifique se o Zotero Desktop leu o token em "
+            f"{PLUGIN_AUTH_TOKEN_FILE} e reinicie o Zotero."
+        )
+        return 1
+    if status is None:
+        detail = payload.get("error", str(payload)) if isinstance(payload, dict) else str(payload)
+        print("❌ Não foi possível conectar ao plugin recognizer do Zotero Desktop.")
+        print(f"   Endpoint: {ZOTERO_DESKTOP_RECOGNIZER_PING_URL}")
+        print(f"   Detalhe: {detail}")
+        print("   Ação: verifique se o Zotero Desktop está aberto (ou em --headless) e com o plugin ativo.")
+        return 1
+    detail = payload.get("error", payload) if isinstance(payload, dict) else payload
+    print(f"❌ Plugin recognizer respondeu com erro inesperado (HTTP {status}).")
+    print(f"   Endpoint: {ZOTERO_DESKTOP_RECOGNIZER_PING_URL}")
+    if detail:
+        print(f"   Detalhe: {detail}")
+    return 1
 
-def run_recover_orphans_mode(dry_run: bool = False) -> None:
+
+def run_recover_orphans_mode(dry_run: bool = True) -> None:
     """Recupera PDFs órfãos: conhecidos pelo Zotero mas ausentes no drive."""
     check_environment_requirements()
     print("🔍 Recuperação de PDFs órfãos do Zotero")
@@ -8852,24 +9036,35 @@ def run_recover_orphans_mode(dry_run: bool = False) -> None:
         'downloaded_zotero': 0,
         'renamed_webdav': 0,
         'moved_drive_files_to_collection': 0,
+        'recoverable_hash_skips': 0,
     }
-    (all_attachments, existing_filenames, existing_filenames_aggressive) = collect_all_attachments(zot, stats)
+    (all_attachments, existing_filenames, existing_filenames_aggressive) = collect_all_attachments(
+        zot,
+        stats,
+        read_only=True,
+        include_indexes=False,
+    )
     
     collections = fetch_zotero_collections(zot)
     collection_by_key, children_map, collection_path_to_key = build_collection_path_model(collections)
     
-    parent_items = collect_all_bibliographic_items(zot, stats)
+    parent_items = collect_all_bibliographic_items(zot, stats, refresh=False, read_only=True)
     parent_items_by_key = build_item_by_key(parent_items)
     
-    drive_name_index, drive_aggressive_index, drive_path_index, drive_path_aggressive_index, drive_hash_index = build_drive_pdf_index(TARGET_FOLDER, stats)
+    drive_scan = DriveScan(TARGET_FOLDER, stats)
+    drive_paths = drive_scan.paths()
+    (
+        drive_name_index,
+        drive_aggressive_index,
+        drive_path_index,
+        drive_path_aggressive_index,
+    ) = build_drive_name_path_indexes(TARGET_FOLDER, drive_paths)
     
-    key_to_path: Dict[str, str] = {}
+    key_to_path: dict[str, str] = {}
     
     # Find orphaned attachments
     orphan_count = 0
     for item in all_attachments:
-        data = item.get('data', {})
-        key = item.get('key')
         filename = get_filename_from_item(item)
         if not filename or not filename.lower().endswith('.pdf'):
             continue
@@ -8883,7 +9078,8 @@ def run_recover_orphans_mode(dry_run: bool = False) -> None:
     print(f"\n📊 Encontrados {orphan_count} PDFs órfãos (no Zotero, ausentes no drive).")
     
     if dry_run:
-        print("   (dry-run: nenhum arquivo será materializado)")
+        print("   [DRY-RUN] Simulação: nenhum arquivo foi materializado.")
+        print(f"   Para aplicar de fato, rode: python3 {Path(__file__).name} recover-orphans --apply")
         return
     
     if orphan_count == 0:
@@ -8900,7 +9096,7 @@ def run_recover_orphans_mode(dry_run: bool = False) -> None:
         drive_aggressive_index,
         drive_path_index,
         drive_path_aggressive_index,
-        drive_hash_index,
+        lambda: build_drive_hash_index(TARGET_FOLDER, drive_paths, stats),
         key_to_path,
         stats,
         tie_conflicts,
@@ -9021,33 +9217,78 @@ def ensure_single_instance() -> None:
 def get_registered_folders(target_folder: str) -> dict[str, str]:
     return load_folder_ledger(target_folder)
 
-def preprocess_drive_duplicate_folders(target_folder: str, stats: dict) -> None:
+def preprocess_drive_duplicate_folders(
+    target_folder: str,
+    stats: dict,
+    drive_scan: 'DriveScan | None' = None,
+) -> None:
     import shutil
     logging.info("[DEDUP-FOLDER] Verificando pastas duplicadas no Drive...")
+    if not target_folder or not os.path.isdir(target_folder):
+        return
     registered_folders = get_registered_folders(target_folder)
     registered_paths = set(registered_folders.values())
-    
+
     _get_core_name = normalize_duplicate_collection_core_name
 
-    for root, dirs, files in os.walk(target_folder, topdown=False):
-        if '.obsidian' in root or '.git' in root or 'trash' in root:
-            continue
+    walked_dirs: list[tuple[str, list[str]]] = []
+    pdf_counts_by_dir: dict[str, int] = {}
+    pdf_entries: list[tuple[float, str]] = []
+
+    try:
+        for root, dirnames, filenames in os.walk(target_folder):
+            dirnames[:] = [name for name in dirnames if not _is_skipped_drive_dir(name)]
+            walked_dirs.append((root, list(dirnames)))
+            pdf_count = 0
+            for name in filenames:
+                if not name.lower().endswith('.pdf'):
+                    continue
+                pdf_count += 1
+                if drive_scan is not None:
+                    file_path = os.path.join(root, name)
+                    try:
+                        mtime = os.path.getmtime(file_path)
+                    except OSError as exc:
+                        logging.warning("[SCAN] Não foi possível ler mtime de '%s': %s", file_path, exc)
+                        continue
+                    pdf_entries.append((mtime, file_path))
+            pdf_counts_by_dir[root] = pdf_count
+    except FileNotFoundError:
+        logging.error("A pasta alvo não foi encontrada: %s", target_folder)
+        return
+    except PermissionError:
+        logging.error("Sem permissão para acessar a pasta: %s", target_folder)
+        return
+    except Exception as exc:
+        logging.error("Erro ao varrer a pasta '%s': %s", target_folder, exc)
+        return
+
+    mutated = False
+    for root, dirs in reversed(walked_dirs):
         groups = {}
         for d in dirs:
-            if d.startswith('.'): continue
+            if d.startswith('.'):
+                continue
             core = _get_core_name(d)
             if core:
                 groups.setdefault(core, []).append(d)
-        for core, dup_dirs in groups.items():
+        for dup_dirs in groups.values():
             if len(dup_dirs) > 1:
                 canon_dir = None
                 canon_score = -1
                 for d in dup_dirs:
-                    full_rel_path = relpath_from_root(target_folder, os.path.join(root, d))
+                    dir_full_path = os.path.join(root, d)
+                    full_rel_path = relpath_from_root(target_folder, dir_full_path)
                     score = 0
                     if full_rel_path in registered_paths:
                         score += 1000
-                    pdf_count = len([f for f in os.listdir(os.path.join(root, d)) if f.lower().endswith('.pdf')])
+                    if dir_full_path in pdf_counts_by_dir:
+                        pdf_count = pdf_counts_by_dir[dir_full_path]
+                    else:
+                        try:
+                            pdf_count = len([f for f in os.listdir(dir_full_path) if f.lower().endswith('.pdf')])
+                        except OSError:
+                            pdf_count = 0
                     score += pdf_count
                     if score > canon_score:
                         canon_score = score
@@ -9063,31 +9304,51 @@ def preprocess_drive_duplicate_folders(target_folder: str, stats: dict) -> None:
                             if os.path.isfile(src_item) and item.lower().endswith('.pdf'):
                                 if not os.path.exists(dst_item):
                                     shutil.move(src_item, dst_item)
+                                    mutated = True
                                 else:
                                     src_hash = compute_sha256(src_item)
                                     dst_hash = compute_sha256(dst_item)
                                     if src_hash and src_hash == dst_hash:
-                                        if not quarantine_file(
+                                        if quarantine_file(
                                             src_item,
                                             action="folder_dedup_same_hash",
                                             reason="same_hash_in_canonical_folder",
                                             kept_path=dst_item,
                                             file_hash=src_hash,
                                         ):
+                                            mutated = True
+                                        else:
                                             logging.warning("[DEDUP-FOLDER] Quarentena falhou; '%s' mantido.", src_item)
                                     else:
                                         base, ext = os.path.splitext(item)
                                         shutil.move(src_item, os.path.join(canon_full_path, f"{base} (cópia){ext}"))
+                                        mutated = True
                             elif os.path.isfile(src_item) and not os.path.exists(dst_item):
                                 shutil.move(src_item, dst_item)
+                                mutated = True
                         try:
                             remaining = os.listdir(dup_full_path)
                             if not remaining or all(f.startswith('.') for f in remaining):
                                 shutil.rmtree(dup_full_path)
+                                mutated = True
                                 stats.setdefault('pruned_drive_duplicates', 0)
                                 stats['pruned_drive_duplicates'] += 1
                         except Exception:
                             pass
+
+    if drive_scan is not None:
+        if mutated:
+            drive_scan.invalidate()
+        else:
+            if pdf_entries:
+                pdf_entries.sort(key=lambda x: x[0], reverse=True)
+                stats['folder_total_pdfs'] = len(pdf_entries)
+                stats['folder_checked_pdfs'] = len(pdf_entries)
+                logging.info("[SCAN] PDFs encontrados: %d", len(pdf_entries))
+                drive_scan.replace([path for _, path in pdf_entries])
+            else:
+                logging.info("[SCAN] Nenhum PDF encontrado em %s.", target_folder)
+                drive_scan.replace([])
 
 def run_sync_mode(notification_policy: dict | None = None):
     """Executa a sincronização observando API do Zotero, drive montado e storage local."""
@@ -9112,7 +9373,7 @@ def run_sync_mode(notification_policy: dict | None = None):
             },
             "failed",
             "Pré-requisitos indisponíveis",
-            datetime.now(timezone.utc).isoformat(),
+            datetime.now(UTC).isoformat(),
         )
         for e in pf_errors:
             log_event("ZSW-SYS-002", "%s", e, subject=str(e), in_stats=True)
@@ -9179,18 +9440,54 @@ def run_sync_mode(notification_policy: dict | None = None):
         'web_cache_errors': 0,
         'web_cache_skipped_unavailable': 0,
     }
-    stats["sync_started_at"] = datetime.now(timezone.utc).isoformat()
+    stats["sync_started_at"] = datetime.now(UTC).isoformat()
     publish_sync_status(stats, "running", "Preparando sincronização")
+
+    summary: str | None = None
+    try:
+        outcome, summary = _execute_sync_body(stats)
+    except SyncAbortError as exc:
+        record_sync_error(stats, exc.error_message)
+        outcome = exc.to_outcome()
+    except Exception as exc:
+        message = f"Erro inesperado na sincronização: {exc}"
+        logging.error("[SYNC] %s", message, exc_info=True)
+        record_sync_error(stats, message)
+        outcome = SyncOutcome(
+            terminal_state="failed",
+            exit_code=1,
+            stage="Erro inesperado na sincronização",
+            error_message=message,
+            notification_urgency="critical",
+        )
+
+    notify_completion = (
+        bool(notification_policy.get("completion", True))
+        or outcome.terminal_state == "failed"
+    )
+    finalize_execution(
+        stats,
+        summary,
+        notify_completion=notify_completion,
+        outcome=outcome,
+    )
+    if outcome.exit_code != 0:
+        sys.exit(outcome.exit_code)
+
+
+def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
+    """Executa o corpo principal da sincronização e retorna o SyncOutcome terminal."""
     tie_conflicts: list[dict[str, str]] = []
 
 
     # 0.5. Deduplicação e renomeio PRÉVIO de Pastas e Arquivos do Drive
     print("\nExecutando deduplicação e renomeio prévio no Drive...")
-    preprocess_drive_duplicate_folders(TARGET_FOLDER, stats)
-    
     drive_scan = DriveScan(TARGET_FOLDER, stats)
+    preprocess_drive_duplicate_folders(TARGET_FOLDER, stats, drive_scan=drive_scan)
     if os.path.isdir(TARGET_FOLDER):
-        drive_scan.replace(preprocess_drive_copy_variants(drive_scan.paths(), stats))
+        drive_scan.replace(
+            preprocess_drive_copy_variants(drive_scan.paths(), stats, trust_existing=True)
+        )
 
     # 1. Conectar ao Zotero
     try:
@@ -9199,11 +9496,14 @@ def run_sync_mode(notification_policy: dict | None = None):
         print("✓ Conexão com a Zotero API bem-sucedida.")
     except Exception as e:
         logging.error(f"Falha ao conectar à Zotero API. Verifique suas credenciais. Erro: {e}")
-        finalize_execution(stats, terminal_state="failed")
-        sys.exit(1)
+        raise SyncAbortError(
+            f"Falha ao conectar à Zotero API: {e}",
+            stage="Falha ao conectar à Zotero API",
+        ) from e
 
     # 2. Coletar TODOS os anexos existentes no Zotero
     print("\nColetando anexos da biblioteca Zotero... (pode levar alguns instantes)")
+    snapshot_dirty = False
     try:
         (
             all_attachments,
@@ -9221,8 +9521,10 @@ def run_sync_mode(notification_policy: dict | None = None):
 
     except Exception as e:
         logging.error(f"Erro ao coletar anexos do Zotero: {e}")
-        finalize_execution(stats, terminal_state="failed")
-        return
+        raise SyncAbortError(
+            f"Erro ao coletar anexos do Zotero: {e}",
+            stage="Falha ao coletar anexos do Zotero",
+        ) from e
 
     standalone_names_changed = normalize_standalone_attachment_names(
         zot,
@@ -9235,8 +9537,9 @@ def run_sync_mode(notification_policy: dict | None = None):
             all_attachments,
             existing_filenames,
             existing_filenames_aggressive,
-        ) = collect_all_attachments(zot, stats)
+        ) = collect_all_attachments(zot, stats, refresh=True)
         stats['zotero_unique_filenames'] = len(existing_filenames)
+        snapshot_dirty = False
 
     desktop_recognition_changed = recognize_standalone_pdf_attachments(
         all_attachments,
@@ -9248,12 +9551,19 @@ def run_sync_mode(notification_policy: dict | None = None):
             all_attachments,
             existing_filenames,
             existing_filenames_aggressive,
-        ) = collect_all_attachments(zot, stats)
+        ) = collect_all_attachments(zot, stats, refresh=True)
         stats['zotero_unique_filenames'] = len(existing_filenames)
+        snapshot_dirty = False
 
     print("\nColetando itens bibliográficos para evitar anexos soltos duplicadores...")
     try:
-        bibliographic_items = collect_all_bibliographic_items(zot, stats)
+        bibliographic_items = collect_all_bibliographic_items(
+            zot,
+            stats,
+            refresh=snapshot_dirty,
+            read_only=True,
+        )
+        snapshot_dirty = False
         bibliographic_parent_index = build_bibliographic_parent_index(bibliographic_items)
         stats['zotero_bibliographic_indexed'] = len(bibliographic_parent_index)
         parent_items_by_key = build_item_by_key(bibliographic_items)
@@ -9262,14 +9572,15 @@ def run_sync_mode(notification_policy: dict | None = None):
             f"{stats['zotero_bibliographic_indexed']} títulos candidatos indexados."
         )
     except Exception as e:
-        record_sync_error(stats, "Não foi possível coletar os itens bibliográficos.")
         logging.error(
             "[BIB] Erro ao coletar itens bibliográficos: %s. "
             "Sincronização abortada para evitar criação de anexos soltos que podem virar duplicatas.",
             e,
         )
-        finalize_execution(stats)
-        return
+        raise SyncAbortError(
+            "Não foi possível coletar os itens bibliográficos.",
+            stage="Falha ao coletar itens bibliográficos",
+        ) from e
 
     canonical_names_changed = enforce_attachment_metadata_filenames(
         zot,
@@ -9283,13 +9594,15 @@ def run_sync_mode(notification_policy: dict | None = None):
             all_attachments,
             existing_filenames,
             existing_filenames_aggressive,
-        ) = collect_all_attachments(zot, stats)
+        ) = collect_all_attachments(zot, stats, refresh=True)
         stats['zotero_unique_filenames'] = len(existing_filenames)
+        snapshot_dirty = False
 
     collections = fetch_zotero_collections(zot)
     if reconcile_collection_folder_renames(
         zot, collections, all_attachments, parent_items_by_key, TARGET_FOLDER, stats, drive_scan,
     ):
+        snapshot_dirty = True
         collections = fetch_zotero_collections(zot)
     collection_by_key, collection_children, collection_path_to_key = build_collection_path_model(collections)
     if ensure_drive_content_collections(
@@ -9298,7 +9611,9 @@ def run_sync_mode(notification_policy: dict | None = None):
         collection_by_key,
         collection_path_to_key,
         stats,
+        drive_scan=drive_scan,
     ):
+        snapshot_dirty = True
         collections = fetch_zotero_collections(zot)
         collection_by_key, collection_children, collection_path_to_key = build_collection_path_model(collections)
     ensure_unified_vault_collection_directories(collection_by_key, TARGET_FOLDER, stats)
@@ -9312,8 +9627,18 @@ def run_sync_mode(notification_policy: dict | None = None):
     attachment_items_by_key = build_item_by_key(all_attachments)
 
 
-    hash_index, key_to_path = build_local_storage_index(existing_filenames)
-    unindexed_local_hashes = build_unindexed_local_storage_hashes(key_to_path)
+    key_to_path: dict[str, str] = {}
+    hash_index: dict[str, list[dict]] | None = None
+    unindexed_local_hashes: set[str] | None = None
+
+    def ensure_local_hash_indexes() -> tuple[dict[str, list[dict]], set[str]]:
+        nonlocal hash_index, unindexed_local_hashes
+        if hash_index is None or unindexed_local_hashes is None:
+            built_hash_index, built_key_to_path = build_local_storage_index(existing_filenames)
+            key_to_path.update(built_key_to_path)
+            hash_index = built_hash_index
+            unindexed_local_hashes = build_unindexed_local_storage_hashes(key_to_path)
+        return hash_index, unindexed_local_hashes
     drive_name_index_fast, drive_aggressive_index_fast, drive_path_index_fast, drive_path_aggressive_index_fast = build_drive_name_path_indexes(TARGET_FOLDER, drive_scan.paths())
     ambiguous_drive_names = find_ambiguous_drive_names(drive_scan.paths(), TARGET_FOLDER)
     stats['ambiguous_drive_names'] = len(ambiguous_drive_names)
@@ -9323,6 +9648,7 @@ def run_sync_mode(notification_policy: dict | None = None):
             ambiguous_name,
         )
     collection_move_evidence: dict[tuple[str, str], set] = {}
+    before_collection_updates = stats['drive_authoritative_collection_updates']
     reconcile_drive_collection_paths(
         zot,
         all_attachments,
@@ -9335,7 +9661,10 @@ def run_sync_mode(notification_policy: dict | None = None):
         stats,
         ambiguous_drive_names,
         collection_move_evidence,
+        mutate_items=False,
     )
+    if stats['drive_authoritative_collection_updates'] != before_collection_updates:
+        snapshot_dirty = True
     desktop_import_available = ensure_desktop_recognizer_available(stats)
 
 
@@ -9345,33 +9674,32 @@ def run_sync_mode(notification_policy: dict | None = None):
     if not os.path.isdir(TARGET_FOLDER):
         message = "A pasta alvo não foi encontrada ou não é um diretório."
         logging.error(message)
-        record_sync_error(stats, message)
-        finalize_execution(stats, terminal_state="failed")
-        return
+        raise SyncAbortError(
+            message,
+            stage="Pasta alvo indisponível",
+        )
 
     try:
         files_to_process = drive_scan.paths()
 
         if not files_to_process:
             print("Nenhum arquivo PDF encontrado na pasta.")
-            finalize_execution(stats)
-            return
+            apply_run_events_to_stats(stats)
+            return derive_sync_outcome(stats), None
 
 
         print(f"Encontrados {stats['folder_total_pdfs']} PDFs. Processando todos.")
         publish_sync_status(stats, "running", "Processando PDFs")
 
         if not probe_pdf_content_read(files_to_process[0]):
-            record_sync_error(
-                stats,
-                "O mount não conseguiu ler o conteúdo do primeiro PDF.",
-            )
             logging.error(
                 "[PROBE] Sincronização abortada: o mount não conseguiu ler conteúdo do primeiro PDF. "
                 "Verifique o rclone/Koofr antes de tentar adicionar ou comparar anexos.",
             )
-            finalize_execution(stats)
-            return
+            raise SyncAbortError(
+                "O mount não conseguiu ler o conteúdo do primeiro PDF.",
+                stage="Falha ao ler conteúdo do mount",
+            )
 
         # 4. Processar cada PDF da pasta WebDAV
         #
@@ -9441,13 +9769,15 @@ def run_sync_mode(notification_policy: dict | None = None):
                         parent_items_by_key.get(attachment_parent_key)
                         if attachment_parent_key else attachment_item
                     )
-                    sync_item_collections_to_drive_collection(
+                    if sync_item_collections_to_drive_collection(
                         zot,
                         target_item_key,
                         drive_collection_key,
                         collection_by_key,
                         item=target_item,
-                    )
+                        mutate_item=False,
+                    ):
+                        snapshot_dirty = True
                 expected_filename = os.path.basename(get_filename_from_item(attachment_item)) if attachment_item else file_name
                 desired_location = attachment_target_location(
                     attachment_item or {'data': {'key': zotero_key}},
@@ -9458,8 +9788,13 @@ def run_sync_mode(notification_policy: dict | None = None):
                 )
                 desired_relpath = nome_info.get('relative_path') or desired_location['relative_path']
                 desired_drive_path = os.path.join(TARGET_FOLDER, *desired_relpath.split('/'))
-                desired_collection_key = desired_location['collection_key']
-                local_file = get_latest_pdf_path(local_dir)
+                local_file = key_to_path.get(zotero_key)
+                if not local_file or not os.path.exists(local_file):
+                    local_file = get_latest_pdf_path(local_dir)
+                    if local_file and os.path.exists(local_file):
+                        key_to_path[zotero_key] = local_file
+                    else:
+                        key_to_path.pop(zotero_key, None)
 
                 if local_file and os.path.exists(local_file):
                     # Temos cópia local — compara hash para detectar atualização de conteúdo
@@ -9479,7 +9814,10 @@ def run_sync_mode(notification_policy: dict | None = None):
                     if local_hash and webdav_hash and local_hash == webdav_hash:
                         # CASO 1: nome ok, conteúdo igual → já sincronizado
                         if relative_drive_path != desired_relpath:
-                            file_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
+                            relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
+                            if relocated_path != file_path:
+                                file_path = relocated_path
+                                drive_scan.invalidate()
                         logging.info("[CASO 1] '%s' já sincronizado (key=%s).", relative_drive_path, zotero_key)
                         stats['skipped'] += 1
                         stats['hash_matches'] += 1
@@ -9491,7 +9829,10 @@ def run_sync_mode(notification_policy: dict | None = None):
                         try:
                             shutil.copy2(file_path, local_file)
                             set_cached_hash(local_file, webdav_hash, HASH_CACHE)
-                            register_local_hash(hash_index, key_to_path, zotero_key, local_file, nome_info)
+                            if hash_index is not None:
+                                register_local_hash(hash_index, key_to_path, zotero_key, local_file, nome_info)
+                            else:
+                                key_to_path[zotero_key] = local_file
                             stats['local_copies'] += 1
                             stats['updated_content'] += 1
                             logging.info("[CASO 2] Storage local atualizado: '%s'.", local_file)
@@ -9499,7 +9840,10 @@ def run_sync_mode(notification_policy: dict | None = None):
                             logging.warning("[CASO 2] Falha ao atualizar storage local de '%s': %s", file_name, exc)
                             stats['errors'] += 1
                         if relative_drive_path != desired_relpath:
-                            file_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
+                            relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
+                            if relocated_path != file_path:
+                                file_path = relocated_path
+                                drive_scan.invalidate()
                         stats['skipped'] += 1
                         continue
 
@@ -9519,9 +9863,15 @@ def run_sync_mode(notification_policy: dict | None = None):
                         stats['local_copies'] += 1
                         new_local = get_latest_pdf_path(local_dir)
                         if new_local:
-                            register_local_hash(hash_index, key_to_path, zotero_key, new_local, nome_info)
+                            if hash_index is not None:
+                                register_local_hash(hash_index, key_to_path, zotero_key, new_local, nome_info)
+                            else:
+                                key_to_path[zotero_key] = new_local
                     if relative_drive_path != desired_relpath:
-                        file_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
+                        relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
+                        if relocated_path != file_path:
+                            file_path = relocated_path
+                            drive_scan.invalidate()
                     stats['skipped'] += 1
                     continue
 
@@ -9537,7 +9887,8 @@ def run_sync_mode(notification_policy: dict | None = None):
                     "[LOCAL] arquivo='%s' | norm='%s' | norm_agg='%s' | hash=%s",
                     file_name, norm_local, norm_local_aggressive, file_hash,
                 )
-            if file_hash in unindexed_local_hashes:
+            local_hash_index, local_unindexed_hashes = ensure_local_hash_indexes()
+            if file_hash in local_unindexed_hashes:
                 logging.info(
                     "[CASO 4] '%s' já foi importado no storage local e aguarda sincronização da API. "
                     "Ignorando para não criar uma cópia duplicada.",
@@ -9547,7 +9898,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                 continue
 
 
-            hash_matches = hash_index.get(file_hash, [])
+            hash_matches = local_hash_index.get(file_hash, [])
             if hash_matches:
                 # CASO 3: hash encontrado, nome diferente → reconciliar nomes pelo mtime
                 entry = choose_hash_match_entry(
@@ -9591,29 +9942,37 @@ def run_sync_mode(notification_policy: dict | None = None):
                     )
                     if metadata_name:
                         if local_copy_name != metadata_name:
-                            updated_path = rename_local_attachment(zot, canonical_key, canonical_path, metadata_name)
+                            updated_path = _rename_caso3_local_attachment(
+                                zot,
+                                canonical_key,
+                                canonical_path,
+                                metadata_name,
+                                entry,
+                                key_to_path,
+                                stats,
+                                item=attachment_item,
+                            )
                             if updated_path != canonical_path:
-                                entry['path'] = updated_path
-                                entry['filename'] = metadata_name
-                                key_to_path[canonical_key] = updated_path
                                 canonical_path = updated_path
                                 local_copy_name = metadata_name
-                                stats['renamed_local'] += 1
+                                snapshot_dirty = True
                         if zotero_name != metadata_name:
                             if update_zotero_attachment_filename(zot, canonical_key, metadata_name, attachment_item):
                                 stats['canonical_attachment_names'] += 1
+                                snapshot_dirty = True
                             zotero_name = metadata_name
                             if attachment_item:
                                 attachment_item.setdefault('data', {})['filename'] = metadata_name
                                 attachment_item.setdefault('data', {})['title'] = metadata_name
-                        new_path = enforce_drive_canonical_name(file_path, metadata_name, file_hash, stats)
-                        if new_path != file_path:
-                            file_path = new_path
-                            file_name = os.path.basename(new_path)
-                            logging.info(
-                                "[CASO 3] Drive atualizado para nome canônico por metadados: '%s'.",
-                                metadata_name,
-                            )
+                        file_path, file_name = _canonicalize_caso3_drive_file(
+                            file_path,
+                            file_name,
+                            metadata_name,
+                            file_hash,
+                            stats,
+                            "[CASO 3] Drive atualizado para nome canônico por metadados: '%s'.",
+                            drive_scan=drive_scan,
+                        )
                         canonical_name = metadata_name
                         metadata_canonical_applied = True
 
@@ -9622,62 +9981,92 @@ def run_sync_mode(notification_policy: dict | None = None):
                         pass
                     elif copy_preferred_name == zotero_name:
                         if local_copy_name != zotero_name:
-                            updated_path = rename_local_attachment(zot, canonical_key, canonical_path, zotero_name)
-                            if updated_path != canonical_path:
-                                entry['path'] = updated_path
-                                entry['filename'] = zotero_name
-                                key_to_path[canonical_key] = updated_path
-                                stats['renamed_local'] += 1
-
-                        new_path = enforce_drive_canonical_name(file_path, zotero_name, file_hash, stats)
-                        if new_path != file_path:
-                            file_path = new_path
-                            file_name = os.path.basename(new_path)
-                            logging.info(
-                                "[CASO 3] Nome de cópia no drive consolidado para canônico do Zotero: '%s'.",
+                            updated_path = _rename_caso3_local_attachment(
+                                zot,
+                                canonical_key,
+                                canonical_path,
                                 zotero_name,
+                                entry,
+                                key_to_path,
+                                stats,
+                                item=attachment_item,
                             )
+                            if updated_path != canonical_path:
+                                snapshot_dirty = True
+
+                        file_path, file_name = _canonicalize_caso3_drive_file(
+                            file_path,
+                            file_name,
+                            zotero_name,
+                            file_hash,
+                            stats,
+                            "[CASO 3] Nome de cópia no drive consolidado para canônico do Zotero: '%s'.",
+                            drive_scan=drive_scan,
+                        )
                         canonical_name = zotero_name
                     elif copy_preferred_name == webdav_name:
-                        updated_path = rename_local_attachment(zot, canonical_key, canonical_path, webdav_name)
+                        updated_path = _rename_caso3_local_attachment(
+                            zot,
+                            canonical_key,
+                            canonical_path,
+                            webdav_name,
+                            entry,
+                            key_to_path,
+                            stats,
+                            item=attachment_item,
+                            entry_info=entry_info,
+                            update_entry_info=True,
+                            log_message="[CASO 3] Zotero atualizado para nome não-cópia do drive: '%s'.",
+                        )
                         if updated_path != canonical_path:
-                            entry['path'] = updated_path
-                            entry['filename'] = webdav_name
-                            key_to_path[canonical_key] = updated_path
-                            entry_info['original'] = webdav_name
-                            entry_info['dateModified'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
-                            stats['renamed_local'] += 1
-                            logging.info("[CASO 3] Zotero atualizado para nome não-cópia do drive: '%s'.", webdav_name)
+                            snapshot_dirty = True
                         canonical_name = webdav_name
                     elif webdav_mtime > zotero_mtime:
-                        updated_path = rename_local_attachment(zot, canonical_key, canonical_path, webdav_name)
+                        updated_path = _rename_caso3_local_attachment(
+                            zot,
+                            canonical_key,
+                            canonical_path,
+                            webdav_name,
+                            entry,
+                            key_to_path,
+                            stats,
+                            item=attachment_item,
+                            entry_info=entry_info,
+                            update_entry_info=True,
+                            log_message="[CASO 3] Zotero atualizado para o nome mais recente do drive: '%s'.",
+                        )
                         if updated_path != canonical_path:
-                            entry['path'] = updated_path
-                            entry['filename'] = webdav_name
-                            key_to_path[canonical_key] = updated_path
-                            entry_info['original'] = webdav_name
-                            entry_info['dateModified'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
-                            stats['renamed_local'] += 1
-                            logging.info("[CASO 3] Zotero atualizado para o nome mais recente do drive: '%s'.", webdav_name)
+                            snapshot_dirty = True
 
                         canonical_drive_path = os.path.join(os.path.dirname(file_path), zotero_name)
                         if canonical_drive_path != file_path and os.path.exists(canonical_drive_path):
                             if delete_redundant_webdav_duplicate(canonical_drive_path, file_path, canonical_hash=file_hash):
                                 stats['pruned_drive_duplicates'] += 1
+                                drive_scan.invalidate()
                     elif zotero_mtime > webdav_mtime:
                         if local_copy_name != zotero_name:
-                            updated_path = rename_local_attachment(zot, canonical_key, canonical_path, zotero_name)
+                            updated_path = _rename_caso3_local_attachment(
+                                zot,
+                                canonical_key,
+                                canonical_path,
+                                zotero_name,
+                                entry,
+                                key_to_path,
+                                stats,
+                                item=attachment_item,
+                            )
                             if updated_path != canonical_path:
-                                entry['path'] = updated_path
-                                entry['filename'] = zotero_name
-                                key_to_path[canonical_key] = updated_path
-                                stats['renamed_local'] += 1
+                                snapshot_dirty = True
 
-                        new_path = enforce_drive_canonical_name(file_path, zotero_name, file_hash, stats)
-                        if new_path != file_path:
-                            file_path = new_path
-                            file_name = os.path.basename(new_path)
-                            logging.info("[CASO 3] Drive atualizado para o nome mais recente do Zotero: '%s'.", zotero_name)
+                        file_path, file_name = _canonicalize_caso3_drive_file(
+                            file_path,
+                            file_name,
+                            zotero_name,
+                            file_hash,
+                            stats,
+                            "[CASO 3] Drive atualizado para o nome mais recente do Zotero: '%s'.",
+                            drive_scan=drive_scan,
+                        )
                     else:
                         stats['mtime_ties'] += 1
                         tie_conflicts.append({
@@ -9730,9 +10119,10 @@ def run_sync_mode(notification_policy: dict | None = None):
                         zot,
                         candidate['key'],
                         f"candidato ambíguo para anexo bloqueado: {file_name}",
-                        item=candidate.get('item'),
+                        item=copy.deepcopy(candidate.get('item')),
                     ):
                         stats['review_tags_applied'] += 1
+                        snapshot_dirty = True
                 logging.warning(
                     "[DUP-RISK] '%s' parece pertencer a mais de um item bibliográfico existente. "
                     "Upload bloqueado para não criar nova duplicata. Candidatos: %s",
@@ -9806,6 +10196,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                     continue
 
                 stats['added'] += 1
+                snapshot_dirty = True
                 if parent_key:
                     stats['attached_to_existing_parent'] += 1
 
@@ -9828,6 +10219,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                         file_name = os.path.basename(file_path)
                         norm_local = normalize_filename(file_name)
                         norm_local_aggressive = normalize_aggressive(file_name)
+                        drive_scan.invalidate()
                     info['original'] = file_name
 
                 existing_filenames[norm_local] = info
@@ -9837,12 +10229,13 @@ def run_sync_mode(notification_policy: dict | None = None):
                     register_local_hash(hash_index, key_to_path, new_key, local_path, info)
 
                 if parent_key and drive_collection_key and final_parent_key == parent_key and normalize_aggressive(file_name) not in ambiguous_drive_names:
-                    sync_item_collections_to_drive_collection(
+                    if sync_item_collections_to_drive_collection(
                         zot,
                         parent_key,
                         drive_collection_key,
                         collection_by_key,
-                    )
+                    ):
+                        snapshot_dirty = True
 
                 if final_parent_key and not parent_key:
                     logging.info(
@@ -9872,30 +10265,65 @@ def run_sync_mode(notification_policy: dict | None = None):
 
 
 
-        cleanup_changed = run_safe_bibliographic_duplicate_cleanup(zot, stats, key_to_path)
+        before_cleanup_review_tags = stats['review_tags_applied']
+        before_cleanup_merges = stats['merged_duplicate_metadata']
+        cleanup_changed = run_safe_bibliographic_duplicate_cleanup(
+            zot,
+            stats,
+            key_to_path,
+            refresh=snapshot_dirty,
+        )
+        snapshot_dirty = (
+            cleanup_changed
+            or stats['review_tags_applied'] != before_cleanup_review_tags
+            or stats['merged_duplicate_metadata'] != before_cleanup_merges
+        )
         if cleanup_changed:
             logging.info("[DUP-BIB] Biblioteca alterada por limpeza automática. Recarregando anexos antes de Zotero -> drive.")
             (
                 all_attachments,
                 existing_filenames,
                 existing_filenames_aggressive,
-            ) = collect_all_attachments(zot, stats)
+            ) = collect_all_attachments(zot, stats, refresh=True)
             stats['zotero_unique_filenames'] = len(existing_filenames)
+            snapshot_dirty = False
             expected_path_index, expected_path_aggressive_index = build_expected_attachment_path_indexes(
                 all_attachments,
                 parent_items_by_key,
                 collection_by_key,
             )
         try:
-            refreshed_bibliographic_items = collect_all_bibliographic_items(zot, stats)
+            refreshed_bibliographic_items = collect_all_bibliographic_items(
+                zot,
+                stats,
+                refresh=snapshot_dirty,
+                read_only=True,
+            )
+            snapshot_dirty = False
             refreshed_parent_index = build_bibliographic_parent_index(refreshed_bibliographic_items)
-            clear_stale_review_duplicate_tags(zot, refreshed_parent_index, stats)
+            before_tags_removed = stats['review_tags_removed']
+            clear_stale_review_duplicate_tags(
+                zot,
+                refreshed_parent_index,
+                stats,
+                mutate_items=False,
+            )
+            if stats['review_tags_removed'] != before_tags_removed:
+                snapshot_dirty = True
         except Exception as exc:
             stats['errors'] += 1
             logging.warning("[TAG] Falha ao limpar tags de revisão antigas: %s", exc)
 
         logging.info("[ZOT->DRIVE] Iniciando reconciliação Zotero -> drive para anexos ausentes.")
-        drive_name_index, drive_aggressive_index, drive_path_index, drive_path_aggressive_index, drive_hash_index = build_drive_pdf_index(TARGET_FOLDER, stats)
+        drive_paths = drive_scan.paths()
+        (
+            drive_name_index,
+            drive_aggressive_index,
+            drive_path_index,
+            drive_path_aggressive_index,
+        ) = build_drive_name_path_indexes(TARGET_FOLDER, drive_paths)
+        before_materialize_canonical = stats['canonical_attachment_names']
+        before_materialize_renamed = stats['renamed_local']
         materialize_zotero_attachments_to_drive(
             zot,
             all_attachments,
@@ -9905,11 +10333,17 @@ def run_sync_mode(notification_policy: dict | None = None):
             drive_aggressive_index,
             drive_path_index,
             drive_path_aggressive_index,
-            drive_hash_index,
+            lambda: build_drive_hash_index(TARGET_FOLDER, drive_paths, stats),
             key_to_path,
             stats,
             tie_conflicts,
         )
+        if (
+            stats['canonical_attachment_names'] != before_materialize_canonical
+            or stats['renamed_local'] != before_materialize_renamed
+        ):
+            snapshot_dirty = True
+        before_post_collection_updates = stats['drive_authoritative_collection_updates']
         reconcile_drive_collection_paths(
             zot,
             all_attachments,
@@ -9922,22 +10356,42 @@ def run_sync_mode(notification_policy: dict | None = None):
             stats,
             ambiguous_drive_names,
             collection_move_evidence,
+            mutate_items=False,
         )
+        if stats['drive_authoritative_collection_updates'] != before_post_collection_updates:
+            snapshot_dirty = True
         if prune_superseded_collections(
             zot, fetch_zotero_collections(zot), TARGET_FOLDER, collection_move_evidence, stats,
         ):
+            snapshot_dirty = True
             collections = fetch_zotero_collections(zot)
             collection_by_key, collection_children, collection_path_to_key = build_collection_path_model(collections)
+    except SyncAbortError:
+        raise
     except Exception as e:
         logging.error(f"Erro ao processar arquivos da pasta: {e}")
-        finalize_execution(stats)
-        return
+        raise SyncAbortError(
+            f"Erro ao processar arquivos da pasta: {e}",
+            stage="Falha ao processar arquivos da pasta",
+        ) from e
     if web_cache_enabled():
         try:
             publish_sync_status(stats, "running", "Atualizando cache de leitura web")
-            cache_attachments, _, _ = collect_all_attachments(zot, stats)
+            cache_attachments, _, _ = collect_all_attachments(
+                zot,
+                stats,
+                refresh=snapshot_dirty,
+                read_only=True,
+                include_indexes=False,
+            )
+            snapshot_dirty = False
             cache_parents = build_item_by_key(
-                collect_all_bibliographic_items(zot, stats)
+                collect_all_bibliographic_items(
+                    zot,
+                    stats,
+                    refresh=False,
+                    read_only=True,
+                )
             )
             reconcile_zotero_web_cache(
                 cache_attachments,
@@ -10032,11 +10486,7 @@ def run_sync_mode(notification_policy: dict | None = None):
 ✨ Processamento concluído!
 """
     print(summary)
-    finalize_execution(stats, summary, notify_completion=bool(notification_policy.get("completion", True)))
-    
-    # US-004: exit nonzero when critical errors occurred
-    if stats.get('errors', 0) > 0:
-        sys.exit(1)
+    return derive_sync_outcome(stats), summary
 
 
 def is_zotero_desktop_process(cmdline: str) -> bool:
@@ -10102,16 +10552,7 @@ def run_open_zotero_sync_loop(interval_seconds: int) -> None:
         time.sleep(interval_seconds)
 
 
-def run_adaptive_sync() -> None:
-    """Compatibilidade para o loop adaptativo configurado por ambiente."""
-    run_open_zotero_sync_loop(
-        get_env_int("ZOTERO_SYNC_INTERVAL_SECONDS", 300)
-    )
-
-
-
-
-def main(argv: List[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = build_cli_parser()
     args = parser.parse_args(argv)
 
@@ -10121,8 +10562,15 @@ def main(argv: List[str] | None = None) -> int:
     if args.command == 'diagnostico':
         run_diagnostic_mode()
         return
+    if args.command == 'plugin-ping':
+        return run_plugin_ping_mode()
     if args.command == 'remove-duplicatas':
-        run_duplicate_cleanup_mode(execute=args.executar)
+        if args.executar:
+            logging.warning(
+                "[CLI] A flag '--executar' em 'remove-duplicatas' está depreciada; use '--apply'."
+            )
+        execute = bool(args.apply or args.executar)
+        run_duplicate_cleanup_mode(execute=execute)
         return
     if args.command == 'duplicatas-relatorio':
         run_duplicates_report_mode()
@@ -10137,8 +10585,12 @@ def main(argv: List[str] | None = None) -> int:
         run_events_mode(args.codigo, args.run, args.dias, args.limite)
         return 0
     if args.command == 'setup-autostart':
-        run_setup_autostart_mode(args.setup_args)
-        return
+        rc = run_setup_autostart_mode(args.setup_args)
+        if rc:
+            raise SystemExit(rc)
+        return 0
+    if args.command == 'build-xpi':
+        return run_build_xpi_mode()
     if args.command == 'obsidian-verify':
         run_obsidian_verify_mode(args)
         return
@@ -10155,7 +10607,7 @@ def main(argv: List[str] | None = None) -> int:
         run_obsidian_setup_mode(args)
         return
     if args.command == 'recover-orphans':
-        run_recover_orphans_mode(dry_run=args.dry_run)
+        run_recover_orphans_mode(dry_run=resolve_cli_dry_run(args))
         return
     if args.command == 'bootstrap':
         run_bootstrap()
@@ -10163,6 +10615,7 @@ def main(argv: List[str] | None = None) -> int:
     if args.command == 'watch-zotero':
         run_zotero_open_watch()
         return
+    parser.error(f'Comando não suportado: {args.command}')
 
 
 def run_zotero_open_watch() -> None:
@@ -10186,12 +10639,11 @@ def run_zotero_open_watch() -> None:
         time.sleep(poll_seconds)
 
 
-    parser.error(f'Comando não suportado: {args.command}')
-
-
 if __name__ == "__main__":
     try:
-        main()
+        rc = main()
+        if isinstance(rc, int) and rc != 0:
+            sys.exit(rc)
     except SystemExit:
         raise
     except Exception as exc:

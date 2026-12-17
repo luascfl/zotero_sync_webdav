@@ -1,3 +1,4 @@
+import inspect
 import os
 import unittest
 from unittest.mock import MagicMock, patch
@@ -10,6 +11,10 @@ class PyzoteroUploadTimeoutTests(unittest.TestCase):
 
     def test_obsolete_httpx_shim_is_removed(self):
         self.assertFalse(hasattr(zsync, "configure_pyzotero_upload_transport"))
+
+    def test_installed_pyzotero_supports_native_upload_timeout(self):
+        params = inspect.signature(zsync.zotero.Zotero.__init__).parameters
+        self.assertIn("upload_timeout", params)
 
     def test_resolve_pyzotero_upload_timeout_maps_positive_and_zero_values(self):
         self.assertEqual(zsync.resolve_pyzotero_upload_timeout(900), 900)

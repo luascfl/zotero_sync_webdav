@@ -5,7 +5,7 @@ import os
 import shutil
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import zotero_sync_webdav as zsync
@@ -200,7 +200,7 @@ class PersistenceTests(LibraryCacheTestCase):
 
     def test_weekly_full_refresh_bounds_drift(self):
         library = FakeLibrary([make_item("A", title="a" * 25)])
-        start = datetime(2026, 10, 1, tzinfo=timezone.utc)
+        start = datetime(2026, 10, 1, tzinfo=UTC)
         self.cache(library, full_refresh_days=7, now=lambda: start).refresh()
         library.upsert(make_item("B", title="b" * 25))
 
@@ -245,6 +245,26 @@ class DerivedListsTests(LibraryCacheTestCase):
         self.assertEqual(again[0]["data"]["title"], "b.pdf")
         self.assertNotIn("_timestamp", again[0])
 
+    def test_children_for_parents_groups_non_deleted_children_and_returns_isolated_copies(self):
+        cache = self.build()
+        cache.items["DEL_CHILD"] = make_item(
+            "DEL_CHILD", item_type="attachment", title="deleted.pdf", parent="NEW", deleted=True
+        )
+
+        grouped = cache.children_for_parents(["NEW", "OLD", "NO_CHILDREN"])
+
+        self.assertEqual(set(grouped), {"NEW", "OLD", "NO_CHILDREN"})
+        self.assertEqual({item["key"] for item in grouped["NEW"]}, {"ATT_NEW", "NOTE"})
+        self.assertEqual([item["key"] for item in grouped["OLD"]], ["ATT_OLD"])
+        self.assertEqual(grouped["NO_CHILDREN"], [])
+        self.assertEqual(cache.children_for_parents([]), {})
+
+        grouped["OLD"][0]["data"]["title"] = "mutated child"
+        grouped["OLD"][0]["extra"] = True
+        fresh = cache.children_for_parents(["OLD"])
+        self.assertEqual(fresh["OLD"][0]["data"]["title"], "a.pdf")
+        self.assertNotIn("extra", fresh["OLD"][0])
+
 
 class CollectorFallbackTests(unittest.TestCase):
     def test_attachment_collector_uses_the_legacy_listing_when_the_snapshot_fails(self):
@@ -262,6 +282,234 @@ class CollectorFallbackTests(unittest.TestCase):
             items = zsync.collect_all_bibliographic_items(object(), stats)
         self.assertEqual([item["key"] for item in items], ["B"])
         self.assertEqual(stats["zotero_bibliographic_scanned"], 1)
+
+
+class ViewMemoizationAndFlagsTests(LibraryCacheTestCase):
+    def build_with_library(self):
+        library = FakeLibrary([
+            make_item("OLD", title="older article title " * 2, date_added="2024-01-01T00:00:00Z"),
+            make_item("NEW", title="newer article title " * 2, date_added="2026-01-01T00:00:00Z"),
+            make_item("ATT_OLD", item_type="attachment", title="a.pdf", parent="OLD", date_added="2024-01-02T00:00:00Z"),
+            make_item("ATT_NEW", item_type="attachment", title="b.pdf", parent="NEW", date_added="2026-01-02T00:00:00Z"),
+        ])
+        cache = self.cache(library)
+        cache.refresh()
+        return library, cache
+
+    def test_sorted_views_are_memoized_per_revision_and_not_resorted_on_repeat_calls(self):
+        _, cache = self.build_with_library()
+        with patch.object(zsync.ZoteroLibraryCache, "_sort_items", wraps=zsync.ZoteroLibraryCache._sort_items) as sort_spy:
+            att1 = cache.attachments()
+            att2 = cache.attachments(read_only=True)
+            bib1 = cache.bibliographic_items()
+            bib2 = cache.bibliographic_items(read_only=True)
+            all1 = cache.all_items()
+            all2 = cache.all_items(read_only=True)
+
+        self.assertEqual(sort_spy.call_count, 3)
+        self.assertEqual([i["key"] for i in att1], [i["key"] for i in att2])
+        self.assertEqual([i["key"] for i in bib1], [i["key"] for i in bib2])
+        self.assertEqual([i["key"] for i in all1], [i["key"] for i in all2])
+
+    def test_revision_invalidates_views_on_load_full_and_incremental_but_not_unchanged(self):
+        library, cache = self.build_with_library()
+        rev_after_full = cache._revision
+        self.assertGreater(rev_after_full, 0)
+
+        view_before = cache.attachments(read_only=True)
+        self.assertEqual(cache.refresh(), "unchanged")
+        self.assertEqual(cache._revision, rev_after_full)
+        self.assertIs(cache.attachments(read_only=True), view_before)
+
+        # Incremental update bumps revision and rebuilds view
+        library.upsert(make_item("ATT_NEWER", item_type="attachment", title="c.pdf", parent="NEW", date_added="2026-06-01T00:00:00Z"))
+        self.assertEqual(cache.refresh(), "incremental")
+        self.assertEqual(cache._revision, rev_after_full + 1)
+        view_after_inc = cache.attachments(read_only=True)
+        self.assertIsNot(view_after_inc, view_before)
+        self.assertEqual([i["key"] for i in view_after_inc], ["ATT_NEWER", "ATT_NEW", "ATT_OLD"])
+
+        # Forced full refresh bumps revision again
+        library.version = 1
+        self.assertEqual(cache.refresh(), "full")
+        self.assertEqual(cache._revision, rev_after_full + 2)
+        self.assertIsNot(cache.attachments(read_only=True), view_after_inc)
+
+        # _load() on a fresh instance bumps revision from 0 to 1
+        fresh = self.cache(library)
+        self.assertEqual(fresh._revision, 0)
+        fresh._load()
+        self.assertEqual(fresh._revision, 1)
+        self.assertEqual([i["key"] for i in fresh.attachments(read_only=True)], ["ATT_NEWER", "ATT_NEW", "ATT_OLD"])
+
+    def test_read_only_views_skip_deepcopy_while_default_still_copies(self):
+        _, cache = self.build_with_library()
+        expected_att = cache.attachments()
+        expected_bib = cache.bibliographic_items()
+        expected_all = cache.all_items()
+
+        with patch.object(zsync.copy, "deepcopy", side_effect=AssertionError("deepcopy must not be called for read_only=True")):
+            ro_att = cache.attachments(read_only=True)
+            ro_bib = cache.bibliographic_items(read_only=True)
+            ro_all = cache.all_items(read_only=True)
+
+        self.assertEqual([i["key"] for i in ro_att], [i["key"] for i in expected_att])
+        self.assertEqual([i["key"] for i in ro_bib], [i["key"] for i in expected_bib])
+        self.assertEqual([i["key"] for i in ro_all], [i["key"] for i in expected_all])
+        self.assertIs(cache.attachments(read_only=True), ro_att)
+        self.assertIs(cache.bibliographic_items(read_only=True), ro_bib)
+        self.assertIs(cache.all_items(read_only=True), ro_all)
+
+    def test_collectors_coalesce_refresh_when_false_and_still_load_cold_cache(self):
+        library = FakeLibrary([
+            make_item("P1", title="article title " * 3, date_added="2026-01-01T00:00:00Z"),
+            make_item("A1", item_type="attachment", title="doc.pdf", parent="P1", date_added="2026-01-02T00:00:00Z"),
+        ])
+        cold_cache = self.cache(library)
+        stats = {}
+        with patch.object(zsync, "get_library_cache", return_value=cold_cache):
+            # Cold cache still refreshes even when refresh=False
+            items, _, _ = zsync.collect_all_attachments(
+                library, stats, refresh=False, read_only=True, include_indexes=False,
+            )
+            self.assertEqual([i["key"] for i in items], ["A1"])
+            self.assertEqual(library.calls.count("version"), 1)
+
+            # Subsequent refresh=False reads skip cache.refresh() completely
+            bib = zsync.collect_all_bibliographic_items(library, stats, refresh=False, read_only=True)
+            att2, _, _ = zsync.collect_all_attachments(
+                library, stats, refresh=False, read_only=True, include_indexes=False,
+            )
+            self.assertEqual([i["key"] for i in bib], ["P1"])
+            self.assertEqual([i["key"] for i in att2], ["A1"])
+            self.assertEqual(library.calls.count("version"), 1)
+
+            # Explicit refresh=True triggers version check again
+            zsync.collect_all_bibliographic_items(library, stats, refresh=True, read_only=True)
+            self.assertEqual(library.calls.count("version"), 2)
+
+    def test_include_indexes_false_skips_indexing_and_updates_stats(self):
+        library, cache = self.build_with_library()
+        library.calls.clear()
+        stats = {}
+        with patch.object(zsync, "get_library_cache", return_value=cache), \
+                patch.object(zsync, "index_attachment_items", side_effect=AssertionError("index_attachment_items should be skipped")):
+            items, basic, agg = zsync.collect_all_attachments(
+                library, stats, refresh=False, read_only=True, include_indexes=False,
+            )
+
+        self.assertEqual([i["key"] for i in items], ["ATT_NEW", "ATT_OLD"])
+        self.assertEqual(basic, {})
+        self.assertEqual(agg, {})
+        self.assertEqual(stats["zotero_attachments_scanned"], 2)
+        self.assertEqual(stats["library_fetch_mode"], "full")
+        self.assertNotIn("_timestamp", items[0])
+        self.assertNotIn("_parsed_date_added", items[0])
+
+    def test_read_only_with_include_indexes_true_raises_value_error_without_fallback(self):
+        with patch.object(zsync, "collect_all_attachments_full", side_effect=AssertionError("must not fall back")):
+            with self.assertRaises(ValueError):
+                zsync.collect_all_attachments(object(), {}, read_only=True, include_indexes=True)
+
+    def test_library_health_mode_requests_read_only_view_when_supported(self):
+        _, cache = self.build_with_library()
+        called_with = []
+        original_all_items = cache.all_items
+
+        def spy_all_items(read_only=False):
+            called_with.append(read_only)
+            return original_all_items(read_only=read_only)
+
+        cache.all_items = spy_all_items
+        with patch.object(zsync, "connect_zotero_client", return_value=object()), \
+                patch.object(zsync, "get_library_cache", return_value=cache), \
+                patch.object(zsync, "fetch_zotero_collections", return_value=[]), \
+                patch("builtins.print"):
+            zsync.run_library_health_mode()
+        self.assertEqual(called_with, [True])
+
+    def test_quota_audit_and_duplicates_report_make_single_version_check_and_skip_indexing(self):
+        import importlib
+        import io
+        from contextlib import redirect_stdout
+        audit = importlib.import_module("zotero_storage_quota_audit")
+
+        library, cache = self.build_with_library()
+        library.calls.clear()
+        with patch.object(audit.zsync, "connect_zotero_client", return_value=library), \
+                patch.object(audit.zsync, "get_library_cache", return_value=cache), \
+                patch.object(audit, "get_desktop_storage_settings", return_value={"protocol": "webdav", "url": ""}), \
+                patch.object(audit.zsync, "index_attachment_items", side_effect=AssertionError("must skip indexing")), \
+                patch("sys.argv", ["zotero_storage_quota_audit.py", "--json"]), \
+                redirect_stdout(io.StringIO()):
+            audit.main()
+        self.assertEqual(library.calls.count("version"), 1)
+
+        library.calls.clear()
+        with patch.object(zsync, "connect_zotero_client", return_value=library), \
+                patch.object(zsync, "get_library_cache", return_value=cache), \
+                patch.object(zsync, "TARGET_FOLDER", self.dir), \
+                patch.object(zsync, "fetch_zotero_collections", return_value=[]), \
+                patch.object(zsync, "collect_all_pdfs", return_value=[]), \
+                patch.object(zsync, "index_attachment_items", side_effect=AssertionError("must skip indexing")), \
+                redirect_stdout(io.StringIO()):
+            zsync.run_duplicates_report_mode()
+        self.assertEqual(library.calls.count("version"), 1)
+
+    def test_run_sync_mode_steady_state_makes_one_version_check_and_refreshes_after_write(self):
+        import io
+        from contextlib import ExitStack, redirect_stdout
+
+        pdf_dir = os.path.join(self.dir, "drive")
+        local_dir = os.path.join(self.dir, "storage")
+        os.makedirs(pdf_dir, exist_ok=True)
+        os.makedirs(os.path.join(local_dir, "ATT_NEW"), exist_ok=True)
+        pdf_path = os.path.join(pdf_dir, "b.pdf")
+        local_pdf = os.path.join(local_dir, "ATT_NEW", "b.pdf")
+        for path in (pdf_path, local_pdf):
+            with open(path, "wb") as handle:
+                handle.write(b"%PDF-1.4 steady-state test content")
+
+        library, cache = self.build_with_library()
+
+        def run_once(write_on_rename: bool) -> int:
+            library.calls.clear()
+            with ExitStack() as stack:
+                for ctx in (
+                    patch.object(zsync, "TARGET_FOLDER", pdf_dir),
+                    patch.object(zsync, "LOCAL_COPY_DIR", local_dir),
+                    patch.object(zsync, "ensure_single_instance"),
+                    patch.object(zsync, "check_environment_requirements"),
+                    patch.object(zsync, "connect_zotero_client", return_value=library),
+                    patch.object(zsync, "get_library_cache", return_value=cache),
+                    patch.object(zsync, "publish_sync_status"),
+                    patch.object(zsync, "finalize_execution"),
+                    patch.object(zsync, "preprocess_drive_duplicate_folders"),
+                    patch.object(zsync, "normalize_standalone_attachment_names", return_value=False),
+                    patch.object(zsync, "recognize_standalone_pdf_attachments", return_value=False),
+                    patch.object(zsync, "enforce_attachment_metadata_filenames", return_value=False),
+                    patch.object(zsync, "fetch_zotero_collections", return_value=[]),
+                    patch.object(zsync, "reconcile_collection_folder_renames", return_value=write_on_rename),
+                    patch.object(zsync, "ensure_drive_content_collections", return_value=False),
+                    patch.object(zsync, "ensure_unified_vault_collection_directories"),
+                    patch.object(zsync, "ensure_desktop_recognizer_available", return_value=False),
+                    patch.object(zsync, "probe_pdf_content_read", return_value=True),
+                    patch.object(zsync, "materialize_zotero_attachments_to_drive"),
+                    patch.object(zsync, "reconcile_drive_collection_paths"),
+                    patch.object(zsync, "prune_superseded_collections", return_value=False),
+                    patch.object(zsync, "web_cache_enabled", return_value=True),
+                    patch.object(zsync, "reconcile_zotero_web_cache"),
+                    patch.object(zsync, "write_folder_ledger_if_clean"),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    stack.enter_context(ctx)
+                zsync.run_sync_mode()
+            return library.calls.count("version")
+
+        # Steady-state: 6 snapshot reads across sync + web cache -> 1 last_modified_version() call
+        self.assertEqual(run_once(write_on_rename=False), 1)
+        # Write during sync marks snapshot dirty -> next read refreshes -> 2 calls
+        self.assertEqual(run_once(write_on_rename=True), 2)
 
 
 if __name__ == "__main__":

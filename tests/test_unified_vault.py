@@ -167,11 +167,11 @@ class ObsidianBundleSecurityTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"Expected ValueError for {invalid!r}"):
                 zsync.validate_obsidian_vault_id(invalid)
 
-    def test_replace_path_prefix_and_resolve_reject_parent_traversal(self):
+    def test_match_path_prefix_and_resolve_reject_parent_traversal(self):
         pairs = [("/expected_old", "/allowed/root")]
         self.assertEqual(
-            zsync.replace_path_prefix("/expected_old/sub/vault", pairs),
-            "/allowed/root/sub/vault",
+            zsync._match_path_prefix("/expected_old/sub/vault", pairs),
+            ("/allowed/root/sub/vault", "/allowed/root"),
         )
         for bad_path in (
             "/expected_old/../escape",
@@ -181,14 +181,14 @@ class ObsidianBundleSecurityTests(unittest.TestCase):
             "/expected_old/vault\x00bad",
         ):
             with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_path!r}"):
-                zsync.replace_path_prefix(bad_path, pairs)
+                zsync._match_path_prefix(bad_path, pairs)
             with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_path!r}"):
-                zsync.resolve_target_vault_path(bad_path, "deb", pairs)
+                zsync.resolve_target_vault_path_with_root(bad_path, "deb", pairs)
             with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_path!r}"):
-                zsync.resolve_target_vault_path(bad_path, "windows", pairs)
+                zsync.resolve_target_vault_path_with_root(bad_path, "windows", pairs)
 
         with self.assertRaises(ValueError):
-            zsync.replace_path_prefix("/expected_old/vault", [("/expected_old", "/allowed/../escape")])
+            zsync._match_path_prefix("/expected_old/vault", [("/expected_old", "/allowed/../escape")])
 
     def test_obsidian_export_rejects_traversed_and_absolute_vault_ids(self):
         import argparse
@@ -423,6 +423,338 @@ class ObsidianBundleSecurityTests(unittest.TestCase):
                 zsync.copy_tree_checked(src, dst, dry_run=False)
             self.assertNotEqual(cm.exception.code, 0)
             self.assertFalse((dst / "leak.txt").exists())
+
+    def test_copy_file_checked_rejects_symlinks_non_files_and_out_of_root_paths(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir)
+            src_root = base / "src"
+            dst_root = base / "dst"
+            outside = base / "outside"
+            src_root.mkdir()
+            dst_root.mkdir()
+            outside.mkdir()
+
+            outside_secret = outside / "secret.json"
+            outside_secret.write_text('{"secret": true}\n', encoding="utf-8")
+            outside_write = outside / "never_created.json"
+
+            # Regular file inside src_root
+            normal_src = src_root / "normal.json"
+            normal_src.write_text('{"ok": true}\n', encoding="utf-8")
+
+            # Live source symlink
+            live_src_link = src_root / "live_link.json"
+            live_src_link.symlink_to(outside_secret)
+            for dry_run in (False, True):
+                with self.assertRaises(SystemExit) as cm:
+                    zsync.copy_file_checked(
+                        live_src_link,
+                        dst_root / "live_link.json",
+                        dry_run=dry_run,
+                        allowed_src_root=src_root,
+                        allowed_dst_root=dst_root,
+                    )
+                self.assertNotEqual(cm.exception.code, 0)
+                self.assertFalse((dst_root / "live_link.json").exists())
+
+            # Dangling source symlink
+            dangling_src_link = src_root / "dangling_src.json"
+            dangling_src_link.symlink_to(outside / "missing.json")
+            for dry_run in (False, True):
+                with self.assertRaises(SystemExit) as cm:
+                    zsync.copy_file_checked(
+                        dangling_src_link,
+                        dst_root / "dangling_src.json",
+                        dry_run=dry_run,
+                        allowed_src_root=src_root,
+                        allowed_dst_root=dst_root,
+                    )
+                self.assertNotEqual(cm.exception.code, 0)
+
+            # Dangling destination symlink
+            dangling_dst_link = dst_root / "dangling_dst.json"
+            dangling_dst_link.symlink_to(outside_write)
+            for dry_run in (False, True):
+                with self.assertRaises(SystemExit) as cm:
+                    zsync.copy_file_checked(
+                        normal_src,
+                        dangling_dst_link,
+                        dry_run=dry_run,
+                        allowed_src_root=src_root,
+                        allowed_dst_root=dst_root,
+                    )
+                self.assertNotEqual(cm.exception.code, 0)
+                self.assertFalse(outside_write.exists())
+
+            # Symlinked parent directory on source and destination
+            linked_src_dir = src_root / "linked_sub"
+            linked_src_dir.symlink_to(outside)
+            linked_dst_dir = dst_root / "linked_out"
+            linked_dst_dir.symlink_to(outside)
+            for dry_run in (False, True):
+                with self.assertRaises(SystemExit) as cm:
+                    zsync.copy_file_checked(
+                        linked_src_dir / "secret.json",
+                        dst_root / "from_linked_parent.json",
+                        dry_run=dry_run,
+                        allowed_src_root=src_root,
+                        allowed_dst_root=dst_root,
+                    )
+                self.assertNotEqual(cm.exception.code, 0)
+                with self.assertRaises(SystemExit) as cm:
+                    zsync.copy_file_checked(
+                        normal_src,
+                        linked_dst_dir / "nested" / "escaped.json",
+                        dry_run=dry_run,
+                        allowed_src_root=src_root,
+                        allowed_dst_root=dst_root,
+                    )
+                self.assertNotEqual(cm.exception.code, 0)
+                self.assertFalse((outside / "nested").exists())
+
+            # Non-regular file source (directory)
+            dir_as_json = src_root / "dir.json"
+            dir_as_json.mkdir()
+            with self.assertRaises(SystemExit) as cm:
+                zsync.copy_file_checked(
+                    dir_as_json,
+                    dst_root / "dir.json",
+                    dry_run=False,
+                    allowed_src_root=src_root,
+                    allowed_dst_root=dst_root,
+                )
+            self.assertNotEqual(cm.exception.code, 0)
+
+            # Out-of-root source and destination without symlinks
+            with self.assertRaises(SystemExit) as cm:
+                zsync.copy_file_checked(
+                    outside_secret,
+                    dst_root / "secret.json",
+                    dry_run=False,
+                    allowed_src_root=src_root,
+                    allowed_dst_root=dst_root,
+                )
+            self.assertNotEqual(cm.exception.code, 0)
+            with self.assertRaises(SystemExit) as cm:
+                zsync.copy_file_checked(
+                    normal_src,
+                    outside / "escaped.json",
+                    dry_run=False,
+                    allowed_src_root=src_root,
+                    allowed_dst_root=dst_root,
+                )
+            self.assertNotEqual(cm.exception.code, 0)
+            self.assertFalse((outside / "escaped.json").exists())
+
+            # Valid regular file inside allowed roots succeeds
+            zsync.copy_file_checked(
+                normal_src,
+                dst_root / "normal.json",
+                dry_run=False,
+                allowed_src_root=src_root,
+                allowed_dst_root=dst_root,
+            )
+            self.assertEqual(
+                (dst_root / "normal.json").read_text(encoding="utf-8"),
+                '{"ok": true}\n',
+            )
+
+    def test_backup_existing_path_rejects_dangling_symlink(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir)
+            dangling = base / "dangling.json"
+            dangling.symlink_to(base / "does_not_exist.json")
+            for dry_run in (False, True):
+                with self.assertRaises(SystemExit) as cm:
+                    zsync.backup_existing_path(dangling, dry_run=dry_run)
+                self.assertNotEqual(cm.exception.code, 0)
+            self.assertTrue(dangling.is_symlink())
+
+            regular = base / "regular.json"
+            regular.write_text('{"a": 1}\n', encoding="utf-8")
+            backup = zsync.backup_existing_path(regular, dry_run=False)
+            self.assertIsNotNone(backup)
+            self.assertTrue(backup.is_file())
+            self.assertFalse(regular.exists())
+
+    def test_obsidian_apply_rejects_app_json_source_and_dangling_dst_symlinks(self):
+        import argparse
+        import json
+
+        # 1. Source symlink in bundle/app/*.json must be rejected (real and dry-run).
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir)
+            outside_canary = base / "outside_canary.json"
+            outside_canary.write_text('{"marker": "INERT_CANARY_MARKER"}\n', encoding="utf-8")
+            target_app = base / "target_app"
+            bundle = base / "bundle"
+            (bundle / "app").mkdir(parents=True)
+            (bundle / "vaults").mkdir(parents=True)
+            target_app.mkdir(parents=True)
+            (bundle / "app" / "obsidian.json").write_text(json.dumps({"vaults": {}}), encoding="utf-8")
+            (bundle / "app" / "canary.json").symlink_to(outside_canary)
+
+            for dry_run in (True, False):
+                args = argparse.Namespace(
+                    target="deb",
+                    app_dir=str(target_app),
+                    bundle=str(bundle),
+                    map=[],
+                    create_missing_vaults=False,
+                    dry_run=dry_run,
+                )
+                with self.assertRaises(SystemExit) as cm:
+                    zsync.run_obsidian_apply_mode(args)
+                self.assertNotEqual(cm.exception.code, 0)
+                self.assertFalse((target_app / "canary.json").exists())
+
+        # 2. Dangling destination symlink in target_app/*.json must be rejected and not create target.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir)
+            outside_write_target = base / "outside_write_target.json"
+            target_app = base / "target_app"
+            bundle = base / "bundle"
+            (bundle / "app").mkdir(parents=True)
+            (bundle / "vaults").mkdir(parents=True)
+            target_app.mkdir(parents=True)
+            (bundle / "app" / "obsidian.json").write_text(json.dumps({"vaults": {}}), encoding="utf-8")
+            (bundle / "app" / "dangling.json").write_text(
+                '{"marker": "INERT_WRITE_MARKER"}\n', encoding="utf-8"
+            )
+            (target_app / "dangling.json").symlink_to(outside_write_target)
+
+            for dry_run in (True, False):
+                args = argparse.Namespace(
+                    target="deb",
+                    app_dir=str(target_app),
+                    bundle=str(bundle),
+                    map=[],
+                    create_missing_vaults=False,
+                    dry_run=dry_run,
+                )
+                with self.assertRaises(SystemExit) as cm:
+                    zsync.run_obsidian_apply_mode(args)
+                self.assertNotEqual(cm.exception.code, 0)
+                self.assertFalse(outside_write_target.exists())
+
+        # 3. Symlinked app_bundle or target_app_dir must be rejected.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir)
+            real_app = base / "real_app"
+            real_app.mkdir()
+            (real_app / "obsidian.json").write_text(json.dumps({"vaults": {}}), encoding="utf-8")
+            bundle = base / "bundle"
+            bundle.mkdir()
+            (bundle / "app").symlink_to(real_app)
+            target_app = base / "target_app"
+            target_app.mkdir()
+
+            args = argparse.Namespace(
+                target="deb",
+                app_dir=str(target_app),
+                bundle=str(bundle),
+                map=[],
+                create_missing_vaults=False,
+                dry_run=False,
+            )
+            with self.assertRaises(SystemExit) as cm:
+                zsync.run_obsidian_apply_mode(args)
+            self.assertNotEqual(cm.exception.code, 0)
+
+            bundle2 = base / "bundle2"
+            (bundle2 / "app").mkdir(parents=True)
+            (bundle2 / "app" / "obsidian.json").write_text(json.dumps({"vaults": {}}), encoding="utf-8")
+            linked_target_app = base / "linked_target_app"
+            linked_target_app.symlink_to(target_app)
+            args2 = argparse.Namespace(
+                target="deb",
+                app_dir=str(linked_target_app),
+                bundle=str(bundle2),
+                map=[],
+                create_missing_vaults=False,
+                dry_run=False,
+            )
+            with self.assertRaises(SystemExit) as cm:
+                zsync.run_obsidian_apply_mode(args2)
+            self.assertNotEqual(cm.exception.code, 0)
+
+    def test_obsidian_export_rejects_app_json_symlinks_and_symlinked_dirs(self):
+        import argparse
+        import json
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir)
+            outside_canary = base / "outside_canary.json"
+            outside_canary.write_text('{"marker": "INERT_CANARY_MARKER"}\n', encoding="utf-8")
+            app_dir = base / "app"
+            vault_dir = base / "vault"
+            (vault_dir / ".obsidian").mkdir(parents=True)
+            app_dir.mkdir(parents=True)
+            (app_dir / "obsidian.json").write_text(
+                json.dumps({"vaults": {"a1b2c3d4e5f60789": {"path": str(vault_dir)}}}),
+                encoding="utf-8",
+            )
+            (app_dir / "extra.json").write_text('{"normal": true}\n', encoding="utf-8")
+            (app_dir / "canary.json").symlink_to(outside_canary)
+
+            out_dir = base / "bundle_out"
+            for dry_run in (True, False):
+                args = argparse.Namespace(
+                    source="deb",
+                    app_dir=str(app_dir),
+                    out=str(out_dir),
+                    force=True,
+                    dry_run=dry_run,
+                )
+                with self.assertRaises(SystemExit) as cm:
+                    zsync.run_obsidian_export_mode(args)
+                self.assertNotEqual(cm.exception.code, 0)
+                self.assertFalse((out_dir / "app" / "canary.json").exists())
+
+            # Remove the symlink and verify normal export succeeds.
+            (app_dir / "canary.json").unlink()
+            args_ok = argparse.Namespace(
+                source="deb",
+                app_dir=str(app_dir),
+                out=str(out_dir),
+                force=True,
+                dry_run=False,
+            )
+            zsync.run_obsidian_export_mode(args_ok)
+            self.assertTrue((out_dir / "app" / "obsidian.json").is_file())
+            self.assertEqual(
+                (out_dir / "app" / "extra.json").read_text(encoding="utf-8"),
+                '{"normal": true}\n',
+            )
+
+            # Symlinked app_dir must be rejected.
+            linked_app_dir = base / "linked_app"
+            linked_app_dir.symlink_to(app_dir)
+            args_linked_src = argparse.Namespace(
+                source="deb",
+                app_dir=str(linked_app_dir),
+                out=str(base / "bundle_out2"),
+                force=True,
+                dry_run=False,
+            )
+            with self.assertRaises(SystemExit) as cm:
+                zsync.run_obsidian_export_mode(args_linked_src)
+            self.assertNotEqual(cm.exception.code, 0)
+
+            # Symlinked app_bundle (out/app) must be rejected.
+            out_linked = base / "bundle_out_linked"
+            out_linked.mkdir()
+            (out_linked / "app").symlink_to(base / "outside_dir")
+            args_linked_dst = argparse.Namespace(
+                source="deb",
+                app_dir=str(app_dir),
+                out=str(out_linked),
+                force=True,
+                dry_run=True,
+            )
+            with self.assertRaises(SystemExit) as cm:
+                zsync.run_obsidian_export_mode(args_linked_dst)
+            self.assertNotEqual(cm.exception.code, 0)
 
     def test_obsidian_apply_allows_valid_mapped_vault(self):
         import argparse

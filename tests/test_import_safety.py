@@ -1,9 +1,7 @@
 """Tests for US-001: import-safety and testability of zotero_sync_webdav."""
-import importlib
 import os
 import tempfile
 import unittest
-from pathlib import Path
 
 
 class ImportSafetyTests(unittest.TestCase):
@@ -17,7 +15,6 @@ class ImportSafetyTests(unittest.TestCase):
         self.assertTrue(hasattr(zsync, 'normalize_filename'))
         self.assertTrue(hasattr(zsync, 'normalize_aggressive'))
         self.assertTrue(hasattr(zsync, 'resolve_target_folder'))
-        self.assertTrue(hasattr(zsync, '_coerce_response_items'))
 
     def test_normalize_filename_accessible(self):
         import zotero_sync_webdav as zsync
@@ -38,24 +35,6 @@ class ImportSafetyTests(unittest.TestCase):
         import zotero_sync_webdav as zsync
         self.assertEqual(zsync.resolve_target_folder(""), "")
         self.assertEqual(zsync.resolve_target_folder(None), "")
-
-    def test_coerce_response_items_with_list(self):
-        import zotero_sync_webdav as zsync
-        items = [{"key": "A"}, {"key": "B"}]
-        result = zsync._coerce_response_items(items)
-        self.assertEqual(result, items)
-
-    def test_coerce_response_items_with_dict(self):
-        import zotero_sync_webdav as zsync
-        # A dict gets its values extracted as a list
-        item = {"key": "A"}
-        result = zsync._coerce_response_items(item)
-        self.assertEqual(result, list(item.values()))
-
-    def test_coerce_response_items_with_none(self):
-        import zotero_sync_webdav as zsync
-        result = zsync._coerce_response_items(None)
-        self.assertEqual(result, [])
 
 
 class ConfigValidationTests(unittest.TestCase):
