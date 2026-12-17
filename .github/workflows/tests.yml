@@ -19,5 +19,5 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt
       - run: python -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py
-      - run: bash -n <(python -c "import zotero_sync_webdav as z; print(z.SETUP_AUTOSTART_SHELL)")
+      - run: bash -n <(python -c "from pathlib import Path; import zotero_sync_webdav as z; print(z.render_launcher_script(Path(z.__file__).resolve(), 'python3'))")
       - run: python -m unittest discover -s tests
