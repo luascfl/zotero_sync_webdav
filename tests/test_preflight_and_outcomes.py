@@ -138,7 +138,6 @@ class RunSyncModeFailureContractTests(unittest.TestCase):
                 "SYNC_STATUS_FILE": str(status_file),
                 "LOG_FILE_PATH": None,
                 "ensure_single_instance": lambda: None,
-                "configure_pyzotero_upload_transport": lambda: None,
                 "purge_quarantine": lambda: None,
                 "purge_old_logs": lambda: None,
                 "preflight_checks": lambda: [],

@@ -54,7 +54,6 @@ def _patched_run_sync_env(
         patch.object(zsync, "TARGET_FOLDER", str(drive_dir)),
         patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
         patch.object(zsync, "ensure_single_instance", return_value=None),
-        patch.object(zsync, "configure_pyzotero_upload_transport", return_value=None),
         patch.object(zsync, "check_environment_requirements", return_value=None),
         patch.object(zsync, "connect_zotero_client", return_value=fake_zot),
         patch.object(zsync, "preflight_checks", return_value=None),

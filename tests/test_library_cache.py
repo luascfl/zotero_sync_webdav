@@ -478,7 +478,6 @@ class ViewMemoizationAndFlagsTests(LibraryCacheTestCase):
                 for ctx in (
                     patch.object(zsync, "TARGET_FOLDER", pdf_dir),
                     patch.object(zsync, "LOCAL_COPY_DIR", local_dir),
-                    patch.object(zsync, "configure_pyzotero_upload_transport"),
                     patch.object(zsync, "ensure_single_instance"),
                     patch.object(zsync, "check_environment_requirements"),
                     patch.object(zsync, "connect_zotero_client", return_value=library),

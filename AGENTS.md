@@ -23,13 +23,13 @@ This repository contains automation scripts for a personal Linux Zotero/WebDAV w
   ```bash
   python3 -m pip install -r requirements.txt
   ```
-- Verify Pyzotero upload transport startup check:
+- Verify Pyzotero upload timeout support:
   ```bash
-  python3 -c "import zotero_sync_webdav as z; z.configure_pyzotero_upload_transport()"
+  python3 -c "import inspect, zotero_sync_webdav as z; assert 'upload_timeout' in inspect.signature(z.zotero.Zotero.__init__).parameters; z.resolve_pyzotero_upload_timeout()"
   ```
 - Syntax check active scripts and run unit tests (matches `.github/workflows/tests.yml` and `.githooks/pre-commit`):
   ```bash
-  python3 -c "import zotero_sync_webdav as z; z.configure_pyzotero_upload_transport()"
+  python3 -c "import inspect, zotero_sync_webdav as z; assert 'upload_timeout' in inspect.signature(z.zotero.Zotero.__init__).parameters; z.resolve_pyzotero_upload_timeout()"
   python3 -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py bench_web_cache_selection.py
   bash -n <(python3 -c "from pathlib import Path; import zotero_sync_webdav as z; print(z.render_launcher_script(Path(z.__file__).resolve(), 'python3'))")
   bash -n run_sync_until_done.sh autoresearch.sh
