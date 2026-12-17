@@ -49,6 +49,7 @@ import copy
 import argparse
 import atexit
 import configparser
+import getpass
 import hashlib
 import heapq
 from collections import Counter
@@ -105,6 +106,49 @@ def load_env_file(env_path: os.PathLike[str] | str, override: bool = False) -> N
                 os.environ[key] = value
     except OSError as exc:
         logging.warning("Falha ao carregar variáveis do arquivo %s: %s", env_file, exc)
+
+
+def write_secret_env_file(
+    env_path: os.PathLike[str] | str,
+    content: str,
+    *,
+    restrict_parent_dir: bool = False,
+) -> None:
+    """Escreve um arquivo .env com credenciais de forma atômica e modo 0600."""
+    target = Path(env_path)
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if restrict_parent_dir:
+        os.chmod(parent, 0o700)
+
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+        os.chmod(target, 0o600)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _prompt_secret(prompt: str) -> str:
+    """Lê um segredo sem eco em TTY interativo, com fallback limpo para stdin não-TTY."""
+    if sys.stdin is not None and sys.stdin.isatty():
+        return getpass.getpass(prompt)
+    return input(prompt)
+
+
 LIBRARY_ID = ""
 LIBRARY_TYPE = "user"
 API_KEY = ""
@@ -4206,17 +4250,27 @@ PY
 }
 
 write_env_file() {
-  mkdir -p "$CONFIG_DIR"
-  : >"$ENV_FILE"
-  local key value
-  {
-    echo "# Arquivo gerado automaticamente por setup_autostart.sh"
-    echo "# Modifique com cuidado."
-    for key in "${!ENV_VARS[@]}"; do
-      value="${ENV_VARS[$key]}"
-      printf '%s=%q\n' "$key" "$value"
-    done
-  } >>"$ENV_FILE"
+  (
+    umask 077
+    mkdir -p "$CONFIG_DIR"
+    chmod 700 "$CONFIG_DIR"
+    local tmp_file key value
+    tmp_file="$(mktemp "$CONFIG_DIR/.zotero_sync.env.XXXXXX")"
+    trap 'rm -f "${tmp_file:-}"' EXIT
+    chmod 600 "$tmp_file"
+    {
+      echo "# Arquivo gerado automaticamente por setup_autostart.sh"
+      echo "# Modifique com cuidado."
+      for key in "${!ENV_VARS[@]}"; do
+        value="${ENV_VARS[$key]}"
+        printf '%s=%q\n' "$key" "$value"
+      done
+    } >"$tmp_file"
+    chmod 600 "$tmp_file"
+    mv -f "$tmp_file" "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+    trap - EXIT
+  )
 }
 
 install_helper_script() {
@@ -8856,20 +8910,19 @@ def run_bootstrap() -> None:
         print("  Criando .env interativamente...")
         try:
             lib_id = input("    ZOTERO_LIBRARY_ID (número): ").strip()
-            api_key = input("    ZOTERO_API_KEY: ").strip()
+            api_key = _prompt_secret("    ZOTERO_API_KEY: ").strip()
             target = input(
                 f"    Pasta de sync [{drive_path}]: "
             ).strip() or str(drive_path)
-            config_dir.mkdir(parents=True, exist_ok=True)
             env_content = (
                 f"ZOTERO_LIBRARY_ID={lib_id}\n"
                 f"ZOTERO_LIBRARY_TYPE=user\n"
                 f"ZOTERO_API_KEY={api_key}\n"
                 f'ZOTERO_SYNC_TARGET_FOLDER="{target}"\n'
             )
-            env_file.write_text(env_content, encoding="utf-8")
+            write_secret_env_file(env_file, env_content, restrict_parent_dir=True)
             print(f"  ✔ Salvo em {env_file}")
-            Path(".env").write_text(env_content, encoding="utf-8")
+            write_secret_env_file(Path(".env"), env_content)
             print(f"  ✔ Salvo em .env (local)")
             env_ok = True
         except EOFError:
