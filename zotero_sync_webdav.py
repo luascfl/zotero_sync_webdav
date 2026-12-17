@@ -1761,8 +1761,15 @@ def _title_match_score_normalized(
         if len(title) >= 35 or coverage >= 0.55:
             return min(0.94, 0.78 + (coverage * 0.16))
 
-    if (candidate in title or title in candidate) and min(len(candidate), len(title)) >= 30:
-        return 0.85
+    if title in candidate and len(title) >= 30:
+        coverage = len(title) / len(candidate)
+        if coverage >= 0.70 and f" {title} " in f" {candidate} ":
+            return 0.85
+
+    if candidate in title and len(candidate) >= 30:
+        coverage = len(candidate) / len(title)
+        if coverage >= 0.80 and f" {candidate} " in f" {title} ":
+            return 0.85
 
     total_len = len(candidate) + len(title)
     if (2.0 * min(len(candidate), len(title)) / total_len) < 0.92:

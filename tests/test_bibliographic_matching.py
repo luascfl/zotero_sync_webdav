@@ -177,6 +177,47 @@ class BibliographicMatchingTests(unittest.TestCase):
         self.assertEqual(parent["key"], "BOOK1234")
         self.assertEqual(len(candidates), 1)
 
+    def test_shared_topic_suffix_does_not_create_false_duplicate_risk(self):
+        index = zsync.build_bibliographic_parent_index([
+            make_item("YDAY3JHH", "Roteiro do trabalho final - Imagens sobre a fase adulta na velhice"),
+            make_item("5JZ5VZEP", "Formulário e respostas completas - Imagens sobre a fase adulta na velhice"),
+        ])
+
+        parent, candidates = zsync.select_parent_for_new_attachment(
+            "Imagens sobre a fase adulta na velhice - versão PDF enviada ao grupo em 15-12-2026.pdf",
+            index,
+        )
+
+        self.assertIsNone(parent)
+        self.assertEqual(candidates, [])
+
+    def test_distinct_document_prefix_does_not_match_shorter_topic_title(self):
+        index = zsync.build_bibliographic_parent_index([
+            make_item("TOPIC001", "Imagens sobre a fase adulta na velhice"),
+        ])
+
+        parent, candidates = zsync.select_parent_for_new_attachment(
+            "Roteiro do trabalho final - Imagens sobre a fase adulta na velhice.pdf",
+            index,
+        )
+
+        self.assertIsNone(parent)
+        self.assertEqual(candidates, [])
+
+    def test_short_prefix_before_full_title_still_matches(self):
+        index = zsync.build_bibliographic_parent_index([
+            make_item("BOOK5678", "Título completo do livro acadêmico importante"),
+        ])
+
+        parent, candidates = zsync.select_parent_for_new_attachment(
+            "Silva 2020 - Título completo do livro acadêmico importante.pdf",
+            index,
+        )
+
+        self.assertIsNotNone(parent)
+        self.assertEqual(parent["key"], "BOOK5678")
+        self.assertEqual(len(candidates), 1)
+
     def test_copy_prefix_is_removed_before_parent_matching(self):
         index = zsync.build_bibliographic_parent_index([
             make_item("PARENT1", "Arquivo X e sua teoria principal")

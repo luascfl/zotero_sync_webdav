@@ -343,7 +343,9 @@ class RecognizerBatchingTests(unittest.TestCase):
                 };
 
                 vm.runInNewContext(bootstrapCode, sandbox, { filename: bootstrapPath });
-                sandbox.startup();
+                if (options.autoStartup !== false) {
+                    sandbox.startup();
+                }
 
                 async function invokeEndpoint(route, payload, token) {
                     const EndpointCtor = endpoints[route];
@@ -377,7 +379,7 @@ class RecognizerBatchingTests(unittest.TestCase):
 
             (async () => {
                 // Ensure auth token is written once in fakeHome
-                const seed = createHarness();
+                const seed = createHarness({ autoStartup: false });
                 const token = await seed.sandbox.ensurePluginAuthToken();
                 assert(token && token.length >= 32, "Expected auth token");
 
