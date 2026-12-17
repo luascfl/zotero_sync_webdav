@@ -1,7 +1,10 @@
 """Tests for US-003: preflight checks and US-004: truthful run outcomes."""
+import json
 import os
+from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import zotero_sync_webdav as zsync
 
@@ -122,6 +125,169 @@ class RunOutcomeTests(unittest.TestCase):
             self.assertIn("ZOTERO_API_KEY", msg)
         finally:
             zsync.LIBRARY_ID, zsync.API_KEY, zsync.TARGET_FOLDER_RAW, zsync._config_loaded = orig
+
+
+class RunSyncModeFailureContractTests(unittest.TestCase):
+    """Verify every fatal abort path and unexpected exception in run_sync_mode fails explicitly."""
+
+    def _run_sync_and_capture(self, target_folder: str, patches: dict):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            status_file = Path(temp_dir) / "sync_status.json"
+            base_patches = {
+                "TARGET_FOLDER": target_folder,
+                "SYNC_STATUS_FILE": str(status_file),
+                "LOG_FILE_PATH": None,
+                "ensure_single_instance": lambda: None,
+                "configure_pyzotero_upload_transport": lambda: None,
+                "purge_quarantine": lambda: None,
+                "purge_old_logs": lambda: None,
+                "preflight_checks": lambda: [],
+                "preprocess_drive_duplicate_folders": lambda *_a, **_kw: None,
+                "preprocess_drive_copy_variants": lambda paths, _stats: paths,
+                "check_environment_requirements": lambda: None,
+                "connect_zotero_client": lambda: object(),
+                "collect_all_attachments": lambda _zot, _stats: ([], {}, {}),
+                "normalize_standalone_attachment_names": lambda *_a, **_kw: False,
+                "recognize_standalone_pdf_attachments": lambda *_a, **_kw: False,
+                "collect_all_bibliographic_items": lambda _zot, _stats: [],
+                "build_bibliographic_parent_index": lambda _items: {},
+                "build_item_by_key": lambda _items: {},
+                "enforce_attachment_metadata_filenames": lambda *_a, **_kw: False,
+                "fetch_zotero_collections": lambda _zot: [],
+                "reconcile_collection_folder_renames": lambda *_a, **_kw: False,
+                "build_collection_path_model": lambda _cols: ({}, {}, {}),
+                "ensure_drive_content_collections": lambda *_a, **_kw: False,
+                "ensure_unified_vault_collection_directories": lambda *_a, **_kw: None,
+                "build_expected_attachment_path_indexes": lambda *_a, **_kw: ({}, {}),
+                "build_local_storage_index": lambda _names: ({}, {}),
+                "build_unindexed_local_storage_hashes": lambda _k2p: {},
+                "build_drive_name_path_indexes": lambda *_a, **_kw: ({}, {}, {}, {}),
+                "find_ambiguous_drive_names": lambda *_a, **_kw: set(),
+                "reconcile_drive_collection_paths": lambda *_a, **_kw: None,
+                "ensure_desktop_recognizer_available": lambda _stats: False,
+                "update_pending_import_queue_files": lambda _pending: None,
+            }
+            base_patches.update(patches)
+
+            stack = []
+            try:
+                for name, value in base_patches.items():
+                    p = patch.object(zsync, name, value)
+                    p.start()
+                    stack.append(p)
+                with patch.object(zsync, "send_desktop_notification") as mock_notify:
+                    with self.assertRaises(SystemExit) as raised:
+                        zsync.run_sync_mode()
+            finally:
+                for p in reversed(stack):
+                    p.stop()
+
+            snapshot = json.loads(status_file.read_text(encoding="utf-8"))
+            return raised.exception.code, snapshot, mock_notify
+
+    def _assert_explicit_failure(self, exit_code, snapshot, mock_notify, expected_stage_substr):
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(snapshot["schemaVersion"], 1)
+        self.assertEqual(snapshot["state"], "failed")
+        self.assertIn(expected_stage_substr, snapshot["stage"])
+        self.assertGreaterEqual(snapshot["counts"]["errors"], 1)
+        self.assertTrue(snapshot.get("lastError"))
+        mock_notify.assert_called_once()
+        args, kwargs = mock_notify.call_args
+        self.assertEqual(args[0], zsync.FAILURE_NOTIFICATION_SUMMARY)
+        self.assertIn(snapshot["lastError"], args[1])
+        self.assertEqual(kwargs.get("urgency"), "critical")
+
+    def test_abort_1_zotero_api_connect_failure(self):
+        with tempfile.TemporaryDirectory() as drive_dir:
+            def _boom():
+                raise RuntimeError("401 unauthorized")
+
+            code, snapshot, mock_notify = self._run_sync_and_capture(
+                drive_dir, {"connect_zotero_client": _boom}
+            )
+        self._assert_explicit_failure(code, snapshot, mock_notify, "Zotero API")
+
+    def test_abort_2_collect_attachments_failure(self):
+        with tempfile.TemporaryDirectory() as drive_dir:
+            def _boom(_zot, _stats):
+                raise RuntimeError("503 service unavailable")
+
+            code, snapshot, mock_notify = self._run_sync_and_capture(
+                drive_dir, {"collect_all_attachments": _boom}
+            )
+        self._assert_explicit_failure(code, snapshot, mock_notify, "anexos")
+
+    def test_abort_3_collect_bibliographic_items_failure(self):
+        with tempfile.TemporaryDirectory() as drive_dir:
+            def _boom(_zot, _stats):
+                raise RuntimeError("timeout bibliographic")
+
+            code, snapshot, mock_notify = self._run_sync_and_capture(
+                drive_dir, {"collect_all_bibliographic_items": _boom}
+            )
+        self._assert_explicit_failure(code, snapshot, mock_notify, "bibliográficos")
+
+    def test_abort_4_missing_target_folder_after_connect(self):
+        with tempfile.TemporaryDirectory() as parent_dir:
+            missing_dir = os.path.join(parent_dir, "unmounted_drive")
+            code, snapshot, mock_notify = self._run_sync_and_capture(missing_dir, {})
+        self._assert_explicit_failure(code, snapshot, mock_notify, "Pasta alvo")
+
+    def test_abort_5_mount_probe_failure(self):
+        with tempfile.TemporaryDirectory() as drive_dir:
+            pdf_path = Path(drive_dir) / "sample.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4 sample")
+            code, snapshot, mock_notify = self._run_sync_and_capture(
+                drive_dir,
+                {"probe_pdf_content_read": lambda _path: False},
+            )
+        self._assert_explicit_failure(code, snapshot, mock_notify, "mount")
+
+    def test_abort_6_folder_processing_loop_crash(self):
+        with tempfile.TemporaryDirectory() as drive_dir:
+            pdf_path = Path(drive_dir) / "sample.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4 sample")
+
+            def _boom(_path):
+                raise OSError("I/O error on FUSE mount")
+
+            code, snapshot, mock_notify = self._run_sync_and_capture(
+                drive_dir,
+                {"probe_pdf_content_read": _boom},
+            )
+        self._assert_explicit_failure(code, snapshot, mock_notify, "processar arquivos")
+
+    def test_unhandled_unexpected_exception_in_sync_body(self):
+        with tempfile.TemporaryDirectory() as drive_dir:
+            def _boom(_zot):
+                raise ValueError("unexpected schema boom")
+
+            code, snapshot, mock_notify = self._run_sync_and_capture(
+                drive_dir,
+                {"fetch_zotero_collections": _boom},
+            )
+        self._assert_explicit_failure(code, snapshot, mock_notify, "inesperado")
+
+    def test_sync_abort_error_and_derive_sync_outcome_contract(self):
+        abort = zsync.SyncAbortError("falha de rede", stage="Rede")
+        outcome = abort.to_outcome()
+        self.assertEqual(outcome.terminal_state, "failed")
+        self.assertEqual(outcome.exit_code, 1)
+        self.assertEqual(outcome.stage, "Rede")
+        self.assertEqual(outcome.error_message, "falha de rede")
+        self.assertEqual(outcome.notification_urgency, "critical")
+
+        ok_outcome = zsync.derive_sync_outcome({"errors": 0})
+        self.assertEqual(ok_outcome.terminal_state, "completed")
+        self.assertEqual(ok_outcome.exit_code, 0)
+        self.assertEqual(ok_outcome.notification_urgency, "normal")
+
+        err_outcome = zsync.derive_sync_outcome({"errors": 2, "last_error": "arquivo corrompido"})
+        self.assertEqual(err_outcome.terminal_state, "failed")
+        self.assertEqual(err_outcome.exit_code, 1)
+        self.assertEqual(err_outcome.error_message, "arquivo corrompido")
+        self.assertEqual(err_outcome.notification_urgency, "critical")
 
 
 if __name__ == "__main__":
