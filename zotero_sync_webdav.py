@@ -5538,6 +5538,52 @@ def build_desktop_recognizer_xpi() -> bytes:
     return buffer.getvalue()
 
 
+def _atomic_write_bytes(target_path: Path, data: bytes, mode: int = 0o644) -> None:
+    """Grava bytes de forma atômica no mesmo diretório do arquivo de destino."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            delete=False,
+            dir=target_path.parent,
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+        ) as handle:
+            handle.write(data)
+            temp_path = Path(handle.name)
+        os.chmod(temp_path, mode)
+        os.replace(temp_path, target_path)
+    except Exception:
+        if temp_path is not None and temp_path.exists():
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def write_desktop_recognizer_xpi(output_path: Path | None = None) -> tuple[Path, Path, str]:
+    """Gera de forma determinística e atômica o XPI do plugin e seu arquivo .sha256."""
+    xpi_path = Path(output_path) if output_path is not None else SCRIPT_DIR / "zotero-sync-recognizer.xpi"
+    sha256_path = xpi_path.with_name(f"{xpi_path.name}.sha256")
+
+    payload = build_desktop_recognizer_xpi()
+    digest = hashlib.sha256(payload).hexdigest()
+    checksum_line = f"{digest}  {xpi_path.name}\n"
+
+    _atomic_write_bytes(xpi_path, payload)
+    _atomic_write_bytes(sha256_path, checksum_line.encode("utf-8"))
+    return xpi_path, sha256_path, digest
+
+
+def run_build_xpi_mode() -> int:
+    """Reconstrói zotero-sync-recognizer.xpi e zotero-sync-recognizer.xpi.sha256."""
+    xpi_path, sha256_path, digest = write_desktop_recognizer_xpi()
+    print(f"{digest}  {xpi_path.name}")
+    logging.info("[DESKTOP] XPI gerado em '%s' e checksum em '%s'.", xpi_path, sha256_path)
+    return 0
+
+
 def install_desktop_recognizer_plugin(stats: dict) -> tuple[bool, bool]:
     """Garante que o plugin local de reconhecimento esteja instalado no profile do Zotero."""
     profile_dir = resolve_zotero_profile_dir()
@@ -8839,6 +8885,10 @@ def build_cli_parser() -> argparse.ArgumentParser:
         nargs=argparse.REMAINDER,
         help='Argumentos extras repassados ao configurador embutido',
     )
+    subparsers.add_parser(
+        'build-xpi',
+        help='Reconstrói zotero-sync-recognizer.xpi e zotero-sync-recognizer.xpi.sha256',
+    )
     recovery_parser = subparsers.add_parser(
         'recover-orphans',
         help='Recupera PDFs órfãos do Zotero que faltam no drive',
@@ -10164,6 +10214,8 @@ def main(argv: List[str] | None = None) -> int:
     if args.command == 'setup-autostart':
         run_setup_autostart_mode(args.setup_args)
         return
+    if args.command == 'build-xpi':
+        return run_build_xpi_mode()
     if args.command == 'obsidian-verify':
         run_obsidian_verify_mode(args)
         return
