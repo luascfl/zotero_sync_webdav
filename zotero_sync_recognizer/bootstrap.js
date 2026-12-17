@@ -3,6 +3,8 @@ var STATUS_MENU_ID = "zotero-sync-recognizer-status-menuitem";
 var STATUS_WINDOWS = new Map();
 var STATUS_WINDOW_NAME = "zotero-sync-recognizer-status";
 var STATUS_POLL_INTERVAL_MS = 2000;
+var STATUS_PROGRESS_LABEL_ID = "zotero-sync-progress-label";
+var VISUALLY_HIDDEN_STYLE = "position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); white-space: nowrap; border: 0;";
 var PLUGIN_AUTH_HEADER = "x-zotero-sync-token";
 var PLUGIN_AUTH_TOKEN_REL_PATH = "/.config/zotero_sync_webdav/plugin_auth_token";
 var IMPORT_STAGING_REL_PATH = "/.cache/zotero_sync_webdav/logs/desktop-import-staging";
@@ -47,56 +49,7 @@ function getAllowedImportStagingDir() {
 		}
 	}
 	let home = getHomeDir();
-	return home ? home + IMPORT_STAGING_REL_PATH : "";
-}
-
-function normalizePosixPath(rawPath) {
-	if (typeof rawPath != "string" || !rawPath || rawPath.includes("\0") || !rawPath.startsWith("/")) {
-		return "";
-	}
-	let parts = rawPath.split("/");
-	let resolved = [];
-	for (let part of parts) {
-		if (!part || part === ".") {
-			continue;
-		}
-		if (part === "..") {
-			resolved.pop();
-		}
-		else {
-			resolved.push(part);
-		}
-	}
-	return "/" + resolved.join("/");
-}
-
-function resolveRealPath(rawPath) {
-	let normalized = normalizePosixPath(rawPath);
-	if (!normalized) {
-		return "";
-	}
-	if (typeof Cc != "undefined" && typeof Ci != "undefined" && Cc["@mozilla.org/file/local;1"]) {
-		try {
-			let file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
-			file.initWithPath(normalized);
-			file.normalize();
-			return normalizePosixPath(file.path);
-		}
-		catch (_e) {
-			// Fall back to lexical normalization when path cannot be normalized via nsIFile.
-		}
-	}
-	return normalized;
-}
-
-function isPathInsideDir(filePath, allowedDir) {
-	let resolvedFile = resolveRealPath(filePath);
-	let resolvedDir = resolveRealPath(allowedDir);
-	if (!resolvedFile || !resolvedDir) {
-		return false;
-	}
-	let prefix = resolvedDir.endsWith("/") ? resolvedDir : resolvedDir + "/";
-	return resolvedFile.startsWith(prefix);
+	return home ? stripTrailingSeparators(home) + IMPORT_STAGING_REL_PATH : "";
 }
 
 function generateRandomTokenHex(byteLength = 32) {
@@ -653,22 +606,161 @@ async function postRecognizeFallback(libraryID, attachments) {
 	return createdParents;
 }
 
+function createImportValidationError(message) {
+	let error = new Error(message);
+	error.statusCode = 400;
+	return error;
+}
+
+function stripTrailingSeparators(filePath) {
+	let normalized = String(filePath || "");
+	while (normalized.length > 1 && (normalized.endsWith("/") || normalized.endsWith("\\"))) {
+		normalized = normalized.slice(0, -1);
+	}
+	return normalized;
+}
+
+function getPathSeparator(filePath) {
+	return String(filePath || "").includes("\\") ? "\\" : "/";
+}
+
+async function hasPdfHeader(file) {
+	if (typeof IOUtils != "undefined" && IOUtils && typeof IOUtils.read == "function") {
+		let bytes = await IOUtils.read(file.path, { maxBytes: 5 });
+		return bytes && bytes.length >= 5
+			&& bytes[0] === 0x25
+			&& bytes[1] === 0x50
+			&& bytes[2] === 0x44
+			&& bytes[3] === 0x46
+			&& bytes[4] === 0x2d;
+	}
+	if (typeof Cc != "undefined" && typeof Ci != "undefined" && Cc["@mozilla.org/network/file-input-stream;1"]) {
+		let fis = Cc["@mozilla.org/network/file-input-stream;1"].createInstance(Ci.nsIFileInputStream);
+		let bis = Cc["@mozilla.org/binaryinputstream;1"].createInstance(Ci.nsIBinaryInputStream);
+		try {
+			fis.init(file, 0x01, 0, 0);
+			bis.setInputStream(fis);
+			if (bis.available() < 5) {
+				return false;
+			}
+			return bis.readBytes(5) === "%PDF-";
+		}
+		finally {
+			try {
+				bis.close();
+			}
+			catch (_closeError) {}
+			try {
+				fis.close();
+			}
+			catch (_closeError) {}
+		}
+	}
+	if (Zotero.File && typeof Zotero.File.getContentsAsync == "function") {
+		let raw = await Zotero.File.getContentsAsync(file.path);
+		return typeof raw == "string" && raw.startsWith("%PDF-");
+	}
+	return false;
+}
+
+async function validateStagedPdfPath(filePath) {
+	if (typeof filePath != "string" || !filePath.trim()) {
+		throw createImportValidationError("filePath é obrigatório");
+	}
+	if (filePath.includes("\0")) {
+		throw createImportValidationError("filePath inválido: somente arquivos PDF regulares no diretório de staging são permitidos");
+	}
+
+	let invalidPathMessage = "filePath inválido: somente arquivos PDF regulares no diretório de staging são permitidos";
+	let stagingInfo = getDesktopImportStagingRoot();
+	if (!stagingInfo.exists) {
+		throw createImportValidationError(invalidPathMessage);
+	}
+
+	let candidate;
+	try {
+		candidate = Zotero.File.pathToFile(filePath);
+	}
+	catch (_e) {
+		throw createImportValidationError(invalidPathMessage);
+	}
+	if (!candidate || !candidate.exists()) {
+		throw createImportValidationError(invalidPathMessage);
+	}
+
+	let rawStagingRoot = stripTrailingSeparators(stagingInfo.rawPath);
+	let canonicalStagingRoot = stripTrailingSeparators(stagingInfo.canonicalPath);
+
+	// Reject symlinks on the target file and any parent directory inside staging before normalizing.
+	let current = candidate;
+	let depth = 0;
+	while (current) {
+		if (depth >= 128) {
+			throw createImportValidationError(invalidPathMessage);
+		}
+		if (typeof current.isSymlink == "function" && current.isSymlink()) {
+			throw createImportValidationError(invalidPathMessage);
+		}
+		let currentPath = stripTrailingSeparators(current.path);
+		if (currentPath === rawStagingRoot || currentPath === canonicalStagingRoot) {
+			break;
+		}
+		let parent = current.parent;
+		if (!parent || stripTrailingSeparators(parent.path) === currentPath) {
+			break;
+		}
+		current = parent;
+		depth += 1;
+	}
+
+	if (typeof candidate.isFile != "function" || !candidate.isFile()) {
+		throw createImportValidationError(invalidPathMessage);
+	}
+
+	try {
+		if (typeof candidate.normalize == "function") {
+			candidate.normalize();
+		}
+	}
+	catch (_e) {
+		throw createImportValidationError(invalidPathMessage);
+	}
+
+	let canonicalCandidatePath = candidate.path;
+	let sep = getPathSeparator(canonicalStagingRoot);
+	if (!canonicalCandidatePath.startsWith(canonicalStagingRoot + sep)) {
+		throw createImportValidationError(invalidPathMessage);
+	}
+
+	let leafName = candidate.leafName || canonicalCandidatePath.split(/[\\/]/).pop() || "";
+	if (!/\.pdf$/i.test(leafName)) {
+		throw createImportValidationError(invalidPathMessage);
+	}
+
+	let validPdf = false;
+	try {
+		validPdf = await hasPdfHeader(candidate);
+	}
+	catch (_e) {
+		validPdf = false;
+	}
+	if (!validPdf) {
+		throw createImportValidationError(invalidPathMessage);
+	}
+
+	return canonicalCandidatePath;
+}
+
 async function importAttachment(payload) {
+	if (!payload || typeof payload != "object") {
+		throw createImportValidationError("filePath é obrigatório");
+	}
 	let libraryID = payload.libraryID || Zotero.Libraries.userLibraryID;
-	let filePath = payload.filePath;
+	let filePath = await validateStagedPdfPath(payload.filePath);
 	let parentKey = payload.parentKey || "";
 	let collectionKey = payload.collectionKey || "";
 	let title = payload.title;
 	let autoRecognize = payload.autoRecognize !== false;
-	if (!filePath) {
-		throw new Error("filePath é obrigatório");
-	}
-	let allowedStagingDir = getAllowedImportStagingDir();
-	if (allowedStagingDir && !isPathInsideDir(filePath, allowedStagingDir)) {
-		let err = new Error("filePath fora do diretório de staging permitido");
-		err.status = 403;
-		throw err;
-	}
 
 	let options = {
 		file: filePath,
@@ -745,6 +837,27 @@ function getStatusSnapshotPath() {
 	return home + "/.cache/zotero_sync_webdav/sync_status.json";
 }
 
+function getDesktopImportStagingRoot() {
+	let rawPath = stripTrailingSeparators(getAllowedImportStagingDir());
+	if (!rawPath) {
+		return {
+			exists: false,
+			rawPath: "",
+			canonicalPath: "",
+		};
+	}
+	let dir = Zotero.File.pathToFile(rawPath);
+	let exists = Boolean(dir && typeof dir.exists == "function" && dir.exists() && typeof dir.isDirectory == "function" && dir.isDirectory());
+	if (exists && typeof dir.normalize == "function") {
+		dir.normalize();
+	}
+	return {
+		exists,
+		rawPath,
+		canonicalPath: dir ? dir.path : rawPath,
+	};
+}
+
 async function readSyncStatusSnapshot() {
 	try {
 		let raw = await Zotero.File.getContentsAsync(getStatusSnapshotPath());
@@ -792,23 +905,36 @@ function appendStatusElement(doc, parent, name, text) {
 	return element;
 }
 
+function updateLiveRegion(region, previousText, nextText) {
+	let normalized = nextText || "";
+	if (!region || normalized === (previousText || "")) {
+		return previousText || "";
+	}
+	region.textContent = normalized;
+	return normalized;
+}
+
 function renderStatusWindow(statusState, snapshot) {
 	let unavailable = snapshot.state == "unavailable";
+	let failed = snapshot.state == "failed";
 	let progress = snapshot.progress || {};
 	let counts = snapshot.counts || {};
 	let processed = Number(progress.processed || 0);
 	let total = Number(progress.total || 0);
 	let percent = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 0;
-
-	statusState.title.textContent = statusTitle(snapshot.state);
-	statusState.stage.textContent = unavailable
+	let titleText = statusTitle(snapshot.state);
+	let stageText = unavailable
 		? "O sincronizador ainda não publicou um status local."
 		: (snapshot.stage || "Aguardando próxima atualização.");
-	statusState.progress.hidden = unavailable;
-	statusState.progress.value = percent;
-	statusState.progressLabel.textContent = unavailable
+	let progressText = unavailable
 		? "Abra o log se o sincronizador não estiver em execução."
 		: (total > 0 ? "PDFs processados: " + processed + " de " + total + " (" + percent + "%)" : "Nenhum PDF em processamento.");
+
+	statusState.title.textContent = titleText;
+	statusState.stage.textContent = stageText;
+	statusState.progress.hidden = unavailable;
+	statusState.progress.value = percent;
+	statusState.progressLabel.textContent = progressText;
 	statusState.counts.textContent = unavailable
 		? "Motivo: " + (snapshot.message || "snapshot ausente")
 		: "Erros: " + Number(counts.errors || 0)
@@ -822,6 +948,32 @@ function renderStatusWindow(statusState, snapshot) {
 				+ "  |  Existentes: " + Number(counts.existing || 0)
 				+ "  |  Grupos duplicados: " + Number(counts.duplicateGroups || 0));
 	statusState.updated.textContent = "Atualizado: " + formatTimestamp(snapshot.updatedAt || snapshot.completedAt);
+
+	let politeMessage = "";
+	let alertMessage = "";
+	if (failed) {
+		alertMessage = snapshot.lastError
+			? titleText + ". Último erro: " + snapshot.lastError
+			: titleText + ". " + stageText;
+	}
+	else {
+		politeMessage = unavailable
+			? titleText + ". " + stageText
+			: [titleText, stageText, progressText].filter(Boolean).join(". ");
+		if (!unavailable && snapshot.lastError) {
+			alertMessage = "Último erro: " + snapshot.lastError;
+		}
+	}
+	statusState.lastPoliteAnnouncement = updateLiveRegion(
+		statusState.statusLiveRegion,
+		statusState.lastPoliteAnnouncement,
+		politeMessage
+	);
+	statusState.lastAlertAnnouncement = updateLiveRegion(
+		statusState.alertLiveRegion,
+		statusState.lastAlertAnnouncement,
+		alertMessage
+	);
 }
 
 async function refreshStatusWindow(statusState) {
@@ -850,29 +1002,48 @@ function buildStatusWindow(statusState) {
 	if (!body) {
 		throw new Error("Janela de status sem corpo de documento.");
 	}
+	if (doc.documentElement) {
+		doc.documentElement.lang = "pt-BR";
+	}
 	doc.title = "Status da sincronização Zotero";
 	while (body.firstChild) {
 		body.firstChild.remove();
 	}
-	body.style.cssText = "font: menu; margin: 0; min-width: 430px;";
+	body.style.cssText = "color-scheme: light dark; background-color: Canvas; color: CanvasText; font: menu; margin: 0; min-width: 0;";
 	let main = appendStatusElement(doc, body, "main");
-	main.style.cssText = "display: grid; gap: 14px; padding: 20px;";
+	main.style.cssText = "box-sizing: border-box; display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); padding: 20px; width: 100%;";
 	statusState.title = appendStatusElement(doc, main, "h1");
-	statusState.title.style.cssText = "font-size: 1.15rem; margin: 0;";
+	statusState.title.style.cssText = "font-size: 1.15rem; margin: 0; min-width: 0; overflow-wrap: anywhere;";
 	statusState.stage = appendStatusElement(doc, main, "p");
+	statusState.stage.style.cssText = "min-width: 0; overflow-wrap: anywhere;";
 	statusState.progress = appendStatusElement(doc, main, "progress");
 	statusState.progress.max = 100;
 	statusState.progress.value = 0;
 	statusState.progress.style.width = "100%";
 	statusState.progressLabel = appendStatusElement(doc, main, "p");
+	statusState.progressLabel.id = STATUS_PROGRESS_LABEL_ID;
+	statusState.progressLabel.style.cssText = "min-width: 0; overflow-wrap: anywhere;";
+	statusState.progress.setAttribute("aria-labelledby", statusState.progressLabel.id);
 	statusState.counts = appendStatusElement(doc, main, "p");
-	statusState.counts.style.cssText = "margin: 0;";
+	statusState.counts.style.cssText = "margin: 0; min-width: 0; overflow-wrap: anywhere;";
 	statusState.details = appendStatusElement(doc, main, "p");
-	statusState.details.style.overflowWrap = "anywhere";
+	statusState.details.style.cssText = "min-width: 0; overflow-wrap: anywhere;";
 	statusState.updated = appendStatusElement(doc, main, "p");
-	statusState.updated.style.cssText = "color: #6a6a6a; font-size: 0.9em; margin: 0;";
+	statusState.updated.style.cssText = "font-size: 0.9em; margin: 0; min-width: 0; overflow-wrap: anywhere;";
+	statusState.statusLiveRegion = appendStatusElement(doc, main, "div");
+	statusState.statusLiveRegion.setAttribute("role", "status");
+	statusState.statusLiveRegion.setAttribute("aria-live", "polite");
+	statusState.statusLiveRegion.setAttribute("aria-atomic", "true");
+	statusState.statusLiveRegion.style.cssText = VISUALLY_HIDDEN_STYLE;
+	statusState.alertLiveRegion = appendStatusElement(doc, main, "div");
+	statusState.alertLiveRegion.setAttribute("role", "alert");
+	statusState.alertLiveRegion.setAttribute("aria-live", "assertive");
+	statusState.alertLiveRegion.setAttribute("aria-atomic", "true");
+	statusState.alertLiveRegion.style.cssText = VISUALLY_HIDDEN_STYLE;
+	statusState.lastPoliteAnnouncement = "";
+	statusState.lastAlertAnnouncement = "";
 	let footer = appendStatusElement(doc, main, "footer");
-	footer.style.cssText = "display: flex; justify-content: flex-end;";
+	footer.style.cssText = "display: flex; flex-wrap: wrap; justify-content: flex-end; min-width: 0;";
 	let closeButton = appendStatusElement(doc, footer, "button", "Fechar");
 	closeButton.addEventListener("click", () => statusState.window.close());
 	refreshStatusWindow(statusState);
@@ -1056,8 +1227,11 @@ function installEndpoints() {
 					respondJSON(sendResponseCallback, 200, result);
 				}
 				catch (e) {
-					Zotero.logError(e);
-					respondJSON(sendResponseCallback, e && e.status ? e.status : 500, {
+					let status = (e && (e.statusCode || e.status)) || 500;
+					if (status >= 500) {
+						Zotero.logError(e);
+					}
+					respondJSON(sendResponseCallback, status, {
 						error: e && e.message ? e.message : String(e),
 					});
 				}
