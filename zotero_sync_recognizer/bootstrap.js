@@ -805,7 +805,7 @@ function buildStatusWindow(statusState) {
 	while (body.firstChild) {
 		body.firstChild.remove();
 	}
-	body.style.cssText = "font: menu; margin: 0; min-width: 430px;";
+	body.style.cssText = "color-scheme: light dark; background-color: Canvas; color: CanvasText; font: menu; margin: 0; min-width: 430px;";
 	let main = appendStatusElement(doc, body, "main");
 	main.style.cssText = "display: grid; gap: 14px; padding: 20px;";
 	statusState.title = appendStatusElement(doc, main, "h1");
@@ -821,7 +821,7 @@ function buildStatusWindow(statusState) {
 	statusState.details = appendStatusElement(doc, main, "p");
 	statusState.details.style.overflowWrap = "anywhere";
 	statusState.updated = appendStatusElement(doc, main, "p");
-	statusState.updated.style.cssText = "color: #6a6a6a; font-size: 0.9em; margin: 0;";
+	statusState.updated.style.cssText = "font-size: 0.9em; margin: 0;";
 	let footer = appendStatusElement(doc, main, "footer");
 	footer.style.cssText = "display: flex; justify-content: flex-end;";
 	let closeButton = appendStatusElement(doc, footer, "button", "Fechar");
