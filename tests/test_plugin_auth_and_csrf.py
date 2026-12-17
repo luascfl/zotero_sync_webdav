@@ -354,7 +354,12 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                 assert.strictEqual(fs.statSync(path.dirname(tokenPath)).mode & 0o777, 0o700);
                 assert.strictEqual(fs.statSync(tokenPath).mode & 0o777, 0o600);
 
-                // Verify supportedDataTypes is declared on all three POST endpoints.
+                // Verify supportedDataTypes is omitted on /ping and declared on all three POST endpoints.
+                assert.strictEqual(
+                    new endpoints["/zoteroSyncRecognize/ping"]().supportedDataTypes,
+                    undefined,
+                    "/zoteroSyncRecognize/ping must omit supportedDataTypes"
+                );
                 for (const p of ["/zoteroSyncRecognize/recognize", "/zoteroSyncRecognize/import", "/zoteroSyncRecognize/discard"]) {
                     const ep = new endpoints[p]();
                     assert.deepStrictEqual(Array.from(ep.supportedDataTypes), ["application/json"], `${p} must set supportedDataTypes`);
@@ -484,6 +489,82 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                         { itemKey: "CANARY01" });
                     assert.strictEqual(okDiscard.status, 200);
                     assert.strictEqual(calls.eraseTx.length, 1);
+
+                    // --- Unified error handling: custom e.status propagation and 500 fallback ---
+                    const errorLogsBefore = errorLogs.length;
+
+                    // 1. Custom e.status propagation on /ping (previously hardcoded 500).
+                    const origGuardRequest = sandbox.guardRequest;
+                    sandbox.guardRequest = async () => {
+                        const err = new Error("service temporarily unavailable");
+                        err.status = 503;
+                        throw err;
+                    };
+                    try {
+                        const pingCustomErr = await sendRequest(port, "/zoteroSyncRecognize/ping",
+                            { "X-Zotero-Sync-Token": token },
+                            undefined,
+                            "GET");
+                        assert.strictEqual(pingCustomErr.status, 503);
+                        assert.strictEqual(JSON.parse(pingCustomErr.body).error, "service temporarily unavailable");
+                    } finally {
+                        sandbox.guardRequest = origGuardRequest;
+                    }
+
+                    // 2. Custom e.status propagation and non-Error fallback on POST endpoint.
+                    const origGetByLibraryAndKeyAsync = Zotero.Items.getByLibraryAndKeyAsync;
+                    Zotero.Items.getByLibraryAndKeyAsync = async () => {
+                        const err = new Error("unprocessable entity");
+                        err.status = 422;
+                        throw err;
+                    };
+                    try {
+                        const recognizeCustomErr = await sendRequest(port, "/zoteroSyncRecognize/recognize",
+                            { "Content-Type": "application/json", "X-Zotero-Sync-Token": token },
+                            { itemKeys: ["CANARY01"] });
+                        assert.strictEqual(recognizeCustomErr.status, 422);
+                        assert.strictEqual(JSON.parse(recognizeCustomErr.body).error, "unprocessable entity");
+
+                        Zotero.Items.getByLibraryAndKeyAsync = async () => {
+                            throw "raw failure string";
+                        };
+                        const recognizeNonError = await sendRequest(port, "/zoteroSyncRecognize/recognize",
+                            { "Content-Type": "application/json", "X-Zotero-Sync-Token": token },
+                            { itemKeys: ["CANARY01"] });
+                        assert.strictEqual(recognizeNonError.status, 500);
+                        assert.strictEqual(JSON.parse(recognizeNonError.body).error, "raw failure string");
+                    } finally {
+                        Zotero.Items.getByLibraryAndKeyAsync = origGetByLibraryAndKeyAsync;
+                    }
+
+                    // 3. Default 500 fallback for Error without .status.
+                    const discardMissing = await sendRequest(port, "/zoteroSyncRecognize/discard",
+                        { "Content-Type": "application/json", "X-Zotero-Sync-Token": token },
+                        { itemKey: "MISSING01" });
+                    assert.strictEqual(discardMissing.status, 500);
+                    assert.strictEqual(
+                        JSON.parse(discardMissing.body).error,
+                        "Somente anexos standalone podem ser descartados"
+                    );
+
+                    // 5xx errors (503 on /ping, 500 non-Error on /recognize, 500 Error on /discard)
+                    // must be logged via Zotero.logError; 4xx client errors (422) must not be logged.
+                    assert.strictEqual(errorLogs.length, errorLogsBefore + 3, "Zotero.logError must record 5xx thrown errors only");
+
+                    // 4. removeEndpoints / shutdown cleanup removes all four registered routes.
+                    sandbox.shutdown();
+                    for (const p of ["/zoteroSyncRecognize/ping", "/zoteroSyncRecognize/recognize", "/zoteroSyncRecognize/import", "/zoteroSyncRecognize/discard"]) {
+                        assert.strictEqual(
+                            Object.prototype.hasOwnProperty.call(endpoints, p),
+                            false,
+                            `shutdown() must remove ${p}`
+                        );
+                        const afterShutdown = await sendRequest(port, p,
+                            { "Content-Type": "application/json", "X-Zotero-Sync-Token": token },
+                            p.endsWith("/ping") ? undefined : {},
+                            p.endsWith("/ping") ? "GET" : "POST");
+                        assert.strictEqual(afterShutdown.status, 404, `${p} must return 404 after shutdown`);
+                    }
 
                     // Token must never appear in debug or error logs.
                     const allLogs = [...debugLogs, ...errorLogs].join("\\n");
