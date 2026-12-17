@@ -585,8 +585,8 @@ ERROR_CATALOG: dict[str, dict] = {
         "severity": "error",
         "title": "Falha ao importar o PDF pelo Zotero Desktop",
         "cause": "O plugin recognizer não respondeu ou recusou a importação.",
-        "action": "Confira se o Zotero está aberto ou em headless e se o plugin responde em "
-                  "http://127.0.0.1:23119/zoteroSyncRecognize/ping.",
+        "action": "Confira se o Zotero está aberto ou em headless e teste o plugin com "
+                  "'python3 zotero_sync_webdav.py plugin-ping'.",
     },
     "ZSW-SYS-001": {
         "severity": "warning",
@@ -3921,11 +3921,13 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
         print(f"\n{'─'*60}")
         if dry_run:
             print(f'  Pastas: {folders_removed} seria(m) removida(s) | {folders_skipped} preservada(s).')
-            print('\n  Para executar de verdade, rode:')
-            print(f'    python3 {Path(__file__).name} remove-duplicatas --executar')
         else:
             print(f'  Pastas: {folders_removed} removida(s) | {folders_skipped} preservada(s).')
         print(f"{'─'*60}")
+    if dry_run:
+        print('\n  [DRY-RUN] Simulação concluída: nenhuma alteração foi aplicada.')
+        print('  Para aplicar de fato, rode:')
+        print(f'    python3 {Path(__file__).name} remove-duplicatas --apply')
     print(f"\n{'═'*60}\n")
 
 
@@ -9114,10 +9116,24 @@ def run_obsidian_verify_mode(args: argparse.Namespace) -> None:
         obsidian_fail("Verificação falhou em modo --strict")
 
 
+def resolve_cli_dry_run(args: argparse.Namespace) -> bool:
+    """Resolve se um subcomando mutável deve rodar em modo dry-run (padrão seguro).
+
+    Subcomandos registrados via `add_dry_run_apply_flags` sempre expõem `args.apply`
+    e `args.dry_run`, rodando em dry-run salvo quando `--apply` é passado.
+    Chamadores programáticos legados sem `args.apply` preservam o comportamento de `args.dry_run`.
+    """
+    if hasattr(args, "apply"):
+        return bool(getattr(args, "dry_run", False)) or not bool(getattr(args, "apply", False))
+    return bool(getattr(args, "dry_run", True))
+
+
 def run_obsidian_export_mode(args: argparse.Namespace) -> None:
     if obsidian_is_windows_noop(args.source):
         obsidian_log("source=windows em Linux, nenhuma ação executada (no-op)")
         return
+    dry_run = resolve_cli_dry_run(args)
+    obsidian_log(f"Modo (export): {'DRY-RUN (simulação)' if dry_run else 'APPLY (execução real)'}")
     source_kind, app_dir = resolve_obsidian_app_dir(args.source, args.app_dir)
     if app_dir.is_symlink():
         obsidian_fail(f"Symlink não permitido em origem: {app_dir}")
@@ -9153,7 +9169,7 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
 
     if out_dir.exists() and not args.force:
         obsidian_fail(f"Diretório de saída já existe: {out_dir}. Use --force para sobrescrever")
-    if out_dir.exists() and args.force and not args.dry_run:
+    if out_dir.exists() and args.force and not dry_run:
         shutil.rmtree(out_dir)
 
     resolved_app_dir = app_dir.resolve()
@@ -9162,7 +9178,7 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
         copy_file_checked(
             candidate,
             app_bundle / candidate.name,
-            args.dry_run,
+            dry_run,
             allowed_src_root=resolved_app_dir,
             allowed_dst_root=resolved_app_bundle,
         )
@@ -9177,7 +9193,7 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
         except ValueError as exc:
             obsidian_fail(str(exc))
         if obsidian_dir.exists():
-            copy_tree_checked(obsidian_dir, bundle_target, args.dry_run)
+            copy_tree_checked(obsidian_dir, bundle_target, dry_run)
             exported += 1
         else:
             skipped += 1
@@ -9191,9 +9207,15 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
         "exported_vault_count": exported,
         "skipped_vault_count": skipped,
     }
-    write_json_file(out_dir / "manifest.json", manifest, args.dry_run)
+    write_json_file(out_dir / "manifest.json", manifest, dry_run)
     obsidian_log(f"Bundle exportado em: {out_dir}")
     obsidian_log(f"Vaults exportados: {exported}, ignorados: {skipped}")
+    if dry_run:
+        obsidian_log(
+            f"[DRY-RUN] Simulação concluída: nenhum arquivo foi escrito. "
+            f"Para aplicar de fato, rode novamente com --apply "
+            f"(ex.: python3 {Path(__file__).name} obsidian-export --out {args.out} --apply)."
+        )
 
 
 def resolve_target_vault_path_with_root(
@@ -9240,6 +9262,9 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
     if obsidian_is_windows_noop(args.target):
         obsidian_log("target=windows em Linux, nenhuma ação executada (no-op)")
         return
+
+    dry_run = resolve_cli_dry_run(args)
+    obsidian_log(f"Modo (apply): {'DRY-RUN (simulação)' if dry_run else 'APPLY (execução real)'}")
 
     bundle_dir = Path(args.bundle).expanduser()
     if bundle_dir.is_symlink():
@@ -9350,7 +9375,7 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
 
     if target_app_dir.exists():
         for existing_json in sorted(target_app_dir.glob("*.json")):
-            backup_existing_path(existing_json, args.dry_run)
+            backup_existing_path(existing_json, dry_run)
 
     resolved_app_bundle = app_bundle.resolve()
     resolved_target_app_dir = target_app_dir.resolve()
@@ -9360,7 +9385,7 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
         copy_file_checked(
             bundled_json,
             target_app_dir / bundled_json.name,
-            args.dry_run,
+            dry_run,
             allowed_src_root=resolved_app_bundle,
             allowed_dst_root=resolved_target_app_dir,
         )
@@ -9369,7 +9394,7 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
     for vault_id, vault_info, mapped_path, local_vault_path, _ in prepared_vaults:
         if not local_vault_path.exists():
             if args.create_missing_vaults:
-                if args.dry_run:
+                if dry_run:
                     obsidian_log(f"[dry-run] criar vault ausente: {local_vault_path}")
                 else:
                     local_vault_path.mkdir(parents=True, exist_ok=True)
@@ -9384,13 +9409,13 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
             obsidian_fail(
                 f"Pasta .obsidian inválida ou fora do vault '{vault_id}': {target_obsidian_dir}"
             )
-        backup_existing_path(target_obsidian_dir, args.dry_run)
+        backup_existing_path(target_obsidian_dir, dry_run)
         try:
             source_obsidian_dir = resolve_obsidian_bundle_obsidian_dir(vaults_bundle, vault_id)
         except ValueError as exc:
             obsidian_fail(str(exc))
         if source_obsidian_dir.exists():
-            copy_tree_checked(source_obsidian_dir, target_obsidian_dir, args.dry_run)
+            copy_tree_checked(source_obsidian_dir, target_obsidian_dir, dry_run)
         else:
             obsidian_log(f"Aviso: bundle sem .obsidian para vault '{vault_id}'")
 
@@ -9410,24 +9435,36 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
         **source_obsidian_json,
         "vaults": target_vaults,
     }
-    write_json_file(target_obsidian_json_path, rewritten, args.dry_run)
+    write_json_file(target_obsidian_json_path, rewritten, dry_run)
     post_report = inspect_obsidian_config(target_kind, target_app_dir)
     print_obsidian_report("Pós-verificação (apply)", post_report)
     obsidian_log(f"Configuração aplicada em: {target_app_dir}")
     obsidian_log(f"Vaults configurados: {len(target_vaults)}")
+    if dry_run and not getattr(args, "_suppress_dry_run_reminder", False):
+        obsidian_log(
+            f"[DRY-RUN] Simulação concluída: nenhuma alteração foi gravada. "
+            f"Para aplicar de fato, rode novamente com --apply "
+            f"(ex.: python3 {Path(__file__).name} obsidian-apply --bundle {args.bundle} --apply)."
+        )
 
 
 def run_obsidian_mirror_mode(args: argparse.Namespace) -> None:
-    apply_changes = args.apply and not args.dry_run
+    dry_run = resolve_cli_dry_run(args)
+    apply_changes = not dry_run
     obsidian_log("Conectando ao Zotero para espelhar coleções no vault unificado...")
     zot = connect_zotero_client()
     target_root = resolve_unified_vault_root()
     mirror_zotero_collections_to_obsidian(zot, target_root, apply_changes)
+    if dry_run and not getattr(args, "_suppress_dry_run_reminder", False):
+        obsidian_log(
+            f"[DRY-RUN] Simulação concluída: nenhuma pasta foi criada. "
+            f"Para aplicar de fato, rode: python3 {Path(__file__).name} obsidian-mirror --apply"
+        )
 
 
 def run_obsidian_setup_mode(args: argparse.Namespace) -> None:
     load_config()
-    dry_run = args.dry_run or not args.apply
+    dry_run = resolve_cli_dry_run(args)
     apply_args = argparse.Namespace(
         target=args.target,
         app_dir=args.app_dir,
@@ -9435,16 +9472,25 @@ def run_obsidian_setup_mode(args: argparse.Namespace) -> None:
         map=args.map,
         create_missing_vaults=args.create_missing_vaults,
         dry_run=dry_run,
+        apply=not dry_run,
+        _suppress_dry_run_reminder=True,
     )
     mirror_args = argparse.Namespace(
         dry_run=dry_run,
-        apply=args.apply,
+        apply=not dry_run,
+        _suppress_dry_run_reminder=True,
     )
     run_obsidian_apply_mode(apply_args)
     if getattr(args, "skip_mirror", False):
         obsidian_log("Espelho de coleções ignorado (--skip-mirror).")
-        return
-    run_obsidian_mirror_mode(mirror_args)
+    else:
+        run_obsidian_mirror_mode(mirror_args)
+    if dry_run:
+        obsidian_log(
+            f"[DRY-RUN] Simulação concluída: nenhuma alteração foi aplicada. "
+            f"Para aplicar de fato, rode novamente com --apply "
+            f"(ex.: python3 {Path(__file__).name} obsidian-setup --bundle {args.bundle} --apply)."
+        )
 
 
 def run_bootstrap() -> None:
@@ -9639,6 +9685,26 @@ def run_bootstrap() -> None:
     else:
         print("  ⚠️  Há itens pendentes acima. Resolva e rode bootstrap novamente.")
     print("=" * 60)
+def add_dry_run_apply_flags(
+    subparser: argparse.ArgumentParser,
+    *,
+    dry_run_help: str = 'Simula sem aplicar alterações (padrão)',
+    apply_help: str = 'Aplica as alterações de fato',
+    include_executar_alias: bool = False,
+) -> argparse._MutuallyExclusiveGroup:
+    """Registra o contrato padrão --dry-run / --apply (mutuamente exclusivos)."""
+    mode_group = subparser.add_mutually_exclusive_group()
+    mode_group.add_argument('--dry-run', action='store_true', help=dry_run_help)
+    mode_group.add_argument('--apply', action='store_true', help=apply_help)
+    if include_executar_alias:
+        mode_group.add_argument(
+            '--executar',
+            action='store_true',
+            help='Alias depreciado para --apply (move os anexos duplicados para a lixeira do Zotero)',
+        )
+    return mode_group
+
+
 def build_cli_parser() -> argparse.ArgumentParser:
     """Constrói a CLI unificada do workflow Zotero/WebDAV."""
     parser = argparse.ArgumentParser(
@@ -9648,15 +9714,20 @@ def build_cli_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser('sync', help='Executa a sincronização principal')
     subparsers.add_parser('diagnostico', help='Roda o diagnóstico de duplicatas e ausências')
+    subparsers.add_parser(
+        'plugin-ping',
+        help='Verifica a saúde e autenticação do plugin recognizer no Zotero Desktop',
+    )
 
     remove_parser = subparsers.add_parser(
         'remove-duplicatas',
         help='Detecta e remove duplicatas na biblioteca Zotero',
     )
-    remove_parser.add_argument(
-        '--executar',
-        action='store_true',
-        help='Move os anexos duplicados para a lixeira do Zotero',
+    add_dry_run_apply_flags(
+        remove_parser,
+        dry_run_help='Simula sem remover anexos nem pastas (padrão)',
+        apply_help='Move os anexos duplicados para a lixeira do Zotero e remove pastas vazias',
+        include_executar_alias=True,
     )
 
     subparsers.add_parser(
@@ -9701,37 +9772,51 @@ def build_cli_parser() -> argparse.ArgumentParser:
     obsidian_export_parser.add_argument('--app-dir', help='Diretório do app Obsidian (override manual)')
     obsidian_export_parser.add_argument('--out', required=True, help='Diretório de saída do bundle')
     obsidian_export_parser.add_argument('--force', action='store_true', help='Sobrescreve bundle existente')
-    obsidian_export_parser.add_argument('--dry-run', action='store_true', help='Simula sem escrever')
+    add_dry_run_apply_flags(
+        obsidian_export_parser,
+        dry_run_help='Simula sem escrever arquivos no bundle (padrão)',
+        apply_help='Escreve o bundle exportado no diretório de saída',
+    )
 
     obsidian_apply_parser = subparsers.add_parser(
         'obsidian-apply',
         help='Aplica um bundle de configuração do Obsidian',
     )
-    obsidian_apply_parser.add_argument('--target', choices=['auto', 'snap', 'deb', 'windows'], required=True)
+    obsidian_apply_parser.add_argument('--target', choices=['auto', 'snap', 'deb', 'windows'], default='auto')
     obsidian_apply_parser.add_argument('--app-dir', help='Diretório do app Obsidian (override manual)')
     obsidian_apply_parser.add_argument('--bundle', required=True, help='Diretório do bundle exportado')
     obsidian_apply_parser.add_argument('--map', action='append', help='Mapeia prefixo de path: antigo=novo')
     obsidian_apply_parser.add_argument('--create-missing-vaults', action='store_true', help='Cria vaults ausentes no destino')
-    obsidian_apply_parser.add_argument('--dry-run', action='store_true', help='Simula sem escrever')
+    add_dry_run_apply_flags(
+        obsidian_apply_parser,
+        dry_run_help='Simula sem escrever arquivos de configuração (padrão)',
+        apply_help='Aplica de fato o bundle de configuração do Obsidian',
+    )
 
     obsidian_mirror_parser = subparsers.add_parser(
         'obsidian-mirror',
         help='Espelha coleções do Zotero como pastas no Obsidian',
     )
-    obsidian_mirror_parser.add_argument('--dry-run', action='store_true', help='Só mostra o que faria, sem criar pastas')
-    obsidian_mirror_parser.add_argument('--apply', action='store_true', help='Aplica de fato a criação das pastas')
+    add_dry_run_apply_flags(
+        obsidian_mirror_parser,
+        dry_run_help='Só mostra o que faria, sem criar pastas (padrão)',
+        apply_help='Aplica de fato a criação das pastas',
+    )
 
     obsidian_setup_parser = subparsers.add_parser(
         'obsidian-setup',
         help='Aplica configuração do Obsidian e espelha coleções do Zotero',
     )
-    obsidian_setup_parser.add_argument('--target', choices=['auto', 'snap', 'deb', 'windows'], required=True)
+    obsidian_setup_parser.add_argument('--target', choices=['auto', 'snap', 'deb', 'windows'], default='auto')
     obsidian_setup_parser.add_argument('--app-dir', help='Diretório do app Obsidian (override manual)')
     obsidian_setup_parser.add_argument('--bundle', required=True, help='Diretório do bundle exportado')
     obsidian_setup_parser.add_argument('--map', action='append', help='Mapeia prefixo de path: antigo=novo')
     obsidian_setup_parser.add_argument('--create-missing-vaults', action='store_true', help='Cria vaults ausentes no destino')
-    obsidian_setup_parser.add_argument('--dry-run', action='store_true', help='Simula sem escrever')
-    obsidian_setup_parser.add_argument('--apply', action='store_true', help='Aplica de fato configuração e espelho')
+    add_dry_run_apply_flags(
+        obsidian_setup_parser,
+        dry_run_help='Simula sem escrever (padrão)',
+        apply_help='Aplica de fato configuração e espelho',
+    )
     obsidian_setup_parser.add_argument(
         '--skip-mirror',
         action='store_true',
@@ -9755,7 +9840,11 @@ def build_cli_parser() -> argparse.ArgumentParser:
         'recover-orphans',
         help='Recupera PDFs órfãos do Zotero que faltam no drive',
     )
-    recovery_parser.add_argument('--dry-run', action='store_true', help='Simula sem materializar')
+    add_dry_run_apply_flags(
+        recovery_parser,
+        dry_run_help='Simula sem materializar arquivos (padrão)',
+        apply_help='Materializa de fato os PDFs órfãos no drive',
+    )
 
     subparsers.add_parser(
         'bootstrap',
@@ -9770,8 +9859,46 @@ def build_cli_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def run_plugin_ping_mode(timeout_seconds: int = 3) -> int:
+    """Consulta o endpoint /ping do plugin recognizer com autenticação e exibe resumo legível."""
+    status, payload = request_local_json(
+        ZOTERO_DESKTOP_RECOGNIZER_PING_URL,
+        timeout_seconds=timeout_seconds,
+    )
+    if status == 200:
+        plugin_name = (
+            payload.get("plugin", "zotero-sync-recognizer")
+            if isinstance(payload, dict)
+            else "zotero-sync-recognizer"
+        )
+        print("✅ Plugin recognizer do Zotero Desktop ativo e autenticado (HTTP 200).")
+        print(f"   Endpoint: {ZOTERO_DESKTOP_RECOGNIZER_PING_URL}")
+        print(f"   Plugin: {plugin_name}")
+        return 0
+    if status == 401:
+        print("❌ Falha de autenticação no plugin recognizer do Zotero Desktop (HTTP 401).")
+        print(f"   Endpoint: {ZOTERO_DESKTOP_RECOGNIZER_PING_URL}")
+        print(
+            "   Ação: verifique se o Zotero Desktop leu o token em "
+            f"{PLUGIN_AUTH_TOKEN_FILE} e reinicie o Zotero."
+        )
+        return 1
+    if status is None:
+        detail = payload.get("error", str(payload)) if isinstance(payload, dict) else str(payload)
+        print("❌ Não foi possível conectar ao plugin recognizer do Zotero Desktop.")
+        print(f"   Endpoint: {ZOTERO_DESKTOP_RECOGNIZER_PING_URL}")
+        print(f"   Detalhe: {detail}")
+        print("   Ação: verifique se o Zotero Desktop está aberto (ou em --headless) e com o plugin ativo.")
+        return 1
+    detail = payload.get("error", payload) if isinstance(payload, dict) else payload
+    print(f"❌ Plugin recognizer respondeu com erro inesperado (HTTP {status}).")
+    print(f"   Endpoint: {ZOTERO_DESKTOP_RECOGNIZER_PING_URL}")
+    if detail:
+        print(f"   Detalhe: {detail}")
+    return 1
 
-def run_recover_orphans_mode(dry_run: bool = False) -> None:
+
+def run_recover_orphans_mode(dry_run: bool = True) -> None:
     """Recupera PDFs órfãos: conhecidos pelo Zotero mas ausentes no drive."""
     check_environment_requirements()
     print("🔍 Recuperação de PDFs órfãos do Zotero")
@@ -9832,7 +9959,8 @@ def run_recover_orphans_mode(dry_run: bool = False) -> None:
     print(f"\n📊 Encontrados {orphan_count} PDFs órfãos (no Zotero, ausentes no drive).")
     
     if dry_run:
-        print("   (dry-run: nenhum arquivo será materializado)")
+        print("   [DRY-RUN] Simulação: nenhum arquivo foi materializado.")
+        print(f"   Para aplicar de fato, rode: python3 {Path(__file__).name} recover-orphans --apply")
         return
     
     if orphan_count == 0:
@@ -11287,8 +11415,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == 'diagnostico':
         run_diagnostic_mode()
         return
+    if args.command == 'plugin-ping':
+        return run_plugin_ping_mode()
     if args.command == 'remove-duplicatas':
-        run_duplicate_cleanup_mode(execute=args.executar)
+        if args.executar:
+            logging.warning(
+                "[CLI] A flag '--executar' em 'remove-duplicatas' está depreciada; use '--apply'."
+            )
+        execute = bool(args.apply or args.executar)
+        run_duplicate_cleanup_mode(execute=execute)
         return
     if args.command == 'duplicatas-relatorio':
         run_duplicates_report_mode()
@@ -11323,7 +11458,7 @@ def main(argv: list[str] | None = None) -> int:
         run_obsidian_setup_mode(args)
         return
     if args.command == 'recover-orphans':
-        run_recover_orphans_mode(dry_run=args.dry_run)
+        run_recover_orphans_mode(dry_run=resolve_cli_dry_run(args))
         return
     if args.command == 'bootstrap':
         run_bootstrap()
@@ -11359,7 +11494,9 @@ def run_zotero_open_watch() -> None:
 
 if __name__ == "__main__":
     try:
-        main()
+        rc = main()
+        if isinstance(rc, int) and rc != 0:
+            sys.exit(rc)
     except SystemExit:
         raise
     except Exception as exc:

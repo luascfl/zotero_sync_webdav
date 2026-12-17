@@ -150,6 +150,31 @@ class StorageQuotaAuditTests(unittest.TestCase):
         self.assertEqual(summary["mode_breakdown"]["imported_file"]["count"], 2)
         self.assertEqual(summary["backend_breakdown"]["linked"]["total_size_bytes"], 500)
 
+    def test_main_succeeds_when_target_folder_is_unset(self):
+        import contextlib
+        import io
+        from unittest import mock
+
+        fake_client = mock.MagicMock()
+        fake_client.key_info.return_value = {"username": "tester"}
+        out = io.StringIO()
+
+        with mock.patch.object(audit.zsync, "load_config"), \
+                mock.patch.object(audit.zsync, "LIBRARY_ID", "12345"), \
+                mock.patch.object(audit.zsync, "LIBRARY_TYPE", "user"), \
+                mock.patch.object(audit.zsync, "API_KEY", "secret-key"), \
+                mock.patch.object(audit.zsync, "TARGET_FOLDER_RAW", ""), \
+                mock.patch.object(audit.zsync.zotero, "Zotero", return_value=fake_client), \
+                mock.patch.object(audit.zsync, "collect_all_attachments", return_value=([], {}, {})), \
+                mock.patch.object(audit.zsync, "collect_all_bibliographic_items", return_value=[]), \
+                mock.patch.object(audit, "get_desktop_storage_settings", return_value={"protocol": "webdav", "url": ""}), \
+                mock.patch("sys.argv", ["zotero_storage_quota_audit.py", "--json"]), \
+                contextlib.redirect_stdout(out):
+            audit.main()
+
+        fake_client.key_info.assert_called_once()
+        self.assertIn('"attachment_total": 0', out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

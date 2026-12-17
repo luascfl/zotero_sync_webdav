@@ -297,7 +297,7 @@ def main() -> None:
     args = parser.parse_args()
 
     storage_settings = get_desktop_storage_settings()
-    zot = zsync.connect_zotero_client()
+    zot = zsync.connect_zotero_client(require_target=False)
     stats: dict = {}
     attachments, _, _ = zsync.collect_all_attachments(zot, stats, read_only=True, include_indexes=False)
     parents = zsync.build_item_by_key(
