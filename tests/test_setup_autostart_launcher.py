@@ -150,8 +150,10 @@ class SetupAutostartLauncherTests(unittest.TestCase):
     def test_run_setup_autostart_mode_requires_explicit_library_id(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp)
+            fake_tty = type("_FakeTTY", (), {"isatty": lambda self: True})()
             with (
                 patch.dict(os.environ, {}, clear=False),
+                patch.object(zsync.sys, "stdin", fake_tty),
                 patch("builtins.input", side_effect=["", ""]),
                 patch.object(zsync.getpass, "getpass", return_value="secret-key"),
             ):

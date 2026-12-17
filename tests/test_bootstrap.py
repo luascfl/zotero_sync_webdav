@@ -65,11 +65,14 @@ class BootstrapTests(unittest.TestCase):
         fake_zot_instance.key_info.return_value = {"key": api_key}
 
         buf = io.StringIO()
+        fake_tty = io.StringIO()
+        fake_tty.isatty = lambda: True  # type: ignore[method-assign]
         old_cwd = os.getcwd()
         try:
             os.chdir(fake_cwd)
             with (
                 patch.object(Path, "home", return_value=fake_home),
+                patch.object(zsync.sys, "stdin", fake_tty),
                 patch.object(zsync.shutil, "which", side_effect=fake_which),
                 patch.object(zsync.subprocess, "run", side_effect=fake_subprocess_run),
                 patch("builtins.input", side_effect=inputs),
