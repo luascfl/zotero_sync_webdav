@@ -532,7 +532,6 @@ class RunSyncModeDriveScanInvalidationTests(unittest.TestCase):
                 patch.object(zsync, "QUARANTINE_DIR", self.quarantine_root),
                 patch.object(zsync, "HASH_CACHE", {}),
                 patch.object(zsync, "ensure_single_instance"),
-                patch.object(zsync, "configure_pyzotero_upload_transport"),
                 patch.object(zsync, "purge_quarantine"),
                 patch.object(zsync, "purge_old_logs"),
                 patch.object(zsync, "preflight_checks", return_value=[]),

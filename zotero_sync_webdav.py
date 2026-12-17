@@ -425,50 +425,16 @@ ZOTERO_DESKTOP_RECOGNIZE_TIMEOUT_SECONDS = get_env_int(
 )
 
 
-def configure_pyzotero_upload_transport(
-    timeout_seconds: int = PYZOTERO_UPLOAD_TIMEOUT_SECONDS,
-) -> None:
-    """Ajusta timeouts e exceções do upload Pyzotero/httpx para arquivos grandes.
-
-    Pyzotero 1.7.3 chama `httpx.post(...)` diretamente no upload S3 usando o
-    timeout padrão do httpx. Esse padrão é curto para PDFs grandes e pode gerar
-    `WriteTimeout`. Além disso, essa versão tenta capturar `httpx.ConnectionError`,
-    atributo que não existe em httpx 0.28.1, mascarando o erro real com
-    `module 'httpx' has no attribute 'ConnectionError'`.
-    """
-    httpx_module = zotero.httpx
-
-    if not hasattr(httpx_module, "ConnectionError"):
-        httpx_module.ConnectionError = httpx_module.TransportError
-        logging.info(
-            "[ZOT-UPLOAD] Compatibilidade aplicada: httpx.ConnectionError -> httpx.TransportError."
-        )
-
-    if getattr(httpx_module, "_zotero_sync_webdav_post_patched", False):
-        return
-
-    original_post = httpx_module.post
-
-    def post_with_upload_timeout(*args, **kwargs):
-        if "timeout" not in kwargs:
-            if timeout_seconds > 0:
-                kwargs["timeout"] = httpx_module.Timeout(
-                    timeout_seconds,
-                    connect=min(timeout_seconds, 30),
-                    read=timeout_seconds,
-                    write=timeout_seconds,
-                    pool=timeout_seconds,
-                )
-            else:
-                kwargs["timeout"] = None
-        return original_post(*args, **kwargs)
-
-    httpx_module.post = post_with_upload_timeout
-    httpx_module._zotero_sync_webdav_post_patched = True
-    logging.info(
-        "[ZOT-UPLOAD] Timeout padrão para upload Pyzotero configurado em %ss.",
-        timeout_seconds if timeout_seconds > 0 else "sem limite",
+def resolve_pyzotero_upload_timeout(
+    timeout_seconds: int | None = None,
+) -> int | None:
+    """Retorna o timeout de upload nativo do Pyzotero (0 significa sem limite -> None)."""
+    effective = (
+        PYZOTERO_UPLOAD_TIMEOUT_SECONDS
+        if timeout_seconds is None
+        else timeout_seconds
     )
+    return effective if effective > 0 else None
 
 
 def probe_pdf_content_read(
@@ -2850,7 +2816,7 @@ def extract_pdf_content_preview(key: str, filename: str, max_lines: int = 5) -> 
             ["pdftotext", pdf_path, "-", "-l", "1"],
             capture_output=True, text=True, timeout=10,
         )
-        lines = [l.strip() for l in result.stdout.splitlines() if l.strip()]
+        lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
         if not lines:
             return "(sem texto extraível)"
         return " | ".join(lines[:max_lines])
@@ -3448,8 +3414,8 @@ def print_duplicates_report(groups: list[dict], bibliographic_groups: list[dict]
         digest = f" sha256 {group['sha256'][:12]}" if group['sha256'] else ''
         print(f"\n[{verdict_labels.get(group['verdict'], group['verdict'])}] {group['kind']}{digest}")
         print(f"  {group['reason']}")
-        for copy in group['copies']:
-            print(f"  {role_labels[copy['role']]:>8}  {copy['path']}")
+        for entry in group['copies']:
+            print(f"  {role_labels[entry['role']]:>8}  {entry['path']}")
         for owner in group['owners']:
             collections = '; '.join(owner['collections']) or 'sem coleção'
             print(f"  item {owner['key']} '{owner['title'][:60]}' em: {collections}")
@@ -3493,7 +3459,12 @@ def connect_zotero_client(require_target: bool = True) -> zotero.Zotero:
     `require_target=False` dispensa a pasta do drive, para modos que só usam a API.
     """
     check_environment_requirements(require_target=require_target)
-    client = zotero.Zotero(LIBRARY_ID, LIBRARY_TYPE, API_KEY)
+    client = zotero.Zotero(
+        LIBRARY_ID,
+        LIBRARY_TYPE,
+        API_KEY,
+        upload_timeout=resolve_pyzotero_upload_timeout(),
+    )
     client.key_info()
     return client
 
@@ -6286,7 +6257,12 @@ def reconcile_zotero_web_cache(
     )
     stats["web_cache_selected"] = len(selected)
     stats["web_cache_selected_bytes"] = selected_bytes
-    cache_zot = zotero.Zotero(WEB_CACHE_GROUP_ID, "group", API_KEY)
+    cache_zot = zotero.Zotero(
+        WEB_CACHE_GROUP_ID,
+        "group",
+        API_KEY,
+        upload_timeout=resolve_pyzotero_upload_timeout(),
+    )
     cached_parents = collect_web_cache_parent_items(cache_zot)
     additions, removals = plan_web_cache_reconciliation(selected, cached_parents)
 
@@ -8718,10 +8694,10 @@ def run_bootstrap() -> None:
     if env_file.is_file():
         print(f"  ✔ {env_file}")
     elif Path(".env").is_file():
-        print(f"  ✔ .env local (projeto)")
+        print("  ✔ .env local (projeto)")
     else:
         env_ok = False
-        print(f"  ✗ Nenhum .env encontrado")
+        print("  ✗ Nenhum .env encontrado")
         print()
         print("  Criando .env interativamente...")
         try:
@@ -8824,8 +8800,8 @@ def run_bootstrap() -> None:
         print("  ✅ Tudo configurado! O Zotero sincroniza sozinho em segundo plano.")
         print()
         print("  Para replicar num outro PC:")
-        print(f"    1. git clone <repo>")
-        print(f"    2. cd zotero_sync_webdav")
+        print("    1. git clone <repo>")
+        print("    2. cd zotero_sync_webdav")
         print(f"    3. python3 {script_path.name} bootstrap")
     else:
         print("  ⚠️  Há itens pendentes acima. Resolva e rode bootstrap novamente.")
@@ -9126,7 +9102,7 @@ def run_recover_orphans_mode(dry_run: bool = True) -> None:
         tie_conflicts,
     )
     
-    print(f"\n✅ Recuperação concluída:")
+    print("\n✅ Recuperação concluída:")
     print(f"   Materializados: {stats['materialized_drive']}")
     print(f"   Baixados do Zotero: {stats['downloaded_zotero']}")
     print(f"   Erros: {stats['errors']}")
@@ -9381,7 +9357,6 @@ def run_sync_mode(notification_policy: dict | None = None):
     ensure_single_instance()
     if notification_policy.get("announce_start"):
         send_sync_progress_notification(build_first_open_sync_notification_body())
-    configure_pyzotero_upload_transport()
     purge_quarantine()
     purge_old_logs()
     _HASH_RUN_STATE["timeouts"] = 0
@@ -10640,6 +10615,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == 'watch-zotero':
         run_zotero_open_watch()
         return
+    parser.error(f'Comando não suportado: {args.command}')
+
     parser.error(f'Comando não suportado: {args.command}')
 
 

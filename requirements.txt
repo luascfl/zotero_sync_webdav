@@ -1,4 +1,3 @@
-pyzotero==1.7.3
-httpx==0.28.1
+pyzotero>=1.18.0
 python-dotenv==1.2.4
 tqdm==4.70.2

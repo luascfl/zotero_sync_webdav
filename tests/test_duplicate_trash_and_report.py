@@ -446,8 +446,10 @@ class BuildDuplicatesReportTests(unittest.TestCase):
     def test_same_content_with_different_names_is_found_and_reported_per_owner(self):
         a = self.write("UNEB/Plagio - Dutra.pdf", b"identical")
         b = self.write("ABNT/PLAGIO consideracoes.pdf", b"identical")
-        p1 = make_bibliographic_item("P1", "T1"); p1["data"]["collections"] = ["C1"]
-        p2 = make_bibliographic_item("P2", "T2"); p2["data"]["collections"] = ["C2"]
+        p1 = make_bibliographic_item("P1", "T1")
+        p1["data"]["collections"] = ["C1"]
+        p2 = make_bibliographic_item("P2", "T2")
+        p2["data"]["collections"] = ["C2"]
         groups = zsync.build_duplicates_report(
             [a, b], self.root,
             [self.attachment("A1", "Plagio - Dutra.pdf", "P1"), self.attachment("A2", "PLAGIO consideracoes.pdf", "P2")],
