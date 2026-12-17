@@ -9,6 +9,7 @@ var PLUGIN_AUTH_HEADER = "x-zotero-sync-token";
 var PLUGIN_AUTH_TOKEN_REL_PATH = "/.config/zotero_sync_webdav/plugin_auth_token";
 var IMPORT_STAGING_REL_PATH = "/.cache/zotero_sync_webdav/logs/desktop-import-staging";
 var LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
+var LOOKUP_CONCURRENCY = 8;
 
 function log(msg) {
 	Zotero.debug("Zotero Sync Recognizer: " + msg);
@@ -273,21 +274,44 @@ async function guardRequest(requestData, sendResponseCallback, options) {
 	return true;
 }
 
+async function mapWithConcurrency(list, concurrency, mapper) {
+	if (!Array.isArray(list) || !list.length) {
+		return [];
+	}
+	let limit = Math.max(1, Math.min(concurrency || LOOKUP_CONCURRENCY, list.length));
+	let results = new Array(list.length);
+	let nextIndex = 0;
+
+	async function worker() {
+		while (true) {
+			let index = nextIndex++;
+			if (index >= list.length) {
+				return;
+			}
+			results[index] = await mapper(list[index], index);
+		}
+	}
+
+	let workers = [];
+	for (let i = 0; i < limit; i++) {
+		workers.push(worker());
+	}
+	await Promise.all(workers);
+	return results;
+}
+
 async function getItemByLibraryAndKey(libraryID, key) {
-	let item;
 	if (Zotero.Items.getByLibraryAndKeyAsync) {
-		item = await Zotero.Items.getByLibraryAndKeyAsync(libraryID, key);
+		return await Zotero.Items.getByLibraryAndKeyAsync(libraryID, key);
 	}
-	else if (Zotero.Items.getByLibraryAndKey) {
-		item = Zotero.Items.getByLibraryAndKey(libraryID, key);
+	if (Zotero.Items.getByLibraryAndKey) {
+		let item = Zotero.Items.getByLibraryAndKey(libraryID, key);
+		if (item && Zotero.Items.getAsync) {
+			return Zotero.Items.getAsync(item.id);
+		}
+		return item;
 	}
-	else {
-		throw new Error("Zotero.Items.getByLibraryAndKeyAsync indisponível");
-	}
-	if (item && Zotero.Items.getAsync) {
-		return Zotero.Items.getAsync(item.id);
-	}
-	return item;
+	throw new Error("Zotero.Items.getByLibraryAndKeyAsync indisponível");
 }
 
 async function getItemByID(itemID) {
@@ -301,6 +325,45 @@ async function getItemByID(itemID) {
 		return Zotero.Items.get(itemID);
 	}
 	throw new Error("Zotero.Items.getAsync indisponível");
+}
+
+async function getItemsByIDs(itemIDs) {
+	let uniqueIDs = [];
+	let seen = new Set();
+	for (let id of itemIDs) {
+		if (id && !seen.has(id)) {
+			seen.add(id);
+			uniqueIDs.push(id);
+		}
+	}
+	let byID = new Map();
+	if (!uniqueIDs.length) {
+		return byID;
+	}
+	if (Zotero.Items.getAsync) {
+		try {
+			let loaded = await Zotero.Items.getAsync(uniqueIDs);
+			if (Array.isArray(loaded)) {
+				for (let item of loaded) {
+					if (item && item.id !== undefined && item.id !== null) {
+						byID.set(item.id, item);
+					}
+				}
+				return byID;
+			}
+		}
+		catch (_e) {
+			// Fall back to individual lookups if batch getAsync(ids) is unsupported.
+		}
+	}
+	let loaded = await mapWithConcurrency(uniqueIDs, LOOKUP_CONCURRENCY, id => getItemByID(id));
+	for (let i = 0; i < uniqueIDs.length; i++) {
+		let item = loaded[i];
+		if (item) {
+			byID.set(item.id !== undefined && item.id !== null ? item.id : uniqueIDs[i], item);
+		}
+	}
+	return byID;
 }
 
 async function getCollectionByLibraryAndKey(libraryID, key) {
@@ -359,7 +422,7 @@ function fallbackParentTitleFromAttachment(item) {
 	return source.trim();
 }
 
-async function createFallbackParent(item) {
+function prepareFallbackParent(item) {
 	let title = fallbackParentTitleFromAttachment(item);
 	if (!title) {
 		return null;
@@ -367,17 +430,45 @@ async function createFallbackParent(item) {
 	let parentItem = new Zotero.Item("document");
 	parentItem.libraryID = item.libraryID;
 	parentItem.setField("title", title);
-	await parentItem.saveTx();
-
-	let collections = item.getCollections();
-	if (collections.length) {
-		for (let collectionID of collections) {
-			parentItem.addToCollection(collectionID);
-		}
-		await parentItem.saveTx();
+	let collections = typeof item.getCollections == "function" ? (item.getCollections() || []) : [];
+	for (let collectionID of collections) {
+		parentItem.addToCollection(collectionID);
 	}
-	item.parentID = parentItem.id;
-	await item.saveTx();
+	return parentItem;
+}
+
+async function saveFallbackParentPair(parentItem, item, useSave) {
+	if (useSave) {
+		await parentItem.save();
+		item.parentID = parentItem.id;
+		await item.save();
+	}
+	else {
+		await parentItem.saveTx();
+		item.parentID = parentItem.id;
+		await item.saveTx();
+	}
+}
+
+async function createFallbackParent(item) {
+	let parentItem = prepareFallbackParent(item);
+	if (!parentItem) {
+		return null;
+	}
+	let canUseTransaction = Boolean(
+		Zotero.DB
+		&& typeof Zotero.DB.executeTransaction == "function"
+		&& typeof parentItem.save == "function"
+		&& typeof item.save == "function"
+	);
+	if (canUseTransaction) {
+		await Zotero.DB.executeTransaction(async () => {
+			await saveFallbackParentPair(parentItem, item, true);
+		});
+	}
+	else {
+		await saveFallbackParentPair(parentItem, item, false);
+	}
 	return parentItem;
 }
 
@@ -404,14 +495,99 @@ async function revealItems(items) {
 }
 
 async function postRecognizeFallback(libraryID, attachments) {
-	let createdParents = [];
-	for (let item of attachments) {
-		let latest = await getItemByLibraryAndKey(libraryID, item.key);
+	if (!attachments || !attachments.length) {
+		return [];
+	}
+	let refreshedItems = await mapWithConcurrency(
+		attachments,
+		LOOKUP_CONCURRENCY,
+		item => getItemByLibraryAndKey(libraryID, item.key)
+	);
+
+	let recognizedParentIDs = [];
+	let fallbackCandidates = [];
+	for (let i = 0; i < attachments.length; i++) {
+		let latest = refreshedItems[i];
 		if (!latest) {
 			continue;
 		}
 		if (!latest.isTopLevelItem() || !latest.isAttachment()) {
-			let parentItem = await getItemByID(latest.parentItemID || latest.parentID);
+			let parentID = latest.parentItemID || latest.parentID;
+			if (parentID) {
+				recognizedParentIDs.push(parentID);
+			}
+			continue;
+		}
+		let parentItem = prepareFallbackParent(latest);
+		if (parentItem) {
+			fallbackCandidates.push({ index: i, latest, parentItem });
+		}
+	}
+
+	let recognizedParentsByID = await getItemsByIDs(recognizedParentIDs);
+
+	let fallbackParentsByIndex = new Map();
+	if (fallbackCandidates.length) {
+		let canUseTransaction = Boolean(
+			Zotero.DB
+			&& typeof Zotero.DB.executeTransaction == "function"
+			&& fallbackCandidates.every(
+				candidate => typeof candidate.parentItem.save == "function" && typeof candidate.latest.save == "function"
+			)
+		);
+		if (canUseTransaction) {
+			await Zotero.DB.executeTransaction(async () => {
+				for (let candidate of fallbackCandidates) {
+					await saveFallbackParentPair(candidate.parentItem, candidate.latest, true);
+				}
+			});
+		}
+		else {
+			for (let candidate of fallbackCandidates) {
+				await saveFallbackParentPair(candidate.parentItem, candidate.latest, false);
+			}
+		}
+		for (let candidate of fallbackCandidates) {
+			fallbackParentsByIndex.set(candidate.index, candidate.parentItem);
+		}
+	}
+
+	let createdParents = [];
+	let parentItemsToReveal = [];
+	let seenParentKeys = new Set();
+	function recordParentForReveal(parentItem) {
+		let dedupKey = parentItem.id !== undefined && parentItem.id !== null
+			? "id:" + parentItem.id
+			: (parentItem.key ? "key:" + parentItem.key : null);
+		if (dedupKey && seenParentKeys.has(dedupKey)) {
+			return;
+		}
+		if (dedupKey) {
+			seenParentKeys.add(dedupKey);
+		}
+		parentItemsToReveal.push(parentItem);
+	}
+
+	for (let i = 0; i < attachments.length; i++) {
+		let item = attachments[i];
+		let latest = refreshedItems[i];
+		if (!latest) {
+			continue;
+		}
+		if (fallbackParentsByIndex.has(i)) {
+			let parentItem = fallbackParentsByIndex.get(i);
+			createdParents.push({
+				attachmentKey: item.key,
+				parentKey: parentItem.key,
+				parentTitle: parentItem.getField("title"),
+				source: "fallback",
+			});
+			recordParentForReveal(parentItem);
+			continue;
+		}
+		if (!latest.isTopLevelItem() || !latest.isAttachment()) {
+			let parentID = latest.parentItemID || latest.parentID;
+			let parentItem = parentID ? recognizedParentsByID.get(parentID) : null;
 			if (parentItem) {
 				createdParents.push({
 					attachmentKey: item.key,
@@ -419,29 +595,13 @@ async function postRecognizeFallback(libraryID, attachments) {
 					parentTitle: parentItem.getField("title"),
 					source: "recognized",
 				});
+				recordParentForReveal(parentItem);
 			}
-			continue;
 		}
-		let parentItem = await createFallbackParent(latest);
-		if (!parentItem) {
-			continue;
-		}
-		createdParents.push({
-			attachmentKey: item.key,
-			parentKey: parentItem.key,
-			parentTitle: parentItem.getField("title"),
-			source: "fallback",
-		});
 	}
-	if (createdParents.length) {
-		let parentItems = [];
-		for (let parent of createdParents) {
-			let item = await getItemByLibraryAndKey(libraryID, parent.parentKey);
-			if (item) {
-				parentItems.push(item);
-			}
-		}
-		await revealItems(parentItems);
+
+	if (parentItemsToReveal.length) {
+		await revealItems(parentItemsToReveal);
 	}
 	return createdParents;
 }
@@ -1009,8 +1169,14 @@ function installEndpoints() {
 					let items = [];
 					let skipped = [];
 
-					for (let key of itemKeys) {
-						let item = await getItemByLibraryAndKey(libraryID, key);
+					let resolvedItems = await mapWithConcurrency(
+						itemKeys,
+						LOOKUP_CONCURRENCY,
+						key => getItemByLibraryAndKey(libraryID, key)
+					);
+					for (let i = 0; i < itemKeys.length; i++) {
+						let key = itemKeys[i];
+						let item = resolvedItems[i];
 						if (!item) {
 							skipped.push({ key, reason: "not_found" });
 							continue;
