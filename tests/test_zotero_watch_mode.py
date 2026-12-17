@@ -150,16 +150,45 @@ class ZoteroWatchModeTests(unittest.TestCase):
         mock_sleep.assert_has_calls([call(4), call(4)])
         mock_run_loop.assert_called_once_with(19)
 
-    def test_setup_autostart_shell_includes_watch_service_unit_and_enablement(self):
-        shell_script = zsync.SETUP_AUTOSTART_SHELL
+    def test_setup_autostart_includes_watch_service_unit_and_enablement(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
 
-        for snippet in [
-            "zotero-sync-watch.service",
-            "ExecStart=$launcher_path watch-zotero",
-            "systemctl --user enable zotero-sync-watch.service",
-        ]:
-            with self.subTest(snippet=snippet):
-                self.assertIn(snippet, shell_script)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            zsync.write_zotero_env_file(
+                env_file=env_file,
+                library_id="123456",
+                api_key="test-key",
+                target_folder=str(fake_home / "Google Drive" / "zoterodb"),
+            )
+
+            with (
+                patch.object(zsync, "stage_desktop_recognizer_assets"),
+                patch.object(
+                    zsync.subprocess,
+                    "run",
+                    return_value=SimpleNamespace(returncode=0),
+                ) as mock_run,
+            ):
+                rc = zsync.run_setup_autostart_mode([], home_dir=fake_home)
+
+            self.assertEqual(rc, 0)
+            launcher_path = fake_home / ".local" / "bin" / "run_zotero_sync.sh"
+            watch_service_path = (
+                fake_home / ".config" / "systemd" / "user" / "zotero-sync-watch.service"
+            )
+            self.assertTrue(watch_service_path.is_file())
+            watch_text = watch_service_path.read_text(encoding="utf-8")
+            self.assertIn(f"ExecStart={launcher_path} watch-zotero", watch_text)
+
+            commands = [c.args[0] for c in mock_run.call_args_list]
+            self.assertIn(
+                ["systemctl", "--user", "enable", "--now", "zotero-sync-watch.service"],
+                commands,
+            )
 
 
 if __name__ == "__main__":
