@@ -15,11 +15,26 @@ This repository contains automation scripts for a personal Linux Zotero/WebDAV w
   ```bash
   git config core.hooksPath .githooks
   ```
-- Local verification (matches `.github/workflows/tests.yml` and `.githooks/pre-commit`):
+- Syntax check active scripts and run unit tests (matches `.github/workflows/tests.yml` and `.githooks/pre-commit`):
   ```bash
-  python3 -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py
-  bash -n <(python3 -c "import zotero_sync_webdav as z; print(z.SETUP_AUTOSTART_SHELL)")
+  python3 -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py bench_web_cache_selection.py
+  bash -n <(python3 -c "from pathlib import Path; import zotero_sync_webdav as z; print(z.render_launcher_script(Path(z.__file__).resolve(), 'python3'))")
+  bash -n run_sync_until_done.sh autoresearch.sh
+  node --check zotero_sync_recognizer/bootstrap.js
+  sha256sum -c zotero-sync-recognizer.xpi.sha256
   python3 -m unittest discover -s tests
+  ```
+- Run unit tests:
+  ```bash
+  python3 -m unittest discover -s tests
+  ```
+- Rebuild desktop recognizer XPI and SHA-256 checksum (required whenever `zotero_sync_recognizer/` changes):
+  ```bash
+  python3 zotero_sync_webdav.py build-xpi
+  ```
+- Verify tracked XPI checksum:
+  ```bash
+  sha256sum -c zotero-sync-recognizer.xpi.sha256
   ```
 - Main sync:
   ```bash
@@ -29,13 +44,17 @@ This repository contains automation scripts for a personal Linux Zotero/WebDAV w
   ```bash
   python3 zotero_sync_webdav.py diagnostico
   ```
-- Duplicate removal dry run:
+- Desktop recognizer plugin health check (authenticated):
   ```bash
-  python3 zotero_sync_webdav.py remove-duplicatas
+  python3 zotero_sync_webdav.py plugin-ping
   ```
-- Duplicate removal real run (moves attachments to the Zotero trash, recoverable from the app):
+- Duplicate removal dry run (mutating subcommands default to dry-run; pass `--apply` to commit changes):
   ```bash
-  python3 zotero_sync_webdav.py remove-duplicatas --executar
+  python3 zotero_sync_webdav.py remove-duplicatas --dry-run
+  ```
+- Duplicate removal real run (moves attachments to the Zotero trash, recoverable from the app; `--executar` remains as a deprecated alias for `--apply`):
+  ```bash
+  python3 zotero_sync_webdav.py remove-duplicatas --apply
   ```
 - Read-only duplicates report (same-content PDFs classified against Zotero collections, plus bibliographic duplicates; changes nothing):
   ```bash
@@ -45,9 +64,10 @@ This repository contains automation scripts for a personal Linux Zotero/WebDAV w
   ```bash
   python3 zotero_sync_webdav.py setup-autostart
   ```
-- Obsidian setup:
+- Obsidian setup (preview by default; pass `--apply` to write changes; `--target` defaults to `auto`):
   ```bash
-  python3 zotero_sync_webdav.py obsidian-setup --dry-run
+  python3 zotero_sync_webdav.py obsidian-setup --bundle <path> --dry-run
+  python3 zotero_sync_webdav.py obsidian-setup --bundle <path> --apply
   ```
 
 

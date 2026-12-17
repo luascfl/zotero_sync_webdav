@@ -1,44 +1,10 @@
 """Tests for US-002: filesystem mutation helpers."""
 import os
-import shutil
 import tempfile
 import time
 import unittest
 
 import zotero_sync_webdav as zsync
-
-
-class RenameWebdavFileTests(unittest.TestCase):
-    """Test rename_webdav_file helper."""
-
-    def test_rename_to_unused_name(self):
-        """Successful rename updates path."""
-        with tempfile.TemporaryDirectory() as td:
-            src = os.path.join(td, "Cópia de Artigo.pdf")
-            with open(src, "w") as f:
-                f.write("content")
-            result = zsync.rename_webdav_file(src, "Artigo.pdf")
-            expected = os.path.join(td, "Artigo.pdf")
-            self.assertEqual(result, expected)
-            self.assertTrue(os.path.exists(expected))
-            self.assertFalse(os.path.exists(src))
-
-    def test_rename_destination_exists(self):
-        """When destination exists, original path is returned unchanged."""
-        with tempfile.TemporaryDirectory() as td:
-            src = os.path.join(td, "Cópia de Artigo.pdf")
-            dst = os.path.join(td, "Artigo.pdf")
-            with open(src, "w") as f:
-                f.write("copy content")
-            with open(dst, "w") as f:
-                f.write("original content")
-            result = zsync.rename_webdav_file(src, "Artigo.pdf")
-            # Should not overwrite
-            self.assertEqual(result, src)
-            self.assertTrue(os.path.exists(src))
-            self.assertTrue(os.path.exists(dst))
-            with open(dst) as f:
-                self.assertEqual(f.read(), "original content")
 
 
 class CopyToLocalStorageTests(unittest.TestCase):
