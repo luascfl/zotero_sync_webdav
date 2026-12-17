@@ -51,6 +51,7 @@ import atexit
 import configparser
 import hashlib
 import heapq
+from collections import Counter
 from difflib import SequenceMatcher
 from operator import itemgetter
 import io
@@ -58,9 +59,11 @@ import json
 import logging
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
+import stat
 import tempfile
 import subprocess
 import sys
@@ -72,7 +75,7 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Dict, List, Tuple
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 from pyzotero import zotero
 from tqdm import tqdm
 
@@ -364,6 +367,10 @@ ZOTERO_DESKTOP_RECOGNIZER_RECOGNIZE_URL = (
 )
 ZOTERO_DESKTOP_RECOGNIZER_IMPORT_URL = (
     f"{ZOTERO_DESKTOP_CONNECTOR_URL}/zoteroSyncRecognize/import"
+)
+PLUGIN_AUTH_HEADER = "X-Zotero-Sync-Token"
+PLUGIN_AUTH_TOKEN_FILE = (
+    Path.home() / ".config" / "zotero_sync_webdav" / "plugin_auth_token"
 )
 ZOTERO_DESKTOP_RECOGNITION_ENABLED = get_env_bool(
     "ZOTERO_DESKTOP_RECOGNITION_ENABLED",
@@ -1637,9 +1644,8 @@ SEQUENCE_MARKER_RE = re.compile(
 )
 
 
-def split_terminal_sequence_marker(value: str) -> tuple[str, str] | None:
-    """Separa marcador terminal de série, como I, II, III ou parte 1."""
-    normalized = normalize_bibliographic_text(value)
+def _split_terminal_sequence_marker_normalized(normalized: str) -> tuple[str, str] | None:
+    """Separa marcador terminal de série a partir de texto já normalizado."""
     match = SEQUENCE_MARKER_RE.match(normalized)
     if not match:
         return None
@@ -1650,24 +1656,42 @@ def split_terminal_sequence_marker(value: str) -> tuple[str, str] | None:
     return base, marker
 
 
-def terminal_sequence_markers_conflict(left: str, right: str) -> bool:
-    """Detecta títulos de uma série que diferem apenas pelo marcador final."""
-    left_marker = split_terminal_sequence_marker(left)
-    right_marker = split_terminal_sequence_marker(right)
+def split_terminal_sequence_marker(value: str) -> tuple[str, str] | None:
+    """Separa marcador terminal de série, como I, II, III ou parte 1."""
+    return _split_terminal_sequence_marker_normalized(normalize_bibliographic_text(value))
+
+
+def _terminal_sequence_markers_conflict_parsed(
+    left_marker: tuple[str, str] | None,
+    right_marker: tuple[str, str] | None,
+) -> bool:
+    """Detecta conflito entre marcadores terminais já extraídos."""
     if not left_marker or not right_marker:
         return False
     return left_marker[0] == right_marker[0] and left_marker[1] != right_marker[1]
 
 
-def title_match_score(candidate_title: str, item_title: str) -> float:
-    """Pontua uma possível correspondência de título sem aceitar palpites fracos."""
-    candidate = normalize_bibliographic_text(candidate_title)
-    title = normalize_bibliographic_text(item_title)
+def terminal_sequence_markers_conflict(left: str, right: str) -> bool:
+    """Detecta títulos de uma série que diferem apenas pelo marcador final."""
+    return _terminal_sequence_markers_conflict_parsed(
+        split_terminal_sequence_marker(left),
+        split_terminal_sequence_marker(right),
+    )
+
+
+def _title_match_score_normalized(
+    candidate: str,
+    title: str,
+    candidate_marker: tuple[str, str] | None,
+    title_marker: tuple[str, str] | None,
+    candidate_char_counts: Counter[str],
+    title_char_counts: Counter[str],
+) -> float:
+    """Pontua correspondência entre títulos já normalizados com limites exatos para SequenceMatcher."""
     if len(candidate) < 20 or len(title) < 20:
         return 0.0
-    if terminal_sequence_markers_conflict(candidate, title):
+    if _terminal_sequence_markers_conflict_parsed(candidate_marker, title_marker):
         return 0.0
-
 
     if candidate == title:
         return 1.0
@@ -1685,10 +1709,43 @@ def title_match_score(candidate_title: str, item_title: str) -> float:
     if (candidate in title or title in candidate) and min(len(candidate), len(title)) >= 30:
         return 0.85
 
+    total_len = len(candidate) + len(title)
+    if (2.0 * min(len(candidate), len(title)) / total_len) < 0.92:
+        return 0.0
+
+    if len(candidate_char_counts) <= len(title_char_counts):
+        smaller_counts, larger_counts = candidate_char_counts, title_char_counts
+    else:
+        smaller_counts, larger_counts = title_char_counts, candidate_char_counts
+    overlap = 0
+    larger_get = larger_counts.get
+    for char, count in smaller_counts.items():
+        other = larger_get(char)
+        if other:
+            overlap += count if count < other else other
+    if (2.0 * overlap / total_len) < 0.92:
+        return 0.0
+
     ratio = SequenceMatcher(None, candidate, title).ratio()
     if ratio >= 0.92:
         return ratio
     return 0.0
+
+
+def title_match_score(candidate_title: str, item_title: str) -> float:
+    """Pontua uma possível correspondência de título sem aceitar palpites fracos."""
+    candidate = normalize_bibliographic_text(candidate_title)
+    title = normalize_bibliographic_text(item_title)
+    if len(candidate) < 20 or len(title) < 20:
+        return 0.0
+    return _title_match_score_normalized(
+        candidate,
+        title,
+        _split_terminal_sequence_marker_normalized(candidate),
+        _split_terminal_sequence_marker_normalized(title),
+        Counter(candidate),
+        Counter(title),
+    )
 
 
 def bibliographic_item_entry(item: dict) -> dict | None:
@@ -1712,6 +1769,8 @@ def bibliographic_item_entry(item: dict) -> dict | None:
         'tags': list(data.get('tags') or []),
         'relations': dict(data.get('relations') or {}),
         'item': item,
+        '_terminal_sequence_marker': _split_terminal_sequence_marker_normalized(normalized_title),
+        '_title_char_counts': Counter(normalized_title),
     }
 
 
@@ -1739,17 +1798,52 @@ def find_parent_candidates_for_pdf(
     if not title_candidates:
         return []
 
+    prepared_candidates = [
+        (
+            candidate,
+            _split_terminal_sequence_marker_normalized(candidate),
+            Counter(candidate),
+        )
+        for candidate in title_candidates
+    ]
+
     matches: list[dict] = []
     for entry in parent_index:
+        if '_terminal_sequence_marker' in entry and '_title_char_counts' in entry:
+            entry_title = entry.get('normalized_title') or ''
+            if len(entry_title) < 20:
+                continue
+            entry_marker = entry['_terminal_sequence_marker']
+            entry_char_counts = entry['_title_char_counts']
+        else:
+            entry_title = normalize_bibliographic_text(entry.get('normalized_title') or '')
+            if len(entry_title) < 20:
+                continue
+            entry_marker = _split_terminal_sequence_marker_normalized(entry_title)
+            entry_char_counts = Counter(entry_title)
+
         best_score = 0.0
         best_candidate = ""
-        for candidate in title_candidates:
-            score = title_match_score(candidate, entry.get('normalized_title', ''))
+        for candidate, candidate_marker, candidate_char_counts in prepared_candidates:
+            score = _title_match_score_normalized(
+                candidate,
+                entry_title,
+                candidate_marker,
+                entry_marker,
+                candidate_char_counts,
+                entry_char_counts,
+            )
             if score > best_score:
                 best_score = score
                 best_candidate = candidate
+                if best_score == 1.0:
+                    break
         if best_score >= min_score:
-            match = dict(entry)
+            match = {
+                key: value
+                for key, value in entry.items()
+                if key not in ('_terminal_sequence_marker', '_title_char_counts')
+            }
             match['score'] = round(best_score, 4)
             match['matched_candidate'] = best_candidate
             matches.append(match)
@@ -5659,6 +5753,43 @@ def install_desktop_recognizer_plugin(stats: dict) -> tuple[bool, bool]:
     return True, changed
 
 
+def ensure_plugin_auth_token(token_path: Path | None = None) -> str:
+    """Carrega ou provisiona o segredo compartilhado do plugin com permissão 0600."""
+    path = Path(token_path) if token_path is not None else PLUGIN_AUTH_TOKEN_FILE
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path.parent, 0o700)
+
+    if path.is_file():
+        existing = path.read_text(encoding="utf-8").strip()
+        if existing:
+            os.chmod(path, 0o600)
+            return existing
+
+    token = secrets.token_hex(32)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(f"{token}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return token
+
+
+def is_recognizer_plugin_url(url: str) -> bool:
+    """Retorna True se a URL aponta para um endpoint do plugin zoteroSyncRecognize."""
+    path = urlsplit(url).path or ""
+    return path == "/zoteroSyncRecognize" or path.startswith("/zoteroSyncRecognize/")
+
+
 def request_local_json(
     url: str,
     payload: dict | None = None,
@@ -5672,6 +5803,8 @@ def request_local_json(
         body = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
         method = "POST"
+    if is_recognizer_plugin_url(url):
+        headers[PLUGIN_AUTH_HEADER] = ensure_plugin_auth_token()
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
@@ -5736,6 +5869,7 @@ def ensure_desktop_recognizer_available(stats: dict) -> bool:
     installed, changed = install_desktop_recognizer_plugin(stats)
     if not installed:
         return False
+    ensure_plugin_auth_token()
     if not ensure_zotero_desktop_connector_running():
         return False
 
@@ -6786,23 +6920,15 @@ def reconcile_drive_collection_paths(
             filename = metadata_filename
         current_location = attachment_target_location(item, filename, parent_items_by_key, collection_by_key)
 
-        local_path = key_to_path.get(key) or get_latest_pdf_path(os.path.join(LOCAL_COPY_DIR, key))
-        if not local_path or not os.path.exists(local_path):
-            continue
-        local_hash = compute_sha256(local_path)
-        if not local_hash:
-            continue
-
         norm_name = normalize_filename(filename)
         norm_name_aggressive = normalize_aggressive(filename)
         candidate_path = (
             drive_name_index.get(norm_name)
             or drive_aggressive_index.get(norm_name_aggressive)
         )
-        if not candidate_path or not os.path.exists(candidate_path):
+        if not candidate_path:
             continue
-        candidate_hash = compute_sha256(candidate_path)
-        if not candidate_hash or candidate_hash != local_hash:
+        if normalize_aggressive(os.path.basename(candidate_path)) in ambiguous_drive_names:
             continue
 
         relative_drive_path = relpath_from_root(TARGET_FOLDER, candidate_path)
@@ -6810,9 +6936,17 @@ def reconcile_drive_collection_paths(
             relative_drive_path,
             collection_path_to_key,
         )
-        if normalize_aggressive(os.path.basename(candidate_path)) in ambiguous_drive_names:
-            continue
         if not drive_collection_key or drive_collection_key == current_location['collection_key']:
+            continue
+
+        local_path = key_to_path.get(key) or get_latest_pdf_path(os.path.join(LOCAL_COPY_DIR, key))
+        if not local_path or not os.path.exists(local_path) or not os.path.exists(candidate_path):
+            continue
+        local_hash = compute_sha256(local_path)
+        if not local_hash:
+            continue
+        candidate_hash = compute_sha256(candidate_path)
+        if not candidate_hash or candidate_hash != local_hash:
             continue
 
         target_item_key = data.get('parentItem') or key
@@ -6839,6 +6973,40 @@ DEFAULT_OBSIDIAN_SNAP_APP_DIR = Path.home() / "snap/obsidian/current/.config/obs
 DEFAULT_OBSIDIAN_DEB_APP_DIR = Path.home() / ".config/obsidian"
 
 INVALID_OBSIDIAN_FS_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1F]')
+VALID_OBSIDIAN_VAULT_ID_RE = re.compile(r'^[A-Za-z0-9_-]+\Z')
+
+
+def validate_obsidian_vault_id(vault_id: str) -> str:
+    if not isinstance(vault_id, str) or not vault_id:
+        raise ValueError(f"ID de vault inválido (vazio): {vault_id!r}")
+    if (
+        "/" in vault_id
+        or "\\" in vault_id
+        or ":" in vault_id
+        or vault_id in {".", ".."}
+        or not VALID_OBSIDIAN_VAULT_ID_RE.fullmatch(vault_id)
+    ):
+        raise ValueError(f"ID de vault inválido: {vault_id!r}")
+    return vault_id
+
+
+def resolve_obsidian_bundle_obsidian_dir(vaults_bundle: Path, vault_id: str) -> Path:
+    validate_obsidian_vault_id(vault_id)
+    bundle_root = vaults_bundle.resolve()
+    vault_entry_dir = vaults_bundle / vault_id
+    candidate = vault_entry_dir / ".obsidian"
+    if vault_entry_dir.is_symlink() or candidate.is_symlink():
+        raise ValueError(f"Symlink não permitido no bundle para vault '{vault_id}': {candidate}")
+    if not vault_entry_dir.resolve().is_relative_to(bundle_root) or not candidate.resolve().is_relative_to(bundle_root):
+        raise ValueError(f"Caminho do bundle escapa de {bundle_root}: {candidate}")
+    return candidate
+
+
+def path_has_parent_traversal(raw_path: str) -> bool:
+    if "\x00" in raw_path:
+        return True
+    normalized = raw_path.replace("\\", "/")
+    return ".." in normalized.split("/")
 
 
 def obsidian_log(msg: str) -> None:
@@ -6868,12 +7036,33 @@ def parse_path_map_entries(entries: List[str] | None) -> List[Tuple[str, str]]:
     return pairs
 
 
-def replace_path_prefix(text: str, pairs: List[Tuple[str, str]]) -> str:
+def _match_path_prefix(text: str, pairs: List[Tuple[str, str]]) -> Tuple[str, str | None]:
+    if path_has_parent_traversal(text):
+        raise ValueError(f"Caminho contém segmento '..' ou caractere inválido: {text!r}")
+    normalized_text = text.replace("\\", "/")
     for old, new in pairs:
-        if text == old or text.startswith(old.rstrip("/") + "/"):
-            suffix = text[len(old.rstrip("/")):]
-            return new.rstrip("/") + suffix
-    return text
+        if path_has_parent_traversal(new):
+            raise ValueError(f"Prefixo de destino contém segmento '..' ou caractere inválido: {new!r}")
+        normalized_old = old.replace("\\", "/").rstrip("/")
+        if normalized_old:
+            matched = normalized_text == normalized_old or normalized_text.startswith(normalized_old + "/")
+            suffix = normalized_text[len(normalized_old):] if matched else ""
+        else:
+            matched = old.replace("\\", "/") == "/" and normalized_text.startswith("/")
+            suffix = normalized_text if matched else ""
+        if matched:
+            if path_has_parent_traversal(suffix):
+                raise ValueError(f"Sufixo mapeado contém segmento '..' não permitido: {suffix!r}")
+            mapped = new.rstrip("/\\") + suffix
+            if path_has_parent_traversal(mapped):
+                raise ValueError(f"Caminho mapeado contém segmento '..' não permitido: {mapped!r}")
+            return mapped, new
+    return text, None
+
+
+def replace_path_prefix(text: str, pairs: List[Tuple[str, str]]) -> str:
+    mapped, _ = _match_path_prefix(text, pairs)
+    return mapped
 
 
 def default_windows_obsidian_app_dir() -> Path:
@@ -6947,9 +7136,29 @@ def backup_existing_path(path: Path, dry_run: bool) -> Path | None:
     return backup
 
 
+def validate_tree_no_symlinks(root: Path, label: str) -> None:
+    if root.is_symlink():
+        obsidian_fail(f"Symlink não permitido em {label}: {root}")
+    if not root.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        for name in dirnames:
+            entry = current / name
+            if entry.is_symlink():
+                obsidian_fail(f"Symlink não permitido em {label}: {entry}")
+        for name in filenames:
+            entry = current / name
+            if entry.is_symlink():
+                obsidian_fail(f"Symlink não permitido em {label}: {entry}")
+
+
 def copy_tree_checked(src: Path, dst: Path, dry_run: bool) -> None:
-    if not src.exists():
+    if not src.exists() and not src.is_symlink():
         obsidian_fail(f"Origem não encontrada: {src}")
+    validate_tree_no_symlinks(src, "origem")
+    if dst.exists() or dst.is_symlink():
+        validate_tree_no_symlinks(dst, "destino")
     if dry_run:
         obsidian_log(f"[dry-run] copiar árvore {src} -> {dst}")
         return
@@ -7245,6 +7454,16 @@ def sync_item_collections_to_drive_collection(
     if not item_key or not drive_collection_key or drive_collection_key not in collection_by_key:
         return False
     try:
+        cached_data = item.get("data") if isinstance(item, dict) else None
+        if isinstance(cached_data, dict):
+            if cached_data.get("deleted"):
+                # Item na lixeira: a coleção dele não é gerenciada e o PUT rejeitaria a chave `deleted`.
+                logging.debug("[COLLECTION] Item %s está na lixeira; coleção não alinhada.", item_key)
+                return False
+            cached_collections = list(cached_data.get("collections") or [])
+            cached_managed = [key for key in cached_collections if key in collection_by_key]
+            if cached_managed == [drive_collection_key]:
+                return False
         # A lista de anexos pertence ao início do ciclo e pode ficar defasada
         # enquanto o Zotero Desktop sincroniza. O PATCH precisa da versão atual.
         current_item = zot.item(item_key)
@@ -7479,6 +7698,34 @@ def folder_sync_dry_run() -> bool:
     return os.environ.get('ZOTERO_FOLDER_SYNC_DRY_RUN') == '1'
 
 
+_WINDOWS_DRIVE_PREFIX_RE = re.compile(r'^[A-Za-z]:')
+
+
+def validate_vault_relative_path(drive_root: str | Path, relative_path: str) -> tuple[str, ...]:
+    """Valida um caminho relativo do livro-razão e garante contenção estrita sob `drive_root`."""
+    if not isinstance(relative_path, str) or not relative_path:
+        raise ValueError("caminho relativo vazio")
+    if '\x00' in relative_path:
+        raise ValueError("caminho contém byte nulo")
+    if relative_path.startswith('/'):
+        raise ValueError("caminho absoluto não permitido")
+    if '\\' in relative_path:
+        raise ValueError("barra invertida não permitida")
+    if _WINDOWS_DRIVE_PREFIX_RE.match(relative_path):
+        raise ValueError("prefixo de unidade Windows não permitido")
+    parts = tuple(relative_path.split('/'))
+    if any(not part or part in ('.', '..') for part in parts):
+        raise ValueError("segmento inválido ('.', '..' ou vazio)")
+    try:
+        root_resolved = Path(drive_root).resolve()
+        candidate = root_resolved.joinpath(*parts).resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"não foi possível resolver o caminho: {exc}") from exc
+    if not candidate.is_relative_to(root_resolved) or candidate == root_resolved:
+        raise ValueError("caminho escapa da raiz do vault")
+    return parts
+
+
 def load_folder_ledger(drive_root: str | Path) -> dict[str, str]:
     """Lê o livro-razão chave -> caminho. Arquivo ausente ou ilegível equivale a vazio."""
     state_file = Path(drive_root) / FOLDER_LEDGER_NAME
@@ -7491,7 +7738,18 @@ def load_folder_ledger(drive_root: str | Path) -> dict[str, str]:
         return {}
     if not isinstance(raw, dict):
         return {}
-    return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and v}
+    validated: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            logging.warning("[FOLDER-SYNC] Entrada inválida no livro-razão ignorada (%r -> %r): tipo inválido.", k, v)
+            continue
+        try:
+            validate_vault_relative_path(drive_root, v)
+        except ValueError as exc:
+            logging.warning("[FOLDER-SYNC] Entrada inválida no livro-razão ignorada (%r -> %r): %s.", k, v, exc)
+            continue
+        validated[k] = v
+    return validated
 
 
 def folder_ledger_max_age_days() -> int:
@@ -7510,7 +7768,8 @@ def folder_ledger_age_days(drive_root: str | Path) -> float | None:
 
 
 def _vault_dir(drive_root: str | Path, relative_path: str) -> str:
-    return os.path.join(str(drive_root), *relative_path.split('/'))
+    parts = validate_vault_relative_path(drive_root, relative_path)
+    return os.path.join(str(drive_root), *parts)
 
 
 def _dir_has_files(path: str) -> bool:
@@ -7551,7 +7810,15 @@ def drive_ledger_is_healthy(drive_root: str | Path, ledger: dict[str, str]) -> b
         return False
     if not ledger:
         return True
-    return any(os.path.isdir(_vault_dir(drive_root, rel)) for rel in ledger.values())
+    for rel in ledger.values():
+        try:
+            target = _vault_dir(drive_root, rel)
+        except ValueError as exc:
+            logging.warning("[FOLDER-SYNC] Caminho inseguro ignorado na verificação do drive (%r): %s.", rel, exc)
+            continue
+        if os.path.isdir(target):
+            return True
+    return False
 
 
 def build_collection_pdf_names(
@@ -7603,12 +7870,25 @@ def plan_collection_folder_actions(
                 old = dst + old[len(src):]
         col = collection_by_key.get(key)
         if col is None:
-            old_dir = _vault_dir(drive_root, old)
+            try:
+                old_dir = _vault_dir(drive_root, old)
+            except ValueError as exc:
+                actions.append({'type': 'conflict', 'key': key, 'reason': f"caminho inseguro '{old}': {exc}"})
+                continue
             if os.path.isdir(old_dir) and not _dir_has_files(old_dir):
                 actions.append({'type': 'remove_empty_drive_dir', 'key': key, 'path': old})
             continue
         new = col['relative_path']
         if old != new:
+            try:
+                _vault_dir(drive_root, old)
+                _vault_dir(drive_root, new)
+            except ValueError as exc:
+                actions.append({
+                    'type': 'conflict', 'key': key,
+                    'reason': f"caminho inseguro '{old}' -> '{new}': {exc}",
+                })
+                continue
             actions.append({'type': 'rename_drive_dir', 'key': key, 'old': old, 'new': new})
             renamed_prefixes.append((old, new))
 
@@ -7616,10 +7896,21 @@ def plan_collection_folder_actions(
     vanished: list[str] = []
     for key in sorted(collection_by_key, key=lambda k: collection_by_key[k]['relative_path'].count('/')):
         path = collection_by_key[key]['relative_path']
-        if ledger.get(key) != path or os.path.isdir(_vault_dir(drive_root, path)):
+        if ledger.get(key) != path:
+            continue
+        try:
+            path_dir = _vault_dir(drive_root, path)
+        except ValueError as exc:
+            actions.append({'type': 'conflict', 'key': key, 'reason': f"caminho inseguro '{path}': {exc}"})
+            continue
+        if os.path.isdir(path_dir):
             continue
         parent_rel = path.rpartition('/')[0]
-        parent_dir = _vault_dir(drive_root, parent_rel) if parent_rel else str(drive_root)
+        try:
+            parent_dir = _vault_dir(drive_root, parent_rel) if parent_rel else str(drive_root)
+        except ValueError as exc:
+            actions.append({'type': 'conflict', 'key': key, 'reason': f"caminho pai inseguro '{parent_rel}': {exc}"})
+            continue
         if os.path.isdir(parent_dir):  # pai ausente: tratado no nível do ancestral
             vanished.append(key)
 
@@ -7629,7 +7920,11 @@ def plan_collection_folder_actions(
         if not zotero_names:
             continue
         parent_rel = collection_by_key[key]['relative_path'].rpartition('/')[0]
-        parent_dir = _vault_dir(drive_root, parent_rel) if parent_rel else str(drive_root)
+        try:
+            parent_dir = _vault_dir(drive_root, parent_rel) if parent_rel else str(drive_root)
+        except ValueError as exc:
+            actions.append({'type': 'conflict', 'key': key, 'reason': f"caminho pai inseguro '{parent_rel}': {exc}"})
+            continue
         try:
             siblings = sorted(os.scandir(parent_dir), key=lambda entry: entry.name)
         except OSError:
@@ -7701,8 +7996,16 @@ def apply_collection_folder_actions(
             log_event("ZSW-FOLD-001", "%s Conflito na coleção %s: %s.", prefix, key, action['reason'], subject=key)
 
         elif kind == 'rename_drive_dir':
-            src = _vault_dir(drive_root, action['old'])
-            dst = _vault_dir(drive_root, action['new'])
+            try:
+                src = _vault_dir(drive_root, action['old'])
+                dst = _vault_dir(drive_root, action['new'])
+            except ValueError as exc:
+                stats['folder_sync_errors'] += 1
+                logging.error(
+                    "%s Caminho inseguro bloqueado ao renomear '%s' -> '%s': %s",
+                    prefix, action['old'], action['new'], exc,
+                )
+                continue
             if not os.path.isdir(src):
                 continue  # já veio junto com o pai, ou nunca existiu
             if os.path.exists(dst) and not _dir_has_files(dst) and _dir_has_files(src):
@@ -7790,8 +8093,17 @@ def apply_collection_folder_actions(
                 collections_changed = True
 
         elif kind == 'remove_empty_drive_dir':
+            try:
+                target_dir = _vault_dir(drive_root, action['path'])
+            except ValueError as exc:
+                stats['folder_sync_errors'] += 1
+                logging.error(
+                    "%s Caminho inseguro bloqueado ao remover '%s': %s",
+                    prefix, action['path'], exc,
+                )
+                continue
             logging.info("%s Coleção apagada no Zotero: pasta vazia '%s' removida.", prefix, action['path'])
-            if not dry_run and _remove_empty_tree(_vault_dir(drive_root, action['path'])):
+            if not dry_run and _remove_empty_tree(target_dir):
                 drive_changed = True
     return drive_changed, collections_changed
 
@@ -8113,24 +8425,40 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
 
     obsidian_json_path = app_dir / "obsidian.json"
     obsidian_json = read_json_file(obsidian_json_path)
+    vaults_info = obsidian_json.get("vaults", {})
+    if not isinstance(vaults_info, dict):
+        obsidian_fail("campo 'vaults' não é objeto no obsidian.json de origem")
+
     out_dir = Path(args.out).expanduser()
+    app_bundle = out_dir / "app"
+    vaults_bundle = out_dir / "vaults"
+    validated_vaults: list[tuple[str, dict, Path]] = []
+    for vault_id, info in vaults_info.items():
+        if not isinstance(info, dict):
+            obsidian_fail(f"Entrada de vault inválida para '{vault_id}' no obsidian.json de origem")
+        try:
+            bundle_target = resolve_obsidian_bundle_obsidian_dir(vaults_bundle, vault_id)
+        except ValueError as exc:
+            obsidian_fail(str(exc))
+        validated_vaults.append((vault_id, info, bundle_target))
+
     if out_dir.exists() and not args.force:
         obsidian_fail(f"Diretório de saída já existe: {out_dir}. Use --force para sobrescrever")
     if out_dir.exists() and args.force and not args.dry_run:
         shutil.rmtree(out_dir)
 
-    app_bundle = out_dir / "app"
-    vaults_bundle = out_dir / "vaults"
     for candidate in app_dir.glob("*.json"):
         copy_file_checked(candidate, app_bundle / candidate.name, args.dry_run)
 
-    vaults_info: dict[str, dict] = obsidian_json.get("vaults", {})
     exported = 0
     skipped = 0
-    for vault_id, info in vaults_info.items():
+    for vault_id, info, _ in validated_vaults:
         vault_path = Path(info.get("path", "")).expanduser()
         obsidian_dir = vault_path / ".obsidian"
-        bundle_target = vaults_bundle / vault_id / ".obsidian"
+        try:
+            bundle_target = resolve_obsidian_bundle_obsidian_dir(vaults_bundle, vault_id)
+        except ValueError as exc:
+            obsidian_fail(str(exc))
         if obsidian_dir.exists():
             copy_tree_checked(obsidian_dir, bundle_target, args.dry_run)
             exported += 1
@@ -8151,14 +8479,25 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
     obsidian_log(f"Vaults exportados: {exported}, ignorados: {skipped}")
 
 
+def resolve_target_vault_path_with_root(
+    original_path: str,
+    target_kind: str,
+    map_pairs: List[Tuple[str, str]],
+) -> Tuple[str, str | None]:
+    mapped, matched_root = _match_path_prefix(original_path, map_pairs)
+    if target_kind == "windows":
+        mapped = windows_style_path(mapped)
+        if matched_root is not None:
+            matched_root = windows_style_path(matched_root)
+    return mapped, matched_root
+
+
 def resolve_target_vault_path(
     original_path: str,
     target_kind: str,
     map_pairs: List[Tuple[str, str]],
 ) -> str:
-    mapped = replace_path_prefix(original_path, map_pairs)
-    if target_kind == "windows":
-        mapped = windows_style_path(mapped)
+    mapped, _ = resolve_target_vault_path_with_root(original_path, target_kind, map_pairs)
     return mapped
 
 def ensure_unified_vault_registry_entry(
@@ -8206,6 +8545,81 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
         existing_vaults = configured_vaults
 
 
+    source_vaults = source_obsidian_json.get("vaults", {})
+    if not isinstance(source_vaults, dict):
+        obsidian_fail("campo 'vaults' não é objeto no obsidian.json do bundle")
+
+    unified_root = resolve_unified_vault_root().resolve()
+    mapped_roots: list[Path] = []
+    for _, new_prefix in map_pairs:
+        if path_has_parent_traversal(new_prefix):
+            obsidian_fail(f"Prefixo de destino contém segmento '..' ou caractere inválido: {new_prefix!r}")
+        root_path = Path(new_prefix) if (target_kind == "windows" and os.name == "nt") else Path(new_prefix).expanduser()
+        mapped_roots.append(root_path.resolve())
+
+    existing_vault_roots: set[Path] = set()
+    for info in existing_vaults.values():
+        if not isinstance(info, dict):
+            continue
+        raw_existing = str(info.get("path", "")).strip()
+        if raw_existing and not path_has_parent_traversal(raw_existing):
+            existing_path = Path(raw_existing) if (target_kind == "windows" and os.name == "nt") else Path(raw_existing).expanduser()
+            existing_vault_roots.add(existing_path.resolve())
+
+    prepared_vaults: list[tuple[str, dict, str, Path, Path]] = []
+    for vault_id, vault_info in source_vaults.items():
+        try:
+            validate_obsidian_vault_id(vault_id)
+            source_obsidian_dir = resolve_obsidian_bundle_obsidian_dir(vaults_bundle, vault_id)
+        except ValueError as exc:
+            obsidian_fail(str(exc))
+
+        if not isinstance(vault_info, dict):
+            obsidian_fail(f"Entrada de vault inválida para '{vault_id}' no obsidian.json do bundle")
+
+        original_path = str(vault_info.get("path", "")).strip()
+        if not original_path:
+            obsidian_log(f"Aviso: vault '{vault_id}' sem path válido. Ignorando")
+            continue
+
+        try:
+            mapped_path, matched_root = resolve_target_vault_path_with_root(
+                original_path, target_kind, map_pairs
+            )
+        except ValueError as exc:
+            obsidian_fail(f"Caminho inválido para vault '{vault_id}': {exc}")
+
+        local_vault_path = Path(mapped_path).expanduser()
+        if target_kind == "windows" and os.name == "nt":
+            local_vault_path = Path(mapped_path)
+        resolved_target = local_vault_path.resolve()
+
+        if matched_root is not None:
+            allowed_root = Path(matched_root) if (target_kind == "windows" and os.name == "nt") else Path(matched_root).expanduser()
+            resolved_allowed_root = allowed_root.resolve()
+            if not resolved_target.is_relative_to(resolved_allowed_root):
+                obsidian_fail(
+                    f"Caminho do vault '{vault_id}' ({resolved_target}) escapa da raiz mapeada ({resolved_allowed_root})"
+                )
+        else:
+            is_allowed_unmapped = (
+                resolved_target.is_relative_to(unified_root)
+                or any(resolved_target.is_relative_to(r) for r in mapped_roots)
+                or resolved_target in existing_vault_roots
+            )
+            if not is_allowed_unmapped:
+                obsidian_fail(
+                    f"Caminho não mapeado para vault '{vault_id}' fora das raízes permitidas: {resolved_target}. "
+                    "Use --map para mapear explicitamente o destino"
+                )
+
+        target_obsidian_dir = local_vault_path / ".obsidian"
+        if target_obsidian_dir.is_symlink() or not target_obsidian_dir.resolve().is_relative_to(resolved_target):
+            obsidian_fail(
+                f"Pasta .obsidian inválida ou fora do vault '{vault_id}': {target_obsidian_dir}"
+            )
+        prepared_vaults.append((vault_id, vault_info, mapped_path, local_vault_path, source_obsidian_dir))
+
     if target_app_dir.exists():
         for existing_json in target_app_dir.glob("*.json"):
             backup_existing_path(existing_json, args.dry_run)
@@ -8215,19 +8629,8 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
             continue
         copy_file_checked(bundled_json, target_app_dir / bundled_json.name, args.dry_run)
 
-    source_vaults: dict[str, dict] = source_obsidian_json.get("vaults", {})
     target_vaults: dict[str, dict] = copy.deepcopy(existing_vaults)
-    for vault_id, vault_info in source_vaults.items():
-        original_path = str(vault_info.get("path", "")).strip()
-        if not original_path:
-            obsidian_log(f"Aviso: vault '{vault_id}' sem path válido. Ignorando")
-            continue
-
-        mapped_path = resolve_target_vault_path(original_path, target_kind, map_pairs)
-        local_vault_path = Path(mapped_path).expanduser()
-        if target_kind == "windows" and os.name == "nt":
-            local_vault_path = Path(mapped_path)
-
+    for vault_id, vault_info, mapped_path, local_vault_path, _ in prepared_vaults:
         if not local_vault_path.exists():
             if args.create_missing_vaults:
                 if args.dry_run:
@@ -8241,8 +8644,15 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
                 continue
 
         target_obsidian_dir = local_vault_path / ".obsidian"
+        if target_obsidian_dir.is_symlink() or not target_obsidian_dir.resolve().is_relative_to(local_vault_path.resolve()):
+            obsidian_fail(
+                f"Pasta .obsidian inválida ou fora do vault '{vault_id}': {target_obsidian_dir}"
+            )
         backup_existing_path(target_obsidian_dir, args.dry_run)
-        source_obsidian_dir = vaults_bundle / vault_id / ".obsidian"
+        try:
+            source_obsidian_dir = resolve_obsidian_bundle_obsidian_dir(vaults_bundle, vault_id)
+        except ValueError as exc:
+            obsidian_fail(str(exc))
         if source_obsidian_dir.exists():
             copy_tree_checked(source_obsidian_dir, target_obsidian_dir, args.dry_run)
         else:
@@ -8752,24 +9162,57 @@ class SyncLockBusy(SystemExit):
         super().__init__(1)
 
 
+def resolve_single_instance_lock_dir() -> str:
+    """Resolve um diretório privado do usuário para o lock de instância única."""
+    xdg_runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_runtime_dir and os.path.isabs(xdg_runtime_dir):
+        try:
+            st = os.lstat(xdg_runtime_dir)
+            if (
+                stat.S_ISDIR(st.st_mode)
+                and st.st_uid == os.getuid()
+                and stat.S_IMODE(st.st_mode) == 0o700
+            ):
+                return xdg_runtime_dir
+        except OSError:
+            pass
+
+    lock_dir = CACHE_DIR
+    os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+    os.chmod(lock_dir, 0o700)
+    return lock_dir
+
+
 def ensure_single_instance() -> None:
     """Garante que apenas uma instância do script rode usando fcntl lock."""
     import fcntl
-    import tempfile
     global _SINGLE_INSTANCE_LOCK_FD
     if '_SINGLE_INSTANCE_LOCK_FD' in globals() and _SINGLE_INSTANCE_LOCK_FD is not None:
         return
-        
-    lock_file = os.path.join(tempfile.gettempdir(), 'zotero_sync_webdav.lock')
+
+    fd: int | None = None
     try:
-        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR)
+        lock_dir = resolve_single_instance_lock_dir()
+        lock_file = os.path.join(lock_dir, "zotero_sync_webdav.lock")
+        open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lock_file, open_flags, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         _SINGLE_INSTANCE_LOCK_FD = fd
     except BlockingIOError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         log_event("ZSW-SYS-001", "Outra instância do Zotero Sync já está em execução. Abortando.")
         print("❌ Sincronização cancelada: Outra instância já está em execução.")
         raise SyncLockBusy()
     except Exception as e:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         logging.warning("[SYSTEM] Não foi possível criar arquivo de lock de instância: %s", e)
 
 def get_registered_folders(target_folder: str) -> dict[str, str]:

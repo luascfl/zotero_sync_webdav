@@ -191,6 +191,114 @@ class BibliographicMatchingTests(unittest.TestCase):
         self.assertEqual(parent["key"], "PARENT1")
         self.assertEqual(len(candidates), 1)
 
+    def test_fuzzy_match_near_threshold_preserves_exact_sequencematcher_behavior(self):
+        base = "psicologia clinica e analise institucional contemporanea"
+        # Two single-character edits: ratio = 2 * 54 / (56 + 56) = 0.9642... >= 0.92
+        above_threshold = "psicologia clinica e analise instituciomal contemporanea"
+        # Five substitutions: ratio = 2 * 51 / 112 = 0.9107... < 0.92
+        below_threshold = "psicologia clinica e analise xnstitucionxz contemporanxz"
+
+        expected_above = zsync.SequenceMatcher(None, above_threshold, base).ratio()
+        self.assertGreaterEqual(expected_above, 0.92)
+        self.assertEqual(zsync.title_match_score(above_threshold, base), expected_above)
+
+        expected_below = zsync.SequenceMatcher(None, below_threshold, base).ratio()
+        self.assertLess(expected_below, 0.92)
+        self.assertEqual(zsync.title_match_score(below_threshold, base), 0.0)
+
+        # Transposition with identical character counts (passes both upper bounds) but ratio < 0.92
+        reordered = "analise institucional contemporanea psicologia clinica e"
+        self.assertLess(zsync.SequenceMatcher(None, reordered, base).ratio(), 0.92)
+        self.assertEqual(zsync.title_match_score(reordered, base), 0.0)
+
+        index = zsync.build_bibliographic_parent_index([make_item("FUZZY1", base)])
+        matches = zsync.find_parent_candidates_for_pdf(f"{above_threshold}.pdf", index)
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["key"], "FUZZY1")
+        self.assertEqual(matches[0]["score"], round(expected_above, 4))
+        self.assertNotIn("_terminal_sequence_marker", matches[0])
+        self.assertNotIn("_title_char_counts", matches[0])
+
+        no_matches = zsync.find_parent_candidates_for_pdf(f"{below_threshold}.pdf", index)
+        self.assertEqual(no_matches, [])
+
+    def test_terminal_sequence_marker_conflicts_block_matching_across_formats(self):
+        part1 = "Historia da psicologia social no Brasil parte 1"
+        part2 = "Historia da psicologia social no Brasil parte 2"
+        self.assertTrue(zsync.terminal_sequence_markers_conflict(part1, part2))
+        self.assertFalse(zsync.terminal_sequence_markers_conflict(part1, part1))
+        self.assertEqual(zsync.title_match_score(part1, part2), 0.0)
+        self.assertEqual(zsync.title_match_score(part1, part1), 1.0)
+
+        index = zsync.build_bibliographic_parent_index([
+            make_item("PART1", part1),
+            make_item("PART2", part2),
+        ])
+        parent, candidates = zsync.select_parent_for_new_attachment(f"{part2}.pdf", index)
+        self.assertEqual(parent["key"], "PART2")
+        self.assertEqual([c["key"] for c in candidates], ["PART2"])
+
+    def test_find_parent_candidates_supports_custom_entries_without_precomputed_fields(self):
+        custom_index = [
+            {
+                "key": "CUSTOM1",
+                "title": "Oficinas de identidade com adolescentes: relato de experiência",
+                "normalized_title": "Oficinas de Identidade com Adolescentes: Relato de Experiência!",
+                "itemType": "journalArticle",
+                "dateAdded": "2025-01-01T00:00:00Z",
+            },
+            {
+                "key": "CUSTOM2",
+                "title": "Outro título completamente diferente sobre metodologia",
+                "normalized_title": "outro titulo completamente diferente sobre metodologia",
+                "itemType": "journalArticle",
+                "dateAdded": "2025-01-02T00:00:00Z",
+            },
+        ]
+
+        matches = zsync.find_parent_candidates_for_pdf(
+            "Oficinas de identidade com adolescentes relato de experiência.pdf",
+            custom_index,
+        )
+
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["key"], "CUSTOM1")
+        self.assertEqual(matches[0]["score"], 1.0)
+        self.assertNotIn("_terminal_sequence_marker", matches[0])
+        self.assertNotIn("_title_char_counts", matches[0])
+
+    def test_hot_loop_avoids_normalization_and_sequencematcher_for_unrelated_titles(self):
+        unrelated_titles = [
+            "Aspectos historicos da educacao infantil publica brasileira",
+            "Metodologias quantitativas aplicadas a saude coletiva urbana",
+            "Neurobiologia do sono e consolidacao da memoria declarativa",
+            "Economia politica internacional e desenvolvimento regional",
+            "Filosofia da ciencia contemporanea e epistemologia critica",
+        ]
+        index = zsync.build_bibliographic_parent_index([
+            make_item(f"ITEM{i}", title) for i, title in enumerate(unrelated_titles)
+        ])
+        candidate = zsync.normalize_bibliographic_text(
+            "Teoria da subjetividade e praticas clinicas em psicologia"
+        )
+
+        with unittest.mock.patch.object(
+            zsync, "filename_title_candidates", return_value=[candidate]
+        ), unittest.mock.patch.object(
+            zsync,
+            "normalize_bibliographic_text",
+            wraps=zsync.normalize_bibliographic_text,
+        ) as mock_norm, unittest.mock.patch.object(
+            zsync,
+            "SequenceMatcher",
+            wraps=zsync.SequenceMatcher,
+        ) as mock_sm:
+            matches = zsync.find_parent_candidates_for_pdf("unrelated.pdf", index)
+
+        self.assertEqual(matches, [])
+        self.assertEqual(mock_norm.call_count, 0)
+        self.assertEqual(mock_sm.call_count, 0)
+
     def test_copy_variant_never_beats_clean_name(self):
         preferred = zsync.choose_non_copy_canonical_name(
             "Cópia de Arquivo X.pdf",
@@ -778,6 +886,89 @@ class BibliographicMatchingTests(unittest.TestCase):
             "version": 42,
             "collections": ["FREEFORM", "NEWCOL"],
         }])
+
+    def test_sync_item_collections_to_drive_collection_skips_fetch_when_cached_collections_match(self):
+        class FakeZotero:
+            def __init__(self):
+                self.updated = []
+                self.item_calls = []
+
+            def item(self, key):
+                self.item_calls.append(key)
+                raise AssertionError("zot.item should not be called when cached collections match")
+
+            def update_item(self, item):
+                self.updated.append(item)
+
+        zot = FakeZotero()
+        aligned_item = {"data": {"key": "ITEM1", "version": 41, "collections": ["FREEFORM", "NEWCOL"]}}
+        changed = zsync.sync_item_collections_to_drive_collection(
+            zot,
+            "ITEM1",
+            "NEWCOL",
+            {"OLDCOL": {}, "NEWCOL": {}},
+            item=aligned_item,
+        )
+        self.assertFalse(changed)
+        self.assertEqual(zot.item_calls, [])
+        self.assertEqual(zot.updated, [])
+
+    def test_sync_item_collections_to_drive_collection_skips_fetch_when_cached_item_is_trashed(self):
+        class FakeZotero:
+            def __init__(self):
+                self.updated = []
+                self.item_calls = []
+
+            def item(self, key):
+                self.item_calls.append(key)
+                raise AssertionError("zot.item should not be called for cached trashed item")
+
+            def update_item(self, item):
+                self.updated.append(item)
+
+        zot = FakeZotero()
+        trashed_item = {"data": {"key": "ITEM1", "version": 9, "deleted": 1, "collections": ["OLDCOL"]}}
+        changed = zsync.sync_item_collections_to_drive_collection(
+            zot,
+            "ITEM1",
+            "NEWCOL",
+            {"OLDCOL": {}, "NEWCOL": {}},
+            item=trashed_item,
+        )
+        self.assertFalse(changed)
+        self.assertEqual(zot.item_calls, [])
+        self.assertEqual(zot.updated, [])
+
+    def test_sync_item_collections_to_drive_collection_fetches_when_cached_item_lacks_data(self):
+        class FakeZotero:
+            def __init__(self):
+                self.updated = []
+                self.item_calls = []
+
+            def item(self, key):
+                self.item_calls.append(key)
+                return {
+                    "data": {
+                        "key": key,
+                        "version": 10,
+                        "collections": ["NEWCOL"],
+                    }
+                }
+
+            def update_item(self, item):
+                self.updated.append(item)
+
+        zot = FakeZotero()
+        changed = zsync.sync_item_collections_to_drive_collection(
+            zot,
+            "ITEM1",
+            "NEWCOL",
+            {"OLDCOL": {}, "NEWCOL": {}},
+            item={"key": "ITEM1"},
+        )
+        self.assertFalse(changed)
+        self.assertEqual(zot.item_calls, ["ITEM1"])
+        self.assertEqual(zot.updated, [])
 
 
     def test_collect_nonempty_directory_paths_ignores_notes_and_hidden_dirs(self):
