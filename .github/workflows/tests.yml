@@ -21,6 +21,6 @@ jobs:
       - run: pip install ruff==0.17.6
       - run: ruff check --select E4,E7,E9,F .
       - run: python -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py
-      - run: bash -n <(python -c "import zotero_sync_webdav as z; print(z.SETUP_AUTOSTART_SHELL)")
+      - run: bash -n <(python -c "from pathlib import Path; import zotero_sync_webdav as z; print(z.render_launcher_script(Path(z.__file__).resolve(), 'python3'))")
       - run: sha256sum -c zotero-sync-recognizer.xpi.sha256
       - run: python -m unittest discover -s tests
