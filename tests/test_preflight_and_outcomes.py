@@ -143,17 +143,17 @@ class RunSyncModeFailureContractTests(unittest.TestCase):
                 "purge_old_logs": lambda: None,
                 "preflight_checks": lambda: [],
                 "preprocess_drive_duplicate_folders": lambda *_a, **_kw: None,
-                "preprocess_drive_copy_variants": lambda paths, _stats: paths,
+                "preprocess_drive_copy_variants": lambda paths, _stats, **_kw: paths,
                 "check_environment_requirements": lambda: None,
                 "connect_zotero_client": lambda: object(),
-                "collect_all_attachments": lambda _zot, _stats: ([], {}, {}),
+                "collect_all_attachments": lambda _zot, _stats, **_kw: ([], {}, {}),
                 "normalize_standalone_attachment_names": lambda *_a, **_kw: False,
                 "recognize_standalone_pdf_attachments": lambda *_a, **_kw: False,
-                "collect_all_bibliographic_items": lambda _zot, _stats: [],
+                "collect_all_bibliographic_items": lambda _zot, _stats, **_kw: [],
                 "build_bibliographic_parent_index": lambda _items: {},
                 "build_item_by_key": lambda _items: {},
                 "enforce_attachment_metadata_filenames": lambda *_a, **_kw: False,
-                "fetch_zotero_collections": lambda _zot: [],
+                "fetch_zotero_collections": lambda _zot, **_kw: [],
                 "reconcile_collection_folder_renames": lambda *_a, **_kw: False,
                 "build_collection_path_model": lambda _cols: ({}, {}, {}),
                 "ensure_drive_content_collections": lambda *_a, **_kw: False,
@@ -210,7 +210,7 @@ class RunSyncModeFailureContractTests(unittest.TestCase):
 
     def test_abort_2_collect_attachments_failure(self):
         with tempfile.TemporaryDirectory() as drive_dir:
-            def _boom(_zot, _stats):
+            def _boom(*_a, **_kw):
                 raise RuntimeError("503 service unavailable")
 
             code, snapshot, mock_notify = self._run_sync_and_capture(
@@ -220,7 +220,7 @@ class RunSyncModeFailureContractTests(unittest.TestCase):
 
     def test_abort_3_collect_bibliographic_items_failure(self):
         with tempfile.TemporaryDirectory() as drive_dir:
-            def _boom(_zot, _stats):
+            def _boom(*_a, **_kw):
                 raise RuntimeError("timeout bibliographic")
 
             code, snapshot, mock_notify = self._run_sync_and_capture(
