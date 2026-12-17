@@ -23,6 +23,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt
+      - run: python -c "import zotero_sync_webdav as z; z.configure_pyzotero_upload_transport()"
       - run: python -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py bench_web_cache_selection.py
       - run: bash -n <(python -c "from pathlib import Path; import zotero_sync_webdav as z; print(z.render_launcher_script(Path(z.__file__).resolve(), 'python3'))")
       - run: bash -n run_sync_until_done.sh autoresearch.sh
