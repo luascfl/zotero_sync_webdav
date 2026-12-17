@@ -507,7 +507,402 @@ class SyncStatusTests(unittest.TestCase):
         self.assertTrue(rendered["hasRefreshButton"])
         self.assertTrue(rendered["hasCloseButton"])
         self.assertFalse(rendered["openLogDisabled"])
+        self.assertTrue(rendered["openLogHighlighted"])
+        self.assertEqual(rendered["openLogDataHighlighted"], "true")
         self.assertEqual(rendered["closedCount"], 1)
+
+    def test_render_status_window_highlights_open_log_on_failed_or_last_error(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            now_ms = 1797420660000  # 2026-12-16T11:31:00Z
+
+            failed_without_error = {
+                "state": "failed",
+                "stage": "Erro fatal",
+                "updatedAt": "2026-12-16T11:30:00Z",
+                "progress": {"processed": 2, "total": 10},
+                "counts": {"errors": 1},
+            }
+            rendered_failed = self._run_status_harness(
+                home,
+                {"mode": "render", "snapshot": failed_without_error, "nowMs": now_ms},
+            )
+            self.assertTrue(rendered_failed["openLogHighlighted"])
+            self.assertEqual(rendered_failed["openLogDataHighlighted"], "true")
+
+            running_with_error = {
+                "state": "running",
+                "stage": "Processando PDFs",
+                "updatedAt": "2026-12-16T11:30:00Z",
+                "progress": {"processed": 5, "total": 10},
+                "counts": {"errors": 1},
+                "lastError": "Falha ao gravar anexo no WebDAV",
+            }
+            rendered_running_err = self._run_status_harness(
+                home,
+                {"mode": "render", "snapshot": running_with_error, "nowMs": now_ms},
+            )
+            self.assertTrue(rendered_running_err["openLogHighlighted"])
+            self.assertEqual(rendered_running_err["openLogDataHighlighted"], "true")
+
+    def test_missing_log_transient_notice_survives_polls_and_clears_on_expiry_or_success(self):
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node is required to test bootstrap.js status window")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            status_file = home / ".cache" / "zotero_sync_webdav" / "sync_status.json"
+            status_file.parent.mkdir(parents=True)
+            status_file.write_text(
+                json.dumps({
+                    "state": "completed",
+                    "stage": "Sincronização finalizada",
+                    "updatedAt": "2026-12-16T11:30:00Z",
+                    "progress": {"processed": 10, "total": 10},
+                    "counts": {"added": 1, "existing": 9},
+                }),
+                encoding="utf-8",
+            )
+            logs_dir = home / ".cache" / "zotero_sync_webdav" / "logs"
+
+            script = textwrap.dedent(
+                """
+                const assert = require("assert");
+                const fs = require("fs");
+                const vm = require("vm");
+
+                const bootstrapPath = process.argv[1];
+                const homeDir = process.argv[2];
+                const statusPath = process.argv[3];
+                const logsDir = process.argv[4];
+
+                let currentNowMs = 1797420660000;
+                const RealDate = Date;
+                class FakeDate extends RealDate {
+                    constructor(...args) {
+                        if (args.length === 0) super(currentNowMs);
+                        else super(...args);
+                    }
+                    static now() { return currentNowMs; }
+                }
+
+                function makeElement(tagName) {
+                    const attrs = new Map();
+                    const listeners = new Map();
+                    const el = {
+                        tagName: String(tagName || "").toUpperCase(),
+                        id: "",
+                        className: "",
+                        _textContent: "",
+                        textWrites: [],
+                        hidden: false,
+                        disabled: false,
+                        type: "",
+                        max: 0,
+                        value: 0,
+                        children: [],
+                        parentNode: null,
+                        style: {},
+                        get textContent() { return this._textContent; },
+                        set textContent(v) { this._textContent = String(v); this.textWrites.push(this._textContent); },
+                        get firstChild() { return this.children[0] || null; },
+                        appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
+                        remove() {
+                            if (this.parentNode) {
+                                this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+                                this.parentNode = null;
+                            }
+                        },
+                        setAttribute(n, v) { attrs.set(n, String(v)); },
+                        getAttribute(n) { return attrs.has(n) ? attrs.get(n) : null; },
+                        hasAttribute(n) { return attrs.has(n); },
+                        removeAttribute(n) { attrs.delete(n); },
+                        classList: {
+                            toggle(cls, force) {
+                                const parts = new Set(String(el.className || "").split(/\\s+/).filter(Boolean));
+                                const shouldAdd = force === undefined ? !parts.has(cls) : Boolean(force);
+                                if (shouldAdd) parts.add(cls); else parts.delete(cls);
+                                el.className = Array.from(parts).join(" ");
+                                return shouldAdd;
+                            },
+                            contains(cls) { return String(el.className || "").split(/\\s+/).includes(cls); },
+                        },
+                        addEventListener(type, fn) {
+                            if (!listeners.has(type)) listeners.set(type, []);
+                            listeners.get(type).push(fn);
+                        },
+                        click() { for (const fn of listeners.get("click") || []) fn(); },
+                    };
+                    return el;
+                }
+
+                const fileActions = [];
+                function makeNsIFile(initialPath) {
+                    let currentPath = initialPath;
+                    return {
+                        get path() { return currentPath; },
+                        initWithPath(p) { currentPath = p; },
+                        exists() {
+                            try { fs.statSync(currentPath); return true; }
+                            catch (_e) { return false; }
+                        },
+                        launch() { fileActions.push({ action: "launch", path: currentPath }); },
+                        reveal() { fileActions.push({ action: "reveal", path: currentPath }); },
+                    };
+                }
+
+                const head = makeElement("head");
+                const body = makeElement("body");
+                const doc = {
+                    documentElement: makeElement("html"),
+                    title: "",
+                    head,
+                    body,
+                    createElement: makeElement,
+                    getElementById() { return null; },
+                };
+                let pollFn = null;
+                const win = {
+                    document: doc,
+                    setInterval(fn) { pollFn = fn; return 1; },
+                    clearInterval() {},
+                    close() {},
+                };
+                const sandbox = {
+                    console, Map, Set, Number, Error, JSON, String, Array, Boolean, Math,
+                    Date: FakeDate,
+                    Ci: { nsIFile: "nsIFile" },
+                    Cc: { "@mozilla.org/file/local;1": { createInstance: () => makeNsIFile("") } },
+                    Services: { dirsvc: { get: () => makeNsIFile(homeDir) } },
+                    Zotero: {
+                        debug() {},
+                        logError() {},
+                        File: {
+                            pathToFile: (p) => makeNsIFile(p),
+                            async getContentsAsync(p) { return fs.readFileSync(p, "utf8"); },
+                        },
+                    },
+                };
+                vm.createContext(sandbox);
+                vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: bootstrapPath });
+
+                (async () => {
+                    const statusState = { window: win, timer: null, refreshing: false };
+                    sandbox.buildStatusWindow(statusState);
+                    await new Promise(r => setImmediate(r));
+                    assert.strictEqual(statusState.alertBox.hidden, true);
+
+                    // Click Abrir log while logs directory does not exist.
+                    statusState.openLogButton.click();
+                    assert.strictEqual(statusState.alertBox.hidden, false);
+                    assert.strictEqual(statusState.alertTitle.textContent, "Log diário indisponível.");
+                    assert(statusState.alertLiveRegion.textContent.includes("Log diário indisponível."));
+                    const writesAfterClick = statusState.alertLiveRegion.textWrites.length;
+
+                    // Update snapshot metrics and run two 2000ms polling cycles: notice must survive.
+                    fs.writeFileSync(statusPath, JSON.stringify({
+                        state: "completed",
+                        stage: "Sincronização finalizada",
+                        updatedAt: "2026-12-16T11:30:02Z",
+                        progress: { processed: 12, total: 12 },
+                        counts: { added: 3, existing: 9 },
+                    }));
+                    currentNowMs += 2000;
+                    await pollFn();
+                    assert.strictEqual(statusState.metrics.added.textContent, "3");
+                    assert.strictEqual(statusState.alertBox.hidden, false);
+                    assert.strictEqual(statusState.alertTitle.textContent, "Log diário indisponível.");
+                    assert.strictEqual(statusState.alertLiveRegion.textWrites.length, writesAfterClick);
+
+                    currentNowMs += 2000;
+                    await pollFn();
+                    assert.strictEqual(statusState.alertBox.hidden, false);
+                    assert.strictEqual(statusState.alertTitle.textContent, "Log diário indisponível.");
+
+                    // After 8000ms TTL expires, next poll clears the transient notice.
+                    currentNowMs += 5000;
+                    await pollFn();
+                    assert.strictEqual(statusState.alertBox.hidden, true);
+                    assert.strictEqual(statusState.alertLiveRegion.textContent, "");
+
+                    // Trigger missing-log notice again, then create logs dir and succeed -> clears immediately.
+                    statusState.openLogButton.click();
+                    assert.strictEqual(statusState.alertBox.hidden, false);
+                    assert.strictEqual(statusState.alertTitle.textContent, "Log diário indisponível.");
+
+                    fs.mkdirSync(logsDir, { recursive: true });
+                    currentNowMs += 1000;
+                    statusState.openLogButton.click();
+                    assert.strictEqual(fileActions.length, 1);
+                    assert.strictEqual(fileActions[0].action, "reveal");
+                    assert.strictEqual(statusState.alertBox.hidden, true);
+                    assert.strictEqual(statusState.transientNotice, null);
+                })().catch(err => {
+                    console.error(err);
+                    process.exit(1);
+                });
+                """
+            )
+            proc = subprocess.run(
+                [node, "-e", script, str(PLUGIN_BOOTSTRAP_PATH), str(home), str(status_file), str(logs_dir)],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Transient notice test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+    def test_manual_refresh_sets_busy_state_and_announces_completion(self):
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node is required to test bootstrap.js status window")
+        script = textwrap.dedent(
+            """
+            const assert = require("assert");
+            const fs = require("fs");
+            const vm = require("vm");
+
+            const bootstrapPath = process.argv[1];
+            function makeElement(tagName) {
+                const attrs = new Map();
+                const listeners = new Map();
+                return {
+                    tagName: String(tagName || "").toUpperCase(),
+                    id: "",
+                    className: "",
+                    _textContent: "",
+                    textWrites: [],
+                    hidden: false,
+                    disabled: false,
+                    type: "",
+                    max: 0,
+                    value: 0,
+                    children: [],
+                    parentNode: null,
+                    style: {},
+                    get textContent() { return this._textContent; },
+                    set textContent(v) { this._textContent = String(v); this.textWrites.push(this._textContent); },
+                    get firstChild() { return this.children[0] || null; },
+                    appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
+                    remove() {
+                        if (this.parentNode) {
+                            this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+                            this.parentNode = null;
+                        }
+                    },
+                    setAttribute(n, v) { attrs.set(n, String(v)); },
+                    getAttribute(n) { return attrs.has(n) ? attrs.get(n) : null; },
+                    removeAttribute(n) { attrs.delete(n); },
+                    addEventListener(type, fn) {
+                        if (!listeners.has(type)) listeners.set(type, []);
+                        listeners.get(type).push(fn);
+                    },
+                    click() { for (const fn of listeners.get("click") || []) fn(); },
+                };
+            }
+
+            const head = makeElement("head");
+            const body = makeElement("body");
+            const doc = {
+                documentElement: makeElement("html"),
+                title: "",
+                head,
+                body,
+                createElement: makeElement,
+                getElementById() { return null; },
+            };
+            let pollFn = null;
+            const win = {
+                document: doc,
+                setInterval(fn) { pollFn = fn; return 1; },
+                clearInterval() {},
+                close() {},
+            };
+            let pendingResolve = null;
+            let holdNextRead = false;
+            const snapshot = JSON.stringify({
+                state: "completed",
+                stage: "Sincronização finalizada",
+                updatedAt: "2026-12-16T11:30:00Z",
+                progress: { processed: 10, total: 10 },
+                counts: { added: 1, existing: 9 },
+            });
+            const sandbox = {
+                console, Map, Set, Date, Number, Error, JSON, String, Array, Boolean, Math,
+                Ci: { nsIFile: "nsIFile" },
+                Services: { dirsvc: { get: () => ({ path: "/tmp" }) } },
+                Zotero: {
+                    debug() {},
+                    logError() {},
+                    File: {
+                        getContentsAsync() {
+                            if (holdNextRead) {
+                                holdNextRead = false;
+                                return new Promise((resolve) => { pendingResolve = () => resolve(snapshot); });
+                            }
+                            return Promise.resolve(snapshot);
+                        },
+                    },
+                },
+            };
+            vm.createContext(sandbox);
+            vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: bootstrapPath });
+
+            (async () => {
+                const statusState = { window: win, timer: null, refreshing: false };
+                sandbox.buildStatusWindow(statusState);
+                await new Promise(r => setImmediate(r));
+
+                assert.strictEqual(statusState.refreshButton.disabled, false);
+                assert.strictEqual(statusState.refreshButton.textContent, "Atualizar");
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-busy"), null);
+
+                // Click Atualizar while read is pending -> busy state must be active.
+                holdNextRead = true;
+                statusState.refreshButton.click();
+                assert.strictEqual(statusState.refreshButton.disabled, true);
+                assert.strictEqual(statusState.refreshButton.textContent, "Atualizando...");
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-busy"), "true");
+
+                // Resolve read -> button restored and polite confirmation announced.
+                pendingResolve();
+                await new Promise(r => setImmediate(r));
+                assert.strictEqual(statusState.refreshButton.disabled, false);
+                assert.strictEqual(statusState.refreshButton.textContent, "Atualizar");
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-busy"), null);
+                assert.strictEqual(statusState.statusLiveRegion.textContent, "Status atualizado.");
+
+                // Background poll with unchanged snapshot must not toggle busy or re-announce.
+                const writesBeforePoll = statusState.statusLiveRegion.textWrites.length;
+                await pollFn();
+                assert.strictEqual(statusState.refreshButton.disabled, false);
+                assert.strictEqual(statusState.statusLiveRegion.textWrites.length, writesBeforePoll);
+            })().catch(err => {
+                console.error(err);
+                process.exit(1);
+            });
+            """
+        )
+        proc = subprocess.run(
+            [node, "-e", script, str(PLUGIN_BOOTSTRAP_PATH)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Manual refresh test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+
+    def test_open_status_window_enables_scrollbars_fallback(self):
+        source = PLUGIN_BOOTSTRAP_PATH.read_text(encoding="utf-8")
+        start = source.index("function openStatusWindow(")
+        end = source.index("function installStatusMenu(", start)
+        open_fn = source[start:end]
+        self.assertIn("scrollbars=yes", open_fn)
+        self.assertIn("width=560,height=430", open_fn)
 
     def test_render_status_window_uses_indeterminate_progress_during_setup(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -585,6 +980,37 @@ class SyncStatusTests(unittest.TestCase):
             rendered["fileActions"],
             [{"action": "reveal", "path": str(logs_dir)}],
         )
+
+    def test_finalize_execution_publishes_failed_sync_outcome_to_status_file(self):
+        stats = {"added": 0, "skipped": 0, "errors": 0}
+        zsync.record_sync_error(stats, "Mount rclone sem leitura")
+        outcome = zsync.SyncOutcome(
+            terminal_state="failed",
+            exit_code=1,
+            stage="Falha ao ler conteúdo do mount",
+            error_message="Mount rclone sem leitura",
+            notification_urgency="critical",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            status_file = Path(temp_dir) / "sync_status.json"
+            with (
+                patch.object(zsync, "SYNC_STATUS_FILE", str(status_file)),
+                patch.object(zsync, "LOG_FILE_PATH", None),
+                patch.object(zsync, "update_pending_import_queue_files"),
+                patch.object(zsync, "send_completion_notification") as mock_notify,
+            ):
+                returned = zsync.finalize_execution(stats, outcome=outcome)
+
+            snapshot = json.loads(status_file.read_text(encoding="utf-8"))
+
+        self.assertEqual(returned, outcome)
+        self.assertEqual(snapshot["schemaVersion"], 1)
+        self.assertEqual(snapshot["state"], "failed")
+        self.assertEqual(snapshot["stage"], "Falha ao ler conteúdo do mount")
+        self.assertGreaterEqual(snapshot["counts"]["errors"], 1)
+        self.assertEqual(snapshot["lastError"], "Mount rclone sem leitura")
+        self.assertIn("completedAt", snapshot)
+        mock_notify.assert_called_once_with(stats, None, outcome=outcome)
 
 
 class StatusWindowAccessibilityTests(unittest.TestCase):
@@ -761,6 +1187,21 @@ class StatusWindowAccessibilityTests(unittest.TestCase):
                 assert.strictEqual(statusState.alertLiveRegion.getAttribute("role"), "alert");
                 assert.strictEqual(statusState.alertLiveRegion.getAttribute("aria-live"), "assertive");
                 assert.strictEqual(statusState.alertLiveRegion.getAttribute("aria-atomic"), "true");
+
+                // Visible alertBox must not duplicate role="alert"; alertLiveRegion is the sole alert channel.
+                assert.strictEqual(statusState.alertBox.getAttribute("role"), null);
+                function collectElements(node, acc = []) {
+                    acc.push(node);
+                    for (const child of node.children || []) {
+                        collectElements(child, acc);
+                    }
+                    return acc;
+                }
+                const alertRoleNodes = collectElements(bodyEl).filter(
+                    (el) => el.getAttribute("role") === "alert"
+                );
+                assert.strictEqual(alertRoleNodes.length, 1);
+                assert.strictEqual(alertRoleNodes[0], statusState.alertLiveRegion);
 
                 // 4. Timestamp element must stay outside both live regions.
                 assert.strictEqual(statusState.statusLiveRegion.contains(statusState.updated), false);
@@ -1008,12 +1449,15 @@ class StatusWindowReflowTests(unittest.TestCase):
             assert(!styleEl.textContent.includes("480px"), "stylesheet still has 480px");
             assert.strictEqual(cssBlocks["body"]["min-width"], "0", "body missing min-width: 0");
 
-            // Main container must allow shrinking and stay within 100% width.
+            // Main container must allow shrinking, stay within 100% width, and scroll vertically inside viewport.
             const main = body.children.find((c) => c.tagName === "main");
             assert(main, "main element must exist");
             assert.strictEqual(cssBlocks["*, *::before, *::after"]["box-sizing"], "border-box");
+            assert.strictEqual(cssBlocks["html, body"]["overflow"], "hidden");
             assert.strictEqual(cssBlocks[".status-main"]["width"], "100%");
             assert.strictEqual(cssBlocks[".status-main"]["min-width"], "0");
+            assert.strictEqual(cssBlocks[".status-main"]["min-height"], "0");
+            assert.strictEqual(cssBlocks[".status-main"]["overflow-y"], "auto");
 
             // Text classes must shrink and wrap long unbroken paths/errors.
             for (const selector of [
@@ -1035,9 +1479,10 @@ class StatusWindowReflowTests(unittest.TestCase):
                 );
             }
 
-            // Footer must wrap controls cleanly within narrow viewports.
+            // Footer must stay pinned and wrap controls cleanly within narrow viewports.
             const footer = body.children.find((c) => c.tagName === "footer");
             assert(footer, "footer element must exist");
+            assert.strictEqual(cssBlocks[".status-footer"]["flex-shrink"], "0");
             assert.strictEqual(cssBlocks[".status-footer"]["display"], "flex");
             assert.strictEqual(cssBlocks[".status-footer"]["flex-wrap"], "wrap");
             assert.strictEqual(cssBlocks[".status-footer"]["min-width"], "0");
@@ -1214,3 +1659,168 @@ window.addEventListener("load", () => {{
                     item["docClientWidth"],
                     f"{name}: Fechar button clipped offscreen ({item})",
                 )
+
+    def test_rendered_status_window_pins_footer_across_viewports(self):
+        browser = _find_chromium_binary()
+        if not browser:
+            self.skipTest("Chrome/Chromium is required to verify pinned footer layout")
+
+        repo_root = Path(__file__).resolve().parent.parent
+        bootstrap_src = (repo_root / "zotero_sync_recognizer" / "bootstrap.js").read_text(encoding="utf-8")
+
+        failed_snapshot = {
+            "state": "failed",
+            "stage": "Processando PDFs",
+            "progress": {"processed": 18, "total": 40},
+            "counts": {
+                "added": 2,
+                "existing": 16,
+                "pending": 3,
+                "pendingImports": 1,
+                "errors": 1,
+                "duplicateBlocks": 3,
+                "duplicateReview": 3,
+                "duplicateGroups": 4,
+            },
+            "lastError": (
+                "Falha ao importar pending.pdf — tempo limite excedido ao gravar anexo no servidor "
+                "WebDAV após três tentativas consecutivas em /mnt/webdav/Zotero/Psicologia_Clinica/"
+                "Avaliacao_Neuropsicologica_2026_Revisao_Completa_Final_v2.pdf"
+            ),
+            "updatedAt": "2026-12-16T11:30:00Z",
+        }
+
+        inner_doc = f"""<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Status</title></head>
+<body>
+<script>
+window.Zotero = {{
+  debug() {{}},
+  logError() {{}},
+  getMainWindows() {{ return []; }},
+  Server: {{ Endpoints: {{}} }},
+  File: {{ getContentsAsync: async () => {json.dumps(json.dumps(failed_snapshot))} }},
+}};
+window.IOUtils = {{ readUTF8: async () => {json.dumps(json.dumps(failed_snapshot))} }};
+window.Services = {{ dirsvc: {{ get: () => ({{ path: "/tmp" }}) }} }};
+window.Ci = {{ nsIFile: {{}} }};
+</script>
+<script>
+{bootstrap_src}
+</script>
+<script>
+const statusState = {{
+  window: {{
+    document,
+    setInterval: () => 1,
+    clearInterval: () => {{}},
+    close: () => {{}},
+  }},
+  timer: null,
+  refreshing: false,
+}};
+buildStatusWindow(statusState);
+renderStatusWindow(statusState, {json.dumps(failed_snapshot)}, 1797420660000);
+window.__layoutMetrics = () => {{
+  const main = document.querySelector(".status-main");
+  const footer = document.querySelector(".status-footer");
+  const footerRect = footer.getBoundingClientRect();
+  const buttons = Array.from(footer.querySelectorAll("button")).map((b) => {{
+    const r = b.getBoundingClientRect();
+    return {{
+      text: b.textContent,
+      left: Math.round(r.left),
+      right: Math.round(r.right),
+      top: Math.round(r.top),
+      bottom: Math.round(r.bottom),
+      width: Math.round(r.width),
+      height: Math.round(r.height),
+      highlighted: b.classList.contains("is-highlighted"),
+      dataHighlighted: b.getAttribute("data-highlighted"),
+    }};
+  }});
+  return {{
+    viewportWidth: window.innerWidth,
+    viewportHeight: window.innerHeight,
+    docScrollWidth: document.documentElement.scrollWidth,
+    docClientWidth: document.documentElement.clientWidth,
+    docScrollHeight: document.documentElement.scrollHeight,
+    docClientHeight: document.documentElement.clientHeight,
+    mainOverflowY: getComputedStyle(main).overflowY,
+    mainScrollHeight: main.scrollHeight,
+    mainClientHeight: main.clientHeight,
+    footerBottom: Math.round(footerRect.bottom),
+    footerTop: Math.round(footerRect.top),
+    alertRoleCount: document.querySelectorAll('[role="alert"]').length,
+    buttons,
+  }};
+}};
+</script>
+</body>
+</html>
+"""
+        escaped_doc = html.escape(inner_doc, quote=True)
+        viewports = [("v560x430", 560, 430), ("v320x430", 320, 430), ("v320x380", 320, 380)]
+        iframes = "\n".join(
+            f'<iframe id="{vid}" srcdoc="{escaped_doc}" style="width:{w}px;height:{h}px;border:0;display:block;"></iframe>'
+            for vid, w, h in viewports
+        )
+        wrapper_html = f"""<!doctype html>
+<html><body style="margin:0;">
+{iframes}
+<script>
+window.addEventListener("load", () => {{
+  const payload = {{
+    v560x430: document.getElementById("v560x430").contentWindow.__layoutMetrics(),
+    v320x430: document.getElementById("v320x430").contentWindow.__layoutMetrics(),
+    v320x380: document.getElementById("v320x380").contentWindow.__layoutMetrics(),
+  }};
+  document.documentElement.dataset.metrics = JSON.stringify(payload);
+}});
+</script>
+</body></html>
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            wrapper_path = Path(tmp) / "pinned_footer_check.html"
+            wrapper_path.write_text(wrapper_html, encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    browser,
+                    "--headless",
+                    "--no-sandbox",
+                    "--disable-gpu",
+                    "--virtual-time-budget=2000",
+                    "--dump-dom",
+                    wrapper_path.as_uri(),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        self.assertEqual(proc.returncode, 0, f"Headless browser failed:\n{proc.stderr}")
+        match = re.search(r'data-metrics="([^"]+)"', proc.stdout)
+        self.assertIsNotNone(match, "Headless browser did not emit layout metrics")
+        metrics = json.loads(html.unescape(match.group(1)))
+
+        for vid, width, height in viewports:
+            item = metrics[vid]
+            with self.subTest(viewport=vid):
+                self.assertLessEqual(item["docScrollWidth"], item["docClientWidth"], f"{vid}: horizontal overflow ({item})")
+                self.assertLessEqual(item["docScrollHeight"], item["docClientHeight"], f"{vid}: document vertical overflow ({item})")
+                self.assertEqual(item["mainOverflowY"], "auto", f"{vid}: .status-main must scroll vertically ({item})")
+                self.assertLessEqual(item["footerBottom"], height, f"{vid}: footer clipped below viewport ({item})")
+                self.assertGreaterEqual(item["footerTop"], 0)
+                self.assertEqual(item["alertRoleCount"], 1, f"{vid}: expected single role='alert' ({item})")
+                self.assertEqual(len(item["buttons"]), 3)
+                for btn in item["buttons"]:
+                    self.assertGreater(btn["width"], 0)
+                    self.assertGreater(btn["height"], 0)
+                    self.assertGreaterEqual(btn["left"], 0)
+                    self.assertLessEqual(btn["right"], width, f"{vid}: button {btn['text']} horizontally clipped")
+                    self.assertGreaterEqual(btn["top"], 0)
+                    self.assertLessEqual(btn["bottom"], height, f"{vid}: button {btn['text']} vertically clipped")
+                open_log_btn = next(b for b in item["buttons"] if b["text"] == "Abrir log")
+                self.assertTrue(open_log_btn["highlighted"])
+                self.assertEqual(open_log_btn["dataHighlighted"], "true")

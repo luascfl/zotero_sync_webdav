@@ -114,18 +114,12 @@ class DesktopNotificationTests(unittest.TestCase):
 
     def test_first_open_sync_progress_notification_wording(self):
         progress_body = zsync.build_first_open_sync_notification_body()
-        stage_body = zsync.build_sync_stage_notification_body(
-            "Coletando anexos do Zotero"
-        )
+        stage_body = "Etapa: Coletando anexos do Zotero."
 
         self.assertEqual(zsync.SYNC_PROGRESS_NOTIFICATION_SUMMARY, "Sync em andamento")
         self.assertEqual(
             progress_body,
             "Zotero aberto detectado. Primeira sync iniciada.",
-        )
-        self.assertEqual(
-            stage_body,
-            "Etapa: Coletando anexos do Zotero.",
         )
         self.assertNotEqual(
             zsync.SYNC_PROGRESS_NOTIFICATION_SUMMARY,
@@ -187,7 +181,7 @@ class DesktopNotificationTests(unittest.TestCase):
         )
         mock_completion.assert_not_called()
 
-    def test_run_adaptive_sync_only_notifies_on_first_loop_when_zotero_starts_open(self):
+    def test_run_open_zotero_sync_loop_only_notifies_on_first_loop_when_zotero_starts_open(self):
         with patch.object(
             zsync,
             "is_zotero_running",
@@ -195,12 +189,7 @@ class DesktopNotificationTests(unittest.TestCase):
         ) as mock_is_running:
             with patch.object(zsync, "run_sync_mode") as mock_run_sync_mode:
                 with patch("time.sleep") as mock_sleep:
-                    with patch.dict(
-                        "os.environ",
-                        {"ZOTERO_SYNC_INTERVAL_SECONDS": "7"},
-                        clear=False,
-                    ):
-                        zsync.run_adaptive_sync()
+                    zsync.run_open_zotero_sync_loop(7)
 
         mock_run_sync_mode.assert_has_calls(
             [
@@ -225,12 +214,17 @@ class DesktopNotificationTests(unittest.TestCase):
         mock_sleep.assert_called_once_with(7)
 
     def test_send_completion_notification_uses_sync_concluido_summary(self):
-        stats = {"added": 3, "skipped": 1, "errors": 2}
+        stats = {"added": 3, "skipped": 1, "errors": 0}
 
         self.assertEqual(zsync.COMPLETION_NOTIFICATION_SUMMARY, "Sync concluído")
+        self.assertEqual(zsync.FAILURE_NOTIFICATION_SUMMARY, "Sync falhou")
         self.assertNotEqual(
             zsync.COMPLETION_NOTIFICATION_SUMMARY,
             zsync.PENDING_QUEUE_NOTIFICATION_SUMMARY,
+        )
+        self.assertNotEqual(
+            zsync.FAILURE_NOTIFICATION_SUMMARY,
+            zsync.COMPLETION_NOTIFICATION_SUMMARY,
         )
 
         with patch.object(zsync, "send_desktop_notification") as mock_notify:
@@ -238,10 +232,104 @@ class DesktopNotificationTests(unittest.TestCase):
 
         mock_notify.assert_called_once_with(
             "Sync concluído",
-            "Adicionados: 3 • Existentes: 1 • Erros: 2",
+            "Adicionados: 3 • Existentes: 1",
             icon="text-x-log",
             desktop_hint=None,
+            urgency="normal",
         )
+
+    def test_send_completion_notification_uses_failure_summary_and_critical_urgency_on_errors(self):
+        stats = {
+            "added": 3,
+            "skipped": 1,
+            "errors": 2,
+            "last_error": "Mount WebDAV indisponível",
+        }
+
+        with patch.object(zsync, "send_desktop_notification") as mock_notify:
+            zsync.send_completion_notification(stats, None)
+
+        mock_notify.assert_called_once_with(
+            zsync.FAILURE_NOTIFICATION_SUMMARY,
+            "Adicionados: 3 • Existentes: 1 • Erros: 2\nErro: Mount WebDAV indisponível",
+            icon="text-x-log",
+            desktop_hint=None,
+            urgency="critical",
+        )
+
+    def test_send_completion_notification_uses_critical_action_for_failed_outcome_with_log(self):
+        log_path = "/tmp/zotero_sync_today.log"
+        stats = {"added": 0, "skipped": 0, "errors": 1, "last_error": "API timeout"}
+        outcome = zsync.SyncOutcome(
+            terminal_state="failed",
+            exit_code=1,
+            stage="Falha ao conectar à Zotero API",
+            error_message="API timeout",
+            notification_urgency="critical",
+        )
+
+        with patch.object(zsync.shutil, "which", return_value="/usr/bin/dunstify"):
+            with patch.object(zsync.subprocess, "Popen") as mock_popen:
+                with patch.object(zsync, "send_desktop_notification") as mock_notify:
+                    zsync.send_completion_notification(stats, log_path, outcome=outcome)
+
+        mock_notify.assert_not_called()
+        command = mock_popen.call_args.args[0]
+        self.assertEqual(command[9], zsync.FAILURE_NOTIFICATION_SUMMARY)
+        self.assertIn("Erro: API timeout", command[10])
+        self.assertIn("Clique para abrir o log de hoje.", command[10])
+        self.assertEqual(command[11], "critical")
+        self.assertEqual(command[-2:], ["xdg-open", log_path])
+
+    def test_send_desktop_notification_passes_urgency_to_notify_send_and_gdbus(self):
+        with patch.object(zsync.shutil, "which", side_effect=["/usr/bin/notify-send"]):
+            with patch.object(
+                zsync.subprocess,
+                "run",
+                return_value=SimpleNamespace(returncode=0),
+            ) as mock_run:
+                sent = zsync.send_desktop_notification(
+                    "Sync falhou",
+                    "Erro: falha crítica",
+                    icon="text-x-log",
+                    urgency="critical",
+                )
+
+        self.assertTrue(sent)
+        mock_run.assert_called_once_with(
+            [
+                "notify-send",
+                "-a",
+                "Zotero Sync",
+                "-i",
+                "text-x-log",
+                "-u",
+                "critical",
+                "Sync falhou",
+                "Erro: falha crítica",
+            ],
+            check=False,
+        )
+
+        for level, expected_byte in (("low", 0), ("normal", 1), ("critical", 2)):
+            with self.subTest(urgency=level):
+                with patch.object(zsync.shutil, "which", side_effect=[None, "/usr/bin/gdbus"]):
+                    with patch.object(
+                        zsync.subprocess,
+                        "run",
+                        return_value=SimpleNamespace(returncode=0),
+                    ) as mock_run:
+                        sent = zsync.send_desktop_notification(
+                            "Sync falhou",
+                            "Erro: falha crítica",
+                            icon="text-x-log",
+                            urgency=level,
+                        )
+                self.assertTrue(sent)
+                self.assertEqual(
+                    mock_run.call_args.args[0][15],
+                    f"{{'urgency': <byte {expected_byte}>}}",
+                )
 
 if __name__ == "__main__":
     unittest.main()

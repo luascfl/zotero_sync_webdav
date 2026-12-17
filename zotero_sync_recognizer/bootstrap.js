@@ -4,6 +4,9 @@ var STATUS_WINDOWS = new Map();
 var STATUS_WINDOW_NAME = "zotero-sync-recognizer-status";
 var STATUS_POLL_INTERVAL_MS = 2000;
 var STATUS_STALE_THRESHOLD_MS = 15 * 60 * 1000;
+var STATUS_TRANSIENT_NOTICE_TTL_MS = 8000;
+var STATUS_REFRESH_LABEL = "Atualizar";
+var STATUS_REFRESH_BUSY_LABEL = "Atualizando...";
 var STATUS_SNAPSHOT_REL_PATH = "/.cache/zotero_sync_webdav/sync_status.json";
 var STATUS_LOG_DIR_REL_PATH = "/.cache/zotero_sync_webdav/logs";
 var STATUS_TODAY_LOG_REL_PATH = "/.cache/zotero_sync_webdav/logs/zotero_sync_today.log";
@@ -453,28 +456,6 @@ async function saveFallbackParentPair(parentItem, item, useSave) {
 		item.parentID = parentItem.id;
 		await item.saveTx();
 	}
-}
-
-async function createFallbackParent(item) {
-	let parentItem = prepareFallbackParent(item);
-	if (!parentItem) {
-		return null;
-	}
-	let canUseTransaction = Boolean(
-		Zotero.DB
-		&& typeof Zotero.DB.executeTransaction == "function"
-		&& typeof parentItem.save == "function"
-		&& typeof item.save == "function"
-	);
-	if (canUseTransaction) {
-		await Zotero.DB.executeTransaction(async () => {
-			await saveFallbackParentPair(parentItem, item, true);
-		});
-	}
-	else {
-		await saveFallbackParentPair(parentItem, item, false);
-	}
-	return parentItem;
 }
 
 async function revealItems(items) {
@@ -1082,6 +1063,7 @@ function getStatusWindowStyles() {
 		"  margin: 0;",
 		"  padding: 0;",
 		"  height: 100%;",
+		"  overflow: hidden;",
 		"}",
 		"body {",
 		"  color-scheme: light dark;",
@@ -1100,6 +1082,8 @@ function getStatusWindowStyles() {
 		"}",
 		".status-main {",
 		"  flex: 1 1 auto;",
+		"  min-height: 0;",
+		"  overflow-y: auto;",
 		"  display: flex;",
 		"  flex-direction: column;",
 		"  gap: 14px;",
@@ -1224,6 +1208,7 @@ function getStatusWindowStyles() {
 		"  overflow-wrap: anywhere;",
 		"}",
 		".status-footer {",
+		"  flex-shrink: 0;",
 		"  border-top: 1px solid color-mix(in srgb, CanvasText 14%, Canvas);",
 		"  background-color: color-mix(in srgb, CanvasText 3%, Canvas);",
 		"  padding: 12px 22px;",
@@ -1260,6 +1245,10 @@ function getStatusWindowStyles() {
 		"}",
 		".status-btn:active {",
 		"  background-color: color-mix(in srgb, ButtonFace 76%, CanvasText 24%);",
+		"}",
+		".status-btn:disabled {",
+		"  opacity: 0.65;",
+		"  cursor: progress;",
 		"}",
 		".status-btn.is-highlighted {",
 		"  background-color: AccentColor;",
@@ -1316,10 +1305,41 @@ function updateLiveRegion(region, previousText, nextText) {
 	return normalized;
 }
 
+function setTransientNotice(statusState, notice, nowMs = Date.now()) {
+	if (!statusState) {
+		return null;
+	}
+	if (!notice) {
+		statusState.transientNotice = null;
+		return null;
+	}
+	statusState.transientNotice = {
+		tone: notice.tone == "error" ? "error" : "warning",
+		title: notice.title || "",
+		helper: notice.helper || "",
+		expiresAt: nowMs + STATUS_TRANSIENT_NOTICE_TTL_MS,
+	};
+	return statusState.transientNotice;
+}
+
+function getActiveTransientNotice(statusState, nowMs = Date.now()) {
+	let notice = statusState && statusState.transientNotice;
+	if (!notice) {
+		return null;
+	}
+	if (typeof notice.expiresAt == "number" && nowMs >= notice.expiresAt) {
+		statusState.transientNotice = null;
+		return null;
+	}
+	return notice;
+}
+
 function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
+	statusState.lastSnapshot = snapshot;
 	let unavailable = snapshot.state == "unavailable";
 	let failed = snapshot.state == "failed";
 	let stale = !unavailable && isSnapshotStale(snapshot, nowMs);
+	let activeNotice = getActiveTransientNotice(statusState, nowMs);
 	let progress = snapshot.progress || {};
 	let counts = snapshot.counts || {};
 	let processed = Number(progress.processed || 0);
@@ -1373,7 +1393,15 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		statusState.metrics.duplicateGroups.textContent = String(Number(counts.duplicateGroups || 0));
 	}
 
-	if (unavailable) {
+	if (activeNotice) {
+		statusState.alertBox.hidden = false;
+		statusState.alertBox.className = activeNotice.tone == "error"
+			? "status-alert is-error"
+			: "status-alert is-warning";
+		statusState.alertTitle.textContent = activeNotice.title;
+		statusState.alertHelper.textContent = activeNotice.helper;
+	}
+	else if (unavailable) {
 		statusState.alertBox.hidden = false;
 		statusState.alertBox.className = snapshot.reason == "missing"
 			? "status-alert is-warning"
@@ -1405,7 +1433,7 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	statusState.updated.textContent = "Atualizado: " + formatTimestamp(snapshot.updatedAt || snapshot.completedAt);
 	if (statusState.openLogButton) {
 		statusState.openLogButton.disabled = false;
-		setButtonHighlighted(statusState.openLogButton, stale);
+		setButtonHighlighted(statusState.openLogButton, stale || failed || Boolean(snapshot.lastError));
 	}
 
 	let politeMessage = "";
@@ -1426,6 +1454,9 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 			alertMessage = titleText + ". Sem atualização há mais de 15 minutos.";
 		}
 	}
+	if (activeNotice) {
+		alertMessage = [activeNotice.title, activeNotice.helper].filter(Boolean).join(" ");
+	}
 	statusState.lastPoliteAnnouncement = updateLiveRegion(
 		statusState.statusLiveRegion,
 		statusState.lastPoliteAnnouncement,
@@ -1438,15 +1469,33 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	);
 }
 
-async function refreshStatusWindow(statusState) {
+async function refreshStatusWindow(statusState, options = {}) {
 	if (!statusState.title || statusState.refreshing) {
 		return;
 	}
+	let manual = Boolean(options && options.manual);
 	statusState.refreshing = true;
+	if (manual && statusState.refreshButton) {
+		statusState.refreshButton.disabled = true;
+		statusState.refreshButton.textContent = STATUS_REFRESH_BUSY_LABEL;
+		if (typeof statusState.refreshButton.setAttribute == "function") {
+			statusState.refreshButton.setAttribute("aria-busy", "true");
+		}
+	}
 	try {
 		renderStatusWindow(statusState, await readSyncStatusSnapshot());
+		if (manual && statusState.statusLiveRegion) {
+			statusState.statusLiveRegion.textContent = "Status atualizado.";
+		}
 	}
 	finally {
+		if (manual && statusState.refreshButton) {
+			statusState.refreshButton.disabled = false;
+			statusState.refreshButton.textContent = STATUS_REFRESH_LABEL;
+			if (typeof statusState.refreshButton.removeAttribute == "function") {
+				statusState.refreshButton.removeAttribute("aria-busy");
+			}
+		}
 		statusState.refreshing = false;
 	}
 }
@@ -1513,9 +1562,6 @@ function buildStatusWindow(statusState) {
 	};
 
 	statusState.alertBox = appendStatusElement(doc, main, "div", "", "status-alert is-error");
-	if (typeof statusState.alertBox.setAttribute == "function") {
-		statusState.alertBox.setAttribute("role", "alert");
-	}
 	statusState.alertBox.hidden = true;
 	statusState.alertTitle = appendStatusElement(doc, statusState.alertBox, "p", "", "status-alert-title");
 	statusState.alertHelper = appendStatusElement(doc, statusState.alertBox, "p", "", "status-alert-helper");
@@ -1548,6 +1594,8 @@ function buildStatusWindow(statusState) {
 	statusState.alertLiveRegion.style.cssText = VISUALLY_HIDDEN_STYLE;
 	statusState.lastPoliteAnnouncement = "";
 	statusState.lastAlertAnnouncement = "";
+	statusState.transientNotice = null;
+	statusState.lastSnapshot = null;
 
 	let footer = appendStatusElement(doc, body, "footer", "", "status-footer");
 	let footerLeft = appendStatusElement(doc, footer, "div", "", "status-footer-left");
@@ -1555,18 +1603,40 @@ function buildStatusWindow(statusState) {
 	statusState.openLogButton.type = "button";
 	statusState.openLogButton.addEventListener("click", () => {
 		let outcome = openSyncLog();
+		let nowMs = Date.now();
 		if (!outcome.ok) {
-			statusState.alertBox.hidden = false;
-			statusState.alertBox.className = "status-alert is-warning";
-			statusState.alertTitle.textContent = "Log diário indisponível.";
-			statusState.alertHelper.textContent = "O arquivo de log e a pasta de logs ainda não existem neste computador.";
+			let notice = setTransientNotice(statusState, {
+				tone: "warning",
+				title: "Log diário indisponível.",
+				helper: "O arquivo de log e a pasta de logs ainda não existem neste computador.",
+			}, nowMs);
+			if (statusState.lastSnapshot) {
+				renderStatusWindow(statusState, statusState.lastSnapshot, nowMs);
+			}
+			else if (notice) {
+				statusState.alertBox.hidden = false;
+				statusState.alertBox.className = "status-alert is-warning";
+				statusState.alertTitle.textContent = notice.title;
+				statusState.alertHelper.textContent = notice.helper;
+				statusState.lastAlertAnnouncement = updateLiveRegion(
+					statusState.alertLiveRegion,
+					statusState.lastAlertAnnouncement,
+					[notice.title, notice.helper].filter(Boolean).join(" ")
+				);
+			}
+		}
+		else if (statusState.transientNotice) {
+			setTransientNotice(statusState, null, nowMs);
+			if (statusState.lastSnapshot) {
+				renderStatusWindow(statusState, statusState.lastSnapshot, nowMs);
+			}
 		}
 	});
 
-	statusState.refreshButton = appendStatusElement(doc, footerLeft, "button", "Atualizar", "status-btn");
+	statusState.refreshButton = appendStatusElement(doc, footerLeft, "button", STATUS_REFRESH_LABEL, "status-btn");
 	statusState.refreshButton.type = "button";
 	statusState.refreshButton.addEventListener("click", () => {
-		refreshStatusWindow(statusState);
+		refreshStatusWindow(statusState, { manual: true });
 	});
 
 	statusState.closeButton = appendStatusElement(doc, footer, "button", "Fechar", "status-btn");
@@ -1590,10 +1660,12 @@ function openStatusWindow(win) {
 			window: win.openDialog(
 				"about:blank",
 				STATUS_WINDOW_NAME,
-				"chrome,dialog=no,resizable,centerscreen,width=560,height=430"
+				"chrome,dialog=no,resizable,scrollbars=yes,centerscreen,width=560,height=430"
 			),
 			timer: null,
 			refreshing: false,
+			transientNotice: null,
+			lastSnapshot: null,
 		};
 		STATUS_WINDOWS.set(win, statusState);
 		let setup = () => {

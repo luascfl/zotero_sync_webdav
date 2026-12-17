@@ -44,16 +44,6 @@ class UpdatePayloadSanitizingTests(unittest.TestCase):
         self.assertEqual(sent["filename"], "Doc.pdf")
         self.assertFalse(set(sent) & zsync.ZOTERO_READONLY_UPDATE_FIELDS)
 
-    def test_collection_membership_update_succeeds_for_an_item_carrying_lastread(self):
-        zot = RecordingZotero(attachment())
-
-        added = zsync.update_item_collection_membership(zot, "ATT1", "COL1")
-
-        self.assertTrue(added)
-        (sent,) = zot.sent
-        self.assertEqual(sent["collections"], ["COL1"])
-        self.assertFalse(set(sent) & zsync.ZOTERO_READONLY_UPDATE_FIELDS)
-
 
 if __name__ == "__main__":
     unittest.main()

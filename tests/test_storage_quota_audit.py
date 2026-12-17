@@ -76,7 +76,12 @@ class StorageQuotaAuditTests(unittest.TestCase):
                     "title": "arquivo.pdf",
                 },
             }
-            self.assertEqual(audit.resolve_attachment_local_path(item), str(file_path))
+            original_target = audit.zsync.TARGET_FOLDER
+            audit.zsync.TARGET_FOLDER = temp_dir
+            try:
+                self.assertEqual(audit.resolve_attachment_local_path(item), str(file_path.resolve()))
+            finally:
+                audit.zsync.TARGET_FOLDER = original_target
 
     def test_build_attachment_audit_row_inherits_parent_metadata(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -102,7 +107,12 @@ class StorageQuotaAuditTests(unittest.TestCase):
                     }
                 }
             }
-            row = audit.build_attachment_audit_row(item, parents, {"protocol": "webdav"})
+            original_target = audit.zsync.TARGET_FOLDER
+            audit.zsync.TARGET_FOLDER = temp_dir
+            try:
+                row = audit.build_attachment_audit_row(item, parents, {"protocol": "webdav"})
+            finally:
+                audit.zsync.TARGET_FOLDER = original_target
             self.assertEqual(row["parent_title"], "Artigo X")
             self.assertEqual(row["collections"], ["COL1"])
             self.assertTrue(row["local_exists"])
@@ -139,6 +149,31 @@ class StorageQuotaAuditTests(unittest.TestCase):
         self.assertEqual(summary["managed_backend_missing_local_count"], 1)
         self.assertEqual(summary["mode_breakdown"]["imported_file"]["count"], 2)
         self.assertEqual(summary["backend_breakdown"]["linked"]["total_size_bytes"], 500)
+
+    def test_main_succeeds_when_target_folder_is_unset(self):
+        import contextlib
+        import io
+        from unittest import mock
+
+        fake_client = mock.MagicMock()
+        fake_client.key_info.return_value = {"username": "tester"}
+        out = io.StringIO()
+
+        with mock.patch.object(audit.zsync, "load_config"), \
+                mock.patch.object(audit.zsync, "LIBRARY_ID", "12345"), \
+                mock.patch.object(audit.zsync, "LIBRARY_TYPE", "user"), \
+                mock.patch.object(audit.zsync, "API_KEY", "secret-key"), \
+                mock.patch.object(audit.zsync, "TARGET_FOLDER_RAW", ""), \
+                mock.patch.object(audit.zsync.zotero, "Zotero", return_value=fake_client), \
+                mock.patch.object(audit.zsync, "collect_all_attachments", return_value=([], {}, {})), \
+                mock.patch.object(audit.zsync, "collect_all_bibliographic_items", return_value=[]), \
+                mock.patch.object(audit, "get_desktop_storage_settings", return_value={"protocol": "webdav", "url": ""}), \
+                mock.patch("sys.argv", ["zotero_storage_quota_audit.py", "--json"]), \
+                contextlib.redirect_stdout(out):
+            audit.main()
+
+        fake_client.key_info.assert_called_once()
+        self.assertIn('"attachment_total": 0', out.getvalue())
 
 
 if __name__ == "__main__":
