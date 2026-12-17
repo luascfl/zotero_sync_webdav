@@ -525,24 +525,33 @@ class BibliographicMatchingTests(unittest.TestCase):
         key_to_path = {"ATT1": "/tmp/storage/ATT1/Antigo.pdf"}
         stats = {"renamed_local": 0}
         new_path = "/tmp/storage/ATT1/Canonico.pdf"
+        attachment_item = {"key": "ATT1", "data": {"key": "ATT1", "filename": "Antigo.pdf"}}
+        zot = object()
 
         with unittest.mock.patch.object(
             zsync, "rename_local_attachment", return_value=new_path
         ) as mock_rename, self.assertNoLogs(level="INFO"):
             result = zsync._rename_caso3_local_attachment(
-                object(),
+                zot,
                 "ATT1",
                 "/tmp/storage/ATT1/Antigo.pdf",
                 "Canonico.pdf",
                 entry,
                 key_to_path,
                 stats,
+                item=attachment_item,
                 entry_info=entry_info,
                 update_entry_info=False,
             )
 
         self.assertEqual(result, new_path)
-        mock_rename.assert_called_once()
+        mock_rename.assert_called_once_with(
+            zot,
+            "ATT1",
+            "/tmp/storage/ATT1/Antigo.pdf",
+            "Canonico.pdf",
+            item=attachment_item,
+        )
         self.assertEqual(entry["path"], new_path)
         self.assertEqual(entry["filename"], "Canonico.pdf")
         self.assertEqual(key_to_path["ATT1"], new_path)
@@ -635,6 +644,7 @@ class BibliographicMatchingTests(unittest.TestCase):
             duplicate.write_bytes(b"same pdf content")
             stats = {"pruned_drive_duplicates": 0, "renamed_webdav": 0}
             duplicate_hash = zsync.compute_sha256(str(duplicate), cache={})
+            drive_scan = unittest.mock.MagicMock()
 
             with self.assertLogs(level="INFO") as logs:
                 new_path, new_name = zsync._canonicalize_caso3_drive_file(
@@ -644,6 +654,7 @@ class BibliographicMatchingTests(unittest.TestCase):
                     duplicate_hash,
                     stats,
                     "[CASO 3] Drive atualizado para nome canônico por metadados: '%s'.",
+                    drive_scan=drive_scan,
                 )
 
             self.assertEqual(Path(new_path), folder / "Arquivo X.pdf")
@@ -651,6 +662,7 @@ class BibliographicMatchingTests(unittest.TestCase):
             self.assertTrue((folder / "Arquivo X.pdf").exists())
             self.assertFalse(duplicate.exists())
             self.assertEqual(stats["renamed_webdav"], 1)
+            drive_scan.invalidate.assert_called_once_with()
             self.assertTrue(
                 any(
                     "[CASO 3] Drive atualizado para nome canônico por metadados: 'Arquivo X.pdf'." in msg
@@ -661,6 +673,7 @@ class BibliographicMatchingTests(unittest.TestCase):
     def test_canonicalize_caso3_drive_file_noop_when_path_unchanged(self):
         original_path = "/tmp/drive/Arquivo X.pdf"
         stats = {"pruned_drive_duplicates": 0, "renamed_webdav": 0}
+        drive_scan = unittest.mock.MagicMock()
 
         with unittest.mock.patch.object(
             zsync, "enforce_drive_canonical_name", return_value=original_path
@@ -672,11 +685,13 @@ class BibliographicMatchingTests(unittest.TestCase):
                 "deadbeef",
                 stats,
                 "[CASO 3] Drive atualizado para o nome mais recente do Zotero: '%s'.",
+                drive_scan=drive_scan,
             )
 
         self.assertEqual(new_path, original_path)
         self.assertEqual(new_name, "Arquivo X.pdf")
         self.assertEqual(stats["renamed_webdav"], 0)
+        drive_scan.invalidate.assert_not_called()
 
     def test_preprocess_drive_copy_variants_renames_copy_before_sync(self):
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -75,9 +75,9 @@ import urllib.request
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PureWindowsPath
-from typing import Dict, List, Tuple
+from typing import Callable, Dict, List, Tuple
 from urllib.parse import unquote, urlparse, urlsplit
-from pyzotero import zotero
+from pyzotero import zotero, zotero_errors
 from tqdm import tqdm
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -2306,6 +2306,11 @@ class DriveScan:
         self._paths = None
 
 
+def _is_skipped_drive_dir(name: str) -> bool:
+    """Retorna True para diretórios ocultos ou auxiliares que nunca devem ser percorridos no drive."""
+    return name.startswith('.') or name in {'__pycache__', 'trash'}
+
+
 def collect_all_pdfs(directory: str, stats: dict) -> List[str]:
     """Retorna todos os PDFs da pasta, incluindo subpastas, ordenados do mais recente ao mais antigo."""
     logging.info("[SCAN] Iniciando varredura recursiva de PDFs em %s", directory)
@@ -2314,7 +2319,7 @@ def collect_all_pdfs(directory: str, stats: dict) -> List[str]:
 
     try:
         for root, dirnames, filenames in os.walk(directory):
-            dirnames[:] = [name for name in dirnames if name not in {'.git', '.obsidian', '__pycache__'}]
+            dirnames[:] = [name for name in dirnames if not _is_skipped_drive_dir(name)]
             for name in filenames:
                 if not name.lower().endswith('.pdf'):
                     continue
@@ -2349,18 +2354,26 @@ def collect_all_pdfs(directory: str, stats: dict) -> List[str]:
     return [path for _, path in entries]
 
 
-def preprocess_drive_copy_variants(file_paths: List[str], stats: dict) -> List[str]:
+def preprocess_drive_copy_variants(
+    file_paths: List[str],
+    stats: dict,
+    trust_existing: bool = False,
+) -> List[str]:
     """Normaliza nomes com marcador de cópia antes do loop principal do sync."""
     stats.setdefault('preprocessed_drive_copy_variants', 0)
     stats.setdefault('blocked_drive_copy_variants', 0)
     seen_paths: set[str] = set()
     normalized_paths: list[str] = []
     for file_path in file_paths:
-        if not file_path or not os.path.exists(file_path):
+        if not file_path:
             continue
         current_path = file_path
         file_name = os.path.basename(file_path)
-        if is_copy_variant_filename(file_name):
+        is_copy = is_copy_variant_filename(file_name)
+        if not trust_existing or is_copy:
+            if not os.path.exists(file_path):
+                continue
+        if is_copy:
             desired_name = canonical_duplicate_filename(file_name)
             desired_path = os.path.join(os.path.dirname(file_path), desired_name)
             new_path = relocate_drive_file(file_path, desired_path, None, stats)
@@ -2378,8 +2391,8 @@ def preprocess_drive_copy_variants(file_paths: List[str], stats: dict) -> List[s
                     "[PRE-COPY] Não foi possível consolidar o marcador de cópia de '%s'.",
                     file_path,
                 )
-        if not os.path.exists(current_path):
-            continue
+            if not os.path.exists(current_path):
+                continue
         abs_path = os.path.abspath(current_path)
         if abs_path in seen_paths:
             continue
@@ -5607,12 +5620,16 @@ def _canonicalize_caso3_drive_file(
     file_hash: str,
     stats: dict,
     log_message: str | None = None,
+    *,
+    drive_scan: DriveScan | None = None,
 ) -> Tuple[str, str]:
     """Aplica o nome canônico no drive no CASO 3 e retorna o par (file_path, file_name)."""
     new_path = enforce_drive_canonical_name(file_path, desired_name, file_hash, stats)
     if new_path != file_path:
         file_path = new_path
         file_name = os.path.basename(new_path)
+        if drive_scan is not None:
+            drive_scan.invalidate()
         if log_message:
             logging.info(log_message, desired_name)
     return file_path, file_name
@@ -5644,6 +5661,129 @@ def register_local_hash(
     key_to_path[key] = file_path
 
 
+def _has_item_data(item: dict | None) -> bool:
+    """Retorna True quando item já possui um dicionário 'data' não vazio."""
+    return isinstance(item, dict) and isinstance(item.get('data'), dict) and bool(item['data'])
+
+
+def _prepare_attachment_filename_update(
+    zotero_item: dict,
+    key: str,
+    new_filename: str,
+    linked_path: str | None = None,
+) -> dict | bool | None:
+    """Prepara item_data com os novos campos de nome/título/caminho, None se já igual, ou False se inválido."""
+    item_data = dict(zotero_item.get('data') or zotero_item)
+    current_name = os.path.basename(get_filename_from_item({'data': item_data}))
+    current_title = item_data.get('title')
+    if item_data.get('linkMode') == 'linked_file':
+        if linked_path is not None:
+            resolved_linked_path = resolve_confined_path(TARGET_FOLDER, linked_path)
+        else:
+            raw_existing_path = str(item_data.get('path') or '').strip()
+            current_path = get_attachment_file_path({'data': item_data, 'key': key})
+            if raw_existing_path and not current_path:
+                logging.warning(
+                    "[RENOMEIO] Recusada atualização de linked_file %s com caminho externo '%s'.",
+                    key,
+                    raw_existing_path,
+                )
+                return False
+            if current_path:
+                resolved_linked_path = resolve_confined_path(
+                    TARGET_FOLDER, os.path.dirname(current_path), new_filename
+                )
+            else:
+                resolved_linked_path = resolve_confined_path(TARGET_FOLDER, new_filename)
+        if not resolved_linked_path:
+            logging.warning(
+                "[RENOMEIO] Caminho linked_file fora de TARGET_FOLDER rejeitado para anexo %s.",
+                key,
+            )
+            return False
+        if (
+            current_name == new_filename
+            and current_title == new_filename
+            and os.path.abspath(item_data.get('path') or "") == resolved_linked_path
+        ):
+            return None
+        item_data.pop('filename', None)
+        item_data['title'] = new_filename
+        item_data['path'] = resolved_linked_path
+    else:
+        if current_name == new_filename and current_title == new_filename:
+            return None
+        item_data['filename'] = new_filename
+        item_data['title'] = new_filename
+        if item_data.get('path', '').startswith('storage:'):
+            item_data['path'] = f"storage:{new_filename}"
+    return item_data
+
+
+def _is_zotero_precondition_failed(exc: BaseException) -> bool:
+    """Identifica conflito de concorrência otimista (HTTP 412 / PreConditionFailedError)."""
+    if isinstance(exc, zotero_errors.PreConditionFailedError):
+        return True
+    if getattr(exc, 'status_code', None) == 412:
+        return True
+    response = getattr(exc, 'response', None)
+    if getattr(response, 'status_code', None) == 412:
+        return True
+    if exc.__class__.__name__ == 'PreConditionFailedError':
+        return True
+    msg = str(exc).lower()
+    return bool(re.search(r'\b412\b', msg)) and any(
+        token in msg for token in ('precondition', 'http 412', 'code: 412', 'version')
+    )
+
+
+def _extract_last_modified_version(zot: object) -> int | None:
+    """Extrai o cabeçalho inteiro Last-Modified-Version de zot.request, quando disponível."""
+    request = getattr(zot, 'request', None)
+    headers = getattr(request, 'headers', None)
+    if not headers or not hasattr(headers, 'get'):
+        return None
+    raw_version = headers.get('Last-Modified-Version')
+    if raw_version is None:
+        raw_version = headers.get('last-modified-version')
+    if raw_version is None and hasattr(headers, 'items'):
+        for header_name, header_value in headers.items():
+            if str(header_name).lower() == 'last-modified-version':
+                raw_version = header_value
+                break
+    if raw_version is None:
+        return None
+    try:
+        return int(raw_version)
+    except (TypeError, ValueError):
+        return None
+
+
+def _sync_in_memory_attachment_item(
+    item: dict | None,
+    applied_data: dict,
+    new_version: int | None = None,
+) -> None:
+    """Sincroniza campos atualizados no dicionário em memória do chamador."""
+    if item is None:
+        return
+    target_data = item.setdefault('data', {})
+    if 'filename' in applied_data:
+        target_data['filename'] = applied_data['filename']
+    else:
+        target_data.pop('filename', None)
+    target_data['title'] = applied_data.get('title')
+    if 'path' in applied_data:
+        target_data['path'] = applied_data['path']
+    if new_version is not None:
+        item['version'] = new_version
+        target_data['version'] = new_version
+    elif 'version' in applied_data:
+        target_data['version'] = applied_data['version']
+        if 'version' in item:
+            item['version'] = applied_data['version']
+
+
 def update_zotero_attachment_filename(
     zot: zotero.Zotero,
     key: str,
@@ -5655,68 +5795,53 @@ def update_zotero_attachment_filename(
     if not key or not is_safe_storage_filename(new_filename):
         return False
     try:
-        zotero_item = item if item and item.get('data') else zot.item(key)
-        item_data = dict(zotero_item.get('data') or zotero_item)
-        current_name = os.path.basename(get_filename_from_item({'data': item_data}))
-        current_title = item_data.get('title')
-        if item_data.get('linkMode') == 'linked_file':
-            if linked_path is not None:
-                resolved_linked_path = resolve_confined_path(TARGET_FOLDER, linked_path)
-            else:
-                raw_existing_path = str(item_data.get('path') or '').strip()
-                current_path = get_attachment_file_path({'data': item_data, 'key': key})
-                if raw_existing_path and not current_path:
-                    logging.warning(
-                        "[RENOMEIO] Recusada atualização de linked_file %s com caminho externo '%s'.",
-                        key,
-                        raw_existing_path,
-                    )
-                    return False
-                if current_path:
-                    resolved_linked_path = resolve_confined_path(
-                        TARGET_FOLDER, os.path.dirname(current_path), new_filename
-                    )
-                else:
-                    resolved_linked_path = resolve_confined_path(TARGET_FOLDER, new_filename)
-            if not resolved_linked_path:
-                logging.warning(
-                    "[RENOMEIO] Caminho linked_file fora de TARGET_FOLDER rejeitado para anexo %s.",
-                    key,
-                )
-                return False
-            if (
-                current_name == new_filename
-                and current_title == new_filename
-                and os.path.abspath(item_data.get('path') or "") == resolved_linked_path
-            ):
-                return False
-            item_data.pop('filename', None)
-            item_data['title'] = new_filename
-            item_data['path'] = resolved_linked_path
-        else:
-            if current_name == new_filename and current_title == new_filename:
-                return False
-            item_data['filename'] = new_filename
-            item_data['title'] = new_filename
-            if item_data.get('path', '').startswith('storage:'):
-                item_data['path'] = f"storage:{new_filename}"
-        zot.update_item(sanitize_zotero_update_payload(item_data))
-        latest = zot.item(key)
-        latest_name = os.path.basename(get_filename_from_item(latest))
-        latest_title = latest.get('data', {}).get('title')
-        if latest_name != new_filename and latest_title != new_filename:
-            logging.warning(
-                "[RENOMEIO] Zotero aceitou atualização do anexo %s, mas o nome retornado ainda é '%s'.",
-                key,
-                latest_name or latest_title,
-            )
+        used_passed_item = _has_item_data(item)
+        zotero_item = item if used_passed_item else zot.item(key)
+        item_data = _prepare_attachment_filename_update(
+            zotero_item,
+            key,
+            new_filename,
+            linked_path=linked_path,
+        )
+        if not isinstance(item_data, dict):
             return False
-        if item is not None:
-            target_data = item.setdefault('data', {})
-            target_data['filename'] = latest.get('data', {}).get('filename')
-            target_data['title'] = latest.get('data', {}).get('title')
-            target_data['path'] = latest.get('data', {}).get('path')
-            target_data['dateModified'] = latest.get('data', {}).get('dateModified')
+
+        try:
+            result = zot.update_item(sanitize_zotero_update_payload(item_data))
+        except Exception as exc:
+            if not (used_passed_item and _is_zotero_precondition_failed(exc)):
+                raise
+            logging.info(
+                "[RENOMEIO] Conflito de versão (HTTP 412) ao atualizar anexo %s; recarregando item e tentando novamente.",
+                key,
+            )
+            fresh_item = zot.item(key)
+            if not _has_item_data(fresh_item):
+                logging.warning("[RENOMEIO] Recarga do anexo %s após HTTP 412 não retornou dados válidos.", key)
+                return False
+            retry_data = _prepare_attachment_filename_update(
+                fresh_item,
+                key,
+                new_filename,
+                linked_path=linked_path,
+            )
+            if retry_data is False:
+                return False
+            if retry_data is None:
+                fresh_data = fresh_item.get('data') or {}
+                fresh_version = fresh_item.get('version', fresh_data.get('version'))
+                _sync_in_memory_attachment_item(item, fresh_data, new_version=fresh_version)
+                logging.info("[RENOMEIO] Anexo %s já estava atualizado para '%s' no Zotero.", key, new_filename)
+                return True
+            item_data = retry_data
+            result = zot.update_item(sanitize_zotero_update_payload(item_data))
+
+        if result is False:
+            logging.warning("[RENOMEIO] Zotero não confirmou atualização do anexo %s.", key)
+            return False
+
+        new_version = _extract_last_modified_version(zot)
+        _sync_in_memory_attachment_item(item, item_data, new_version=new_version)
         logging.info("[RENOMEIO] Anexo %s atualizado para '%s'.", key, new_filename)
         return True
     except Exception as exc:
@@ -5729,6 +5854,7 @@ def rename_local_attachment(
     key: str,
     current_path: str,
     new_filename: str,
+    item: dict | None = None,
 ) -> str:
     """Renomeia o anexo local do Zotero e atualiza metadados via API."""
     if not is_safe_zotero_key(key) or not current_path or not is_safe_storage_filename(new_filename):
@@ -5746,11 +5872,12 @@ def rename_local_attachment(
         return current_path
 
     current_name = os.path.basename(confined_current)
-    try:
-        item = zot.item(key)
-    except Exception as exc:
-        logging.warning("[RENOMEIO] Falha ao obter anexo %s: %s", key, exc)
-        return current_path
+    if not _has_item_data(item):
+        try:
+            item = zot.item(key)
+        except Exception as exc:
+            logging.warning("[RENOMEIO] Falha ao obter anexo %s: %s", key, exc)
+            return current_path
 
     if current_name == new_filename:
         update_zotero_attachment_filename(zot, key, new_filename, item)
@@ -5807,12 +5934,19 @@ def _rename_caso3_local_attachment(
     key_to_path: Dict[str, str],
     stats: dict,
     *,
+    item: dict | None = None,
     entry_info: dict | None = None,
     update_entry_info: bool = False,
     log_message: str | None = None,
 ) -> str:
     """Renomeia o anexo local no CASO 3 e atualiza metadados locais e estatísticas."""
-    updated_path = rename_local_attachment(zot, canonical_key, canonical_path, target_name)
+    updated_path = rename_local_attachment(
+        zot,
+        canonical_key,
+        canonical_path,
+        target_name,
+        item=item,
+    )
     if updated_path != canonical_path:
         entry['path'] = updated_path
         entry['filename'] = target_name
@@ -5831,6 +5965,7 @@ def rename_linked_attachment_file(
     key: str,
     current_path: str,
     new_filename: str,
+    item: dict | None = None,
 ) -> str:
     """Renomeia o arquivo real de um linked_file e atualiza o Zotero."""
     if not key or not current_path or not is_safe_storage_filename(new_filename):
@@ -5848,11 +5983,12 @@ def rename_linked_attachment_file(
         return current_path
 
     current_name = os.path.basename(confined_current)
-    try:
-        item = zot.item(key)
-    except Exception as exc:
-        logging.warning("[RENOMEIO] Falha ao obter linked_file %s: %s", key, exc)
-        return current_path
+    if not _has_item_data(item):
+        try:
+            item = zot.item(key)
+        except Exception as exc:
+            logging.warning("[RENOMEIO] Falha ao obter linked_file %s: %s", key, exc)
+            return current_path
 
     if current_name == new_filename:
         update_zotero_attachment_filename(zot, key, new_filename, item, linked_path=confined_current)
@@ -6255,7 +6391,7 @@ def normalize_standalone_attachment_names(
             if raw_path and not linked_path:
                 continue
             if linked_path and os.path.exists(linked_path):
-                updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name)
+                updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name, item=item)
                 changed_this_item = updated_path != linked_path
             else:
                 changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
@@ -6263,7 +6399,7 @@ def normalize_standalone_attachment_names(
             key_dir = resolve_local_storage_key_dir(key)
             local_path = get_latest_pdf_path(key_dir) if key_dir else None
             if local_path and os.path.exists(local_path):
-                updated_path = rename_local_attachment(zot, key, local_path, desired_name)
+                updated_path = rename_local_attachment(zot, key, local_path, desired_name, item=item)
                 changed_this_item = updated_path != local_path
             else:
                 changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
@@ -6418,7 +6554,7 @@ def enforce_attachment_metadata_filenames(
             if raw_path and not linked_path:
                 continue
             if linked_path and os.path.exists(linked_path):
-                updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name)
+                updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name, item=item)
                 if updated_path != linked_path:
                     changed_this_item = True
             else:
@@ -6429,12 +6565,12 @@ def enforce_attachment_metadata_filenames(
             if local_path and os.path.exists(local_path):
                 local_name = os.path.basename(local_path)
                 if local_name != desired_name:
-                    updated_path = rename_local_attachment(zot, key, local_path, desired_name)
+                    updated_path = rename_local_attachment(zot, key, local_path, desired_name, item=item)
                     if updated_path != local_path:
                         stats['renamed_local'] += 1
                         changed_this_item = True
                 else:
-                    changed_this_item = update_zotero_attachment_filename(zot, key, desired_name)
+                    changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
             else:
                 changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
 
@@ -6616,21 +6752,183 @@ def select_recent_web_cache_candidates(
     budget_bytes: int,
 ) -> tuple[list[dict], int]:
     """Seleciona PDFs recentes por data de adição sem ultrapassar o orçamento."""
+    if budget_bytes <= 0 or not candidates:
+        return [], 0
+
     selected: list[dict] = []
-    selected_bytes = 0
-    for candidate in sorted(
-        candidates,
-        key=itemgetter("date_added", "source_attachment_key"),
-        reverse=True,
-    ):
-        size_bytes = candidate["size_bytes"]
-        if size_bytes <= 0 or size_bytes > budget_bytes:
-            continue
-        if selected_bytes + size_bytes > budget_bytes:
-            continue
-        selected.append(candidate)
-        selected_bytes += size_bytes
-    return selected, selected_bytes
+    remaining_bytes = budget_bytes
+    heappush = heapq.heappush
+    heapreplace = heapq.heapreplace
+    batch_size = 32
+    direct_sort_threshold = 256
+    pool: list[tuple[int, dict]] | None = None
+
+    while True:
+        heap: list[tuple[str, str, int, dict]] = []
+        heap_len = 0
+        min_unseen_size = remaining_bytes + 1
+        root_date = ""
+        root_key = ""
+        root_neg_index = 0
+
+        if pool is None:
+            for index, candidate in enumerate(candidates):
+                size_bytes = candidate["size_bytes"]
+                if size_bytes <= 0 or size_bytes > remaining_bytes:
+                    continue
+                date_added = candidate["date_added"]
+                if heap_len == batch_size:
+                    if date_added < root_date:
+                        if size_bytes < min_unseen_size:
+                            min_unseen_size = size_bytes
+                    elif date_added > root_date:
+                        evicted = heapreplace(
+                            heap,
+                            (date_added, candidate["source_attachment_key"], -index, candidate),
+                        )
+                        evicted_size = evicted[3]["size_bytes"]
+                        if evicted_size < min_unseen_size:
+                            min_unseen_size = evicted_size
+                        root_date, root_key, root_neg_index, _ = heap[0]
+                    else:
+                        source_key = candidate["source_attachment_key"]
+                        neg_index = -index
+                        if source_key > root_key or (
+                            source_key == root_key and neg_index > root_neg_index
+                        ):
+                            evicted = heapreplace(
+                                heap,
+                                (date_added, source_key, neg_index, candidate),
+                            )
+                            evicted_size = evicted[3]["size_bytes"]
+                            if evicted_size < min_unseen_size:
+                                min_unseen_size = evicted_size
+                            root_date, root_key, root_neg_index, _ = heap[0]
+                        elif size_bytes < min_unseen_size:
+                            min_unseen_size = size_bytes
+                else:
+                    heappush(
+                        heap,
+                        (date_added, candidate["source_attachment_key"], -index, candidate),
+                    )
+                    heap_len += 1
+                    if heap_len == batch_size:
+                        root_date, root_key, root_neg_index, _ = heap[0]
+        else:
+            for neg_index, candidate in pool:
+                size_bytes = candidate["size_bytes"]
+                if size_bytes <= 0 or size_bytes > remaining_bytes:
+                    continue
+                date_added = candidate["date_added"]
+                if heap_len == batch_size:
+                    if date_added < root_date:
+                        if size_bytes < min_unseen_size:
+                            min_unseen_size = size_bytes
+                    elif date_added > root_date:
+                        evicted = heapreplace(
+                            heap,
+                            (date_added, candidate["source_attachment_key"], neg_index, candidate),
+                        )
+                        evicted_size = evicted[3]["size_bytes"]
+                        if evicted_size < min_unseen_size:
+                            min_unseen_size = evicted_size
+                        root_date, root_key, root_neg_index, _ = heap[0]
+                    else:
+                        source_key = candidate["source_attachment_key"]
+                        if source_key > root_key or (
+                            source_key == root_key and neg_index > root_neg_index
+                        ):
+                            evicted = heapreplace(
+                                heap,
+                                (date_added, source_key, neg_index, candidate),
+                            )
+                            evicted_size = evicted[3]["size_bytes"]
+                            if evicted_size < min_unseen_size:
+                                min_unseen_size = evicted_size
+                            root_date, root_key, root_neg_index, _ = heap[0]
+                        elif size_bytes < min_unseen_size:
+                            min_unseen_size = size_bytes
+                else:
+                    heappush(
+                        heap,
+                        (date_added, candidate["source_attachment_key"], neg_index, candidate),
+                    )
+                    heap_len += 1
+                    if heap_len == batch_size:
+                        root_date, root_key, root_neg_index, _ = heap[0]
+
+        if not heap:
+            return selected, budget_bytes - remaining_bytes
+
+        heap.sort(reverse=True)
+        for _, _, _, candidate in heap:
+            size_bytes = candidate["size_bytes"]
+            if size_bytes <= remaining_bytes:
+                selected.append(candidate)
+                remaining_bytes -= size_bytes
+                if remaining_bytes == 0:
+                    return selected, budget_bytes
+
+        if remaining_bytes < min_unseen_size:
+            return selected, budget_bytes - remaining_bytes
+
+        cutoff_date, cutoff_key, cutoff_neg_index, _ = heap[-1]
+        next_pool: list[tuple[int, dict]] = []
+        if pool is None:
+            for index, candidate in enumerate(candidates):
+                size_bytes = candidate["size_bytes"]
+                if size_bytes <= 0 or size_bytes > remaining_bytes:
+                    continue
+                date_added = candidate["date_added"]
+                if date_added < cutoff_date:
+                    next_pool.append((-index, candidate))
+                elif date_added == cutoff_date:
+                    source_key = candidate["source_attachment_key"]
+                    neg_index = -index
+                    if source_key < cutoff_key or (
+                        source_key == cutoff_key and neg_index < cutoff_neg_index
+                    ):
+                        next_pool.append((neg_index, candidate))
+        else:
+            for neg_index, candidate in pool:
+                size_bytes = candidate["size_bytes"]
+                if size_bytes <= 0 or size_bytes > remaining_bytes:
+                    continue
+                date_added = candidate["date_added"]
+                if date_added < cutoff_date:
+                    next_pool.append((neg_index, candidate))
+                elif date_added == cutoff_date:
+                    source_key = candidate["source_attachment_key"]
+                    if source_key < cutoff_key or (
+                        source_key == cutoff_key and neg_index < cutoff_neg_index
+                    ):
+                        next_pool.append((neg_index, candidate))
+
+        pool = next_pool
+        if not pool:
+            return selected, budget_bytes - remaining_bytes
+
+        if len(pool) <= direct_sort_threshold:
+            tail = [
+                (
+                    candidate["date_added"],
+                    candidate["source_attachment_key"],
+                    neg_index,
+                    candidate,
+                )
+                for neg_index, candidate in pool
+            ]
+            tail.sort(reverse=True)
+            for _, _, _, candidate in tail:
+                size_bytes = candidate["size_bytes"]
+                if size_bytes <= remaining_bytes:
+                    selected.append(candidate)
+                    remaining_bytes -= size_bytes
+                    if remaining_bytes == 0:
+                        break
+            return selected, budget_bytes - remaining_bytes
+
+        batch_size *= 2
 
 
 def web_cache_source_marker(item: dict) -> tuple[str, str]:
@@ -6830,35 +7128,20 @@ def reconcile_zotero_web_cache(
                         parent_key,
                         cleanup_exc,
                     )
-def build_drive_pdf_index(directory: str, stats: dict | None = None) -> tuple[dict, dict, dict, dict, dict]:
-    """Indexa PDFs atuais do drive por nome, caminho relativo e hash."""
-    name_index: dict[str, str] = {}
-    aggressive_index: dict[str, str] = {}
-    path_index: dict[str, str] = {}
-    path_aggressive_index: dict[str, str] = {}
+def build_drive_hash_index(
+    directory: str,
+    pdf_paths: List[str],
+    stats: dict | None = None,
+) -> dict[str, list[dict]]:
+    """Indexa PDFs do drive por hash SHA-256 a partir de uma lista já coletada."""
     hash_index: dict[str, list[dict]] = {}
-
-    temp_stats = {'folder_total_pdfs': 0, 'folder_checked_pdfs': 0}
-    for path in collect_all_pdfs(directory, temp_stats):
+    for path in pdf_paths:
         filename = os.path.basename(path)
         relative_path = relpath_from_root(directory, path)
-        norm = normalize_filename(filename)
-        norm_aggressive = normalize_aggressive(filename)
-        rel_norm = normalize_relative_path_key(relative_path)
-        rel_agg = normalize_relative_path_aggressive_key(relative_path)
-        if norm and norm not in name_index:
-            name_index[norm] = path
-        if norm_aggressive and norm_aggressive not in aggressive_index:
-            aggressive_index[norm_aggressive] = path
-        if rel_norm and rel_norm not in path_index:
-            path_index[rel_norm] = path
-        if rel_agg and rel_agg not in path_aggressive_index:
-            path_aggressive_index[rel_agg] = path
-
         file_hash = compute_sha256(path)
         if not file_hash:
             if stats is not None:
-                stats['recoverable_hash_skips'] += 1
+                stats['recoverable_hash_skips'] = stats.get('recoverable_hash_skips', 0) + 1
             logging.warning("[ZOT->DRIVE] Hash skip recuperável durante índice final: %s", path)
             continue
 
@@ -6872,6 +7155,20 @@ def build_drive_pdf_index(directory: str, stats: dict | None = None) -> tuple[di
             'relative_path': relative_path,
             'mtime': mtime,
         })
+    return hash_index
+
+
+def build_drive_pdf_index(directory: str, stats: dict | None = None) -> tuple[dict, dict, dict, dict, dict]:
+    """Indexa PDFs atuais do drive por nome, caminho relativo e hash."""
+    temp_stats = {'folder_total_pdfs': 0, 'folder_checked_pdfs': 0}
+    pdf_paths = collect_all_pdfs(directory, temp_stats)
+    (
+        name_index,
+        aggressive_index,
+        path_index,
+        path_aggressive_index,
+    ) = build_drive_name_path_indexes(directory, pdf_paths)
+    hash_index = build_drive_hash_index(directory, pdf_paths, stats)
 
     logging.info(
         "[ZOT->DRIVE] Índice final do drive: %d nomes | %d caminhos | %d hashes únicos.",
@@ -6921,12 +7218,20 @@ def materialize_zotero_attachments_to_drive(
     drive_aggressive_index: dict,
     drive_path_index: dict,
     drive_path_aggressive_index: dict,
-    drive_hash_index: dict,
+    drive_hash_index: dict | Callable[[], dict],
     key_to_path: Dict[str, str],
     stats: dict,
     tie_conflicts: list[dict[str, str]],
     ) -> None:
     """Materializa no drive PDFs conhecidos pelo Zotero respeitando caminhos de coleção."""
+    resolved_drive_hash_index: dict | None = None if callable(drive_hash_index) else drive_hash_index
+
+    def get_drive_hash_index() -> dict:
+        nonlocal resolved_drive_hash_index
+        if resolved_drive_hash_index is None:
+            resolved_drive_hash_index = drive_hash_index()
+        return resolved_drive_hash_index
+
     seen_keys: set[str] = set()
     protected_canonical_names: set[str] = set()
     for attachment in attachments:
@@ -6991,7 +7296,8 @@ def materialize_zotero_attachments_to_drive(
             logging.warning("[ZOT->DRIVE] Não foi possível calcular hash da origem local para anexo %s.", key)
             continue
 
-        hash_matches = drive_hash_index.get(local_hash, [])
+        active_drive_hash_index = get_drive_hash_index()
+        hash_matches = active_drive_hash_index.get(local_hash, [])
         if hash_matches:
             drive_entry = max(hash_matches, key=lambda entry: entry.get('mtime', 0.0))
             drive_path = drive_entry['path']
@@ -7032,7 +7338,7 @@ def materialize_zotero_attachments_to_drive(
                     metadata_norm_aggressive = normalize_aggressive(metadata_filename)
                     drive_name_index[metadata_norm] = dest_path
                     drive_aggressive_index[metadata_norm_aggressive] = dest_path
-                    drive_hash_index.setdefault(local_hash, []).append({
+                    active_drive_hash_index.setdefault(local_hash, []).append({
                         'path': dest_path,
                         'filename': metadata_filename,
                         'mtime': os.path.getmtime(dest_path),
@@ -7060,7 +7366,7 @@ def materialize_zotero_attachments_to_drive(
                     data['filename'] = metadata_filename
                     data['title'] = metadata_filename
                 if os.path.basename(local_path) != metadata_filename:
-                    updated_path = rename_local_attachment(zot, key, local_path, metadata_filename)
+                    updated_path = rename_local_attachment(zot, key, local_path, metadata_filename, item=item)
                     if updated_path != local_path:
                         key_to_path[key] = updated_path
                         local_path = updated_path
@@ -7082,7 +7388,7 @@ def materialize_zotero_attachments_to_drive(
                     data['filename'] = drive_name
                     data['title'] = drive_name
                 if os.path.basename(local_path) != drive_name:
-                    updated_path = rename_local_attachment(zot, key, local_path, drive_name)
+                    updated_path = rename_local_attachment(zot, key, local_path, drive_name, item=item)
                     if updated_path != local_path:
                         key_to_path[key] = updated_path
                         local_path = updated_path
@@ -7103,7 +7409,7 @@ def materialize_zotero_attachments_to_drive(
                     drive_aggressive_index[norm_aggressive] = new_path
                     logging.info("[ZOT->DRIVE] Nome de cópia no drive consolidado pelo canônico Zotero: '%s'.", filename)
             elif copy_preferred_name == drive_name:
-                updated_path = rename_local_attachment(zot, key, local_path, drive_name)
+                updated_path = rename_local_attachment(zot, key, local_path, drive_name, item=item)
                 if updated_path != local_path:
                     key_to_path[key] = updated_path
                     stats['renamed_local'] += 1
@@ -7118,7 +7424,7 @@ def materialize_zotero_attachments_to_drive(
                     drive_aggressive_index[norm_aggressive] = new_path
                     logging.info("[ZOT->DRIVE] Drive renomeado pelo Zotero mais recente: '%s'.", filename)
             elif drive_mtime > zotero_mtime:
-                updated_path = rename_local_attachment(zot, key, local_path, drive_name)
+                updated_path = rename_local_attachment(zot, key, local_path, drive_name, item=item)
                 if updated_path != local_path:
                     key_to_path[key] = updated_path
                     stats['renamed_local'] += 1
@@ -7156,7 +7462,7 @@ def materialize_zotero_attachments_to_drive(
                 drive_path_index[rel_norm] = dest_path
             if rel_aggressive:
                 drive_path_aggressive_index[rel_aggressive] = dest_path
-            drive_hash_index.setdefault(local_hash, []).append({
+            active_drive_hash_index.setdefault(local_hash, []).append({
                 'path': dest_path,
                 'filename': filename,
                 'relative_path': desired_relpath,
@@ -8559,6 +8865,24 @@ def write_folder_ledger_if_clean(
     return sync_registered_folders_state(drive_root, collection_by_key)
 
 
+def nonempty_directory_paths_from_files(root: str | Path, file_paths: List[str]) -> list[str]:
+    """Deriva diretórios relativos que contêm PDFs a partir de uma lista de caminhos já coletada."""
+    root_abs = os.path.abspath(str(root))
+    discovered: set[str] = set()
+    for file_path in file_paths:
+        if not file_path or not file_path.lower().endswith('.pdf'):
+            continue
+        parent_dir = os.path.dirname(os.path.abspath(file_path))
+        relative_dir = relpath_from_root(root_abs, parent_dir)
+        if not relative_dir or relative_dir == '.' or relative_dir == '..' or relative_dir.startswith('../'):
+            continue
+        parts = [part for part in relative_dir.split('/') if part]
+        if any(_is_skipped_drive_dir(part) for part in parts):
+            continue
+        discovered.add(relative_dir)
+    return sorted(discovered, key=lambda value: (value.count('/'), value.casefold()))
+
+
 def collect_nonempty_directory_paths(root: str | Path) -> list[str]:
     """Lista diretórios relativos que contêm PDFs, ignorando pastas ocultas e notas do vault."""
     root = os.path.abspath(str(root))
@@ -8566,7 +8890,7 @@ def collect_nonempty_directory_paths(root: str | Path) -> list[str]:
         return []
     discovered: set[str] = set()
     for current_root, dirnames, filenames in os.walk(root):
-        dirnames[:] = [name for name in dirnames if not name.startswith('.') and name not in {'__pycache__'}]
+        dirnames[:] = [name for name in dirnames if not _is_skipped_drive_dir(name)]
         relative_dir = relpath_from_root(root, current_root)
         has_pdfs = any(name.lower().endswith('.pdf') for name in filenames)
         if has_pdfs and relative_dir != '.':
@@ -8580,11 +8904,17 @@ def ensure_drive_content_collections(
     collection_by_key: dict[str, dict],
     collection_path_to_key: dict[str, str],
     stats: dict,
+    drive_scan: 'DriveScan | None' = None,
 ) -> bool:
     """Cria coleções Zotero ausentes para pastas não vazias já existentes no drive."""
     stats.setdefault('created_zotero_collections_from_drive', 0)
     changed = False
-    for relative_path in collect_nonempty_directory_paths(drive_root):
+    relative_dirs = (
+        nonempty_directory_paths_from_files(drive_root, drive_scan.paths())
+        if drive_scan is not None
+        else collect_nonempty_directory_paths(drive_root)
+    )
+    for relative_path in relative_dirs:
         normalized = normalize_relative_path_key(relative_path)
         if not normalized or normalized in collection_path_to_key:
             continue
@@ -9452,6 +9782,7 @@ def run_recover_orphans_mode(dry_run: bool = False) -> None:
         'downloaded_zotero': 0,
         'renamed_webdav': 0,
         'moved_drive_files_to_collection': 0,
+        'recoverable_hash_skips': 0,
     }
     (all_attachments, existing_filenames, existing_filenames_aggressive) = collect_all_attachments(
         zot,
@@ -9466,7 +9797,14 @@ def run_recover_orphans_mode(dry_run: bool = False) -> None:
     parent_items = collect_all_bibliographic_items(zot, stats, refresh=False, read_only=True)
     parent_items_by_key = build_item_by_key(parent_items)
     
-    drive_name_index, drive_aggressive_index, drive_path_index, drive_path_aggressive_index, drive_hash_index = build_drive_pdf_index(TARGET_FOLDER, stats)
+    drive_scan = DriveScan(TARGET_FOLDER, stats)
+    drive_paths = drive_scan.paths()
+    (
+        drive_name_index,
+        drive_aggressive_index,
+        drive_path_index,
+        drive_path_aggressive_index,
+    ) = build_drive_name_path_indexes(TARGET_FOLDER, drive_paths)
     
     key_to_path: Dict[str, str] = {}
     
@@ -9505,7 +9843,7 @@ def run_recover_orphans_mode(dry_run: bool = False) -> None:
         drive_aggressive_index,
         drive_path_index,
         drive_path_aggressive_index,
-        drive_hash_index,
+        lambda: build_drive_hash_index(TARGET_FOLDER, drive_paths, stats),
         key_to_path,
         stats,
         tie_conflicts,
@@ -9626,20 +9964,58 @@ def ensure_single_instance() -> None:
 def get_registered_folders(target_folder: str) -> dict[str, str]:
     return load_folder_ledger(target_folder)
 
-def preprocess_drive_duplicate_folders(target_folder: str, stats: dict) -> None:
+def preprocess_drive_duplicate_folders(
+    target_folder: str,
+    stats: dict,
+    drive_scan: 'DriveScan | None' = None,
+) -> None:
     import shutil
     logging.info("[DEDUP-FOLDER] Verificando pastas duplicadas no Drive...")
+    if not target_folder or not os.path.isdir(target_folder):
+        return
     registered_folders = get_registered_folders(target_folder)
     registered_paths = set(registered_folders.values())
-    
+
     _get_core_name = normalize_duplicate_collection_core_name
 
-    for root, dirs, files in os.walk(target_folder, topdown=False):
-        if '.obsidian' in root or '.git' in root or 'trash' in root:
-            continue
+    walked_dirs: list[tuple[str, list[str]]] = []
+    pdf_counts_by_dir: dict[str, int] = {}
+    pdf_entries: List[Tuple[float, str]] = []
+
+    try:
+        for root, dirnames, filenames in os.walk(target_folder):
+            dirnames[:] = [name for name in dirnames if not _is_skipped_drive_dir(name)]
+            walked_dirs.append((root, list(dirnames)))
+            pdf_count = 0
+            for name in filenames:
+                if not name.lower().endswith('.pdf'):
+                    continue
+                pdf_count += 1
+                if drive_scan is not None:
+                    file_path = os.path.join(root, name)
+                    try:
+                        mtime = os.path.getmtime(file_path)
+                    except OSError as exc:
+                        logging.warning("[SCAN] Não foi possível ler mtime de '%s': %s", file_path, exc)
+                        continue
+                    pdf_entries.append((mtime, file_path))
+            pdf_counts_by_dir[root] = pdf_count
+    except FileNotFoundError:
+        logging.error("A pasta alvo não foi encontrada: %s", target_folder)
+        return
+    except PermissionError:
+        logging.error("Sem permissão para acessar a pasta: %s", target_folder)
+        return
+    except Exception as exc:
+        logging.error("Erro ao varrer a pasta '%s': %s", target_folder, exc)
+        return
+
+    mutated = False
+    for root, dirs in reversed(walked_dirs):
         groups = {}
         for d in dirs:
-            if d.startswith('.'): continue
+            if d.startswith('.'):
+                continue
             core = _get_core_name(d)
             if core:
                 groups.setdefault(core, []).append(d)
@@ -9648,11 +10024,18 @@ def preprocess_drive_duplicate_folders(target_folder: str, stats: dict) -> None:
                 canon_dir = None
                 canon_score = -1
                 for d in dup_dirs:
-                    full_rel_path = relpath_from_root(target_folder, os.path.join(root, d))
+                    dir_full_path = os.path.join(root, d)
+                    full_rel_path = relpath_from_root(target_folder, dir_full_path)
                     score = 0
                     if full_rel_path in registered_paths:
                         score += 1000
-                    pdf_count = len([f for f in os.listdir(os.path.join(root, d)) if f.lower().endswith('.pdf')])
+                    if dir_full_path in pdf_counts_by_dir:
+                        pdf_count = pdf_counts_by_dir[dir_full_path]
+                    else:
+                        try:
+                            pdf_count = len([f for f in os.listdir(dir_full_path) if f.lower().endswith('.pdf')])
+                        except OSError:
+                            pdf_count = 0
                     score += pdf_count
                     if score > canon_score:
                         canon_score = score
@@ -9668,31 +10051,51 @@ def preprocess_drive_duplicate_folders(target_folder: str, stats: dict) -> None:
                             if os.path.isfile(src_item) and item.lower().endswith('.pdf'):
                                 if not os.path.exists(dst_item):
                                     shutil.move(src_item, dst_item)
+                                    mutated = True
                                 else:
                                     src_hash = compute_sha256(src_item)
                                     dst_hash = compute_sha256(dst_item)
                                     if src_hash and src_hash == dst_hash:
-                                        if not quarantine_file(
+                                        if quarantine_file(
                                             src_item,
                                             action="folder_dedup_same_hash",
                                             reason="same_hash_in_canonical_folder",
                                             kept_path=dst_item,
                                             file_hash=src_hash,
                                         ):
+                                            mutated = True
+                                        else:
                                             logging.warning("[DEDUP-FOLDER] Quarentena falhou; '%s' mantido.", src_item)
                                     else:
                                         base, ext = os.path.splitext(item)
                                         shutil.move(src_item, os.path.join(canon_full_path, f"{base} (cópia){ext}"))
+                                        mutated = True
                             elif os.path.isfile(src_item) and not os.path.exists(dst_item):
                                 shutil.move(src_item, dst_item)
+                                mutated = True
                         try:
                             remaining = os.listdir(dup_full_path)
                             if not remaining or all(f.startswith('.') for f in remaining):
                                 shutil.rmtree(dup_full_path)
+                                mutated = True
                                 stats.setdefault('pruned_drive_duplicates', 0)
                                 stats['pruned_drive_duplicates'] += 1
                         except Exception:
                             pass
+
+    if drive_scan is not None:
+        if mutated:
+            drive_scan.invalidate()
+        else:
+            if pdf_entries:
+                pdf_entries.sort(key=lambda x: x[0], reverse=True)
+                stats['folder_total_pdfs'] = len(pdf_entries)
+                stats['folder_checked_pdfs'] = len(pdf_entries)
+                logging.info("[SCAN] PDFs encontrados: %d", len(pdf_entries))
+                drive_scan.replace([path for _, path in pdf_entries])
+            else:
+                logging.info("[SCAN] Nenhum PDF encontrado em %s.", target_folder)
+                drive_scan.replace([])
 
 def run_sync_mode(notification_policy: dict | None = None):
     """Executa a sincronização observando API do Zotero, drive montado e storage local."""
@@ -9792,11 +10195,12 @@ def run_sync_mode(notification_policy: dict | None = None):
 
     # 0.5. Deduplicação e renomeio PRÉVIO de Pastas e Arquivos do Drive
     print("\nExecutando deduplicação e renomeio prévio no Drive...")
-    preprocess_drive_duplicate_folders(TARGET_FOLDER, stats)
-    
     drive_scan = DriveScan(TARGET_FOLDER, stats)
+    preprocess_drive_duplicate_folders(TARGET_FOLDER, stats, drive_scan=drive_scan)
     if os.path.isdir(TARGET_FOLDER):
-        drive_scan.replace(preprocess_drive_copy_variants(drive_scan.paths(), stats))
+        drive_scan.replace(
+            preprocess_drive_copy_variants(drive_scan.paths(), stats, trust_existing=True)
+        )
 
     # 1. Conectar ao Zotero
     try:
@@ -9915,6 +10319,7 @@ def run_sync_mode(notification_policy: dict | None = None):
         collection_by_key,
         collection_path_to_key,
         stats,
+        drive_scan=drive_scan,
     ):
         snapshot_dirty = True
         collections = fetch_zotero_collections(zot)
@@ -10103,7 +10508,10 @@ def run_sync_mode(notification_policy: dict | None = None):
                     if local_hash and webdav_hash and local_hash == webdav_hash:
                         # CASO 1: nome ok, conteúdo igual → já sincronizado
                         if relative_drive_path != desired_relpath:
-                            file_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
+                            relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
+                            if relocated_path != file_path:
+                                file_path = relocated_path
+                                drive_scan.invalidate()
                         logging.info("[CASO 1] '%s' já sincronizado (key=%s).", relative_drive_path, zotero_key)
                         stats['skipped'] += 1
                         stats['hash_matches'] += 1
@@ -10123,7 +10531,10 @@ def run_sync_mode(notification_policy: dict | None = None):
                             logging.warning("[CASO 2] Falha ao atualizar storage local de '%s': %s", file_name, exc)
                             stats['errors'] += 1
                         if relative_drive_path != desired_relpath:
-                            file_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
+                            relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
+                            if relocated_path != file_path:
+                                file_path = relocated_path
+                                drive_scan.invalidate()
                         stats['skipped'] += 1
                         continue
 
@@ -10145,7 +10556,10 @@ def run_sync_mode(notification_policy: dict | None = None):
                         if new_local:
                             register_local_hash(hash_index, key_to_path, zotero_key, new_local, nome_info)
                     if relative_drive_path != desired_relpath:
-                        file_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
+                        relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
+                        if relocated_path != file_path:
+                            file_path = relocated_path
+                            drive_scan.invalidate()
                     stats['skipped'] += 1
                     continue
 
@@ -10223,6 +10637,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                                 entry,
                                 key_to_path,
                                 stats,
+                                item=attachment_item,
                             )
                             if updated_path != canonical_path:
                                 canonical_path = updated_path
@@ -10243,6 +10658,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                             file_hash,
                             stats,
                             "[CASO 3] Drive atualizado para nome canônico por metadados: '%s'.",
+                            drive_scan=drive_scan,
                         )
                         canonical_name = metadata_name
                         metadata_canonical_applied = True
@@ -10260,6 +10676,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                                 entry,
                                 key_to_path,
                                 stats,
+                                item=attachment_item,
                             )
                             if updated_path != canonical_path:
                                 snapshot_dirty = True
@@ -10271,6 +10688,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                             file_hash,
                             stats,
                             "[CASO 3] Nome de cópia no drive consolidado para canônico do Zotero: '%s'.",
+                            drive_scan=drive_scan,
                         )
                         canonical_name = zotero_name
                     elif copy_preferred_name == webdav_name:
@@ -10282,6 +10700,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                             entry,
                             key_to_path,
                             stats,
+                            item=attachment_item,
                             entry_info=entry_info,
                             update_entry_info=True,
                             log_message="[CASO 3] Zotero atualizado para nome não-cópia do drive: '%s'.",
@@ -10298,6 +10717,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                             entry,
                             key_to_path,
                             stats,
+                            item=attachment_item,
                             entry_info=entry_info,
                             update_entry_info=True,
                             log_message="[CASO 3] Zotero atualizado para o nome mais recente do drive: '%s'.",
@@ -10309,6 +10729,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                         if canonical_drive_path != file_path and os.path.exists(canonical_drive_path):
                             if delete_redundant_webdav_duplicate(canonical_drive_path, file_path, canonical_hash=file_hash):
                                 stats['pruned_drive_duplicates'] += 1
+                                drive_scan.invalidate()
                     elif zotero_mtime > webdav_mtime:
                         if local_copy_name != zotero_name:
                             updated_path = _rename_caso3_local_attachment(
@@ -10319,6 +10740,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                                 entry,
                                 key_to_path,
                                 stats,
+                                item=attachment_item,
                             )
                             if updated_path != canonical_path:
                                 snapshot_dirty = True
@@ -10330,6 +10752,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                             file_hash,
                             stats,
                             "[CASO 3] Drive atualizado para o nome mais recente do Zotero: '%s'.",
+                            drive_scan=drive_scan,
                         )
                     else:
                         stats['mtime_ties'] += 1
@@ -10483,6 +10906,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                         file_name = os.path.basename(file_path)
                         norm_local = normalize_filename(file_name)
                         norm_local_aggressive = normalize_aggressive(file_name)
+                        drive_scan.invalidate()
                     info['original'] = file_name
 
                 existing_filenames[norm_local] = info
@@ -10578,7 +11002,13 @@ def run_sync_mode(notification_policy: dict | None = None):
             logging.warning("[TAG] Falha ao limpar tags de revisão antigas: %s", exc)
 
         logging.info("[ZOT->DRIVE] Iniciando reconciliação Zotero -> drive para anexos ausentes.")
-        drive_name_index, drive_aggressive_index, drive_path_index, drive_path_aggressive_index, drive_hash_index = build_drive_pdf_index(TARGET_FOLDER, stats)
+        drive_paths = drive_scan.paths()
+        (
+            drive_name_index,
+            drive_aggressive_index,
+            drive_path_index,
+            drive_path_aggressive_index,
+        ) = build_drive_name_path_indexes(TARGET_FOLDER, drive_paths)
         before_materialize_canonical = stats['canonical_attachment_names']
         before_materialize_renamed = stats['renamed_local']
         materialize_zotero_attachments_to_drive(
@@ -10590,7 +11020,7 @@ def run_sync_mode(notification_policy: dict | None = None):
             drive_aggressive_index,
             drive_path_index,
             drive_path_aggressive_index,
-            drive_hash_index,
+            lambda: build_drive_hash_index(TARGET_FOLDER, drive_paths, stats),
             key_to_path,
             stats,
             tie_conflicts,
