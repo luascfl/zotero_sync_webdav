@@ -57,5 +57,95 @@ class TestFolderDeduplication(unittest.TestCase):
         self.assertEqual(len(quarantined), 1)
         self.assertTrue(quarantined[0].endswith("_test.pdf"))
 
+    def test_skips_hidden_and_auxiliary_directories_without_descending(self):
+        for rel in (
+            ".obsidian/plugins/a/deep",
+            ".git/objects/pack",
+            "trash/old/nested",
+            "__pycache__/sub",
+            "Colecao A",
+        ):
+            os.makedirs(os.path.join(self.test_dir, rel), exist_ok=True)
+        with open(os.path.join(self.test_dir, "Colecao A", "doc.pdf"), "wb") as f:
+            f.write(b"pdf")
+
+        visited_roots = []
+        real_walk = os.walk
+
+        def tracking_walk(top, *args, **kwargs):
+            for root, dirnames, filenames in real_walk(top, *args, **kwargs):
+                visited_roots.append(root)
+                yield root, dirnames, filenames
+
+        stats = {}
+        scan = zsync.DriveScan(self.test_dir, stats)
+        with patch.object(zsync.os, "walk", side_effect=tracking_walk):
+            preprocess_drive_duplicate_folders(self.test_dir, stats, drive_scan=scan)
+
+        self.assertEqual(len(visited_roots), 2)
+        for visited in visited_roots:
+            self.assertNotIn(".obsidian", visited)
+            self.assertNotIn(".git", visited)
+            self.assertNotIn("trash", visited)
+            self.assertNotIn("__pycache__", visited)
+
+    def test_seeds_drive_scan_with_mtime_sorted_pdfs_and_stats_without_extra_walk(self):
+        col_a = os.path.join(self.test_dir, "Colecao A")
+        col_b = os.path.join(self.test_dir, "Colecao B")
+        os.makedirs(col_a)
+        os.makedirs(col_b)
+        older = os.path.join(col_a, "older.pdf")
+        newer = os.path.join(col_b, "newer.pdf")
+        with open(older, "wb") as f:
+            f.write(b"old")
+        with open(newer, "wb") as f:
+            f.write(b"new")
+        os.utime(older, (1000, 1000))
+        os.utime(newer, (2000, 2000))
+
+        stats = {}
+        scan = zsync.DriveScan(self.test_dir, stats)
+        with (
+            patch.object(zsync.os, "walk", wraps=os.walk) as mock_walk,
+            patch.object(zsync.os, "listdir", wraps=os.listdir) as mock_listdir,
+            patch.object(zsync, "collect_all_pdfs", side_effect=AssertionError("should not re-walk")),
+        ):
+            preprocess_drive_duplicate_folders(self.test_dir, stats, drive_scan=scan)
+            paths = scan.paths()
+
+        self.assertEqual(mock_walk.call_count, 1)
+        self.assertEqual(mock_listdir.call_count, 0)
+        self.assertEqual(paths, [newer, older])
+        self.assertEqual(stats["folder_total_pdfs"], 2)
+        self.assertEqual(stats["folder_checked_pdfs"], 2)
+
+    def test_invalidates_drive_scan_when_duplicate_folders_merge(self):
+        import json
+
+        dir1 = os.path.join(self.test_dir, "PS0018 - Psicologia")
+        dir2 = os.path.join(self.test_dir, "Psicologia")
+        os.makedirs(dir1)
+        os.makedirs(dir2)
+        pdf1 = os.path.join(dir1, "existing.pdf")
+        pdf2 = os.path.join(dir2, "moved.pdf")
+        with open(pdf1, "wb") as f:
+            f.write(b"one")
+        with open(pdf2, "wb") as f:
+            f.write(b"two")
+        with open(os.path.join(self.test_dir, ".zotero_folders.json"), "w") as f:
+            json.dump({"KEY1": "PS0018 - Psicologia"}, f)
+
+        stats = {}
+        scan = zsync.DriveScan(self.test_dir, stats)
+        preprocess_drive_duplicate_folders(self.test_dir, stats, drive_scan=scan)
+
+        self.assertFalse(os.path.exists(dir2))
+        post_merge_paths = scan.paths()
+        self.assertEqual(scan.scans, 1)
+        self.assertCountEqual(
+            post_merge_paths,
+            [pdf1, os.path.join(dir1, "moved.pdf")],
+        )
+
 if __name__ == '__main__':
     unittest.main()
