@@ -175,6 +175,36 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                 saveTx: async () => {},
             };
 
+            function makeNsIFile(initialPath) {
+                if (typeof initialPath !== "string" || !path.isAbsolute(initialPath)) {
+                    throw new Error("NS_ERROR_FILE_UNRECOGNIZED_PATH");
+                }
+                let currentPath = initialPath;
+                return {
+                    get path() { return currentPath; },
+                    get leafName() { return path.basename(currentPath); },
+                    get parent() {
+                        const parentPath = path.dirname(currentPath);
+                        return parentPath === currentPath ? null : makeNsIFile(parentPath);
+                    },
+                    exists() {
+                        try { fs.statSync(currentPath); return true; } catch (_e) { return false; }
+                    },
+                    isSymlink() {
+                        try { return fs.lstatSync(currentPath).isSymbolicLink(); } catch (_e) { return false; }
+                    },
+                    isFile() {
+                        try { return fs.statSync(currentPath).isFile(); } catch (_e) { return false; }
+                    },
+                    isDirectory() {
+                        try { return fs.statSync(currentPath).isDirectory(); } catch (_e) { return false; }
+                    },
+                    normalize() {
+                        currentPath = fs.realpathSync(currentPath);
+                    },
+                };
+            }
+
             const endpoints = {};
             const Zotero = {
                 debug: (msg) => debugLogs.push(String(msg)),
@@ -183,6 +213,7 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                 Libraries: { userLibraryID: 1 },
                 Server: { Endpoints: endpoints },
                 File: {
+                    pathToFile: (p) => makeNsIFile(p),
                     getContentsAsync: async (p) => fs.promises.readFile(p, "utf8"),
                     putContentsAsync: async (p, content) => {
                         await fs.promises.mkdir(path.dirname(p), { recursive: true, mode: 0o700 });
@@ -351,7 +382,10 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                 try {
                     const stagingDir = path.join(fakeHome, ".cache", "zotero_sync_webdav", "logs", "desktop-import-staging");
                     const stagedPdf = path.join(stagingDir, "zotero-import-abc", "canary.pdf");
+                    fs.mkdirSync(path.dirname(stagedPdf), { recursive: true });
+                    fs.writeFileSync(stagedPdf, "%PDF-1.7\\n%canary\\n");
                     const outsidePdf = path.join(fakeHome, "canary.pdf");
+                    fs.writeFileSync(outsidePdf, "%PDF-1.7\\n%outside\\n");
                     const traversalPdf = path.join(stagingDir, "..", "..", "canary.pdf");
 
                     // --- Acceptance Criteria Proof Checks ---
@@ -417,12 +451,12 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                     const outsideImport = await sendRequest(port, "/zoteroSyncRecognize/import",
                         { "Content-Type": "application/json", "X-Zotero-Sync-Token": token },
                         { filePath: outsidePdf, autoRecognize: false });
-                    assert.strictEqual(outsideImport.status, 403);
+                    assert.strictEqual(outsideImport.status, 400);
 
                     const traversalImport = await sendRequest(port, "/zoteroSyncRecognize/import",
                         { "Content-Type": "application/json", "X-Zotero-Sync-Token": token },
                         { filePath: traversalPdf, autoRecognize: false });
-                    assert.strictEqual(traversalImport.status, 403);
+                    assert.strictEqual(traversalImport.status, 400);
 
                     // None of the blocked calls may have reached side-effecting operations.
                     assert.strictEqual(calls.importFromFile.length, 0);
@@ -442,7 +476,7 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                         { filePath: stagedPdf, autoRecognize: false });
                     assert.strictEqual(okImport.status, 200);
                     assert.strictEqual(calls.importFromFile.length, 1);
-                    assert.strictEqual(calls.importFromFile[0].file, stagedPdf);
+                    assert.strictEqual(calls.importFromFile[0].file, fs.realpathSync(stagedPdf));
 
                     const okRecognize = await sendRequest(port, "/zoteroSyncRecognize/recognize",
                         { "Content-Type": "application/json", "X-Zotero-Sync-Token": token },
@@ -513,7 +547,9 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                         "Somente anexos standalone podem ser descartados"
                     );
 
-                    assert(errorLogs.length >= errorLogsBefore + 4, "Zotero.logError must record thrown errors");
+                    // 5xx errors (503 on /ping, 500 non-Error on /recognize, 500 Error on /discard)
+                    // must be logged via Zotero.logError; 4xx client errors (422) must not be logged.
+                    assert.strictEqual(errorLogs.length, errorLogsBefore + 3, "Zotero.logError must record 5xx thrown errors only");
 
                     // 4. removeEndpoints / shutdown cleanup removes all four registered routes.
                     sandbox.shutdown();
