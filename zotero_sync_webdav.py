@@ -5554,16 +5554,22 @@ def build_local_storage_index(existing_filenames: Dict[str, dict]) -> Tuple[Dict
 
 def build_unindexed_local_storage_hashes(indexed_paths: dict[str, str]) -> set[str]:
     """Localiza anexos recém-importados que ainda não chegaram à API do Zotero."""
-    indexed = {os.path.realpath(path) for path in indexed_paths.values()}
     hashes: set[str] = set()
     if not os.path.isdir(LOCAL_COPY_DIR):
         return hashes
 
+    indexed: set[str] | None = None
     for entry in os.scandir(LOCAL_COPY_DIR):
         if not entry.is_dir():
             continue
+        if entry.name in indexed_paths:
+            continue
         local_file = get_latest_pdf_path(entry.path)
-        if not local_file or os.path.realpath(local_file) in indexed:
+        if not local_file:
+            continue
+        if indexed is None:
+            indexed = {os.path.realpath(path) for path in indexed_paths.values()}
+        if os.path.realpath(local_file) in indexed:
             continue
         file_hash = compute_sha256(local_file)
         if file_hash:
@@ -10278,8 +10284,18 @@ def run_sync_mode(notification_policy: dict | None = None):
     attachment_items_by_key = build_item_by_key(all_attachments)
 
 
-    hash_index, key_to_path = build_local_storage_index(existing_filenames)
-    unindexed_local_hashes = build_unindexed_local_storage_hashes(key_to_path)
+    key_to_path: Dict[str, str] = {}
+    hash_index: Dict[str, List[dict]] | None = None
+    unindexed_local_hashes: set[str] | None = None
+
+    def ensure_local_hash_indexes() -> Tuple[Dict[str, List[dict]], set[str]]:
+        nonlocal hash_index, unindexed_local_hashes
+        if hash_index is None or unindexed_local_hashes is None:
+            built_hash_index, built_key_to_path = build_local_storage_index(existing_filenames)
+            key_to_path.update(built_key_to_path)
+            hash_index = built_hash_index
+            unindexed_local_hashes = build_unindexed_local_storage_hashes(key_to_path)
+        return hash_index, unindexed_local_hashes
     drive_name_index_fast, drive_aggressive_index_fast, drive_path_index_fast, drive_path_aggressive_index_fast = build_drive_name_path_indexes(TARGET_FOLDER, drive_scan.paths())
     ambiguous_drive_names = find_ambiguous_drive_names(drive_scan.paths(), TARGET_FOLDER)
     stats['ambiguous_drive_names'] = len(ambiguous_drive_names)
@@ -10431,7 +10447,13 @@ def run_sync_mode(notification_policy: dict | None = None):
                 desired_relpath = nome_info.get('relative_path') or desired_location['relative_path']
                 desired_drive_path = os.path.join(TARGET_FOLDER, *desired_relpath.split('/'))
                 desired_collection_key = desired_location['collection_key']
-                local_file = get_latest_pdf_path(local_dir)
+                local_file = key_to_path.get(zotero_key)
+                if not local_file or not os.path.exists(local_file):
+                    local_file = get_latest_pdf_path(local_dir)
+                    if local_file and os.path.exists(local_file):
+                        key_to_path[zotero_key] = local_file
+                    else:
+                        key_to_path.pop(zotero_key, None)
 
                 if local_file and os.path.exists(local_file):
                     # Temos cópia local — compara hash para detectar atualização de conteúdo
@@ -10466,7 +10488,10 @@ def run_sync_mode(notification_policy: dict | None = None):
                         try:
                             shutil.copy2(file_path, local_file)
                             set_cached_hash(local_file, webdav_hash, HASH_CACHE)
-                            register_local_hash(hash_index, key_to_path, zotero_key, local_file, nome_info)
+                            if hash_index is not None:
+                                register_local_hash(hash_index, key_to_path, zotero_key, local_file, nome_info)
+                            else:
+                                key_to_path[zotero_key] = local_file
                             stats['local_copies'] += 1
                             stats['updated_content'] += 1
                             logging.info("[CASO 2] Storage local atualizado: '%s'.", local_file)
@@ -10497,7 +10522,10 @@ def run_sync_mode(notification_policy: dict | None = None):
                         stats['local_copies'] += 1
                         new_local = get_latest_pdf_path(local_dir)
                         if new_local:
-                            register_local_hash(hash_index, key_to_path, zotero_key, new_local, nome_info)
+                            if hash_index is not None:
+                                register_local_hash(hash_index, key_to_path, zotero_key, new_local, nome_info)
+                            else:
+                                key_to_path[zotero_key] = new_local
                     if relative_drive_path != desired_relpath:
                         relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
                         if relocated_path != file_path:
@@ -10518,7 +10546,8 @@ def run_sync_mode(notification_policy: dict | None = None):
                     "[LOCAL] arquivo='%s' | norm='%s' | norm_agg='%s' | hash=%s",
                     file_name, norm_local, norm_local_aggressive, file_hash,
                 )
-            if file_hash in unindexed_local_hashes:
+            local_hash_index, local_unindexed_hashes = ensure_local_hash_indexes()
+            if file_hash in local_unindexed_hashes:
                 logging.info(
                     "[CASO 4] '%s' já foi importado no storage local e aguarda sincronização da API. "
                     "Ignorando para não criar uma cópia duplicada.",
@@ -10528,7 +10557,7 @@ def run_sync_mode(notification_policy: dict | None = None):
                 continue
 
 
-            hash_matches = hash_index.get(file_hash, [])
+            hash_matches = local_hash_index.get(file_hash, [])
             if hash_matches:
                 # CASO 3: hash encontrado, nome diferente → reconciliar nomes pelo mtime
                 entry = choose_hash_match_entry(
