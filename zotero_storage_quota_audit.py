@@ -299,8 +299,10 @@ def main() -> None:
     storage_settings = get_desktop_storage_settings()
     zot = zsync.connect_zotero_client()
     stats: dict = {}
-    attachments, _, _ = zsync.collect_all_attachments(zot, stats)
-    parents = zsync.build_item_by_key(zsync.collect_all_bibliographic_items(zot, stats))
+    attachments, _, _ = zsync.collect_all_attachments(zot, stats, read_only=True, include_indexes=False)
+    parents = zsync.build_item_by_key(
+        zsync.collect_all_bibliographic_items(zot, stats, refresh=False, read_only=True)
+    )
     rows = [build_attachment_audit_row(item, parents, storage_settings) for item in attachments]
     summary = summarize_rows(rows, storage_settings)
 
