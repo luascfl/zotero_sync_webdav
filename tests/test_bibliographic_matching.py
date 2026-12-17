@@ -1015,7 +1015,8 @@ class BibliographicMatchingTests(unittest.TestCase):
 
     def test_desktop_recognizer_bootstrap_has_fallback_parent_flow(self):
         bootstrap = Path("zotero_sync_recognizer/bootstrap.js").read_text(encoding="utf-8")
-        self.assertIn("createFallbackParent", bootstrap)
+        self.assertIn("prepareFallbackParent", bootstrap)
+        self.assertIn("saveFallbackParentPair", bootstrap)
         self.assertIn("fallbackParents", bootstrap)
 
     def test_desktop_recognizer_can_create_fallback_without_metadata_recognition(self):

@@ -458,28 +458,6 @@ async function saveFallbackParentPair(parentItem, item, useSave) {
 	}
 }
 
-async function createFallbackParent(item) {
-	let parentItem = prepareFallbackParent(item);
-	if (!parentItem) {
-		return null;
-	}
-	let canUseTransaction = Boolean(
-		Zotero.DB
-		&& typeof Zotero.DB.executeTransaction == "function"
-		&& typeof parentItem.save == "function"
-		&& typeof item.save == "function"
-	);
-	if (canUseTransaction) {
-		await Zotero.DB.executeTransaction(async () => {
-			await saveFallbackParentPair(parentItem, item, true);
-		});
-	}
-	else {
-		await saveFallbackParentPair(parentItem, item, false);
-	}
-	return parentItem;
-}
-
 async function revealItems(items) {
 	if (!items.length) {
 		return;
