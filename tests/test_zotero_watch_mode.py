@@ -85,6 +85,29 @@ class ZoteroWatchModeTests(unittest.TestCase):
         self.assertTrue(retry_policy["announce_start"], "a notificação do primeiro ciclo não foi consumida")
         self.assertEqual(mock_sleep.call_count, 2)
 
+    def test_loop_survives_fatal_sync_abort_keeps_first_cycle_and_logs_zsw_sys_003(self):
+        with patch.object(zsync, "is_zotero_running", side_effect=[True, True, True, True, False]):
+            with patch.object(
+                zsync, "run_sync_mode", side_effect=[SystemExit(1), None]
+            ) as mock_run_sync_mode:
+                with patch.object(zsync, "log_event") as mock_log_event:
+                    with patch("time.sleep") as mock_sleep:
+                        zsync.run_open_zotero_sync_loop(9)
+
+        first_policy = mock_run_sync_mode.call_args_list[0].kwargs["notification_policy"]
+        retry_policy = mock_run_sync_mode.call_args_list[1].kwargs["notification_policy"]
+        self.assertTrue(first_policy["announce_start"])
+        self.assertTrue(first_policy["completion"])
+        self.assertTrue(retry_policy["announce_start"])
+        self.assertTrue(retry_policy["completion"])
+        mock_log_event.assert_called_once_with(
+            "ZSW-SYS-003",
+            "Sync terminou com código %s; o watcher continua e tenta de novo em %ds.",
+            1,
+            9,
+        )
+        mock_sleep.assert_has_calls([call(9), call(9)])
+
     def test_busy_lock_is_still_a_systemexit_with_code_1_for_the_standalone_command(self):
         error = zsync.SyncLockBusy()
         self.assertIsInstance(error, SystemExit)

@@ -255,7 +255,9 @@ class LocalStorageReconciliationTests(unittest.TestCase):
                     extra_patches=[patch.object(zsync, "probe_pdf_content_read", return_value=False)],
                 ),
             ):
-                zsync.run_sync_mode()
+                with self.assertRaises(SystemExit) as raised:
+                    zsync.run_sync_mode()
+            self.assertEqual(raised.exception.code, 1)
 
         mock_build_idx.assert_not_called()
         mock_build_unidx.assert_not_called()

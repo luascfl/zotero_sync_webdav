@@ -586,6 +586,37 @@ class SyncStatusTests(unittest.TestCase):
             [{"action": "reveal", "path": str(logs_dir)}],
         )
 
+    def test_finalize_execution_publishes_failed_sync_outcome_to_status_file(self):
+        stats = {"added": 0, "skipped": 0, "errors": 0}
+        zsync.record_sync_error(stats, "Mount rclone sem leitura")
+        outcome = zsync.SyncOutcome(
+            terminal_state="failed",
+            exit_code=1,
+            stage="Falha ao ler conteúdo do mount",
+            error_message="Mount rclone sem leitura",
+            notification_urgency="critical",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            status_file = Path(temp_dir) / "sync_status.json"
+            with (
+                patch.object(zsync, "SYNC_STATUS_FILE", str(status_file)),
+                patch.object(zsync, "LOG_FILE_PATH", None),
+                patch.object(zsync, "update_pending_import_queue_files"),
+                patch.object(zsync, "send_completion_notification") as mock_notify,
+            ):
+                returned = zsync.finalize_execution(stats, outcome=outcome)
+
+            snapshot = json.loads(status_file.read_text(encoding="utf-8"))
+
+        self.assertEqual(returned, outcome)
+        self.assertEqual(snapshot["schemaVersion"], 1)
+        self.assertEqual(snapshot["state"], "failed")
+        self.assertEqual(snapshot["stage"], "Falha ao ler conteúdo do mount")
+        self.assertGreaterEqual(snapshot["counts"]["errors"], 1)
+        self.assertEqual(snapshot["lastError"], "Mount rclone sem leitura")
+        self.assertIn("completedAt", snapshot)
+        mock_notify.assert_called_once_with(stats, None, outcome=outcome)
+
 
 class StatusWindowAccessibilityTests(unittest.TestCase):
     """Verify WCAG 2.2 language, progress labeling, and ARIA live regions in bootstrap.js."""

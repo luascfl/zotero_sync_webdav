@@ -53,6 +53,7 @@ import getpass
 import hashlib
 import heapq
 from collections import Counter
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from operator import itemgetter
 import io
@@ -254,6 +255,12 @@ REVIEW_DUPLICATE_TAG = "zotero-sync: revisar duplicata"
 ZOTERO_READONLY_UPDATE_FIELDS = {"lastRead", "dateAdded", "dateModified", "library"}
 PENDING_QUEUE_NOTIFICATION_SUMMARY = "Zotero fechado"
 COMPLETION_NOTIFICATION_SUMMARY = "Sync concluído"
+FAILURE_NOTIFICATION_SUMMARY = "Sync falhou"
+NOTIFICATION_URGENCY_BYTES = {
+    "low": 0,
+    "normal": 1,
+    "critical": 2,
+}
 
 LOG_DIR = os.path.join(CACHE_DIR, "logs")
 LOG_FILE_NAME = "zotero_sync_today.log"
@@ -956,16 +963,18 @@ def send_desktop_notification_action(
     action_name: str,
     action_label: str,
     command: list[str],
+    urgency: str | None = None,
 ) -> bool:
     """Envia uma notificação cujo clique executa o comando fornecido."""
     dunstify = shutil.which("dunstify")
     if not dunstify or not command:
         return False
 
+    resolved_urgency = urgency if urgency in NOTIFICATION_URGENCY_BYTES else "normal"
     action_runner = """\
-action="$("$1" -a "$2" -i "$3" -A "$4,$5" --block "$6" "$7" 2>/dev/null || true)"
+action="$("$1" -a "$2" -i "$3" -A "$4,$5" -u "$8" --block "$6" "$7" 2>/dev/null || true)"
 if [ "$action" = "$4" ]; then
-    shift 7
+    shift 8
     exec "$@"
 fi
 """
@@ -983,6 +992,7 @@ fi
                 action_label,
                 summary,
                 body,
+                resolved_urgency,
                 *command,
             ],
             stdin=subprocess.DEVNULL,
@@ -1001,10 +1011,14 @@ def send_desktop_notification(
     body: str,
     icon: str = "zotero",
     desktop_hint: str | None = None,
+    urgency: str | None = None,
 ) -> bool:
     """Envia notificação por notify-send, com fallback para gdbus."""
+    valid_urgency = urgency if urgency in NOTIFICATION_URGENCY_BYTES else None
     if shutil.which("notify-send"):
         cmd = ["notify-send", "-a", "Zotero Sync", "-i", icon]
+        if valid_urgency:
+            cmd.extend(["-u", valid_urgency])
         if desktop_hint:
             cmd.extend(["-h", f"string:desktop-entry:{desktop_hint}"])
         cmd.extend([summary, body])
@@ -1016,6 +1030,11 @@ def send_desktop_notification(
             logging.warning("[NOTIFY] Falha ao enviar via notify-send: %s", exc)
 
     if shutil.which("gdbus"):
+        hints = (
+            f"{{'urgency': <byte {NOTIFICATION_URGENCY_BYTES[valid_urgency]}>}}"
+            if valid_urgency
+            else "{}"
+        )
         cmd = [
             "gdbus",
             "call",
@@ -1032,7 +1051,7 @@ def send_desktop_notification(
             summary,
             body,
             "[]",
-            "{}",
+            hints,
             "5000",
         ]
         try:
@@ -1171,14 +1190,85 @@ def publish_sync_status(
         logging.warning("[STATUS] Não foi possível publicar o status da sync: %s", exc)
 
 
+@dataclass(frozen=True)
+class SyncOutcome:
+    """Contrato unificado de resultado terminal de uma execução do sync."""
+
+    terminal_state: str
+    exit_code: int
+    stage: str
+    error_message: str | None = None
+    notification_urgency: str = "normal"
+
+
+class SyncAbortError(Exception):
+    """Falha fatal que interrompe o ciclo de sync e exige encerramento com erro."""
+
+    def __init__(
+        self,
+        error_message: str,
+        *,
+        stage: str = "Falha na sincronização",
+        exit_code: int = 1,
+        terminal_state: str = "failed",
+        notification_urgency: str = "critical",
+    ) -> None:
+        super().__init__(error_message)
+        self.error_message = error_message
+        self.stage = stage
+        self.exit_code = exit_code
+        self.terminal_state = terminal_state
+        self.notification_urgency = notification_urgency
+
+    def to_outcome(self) -> SyncOutcome:
+        return SyncOutcome(
+            terminal_state=self.terminal_state,
+            exit_code=self.exit_code,
+            stage=self.stage,
+            error_message=self.error_message,
+            notification_urgency=self.notification_urgency,
+        )
+
+
+def derive_sync_outcome(
+    stats: dict,
+    terminal_state: str | None = None,
+    stage: str | None = None,
+) -> SyncOutcome:
+    """Deriva um SyncOutcome consistente a partir de stats e estado terminal."""
+    errors = int(stats.get("errors", 0) or 0)
+    resolved_state = terminal_state or ("failed" if errors > 0 else "completed")
+    is_failed = resolved_state == "failed" or errors > 0
+    if is_failed:
+        resolved_state = "failed"
+    last_error = str(stats["last_error"]) if stats.get("last_error") else None
+    default_stage = "Sincronização falhou" if is_failed else "Sincronização finalizada"
+    return SyncOutcome(
+        terminal_state=resolved_state,
+        exit_code=1 if is_failed else 0,
+        stage=stage or default_stage,
+        error_message=last_error if is_failed else None,
+        notification_urgency="critical" if is_failed else "normal",
+    )
+
+
 def record_sync_error(stats: dict, message: str) -> None:
     """Registra a última falha relevante exibida pelo painel sem esconder o log."""
     stats["errors"] = int(stats.get("errors", 0) or 0) + 1
     stats["last_error"] = message
 
 
-def build_completion_notification_body(stats: dict, log_path: str | None) -> str:
+def build_completion_notification_body(
+    stats: dict,
+    log_path: str | None,
+    outcome: SyncOutcome | None = None,
+) -> str:
     """Monta o corpo da notificação de conclusão."""
+    resolved_outcome = outcome or derive_sync_outcome(stats)
+    is_failed = (
+        resolved_outcome.terminal_state == "failed"
+        or int(stats.get("errors", 0) or 0) > 0
+    )
     body_parts = [
         f"Adicionados: {stats.get('added', 0)}",
         f"Existentes: {stats.get('skipped', 0)}",
@@ -1201,29 +1291,46 @@ def build_completion_notification_body(stats: dict, log_path: str | None) -> str
             f"\nRevisar duplicatas: {review_count}. "
             f"Abra o Zotero e pesquise a tag '{REVIEW_DUPLICATE_TAG}'."
         )
+    if is_failed:
+        error_detail = resolved_outcome.error_message or stats.get("last_error")
+        if error_detail:
+            body += f"\nErro: {error_detail}"
     if log_path:
         body += "\nClique para abrir o log de hoje."
     return body
 
 
-def send_completion_notification(stats: dict, log_path: str | None) -> None:
+def send_completion_notification(
+    stats: dict,
+    log_path: str | None,
+    outcome: SyncOutcome | None = None,
+) -> None:
     """Envia notificação sobre a execução e abre o log quando acionada."""
-    body = build_completion_notification_body(stats, log_path)
+    resolved_outcome = outcome or derive_sync_outcome(stats)
+    is_failed = (
+        resolved_outcome.terminal_state == "failed"
+        or int(stats.get("errors", 0) or 0) > 0
+    )
+    summary = FAILURE_NOTIFICATION_SUMMARY if is_failed else COMPLETION_NOTIFICATION_SUMMARY
+    urgency = "critical" if is_failed else resolved_outcome.notification_urgency
+    body = build_completion_notification_body(stats, log_path, outcome=resolved_outcome)
     if log_path and send_desktop_notification_action(
-        COMPLETION_NOTIFICATION_SUMMARY,
+        summary,
         body,
         "text-x-log",
         "open-log",
         "Abrir log",
         ["xdg-open", os.path.abspath(log_path)],
+        urgency=urgency,
     ):
         return
 
     send_desktop_notification(
-        COMPLETION_NOTIFICATION_SUMMARY,
-        build_completion_notification_body(stats, None),
+        summary,
+        build_completion_notification_body(stats, None, outcome=resolved_outcome),
         icon="text-x-log",
         desktop_hint=None,
+        urgency=urgency,
     )
 
 
@@ -1232,7 +1339,8 @@ def finalize_execution(
     summary_text: str | None = None,
     notify_completion: bool = True,
     terminal_state: str | None = None,
-) -> None:
+    outcome: SyncOutcome | None = None,
+) -> SyncOutcome:
     """Atualiza o log diário e dispara a notificação."""
     global _HEADLESS_ZOTERO_PROC
     if '_HEADLESS_ZOTERO_PROC' in globals() and _HEADLESS_ZOTERO_PROC is not None:
@@ -1244,13 +1352,17 @@ def finalize_execution(
             _HEADLESS_ZOTERO_PROC.kill()
         _HEADLESS_ZOTERO_PROC = None
 
+    resolved_outcome = outcome or derive_sync_outcome(stats, terminal_state=terminal_state)
+    if resolved_outcome.error_message and not stats.get("last_error"):
+        stats["last_error"] = resolved_outcome.error_message
+
     update_pending_import_queue_files(stats.get('pending_desktop_imports', []))
 
     completed_at = datetime.now(UTC).isoformat()
     publish_sync_status(
         stats,
-        terminal_state or ("failed" if stats.get("errors", 0) else "completed"),
-        "Sincronização finalizada",
+        resolved_outcome.terminal_state,
+        resolved_outcome.stage,
         completed_at,
     )
 
@@ -1266,7 +1378,9 @@ def finalize_execution(
             logging.warning("[LOG] Não foi possível gravar o resumo no log diário: %s", exc)
 
     if notify_completion:
-        send_completion_notification(stats, LOG_FILE_PATH)
+        send_completion_notification(stats, LOG_FILE_PATH, outcome=resolved_outcome)
+
+    return resolved_outcome
 
 
 # Logging de configuração movido para load_config() para import-safety.
@@ -9596,6 +9710,41 @@ def run_sync_mode(notification_policy: dict | None = None):
     }
     stats["sync_started_at"] = datetime.now(UTC).isoformat()
     publish_sync_status(stats, "running", "Preparando sincronização")
+
+    summary: str | None = None
+    try:
+        outcome, summary = _execute_sync_body(stats)
+    except SyncAbortError as exc:
+        record_sync_error(stats, exc.error_message)
+        outcome = exc.to_outcome()
+    except Exception as exc:
+        message = f"Erro inesperado na sincronização: {exc}"
+        logging.error("[SYNC] %s", message, exc_info=True)
+        record_sync_error(stats, message)
+        outcome = SyncOutcome(
+            terminal_state="failed",
+            exit_code=1,
+            stage="Erro inesperado na sincronização",
+            error_message=message,
+            notification_urgency="critical",
+        )
+
+    notify_completion = (
+        bool(notification_policy.get("completion", True))
+        or outcome.terminal_state == "failed"
+    )
+    finalize_execution(
+        stats,
+        summary,
+        notify_completion=notify_completion,
+        outcome=outcome,
+    )
+    if outcome.exit_code != 0:
+        sys.exit(outcome.exit_code)
+
+
+def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
+    """Executa o corpo principal da sincronização e retorna o SyncOutcome terminal."""
     tie_conflicts: list[dict[str, str]] = []
 
 
@@ -9615,8 +9764,10 @@ def run_sync_mode(notification_policy: dict | None = None):
         print("✓ Conexão com a Zotero API bem-sucedida.")
     except Exception as e:
         logging.error(f"Falha ao conectar à Zotero API. Verifique suas credenciais. Erro: {e}")
-        finalize_execution(stats, terminal_state="failed")
-        sys.exit(1)
+        raise SyncAbortError(
+            f"Falha ao conectar à Zotero API: {e}",
+            stage="Falha ao conectar à Zotero API",
+        ) from e
 
     # 2. Coletar TODOS os anexos existentes no Zotero
     print("\nColetando anexos da biblioteca Zotero... (pode levar alguns instantes)")
@@ -9638,8 +9789,10 @@ def run_sync_mode(notification_policy: dict | None = None):
 
     except Exception as e:
         logging.error(f"Erro ao coletar anexos do Zotero: {e}")
-        finalize_execution(stats, terminal_state="failed")
-        return
+        raise SyncAbortError(
+            f"Erro ao coletar anexos do Zotero: {e}",
+            stage="Falha ao coletar anexos do Zotero",
+        ) from e
 
     standalone_names_changed = normalize_standalone_attachment_names(
         zot,
@@ -9687,14 +9840,15 @@ def run_sync_mode(notification_policy: dict | None = None):
             f"{stats['zotero_bibliographic_indexed']} títulos candidatos indexados."
         )
     except Exception as e:
-        record_sync_error(stats, "Não foi possível coletar os itens bibliográficos.")
         logging.error(
             "[BIB] Erro ao coletar itens bibliográficos: %s. "
             "Sincronização abortada para evitar criação de anexos soltos que podem virar duplicatas.",
             e,
         )
-        finalize_execution(stats)
-        return
+        raise SyncAbortError(
+            "Não foi possível coletar os itens bibliográficos.",
+            stage="Falha ao coletar itens bibliográficos",
+        ) from e
 
     canonical_names_changed = enforce_attachment_metadata_filenames(
         zot,
@@ -9788,33 +9942,32 @@ def run_sync_mode(notification_policy: dict | None = None):
     if not os.path.isdir(TARGET_FOLDER):
         message = "A pasta alvo não foi encontrada ou não é um diretório."
         logging.error(message)
-        record_sync_error(stats, message)
-        finalize_execution(stats, terminal_state="failed")
-        return
+        raise SyncAbortError(
+            message,
+            stage="Pasta alvo indisponível",
+        )
 
     try:
         files_to_process = drive_scan.paths()
 
         if not files_to_process:
             print("Nenhum arquivo PDF encontrado na pasta.")
-            finalize_execution(stats)
-            return
+            apply_run_events_to_stats(stats)
+            return derive_sync_outcome(stats), None
 
 
         print(f"Encontrados {stats['folder_total_pdfs']} PDFs. Processando todos.")
         publish_sync_status(stats, "running", "Processando PDFs")
 
         if not probe_pdf_content_read(files_to_process[0]):
-            record_sync_error(
-                stats,
-                "O mount não conseguiu ler o conteúdo do primeiro PDF.",
-            )
             logging.error(
                 "[PROBE] Sincronização abortada: o mount não conseguiu ler conteúdo do primeiro PDF. "
                 "Verifique o rclone/Koofr antes de tentar adicionar ou comparar anexos.",
             )
-            finalize_execution(stats)
-            return
+            raise SyncAbortError(
+                "O mount não conseguiu ler o conteúdo do primeiro PDF.",
+                stage="Falha ao ler conteúdo do mount",
+            )
 
         # 4. Processar cada PDF da pasta WebDAV
         #
@@ -10482,10 +10635,14 @@ def run_sync_mode(notification_policy: dict | None = None):
             snapshot_dirty = True
             collections = fetch_zotero_collections(zot)
             collection_by_key, collection_children, collection_path_to_key = build_collection_path_model(collections)
+    except SyncAbortError:
+        raise
     except Exception as e:
         logging.error(f"Erro ao processar arquivos da pasta: {e}")
-        finalize_execution(stats)
-        return
+        raise SyncAbortError(
+            f"Erro ao processar arquivos da pasta: {e}",
+            stage="Falha ao processar arquivos da pasta",
+        ) from e
     if web_cache_enabled():
         try:
             publish_sync_status(stats, "running", "Atualizando cache de leitura web")
@@ -10598,11 +10755,7 @@ def run_sync_mode(notification_policy: dict | None = None):
 ✨ Processamento concluído!
 """
     print(summary)
-    finalize_execution(stats, summary, notify_completion=bool(notification_policy.get("completion", True)))
-    
-    # US-004: exit nonzero when critical errors occurred
-    if stats.get('errors', 0) > 0:
-        sys.exit(1)
+    return derive_sync_outcome(stats), summary
 
 
 def is_zotero_desktop_process(cmdline: str) -> bool:
