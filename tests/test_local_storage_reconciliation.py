@@ -301,7 +301,7 @@ class LocalStorageReconciliationTests(unittest.TestCase):
                     "build_unindexed_local_storage_hashes",
                     wraps=zsync.build_unindexed_local_storage_hashes,
                 ) as mock_build_unidx,
-                patch.object(zsync, "rename_local_attachment", side_effect=lambda z, k, p, n: p) as mock_rename,
+                patch.object(zsync, "rename_local_attachment", side_effect=lambda z, k, p, n, item=None: p) as mock_rename,
                 patch.object(zsync, "import_attachment_via_desktop", side_effect=fake_desktop_import) as mock_import,
                 _patched_run_sync_env(
                     drive_dir,
