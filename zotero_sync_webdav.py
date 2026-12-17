@@ -3723,6 +3723,7 @@ def cleanup_empty_drive_folders(
     Retorna (removed_ok, skipped).
     """
     collections = fetch_zotero_collections(zot)
+    raw_by_key = {col['key']: col for col in collections if isinstance(col, dict) and col.get('key')}
     collection_by_key, _children, path_to_key = build_collection_path_model(collections)
 
     duplicate_groups, orphan_empties = find_empty_and_duplicate_drive_folders(
@@ -3761,8 +3762,7 @@ def cleanup_empty_drive_folders(
         if col_key:
             # Check if the Zotero collection has items
             try:
-                col_items = zot.collection_items(col_key, limit=1)
-                if col_items:
+                if _collection_has_items(zot, raw_by_key.get(col_key), key=col_key):
                     # Collection has items — skip, the folder should exist
                     skipped += 1
                     continue
@@ -7815,6 +7815,25 @@ def _collection_version(collection: dict) -> int | None:
     return collection.get('version') or (collection.get('data') or {}).get('version')
 
 
+def _collection_has_items(
+    zot: zotero.Zotero,
+    collection: dict | None,
+    key: str | None = None,
+) -> bool:
+    """Retorna True se a coleção tem itens, usando meta.numItems > 0 antes da API.
+
+    Só faz curto-circuito para ocupado quando ``meta.numItems`` é inteiro positivo
+    (excluindo ``bool``). Quando ``meta.numItems`` é 0, ausente ou inválido, confirma
+    com ``zot.collection_items(key, limit=1)`` antes de permitir qualquer remoção.
+    """
+    meta = collection.get('meta') if isinstance(collection, dict) else None
+    num_items = meta.get('numItems') if isinstance(meta, dict) else None
+    if isinstance(num_items, int) and not isinstance(num_items, bool) and num_items > 0:
+        return True
+    col_key = key if key is not None else (collection.get('key') if isinstance(collection, dict) else None)
+    return bool(zot.collection_items(col_key, limit=1))
+
+
 def _delete_empty_collection(
     zot: zotero.Zotero,
     collection: dict,
@@ -7886,7 +7905,7 @@ def cleanup_empty_duplicate_zotero_collections(
         occupied: list[dict] = []
         empty: list[dict] = []
         for col in members:
-            if col['key'] in parents_with_children or zot.collection_items(col['key'], limit=1):
+            if col['key'] in parents_with_children or _collection_has_items(zot, col):
                 occupied.append(col)
             else:
                 empty.append(col)
@@ -7945,7 +7964,7 @@ def merge_drive_renamed_collections(
         new_dir = os.path.join(drive_root, *path_by_key[new['key']]['relative_parts'])
         old_dir_empty = not os.path.isdir(old_dir) or not os.listdir(old_dir)
         new_dir_has_content = os.path.isdir(new_dir) and bool(os.listdir(new_dir))
-        if not old_dir_empty or not new_dir_has_content or zot.collection_items(old_key, limit=1):
+        if not old_dir_empty or not new_dir_has_content or _collection_has_items(zot, old, key=old_key):
             stats['skipped_drive_renamed_collections'] += 1
             continue
         if not _delete_empty_collection(zot, old, 'renomeada no drive', stats):
@@ -8381,7 +8400,7 @@ def apply_collection_folder_actions(
             if raw is None:
                 continue
             try:
-                occupied = bool(zot.collection_items(key, limit=1))
+                occupied = _collection_has_items(zot, raw, key=key)
             except Exception as exc:
                 stats['folder_sync_errors'] += 1
                 logging.warning("%s Não foi possível checar a coleção %s: %s", prefix, key, exc)
