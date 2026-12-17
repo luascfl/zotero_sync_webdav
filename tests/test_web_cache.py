@@ -101,7 +101,12 @@ class WebCachePolicyTests(unittest.TestCase):
                 },
             }
 
-            candidates = zsync.build_web_cache_candidates([available, unavailable], {})
+            original_target = zsync.TARGET_FOLDER
+            zsync.TARGET_FOLDER = temp_dir
+            try:
+                candidates = zsync.build_web_cache_candidates([available, unavailable], {})
+            finally:
+                zsync.TARGET_FOLDER = original_target
 
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0]["source_attachment_key"], "available")
