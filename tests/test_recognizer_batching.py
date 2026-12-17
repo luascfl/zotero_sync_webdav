@@ -350,21 +350,22 @@ class RecognizerBatchingTests(unittest.TestCase):
                 async function invokeEndpoint(route, payload, token) {
                     const EndpointCtor = endpoints[route];
                     assert(EndpointCtor, `Missing endpoint ${route}`);
+                    assert.strictEqual(
+                        EndpointCtor.prototype.init.length,
+                        1,
+                        `Expected single-parameter async init for ${route}`
+                    );
                     const ep = new EndpointCtor();
-                    return await new Promise((resolve) => {
-                        ep.init(
-                            {
-                                method: "POST",
-                                headers: {
-                                    host: "127.0.0.1:23119",
-                                    "content-type": "application/json",
-                                    "x-zotero-sync-token": token,
-                                },
-                                data: payload,
-                            },
-                            (status, _ct, body) => resolve({ status, json: JSON.parse(body) })
-                        );
+                    const [status, _ct, body] = await ep.init({
+                        method: "POST",
+                        headers: {
+                            host: "127.0.0.1:23119",
+                            "content-type": "application/json",
+                            "x-zotero-sync-token": token,
+                        },
+                        data: payload,
                     });
+                    return { status, json: JSON.parse(body) };
                 }
 
                 return {

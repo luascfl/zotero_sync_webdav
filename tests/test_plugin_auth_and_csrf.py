@@ -308,10 +308,18 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                             return;
                         }
                     }
-                    ep.init(
-                        { method: req.method, headers: req.headers, data: parsedData },
-                        (status, _contentType, responseBody) => {
+                    if (EndpointCtor.prototype.init.length !== 1) {
+                        resolve({ status: 500, body: '{"error":"Expected init.length === 1"}' });
+                        return;
+                    }
+                    Promise.resolve(
+                        ep.init({ method: req.method, headers: req.headers, data: parsedData })
+                    ).then(
+                        ([status, _contentType, responseBody]) => {
                             resolve({ status, body: responseBody });
+                        },
+                        (err) => {
+                            resolve({ status: 500, body: JSON.stringify({ error: String(err) }) });
                         }
                     );
                 });
@@ -709,14 +717,17 @@ class CommittedXpiParityAndSecurityTests(unittest.TestCase):
             sandbox.startup();
 
             function invokeEndpoint(endpointPath, requestData) {
-                return new Promise((resolve) => {
-                    const EndpointCtor = endpoints[endpointPath];
-                    assert(EndpointCtor, `Endpoint ${endpointPath} must be registered`);
-                    const ep = new EndpointCtor();
-                    ep.init(requestData, (status, contentType, body) => {
-                        resolve({ status, contentType, body });
-                    });
-                });
+                const EndpointCtor = endpoints[endpointPath];
+                assert(EndpointCtor, `Endpoint ${endpointPath} must be registered`);
+                assert.strictEqual(
+                    EndpointCtor.prototype.init.length,
+                    1,
+                    `Expected single-parameter async init for ${endpointPath}`
+                );
+                const ep = new EndpointCtor();
+                return Promise.resolve(ep.init(requestData)).then(
+                    ([status, contentType, body]) => ({ status, contentType, body })
+                );
             }
 
             (async () => {

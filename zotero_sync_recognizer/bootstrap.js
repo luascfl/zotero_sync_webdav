@@ -201,6 +201,13 @@ function getRequestHeader(requestData, headerName) {
 		let value = headers.get(headerName) || headers.get(target);
 		return typeof value == "string" ? value.trim() : "";
 	}
+	let direct = headers[target];
+	if (Array.isArray(direct)) {
+		direct = direct[0];
+	}
+	if (typeof direct == "string" && direct.trim()) {
+		return direct.trim();
+	}
 	for (let key of Object.keys(headers)) {
 		if (key.toLowerCase() === target) {
 			let value = headers[key];
@@ -1727,25 +1734,28 @@ function registerEndpoint(path, options, handler) {
 	let Endpoint = Zotero.Server.Endpoints[path] = function () {};
 	let proto = {
 		supportedMethods: options.supportedMethods,
-		init: function (requestData, sendResponseCallback) {
-			(async () => {
-				try {
-					if (!(await guardRequest(requestData, sendResponseCallback, { requireJson: Boolean(options.requireJson) }))) {
-						return;
-					}
-					let result = await handler(requestData);
-					respondJSON(sendResponseCallback, 200, result);
+		init: async function (requestData) {
+			let response = null;
+			let sendResponseCallback = (status, contentType, body) => {
+				response = [status, contentType, body];
+			};
+			try {
+				if (!(await guardRequest(requestData, sendResponseCallback, { requireJson: Boolean(options.requireJson) }))) {
+					return response || [403, "application/json", JSON.stringify({ error: "Forbidden" })];
 				}
-				catch (e) {
-					let status = (e && (e.statusCode || e.status)) || 500;
-					if (status >= 500) {
-						Zotero.logError(e);
-					}
-					respondJSON(sendResponseCallback, status, {
-						error: e && e.message ? e.message : String(e),
-					});
+				let result = await handler(requestData);
+				respondJSON(sendResponseCallback, 200, result);
+			}
+			catch (e) {
+				let status = (e && (e.statusCode || e.status)) || 500;
+				if (status >= 500) {
+					Zotero.logError(e);
 				}
-			})();
+				respondJSON(sendResponseCallback, status, {
+					error: e && e.message ? e.message : String(e),
+				});
+			}
+			return response || [500, "application/json", JSON.stringify({ error: "Empty response" })];
 		}
 	};
 	if (options.supportedDataTypes) {

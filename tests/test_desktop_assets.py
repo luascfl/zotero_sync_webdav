@@ -168,9 +168,12 @@ vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: boo
 sandbox.installEndpoints();
 
 const ImportEndpoint = sandbox.Zotero.Server.Endpoints["/zoteroSyncRecognize/import"];
+if (ImportEndpoint.prototype.init.length !== 1) {
+	throw new Error(`Expected single-parameter async init contract, got arity ${ImportEndpoint.prototype.init.length}`);
+}
 const endpoint = new ImportEndpoint();
-endpoint.init(
-	{
+Promise.resolve(
+	endpoint.init({
 		method: "POST",
 		headers: {
 			host: "127.0.0.1:23119",
@@ -178,8 +181,9 @@ endpoint.init(
 			"x-zotero-sync-token": testAuthToken,
 		},
 		data: payloadJson,
-	},
-	(status, contentType, body) => {
+	})
+).then(
+	([status, contentType, body]) => {
 		process.stdout.write(JSON.stringify({
 			status,
 			contentType,
@@ -187,6 +191,10 @@ endpoint.init(
 			importCalls,
 			loggedErrors,
 		}));
+	},
+	(err) => {
+		console.error(err);
+		process.exit(1);
 	}
 );
 """
