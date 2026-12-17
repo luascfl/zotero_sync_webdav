@@ -744,5 +744,68 @@ class LedgerPathContainmentTests(FolderSyncCase):
         self.assertFalse((self.root / "CollectionA" / "marker.txt").exists())
 
 
+class CollectionOccupancyMetaShortCircuitTests(FolderSyncCase):
+    def test_delete_empty_collection_short_circuits_on_positive_num_items(self):
+        class CountingZotero(FakeZotero):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.collection_item_calls = []
+
+            def collection_items(self, key, limit=1):
+                self.collection_item_calls.append((key, limit))
+                return super().collection_items(key, limit=limit)
+
+        collections = [{**make_collection("K1", "Sumiu", version=4), "meta": {"numItems": 2}}]
+        actions = [{"type": "delete_empty_collection", "key": "K1"}]
+        zot = CountingZotero()
+        stats = new_stats()
+
+        _drive, collections_changed = zsync.apply_collection_folder_actions(
+            zot, actions, collections, self.root, stats,
+        )
+
+        self.assertFalse(collections_changed)
+        self.assertEqual(zot.collection_item_calls, [])
+        self.assertEqual(zot.deleted, [])
+        self.assertEqual(stats["folder_sync_collection_deletes"], 0)
+        self.assertEqual(stats["folder_sync_errors"], 0)
+
+    def test_delete_empty_collection_confirms_zero_num_items_and_handles_live_items_or_errors(self):
+        class CountingErrorZotero(FakeZotero):
+            def __init__(self, nonempty=(), error_keys=()):
+                super().__init__(nonempty=nonempty)
+                self.error_keys = set(error_keys)
+                self.collection_item_calls = []
+
+            def collection_items(self, key, limit=1):
+                self.collection_item_calls.append((key, limit))
+                if key in self.error_keys:
+                    raise RuntimeError("Zotero unavailable")
+                return super().collection_items(key, limit=limit)
+
+        collections = [
+            {**make_collection("K_EMPTY", "Vazia", version=2), "meta": {"numItems": 0}},
+            {**make_collection("K_STALE", "Stale", version=3), "meta": {"numItems": 0}},
+            {**make_collection("K_ERR", "Erro", version=4), "meta": {"numItems": 0}},
+        ]
+        actions = [
+            {"type": "delete_empty_collection", "key": "K_EMPTY"},
+            {"type": "delete_empty_collection", "key": "K_STALE"},
+            {"type": "delete_empty_collection", "key": "K_ERR"},
+        ]
+        zot = CountingErrorZotero(nonempty={"K_STALE"}, error_keys={"K_ERR"})
+        stats = new_stats()
+
+        _drive, collections_changed = zsync.apply_collection_folder_actions(
+            zot, actions, collections, self.root, stats,
+        )
+
+        self.assertTrue(collections_changed)
+        self.assertEqual(zot.collection_item_calls, [("K_EMPTY", 1), ("K_STALE", 1), ("K_ERR", 1)])
+        self.assertEqual(zot.deleted, [{"key": "K_EMPTY", "version": 2}])
+        self.assertEqual(stats["folder_sync_collection_deletes"], 1)
+        self.assertEqual(stats["folder_sync_errors"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
