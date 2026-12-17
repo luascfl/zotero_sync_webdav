@@ -114,11 +114,20 @@ def make_attachment(
 
 class AttachmentRenameApiCallTests(unittest.TestCase):
     def setUp(self):
-        self.tmpdir = tempfile.mkdtemp()
+        self.tmpdir = os.path.realpath(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.orig_local_copy_dir = zsync.LOCAL_COPY_DIR
+        self.orig_target_folder = zsync.TARGET_FOLDER
+        zsync.LOCAL_COPY_DIR = self.tmpdir
+        zsync.TARGET_FOLDER = self.tmpdir
+        self.addCleanup(self._restore_paths)
         self.orig_hash_cache = dict(zsync.HASH_CACHE)
         zsync.HASH_CACHE.clear()
         self.addCleanup(self._restore_hash_cache)
+
+    def _restore_paths(self):
+        zsync.LOCAL_COPY_DIR = self.orig_local_copy_dir
+        zsync.TARGET_FOLDER = self.orig_target_folder
 
     def _restore_hash_cache(self):
         zsync.HASH_CACHE.clear()
