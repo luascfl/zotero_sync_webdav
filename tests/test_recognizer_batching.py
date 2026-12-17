@@ -24,6 +24,36 @@ class RecognizerBatchingTests(unittest.TestCase):
             const fakeHome = process.argv[2];
             const bootstrapCode = fs.readFileSync(bootstrapPath, "utf8");
 
+            function makeNsIFile(initialPath) {
+                if (typeof initialPath !== "string" || !path.isAbsolute(initialPath)) {
+                    throw new Error("NS_ERROR_FILE_UNRECOGNIZED_PATH");
+                }
+                let currentPath = initialPath;
+                return {
+                    get path() { return currentPath; },
+                    get leafName() { return path.basename(currentPath); },
+                    get parent() {
+                        const parentPath = path.dirname(currentPath);
+                        return parentPath === currentPath ? null : makeNsIFile(parentPath);
+                    },
+                    exists() {
+                        try { fs.statSync(currentPath); return true; } catch (_e) { return false; }
+                    },
+                    isSymlink() {
+                        try { return fs.lstatSync(currentPath).isSymbolicLink(); } catch (_e) { return false; }
+                    },
+                    isFile() {
+                        try { return fs.statSync(currentPath).isFile(); } catch (_e) { return false; }
+                    },
+                    isDirectory() {
+                        try { return fs.statSync(currentPath).isDirectory(); } catch (_e) { return false; }
+                    },
+                    normalize() {
+                        currentPath = fs.realpathSync(currentPath);
+                    },
+                };
+            }
+
             function delay(ms) {
                 return new Promise((resolve) => setTimeout(resolve, ms));
             }
@@ -267,6 +297,7 @@ class RecognizerBatchingTests(unittest.TestCase):
                     },
                     Item: ItemCtor,
                     File: {
+                        pathToFile: (p) => makeNsIFile(p),
                         getContentsAsync: async (p) => fs.promises.readFile(p, "utf8"),
                         putContentsAsync: async (p, content) => {
                             await fs.promises.mkdir(path.dirname(p), { recursive: true, mode: 0o700 });
@@ -285,6 +316,11 @@ class RecognizerBatchingTests(unittest.TestCase):
                 }
 
                 const IOUtils = {
+                    read: async (p, options) => {
+                        const buf = await fs.promises.readFile(p);
+                        const maxBytes = options && options.maxBytes ? options.maxBytes : buf.length;
+                        return new Uint8Array(buf.subarray(0, Math.min(maxBytes, buf.length)));
+                    },
                     readUTF8: async (p) => fs.promises.readFile(p, "utf8"),
                     writeUTF8: async (p, data) => fs.promises.writeFile(p, data, "utf8"),
                     makeDirectory: async (p, opts) => fs.promises.mkdir(p, { recursive: true, mode: (opts && opts.permissions) || 0o700 }),
@@ -295,7 +331,7 @@ class RecognizerBatchingTests(unittest.TestCase):
                 const sandbox = {
                     Zotero,
                     IOUtils,
-                    Services: { dirsvc: { get: () => ({ path: fakeHome }) } },
+                    Services: { dirsvc: { get: () => makeNsIFile(fakeHome) } },
                     Ci: { nsIFile: {} },
                     crypto: crypto.webcrypto,
                     Map,
