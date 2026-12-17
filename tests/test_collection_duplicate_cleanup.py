@@ -203,5 +203,160 @@ class RegisteredFoldersStateTests(unittest.TestCase):
             )
 
 
+class CollectionOccupancyShortCircuitTests(unittest.TestCase):
+    def test_helper_short_circuits_only_for_positive_non_bool_int_num_items(self):
+        zot = FakeZotero(nonempty_keys={"API_FULL"})
+        col_positive = {**make_collection("OCC", "Ocupada"), "meta": {"numItems": 3}}
+        self.assertTrue(zsync._collection_has_items(zot, col_positive))
+        self.assertEqual(zot.collection_item_calls, [])
+
+        fallback_cases = [
+            {"key": "K_ZERO", "meta": {"numItems": 0}},
+            {"key": "K_NEG", "meta": {"numItems": -2}},
+            {"key": "K_TRUE", "meta": {"numItems": True}},
+            {"key": "K_FALSE", "meta": {"numItems": False}},
+            {"key": "K_STR", "meta": {"numItems": "3"}},
+            {"key": "K_FLOAT", "meta": {"numItems": 1.5}},
+            {"key": "K_NONE", "meta": {"numItems": None}},
+            {"key": "K_NOMETA"},
+            {"key": "K_BADMETA", "meta": "not-a-dict"},
+            {"key": "K_MISSING_KEY", "meta": {}},
+        ]
+        for col in fallback_cases:
+            with self.subTest(key=col["key"]):
+                zot.collection_item_calls.clear()
+                self.assertFalse(zsync._collection_has_items(zot, col))
+                self.assertEqual(zot.collection_item_calls, [(col["key"], 1)])
+
+        zot.collection_item_calls.clear()
+        self.assertTrue(zsync._collection_has_items(zot, None, key="API_FULL"))
+        self.assertEqual(zot.collection_item_calls, [("API_FULL", 1)])
+
+    def test_duplicate_cleanup_skips_api_calls_for_occupied_sibling_groups(self):
+        zot = FakeZotero(nonempty_keys={"KEEP1", "KEEP2"})
+        collections = [
+            {**make_collection("KEEP1", "Seminário de Pesquisa", version=1), "meta": {"numItems": 5}},
+            {**make_collection("KEEP2", "AB1234 - Seminário de Pesquisa", version=2), "meta": {"numItems": 2}},
+        ]
+        stats = {}
+
+        changed = zsync.cleanup_empty_duplicate_zotero_collections(zot, collections, stats)
+
+        self.assertFalse(changed)
+        self.assertEqual(zot.collection_item_calls, [])
+        self.assertEqual(zot.deleted_payloads, [])
+
+    def test_duplicate_cleanup_confirms_zero_num_items_via_live_api_before_deletion(self):
+        zot = FakeZotero(nonempty_keys={"STALE_ZERO"})
+        collections = [
+            {**make_collection("KEEP", "Recibos", version=1), "meta": {"numItems": 4}},
+            {**make_collection("STALE_ZERO", "Recibos [Lucas]", version=2), "meta": {"numItems": 0}},
+        ]
+        stats = {}
+
+        changed = zsync.cleanup_empty_duplicate_zotero_collections(zot, collections, stats)
+
+        self.assertFalse(changed)
+        # Occupied sibling short-circuited; stale numItems=0 verified via live API and kept.
+        self.assertEqual(zot.collection_item_calls, [("STALE_ZERO", 1)])
+        self.assertEqual(zot.deleted_payloads, [])
+
+    def test_merge_drive_renamed_skips_api_when_old_has_positive_num_items_and_confirms_zero(self):
+        collections_occupied = [
+            make_collection("PARENT", "UNEB", version=1),
+            {**make_collection("OLD", "Antiga", parent="PARENT", version=7), "meta": {"numItems": 2}},
+            {**make_collection("NEW", "Nova", parent="PARENT", version=3), "meta": {"numItems": 5}},
+        ]
+        zot = FakeZotero()
+        stats = {}
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            old_dir = root / "UNEB" / "Antiga"
+            new_dir = root / "UNEB" / "Nova"
+            old_dir.mkdir(parents=True)
+            new_dir.mkdir(parents=True)
+            (new_dir / "artigo.pdf").write_bytes(b"x")
+
+            changed = zsync.merge_drive_renamed_collections(
+                zot, collections_occupied, temp_dir, {("OLD", "NEW"): {"ITEM-1"}}, stats,
+            )
+
+            self.assertFalse(changed)
+            self.assertEqual(zot.collection_item_calls, [])
+            self.assertEqual(zot.deleted_payloads, [])
+            self.assertTrue(old_dir.exists())
+            self.assertEqual(stats["skipped_drive_renamed_collections"], 1)
+
+            # With numItems=0, live API must still be consulted and block deletion if non-empty.
+            zot_live = FakeZotero(nonempty_keys={"OLD"})
+            collections_stale_zero = [
+                make_collection("PARENT", "UNEB", version=1),
+                {**make_collection("OLD", "Antiga", parent="PARENT", version=7), "meta": {"numItems": 0}},
+                {**make_collection("NEW", "Nova", parent="PARENT", version=3), "meta": {"numItems": 5}},
+            ]
+            stats_live = {}
+            changed_live = zsync.merge_drive_renamed_collections(
+                zot_live, collections_stale_zero, temp_dir, {("OLD", "NEW"): {"ITEM-1"}}, stats_live,
+            )
+
+            self.assertFalse(changed_live)
+            self.assertEqual(zot_live.collection_item_calls, [("OLD", 1)])
+            self.assertEqual(zot_live.deleted_payloads, [])
+            self.assertTrue(old_dir.exists())
+            self.assertEqual(stats_live["skipped_drive_renamed_collections"], 1)
+
+    def test_cleanup_empty_drive_folders_short_circuits_occupied_and_handles_fallback_and_errors(self):
+        class DriveFakeZotero(FakeZotero):
+            def __init__(self, collections_payload, nonempty_keys=None, error_keys=None):
+                super().__init__(nonempty_keys=nonempty_keys)
+                self._collections_payload = collections_payload
+                self.error_keys = set(error_keys or [])
+
+            def collections(self):
+                return self._collections_payload
+
+            def everything(self, payload):
+                return payload
+
+            def collection_items(self, key, limit=1):
+                self.collection_item_calls.append((key, limit))
+                if key in self.error_keys:
+                    raise RuntimeError("API failure")
+                if key in self.nonempty_keys:
+                    return [{"key": f"ITEM-{key}"}]
+                return []
+
+        collections_payload = [
+            {**make_collection("OCC", "PastaOcupada"), "meta": {"numItems": 3}},
+            {**make_collection("ZERO_EMPTY", "PastaVaziaZero"), "meta": {"numItems": 0}},
+            {**make_collection("ZERO_STALE", "PastaStaleZero"), "meta": {"numItems": 0}},
+            {**make_collection("ERR_KEY", "PastaErroAPI"), "meta": {"numItems": 0}},
+        ]
+        zot = DriveFakeZotero(
+            collections_payload,
+            nonempty_keys={"ZERO_STALE"},
+            error_keys={"ERR_KEY"},
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for name in ("PastaOcupada", "PastaVaziaZero", "PastaStaleZero", "PastaErroAPI"):
+                (root / name).mkdir()
+
+            removed, skipped = zsync.cleanup_empty_drive_folders(zot, temp_dir, dry_run=False)
+
+            self.assertEqual(removed, 1)
+            self.assertEqual(skipped, 3)
+            self.assertCountEqual(
+                zot.collection_item_calls,
+                [("ZERO_EMPTY", 1), ("ZERO_STALE", 1), ("ERR_KEY", 1)],
+            )
+            self.assertTrue((root / "PastaOcupada").exists())
+            self.assertFalse((root / "PastaVaziaZero").exists())
+            self.assertTrue((root / "PastaStaleZero").exists())
+            self.assertTrue((root / "PastaErroAPI").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

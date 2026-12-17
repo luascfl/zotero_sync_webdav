@@ -114,15 +114,22 @@ def counts_toward_remote_storage(item: dict) -> bool:
 
 
 def resolve_attachment_local_path(item: dict) -> str | None:
-    """Resolve o path local de um anexo, se existir."""
+    """Resolve o path local de um anexo dentro dos diretórios permitidos, se existir."""
+    data = item.get("data", {})
+    raw_path = str(data.get("path") or "").strip()
     path = zsync.get_attachment_file_path(item)
     if path:
         return path
+    if raw_path:
+        return None
 
-    data = item.get("data", {})
     key = item.get("key") or data.get("key")
     if key and zsync.attachment_is_pdf(item):
-        return zsync.get_latest_pdf_path(os.path.join(zsync.LOCAL_COPY_DIR, key))
+        key_dir = zsync.resolve_local_storage_key_dir(key)
+        if not key_dir:
+            return None
+        latest = zsync.get_latest_pdf_path(key_dir)
+        return zsync.resolve_confined_path(key_dir, latest) if latest else None
     return None
 
 
@@ -292,8 +299,10 @@ def main() -> None:
     storage_settings = get_desktop_storage_settings()
     zot = zsync.connect_zotero_client()
     stats: dict = {}
-    attachments, _, _ = zsync.collect_all_attachments(zot, stats)
-    parents = zsync.build_item_by_key(zsync.collect_all_bibliographic_items(zot, stats))
+    attachments, _, _ = zsync.collect_all_attachments(zot, stats, read_only=True, include_indexes=False)
+    parents = zsync.build_item_by_key(
+        zsync.collect_all_bibliographic_items(zot, stats, refresh=False, read_only=True)
+    )
     rows = [build_attachment_audit_row(item, parents, storage_settings) for item in attachments]
     summary = summarize_rows(rows, storage_settings)
 
