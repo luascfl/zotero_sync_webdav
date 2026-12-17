@@ -3,6 +3,11 @@ var STATUS_MENU_ID = "zotero-sync-recognizer-status-menuitem";
 var STATUS_WINDOWS = new Map();
 var STATUS_WINDOW_NAME = "zotero-sync-recognizer-status";
 var STATUS_POLL_INTERVAL_MS = 2000;
+var STATUS_STALE_THRESHOLD_MS = 15 * 60 * 1000;
+var STATUS_SNAPSHOT_REL_PATH = "/.cache/zotero_sync_webdav/sync_status.json";
+var STATUS_LOG_DIR_REL_PATH = "/.cache/zotero_sync_webdav/logs";
+var STATUS_TODAY_LOG_REL_PATH = "/.cache/zotero_sync_webdav/logs/zotero_sync_today.log";
+var STATUS_STYLE_ID = "zotero-sync-status-style";
 var STATUS_PROGRESS_LABEL_ID = "zotero-sync-progress-label";
 var VISUALLY_HIDDEN_STYLE = "position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); white-space: nowrap; border: 0;";
 var PLUGIN_AUTH_HEADER = "x-zotero-sync-token";
@@ -833,8 +838,83 @@ function createXULElement(doc, name) {
 }
 
 function getStatusSnapshotPath() {
-	let home = Services.dirsvc.get("Home", Ci.nsIFile).path;
-	return home + "/.cache/zotero_sync_webdav/sync_status.json";
+	let home = getHomeDir();
+	return home ? stripTrailingSeparators(home) + STATUS_SNAPSHOT_REL_PATH : "";
+}
+
+function getSyncLogPaths() {
+	let home = getHomeDir();
+	if (!home) {
+		return { logFilePath: "", logsDirPath: "" };
+	}
+	let base = stripTrailingSeparators(home);
+	return {
+		logFilePath: base + STATUS_TODAY_LOG_REL_PATH,
+		logsDirPath: base + STATUS_LOG_DIR_REL_PATH,
+	};
+}
+
+function createLocalNsIFile(filePath) {
+	if (!filePath) {
+		return null;
+	}
+	if (typeof Cc != "undefined" && typeof Ci != "undefined" && Cc["@mozilla.org/file/local;1"]) {
+		let file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+		file.initWithPath(filePath);
+		return file;
+	}
+	if (typeof Zotero != "undefined" && Zotero && Zotero.File && typeof Zotero.File.pathToFile == "function") {
+		return Zotero.File.pathToFile(filePath);
+	}
+	return null;
+}
+
+function openSyncLog() {
+	let { logFilePath, logsDirPath } = getSyncLogPaths();
+	if (!logFilePath && !logsDirPath) {
+		return { ok: false, opened: "none", path: "" };
+	}
+	try {
+		let todayLog = createLocalNsIFile(logFilePath);
+		if (todayLog && typeof todayLog.exists == "function" && todayLog.exists()) {
+			if (typeof todayLog.launch == "function") {
+				try {
+					todayLog.launch();
+					return { ok: true, opened: "file", path: logFilePath };
+				}
+				catch (launchError) {
+					log("falha ao abrir log diário via launch; tentando revelar arquivo: " + (launchError && launchError.message ? launchError.message : launchError));
+				}
+			}
+			if (typeof todayLog.reveal == "function") {
+				todayLog.reveal();
+				return { ok: true, opened: "file", path: logFilePath };
+			}
+		}
+		let logsDir = createLocalNsIFile(logsDirPath);
+		if (logsDir && typeof logsDir.exists == "function" && logsDir.exists()) {
+			if (typeof logsDir.reveal == "function") {
+				try {
+					logsDir.reveal();
+					return { ok: true, opened: "directory", path: logsDirPath };
+				}
+				catch (revealError) {
+					log("falha ao revelar pasta de logs; tentando launch: " + (revealError && revealError.message ? revealError.message : revealError));
+				}
+			}
+			if (typeof logsDir.launch == "function") {
+				logsDir.launch();
+				return { ok: true, opened: "directory", path: logsDirPath };
+			}
+		}
+	}
+	catch (error) {
+		if (typeof Zotero != "undefined" && Zotero && typeof Zotero.logError == "function") {
+			Zotero.logError(error);
+		}
+		log("falha ao abrir log da sincronização: " + (error && error.message ? error.message : error));
+	}
+	return { ok: false, opened: "none", path: logsDirPath };
 }
 
 function getDesktopImportStagingRoot() {
@@ -858,24 +938,99 @@ function getDesktopImportStagingRoot() {
 	};
 }
 
+function classifySnapshotReadError(error) {
+	let name = error && typeof error.name == "string" ? error.name : "";
+	let code = error && typeof error.code == "string" ? error.code : "";
+	let message = error && typeof error.message == "string" ? error.message : String(error || "");
+	let isMissing = name === "NotFoundError"
+		|| code === "ENOENT"
+		|| /not\s*found|no such file|does not exist|ENOENT|NS_ERROR_FILE_NOT_FOUND/i.test(message);
+	if (isMissing) {
+		return {
+			reason: "missing",
+			message: "O arquivo de status local ainda não foi criado pelo sincronizador.",
+		};
+	}
+	return {
+		reason: "unreadable",
+		message: "Não foi possível ler o arquivo de status local.",
+	};
+}
+
 async function readSyncStatusSnapshot() {
+	let snapshotPath = getStatusSnapshotPath();
+	if (!snapshotPath) {
+		return {
+			state: "unavailable",
+			reason: "unreadable",
+			message: "Não foi possível localizar o arquivo de status local.",
+		};
+	}
 	try {
-		let raw = await Zotero.File.getContentsAsync(getStatusSnapshotPath());
+		if (typeof Zotero != "undefined" && Zotero && Zotero.File && typeof Zotero.File.pathToFile == "function") {
+			let snapshotFile = Zotero.File.pathToFile(snapshotPath);
+			if (snapshotFile && typeof snapshotFile.exists == "function" && !snapshotFile.exists()) {
+				return {
+					state: "unavailable",
+					reason: "missing",
+					message: "O arquivo de status local ainda não foi criado pelo sincronizador.",
+				};
+			}
+		}
+	}
+	catch (_existsError) {
+		// Fall through to getContentsAsync so read errors are classified uniformly.
+	}
+
+	let raw;
+	try {
+		raw = await Zotero.File.getContentsAsync(snapshotPath);
+	}
+	catch (error) {
+		log("falha ao ler arquivo de status local: " + (error && error.message ? error.message : error));
+		let classified = classifySnapshotReadError(error);
+		return {
+			state: "unavailable",
+			reason: classified.reason,
+			message: classified.message,
+		};
+	}
+
+	try {
+		if (typeof raw != "string") {
+			throw new Error("Conteúdo de status não textual.");
+		}
 		let snapshot = JSON.parse(raw);
-		if (!snapshot || typeof snapshot != "object") {
+		if (!snapshot || typeof snapshot != "object" || Array.isArray(snapshot)) {
 			throw new Error("O arquivo de status não contém um objeto JSON.");
 		}
 		return snapshot;
 	}
 	catch (error) {
+		log("falha ao interpretar arquivo de status local: " + (error && error.message ? error.message : error));
 		return {
 			state: "unavailable",
-			message: error && error.message ? error.message : String(error),
+			reason: "invalid",
+			message: "O arquivo de status local contém dados inválidos ou incompletos.",
 		};
 	}
 }
 
-function statusTitle(state) {
+function isSnapshotStale(snapshot, nowMs = Date.now()) {
+	if (!snapshot || snapshot.state != "running" || !snapshot.updatedAt) {
+		return false;
+	}
+	let updatedMs = Date.parse(snapshot.updatedAt);
+	if (isNaN(updatedMs)) {
+		return false;
+	}
+	return (nowMs - updatedMs) > STATUS_STALE_THRESHOLD_MS;
+}
+
+function statusTitle(state, stale = false) {
+	if (state == "running" && stale) {
+		return "Sincronização possivelmente interrompida";
+	}
 	switch (state) {
 		case "running":
 			return "Sincronização em andamento";
@@ -896,13 +1051,260 @@ function formatTimestamp(value) {
 	return isNaN(timestamp.getTime()) ? value : timestamp.toLocaleString();
 }
 
-function appendStatusElement(doc, parent, name, text) {
+function appendStatusElement(doc, parent, name, text, className) {
 	let element = doc.createElement(name);
+	if (className) {
+		element.className = className;
+	}
 	if (text) {
 		element.textContent = text;
 	}
 	parent.appendChild(element);
 	return element;
+}
+
+function appendStatusMetric(doc, row, label) {
+	let item = appendStatusElement(doc, row, "span", "", "status-metric");
+	appendStatusElement(doc, item, "span", label + ": ", "status-metric-label");
+	let value = appendStatusElement(doc, item, "strong", "0", "status-metric-value");
+	return value;
+}
+
+function getStatusWindowStyles() {
+	return [
+		":root {",
+		"  color-scheme: light dark;",
+		"}",
+		"*, *::before, *::after {",
+		"  box-sizing: border-box;",
+		"}",
+		"html, body {",
+		"  margin: 0;",
+		"  padding: 0;",
+		"  height: 100%;",
+		"}",
+		"body {",
+		"  color-scheme: light dark;",
+		"  background-color: Canvas;",
+		"  color: CanvasText;",
+		"  font: menu;",
+		"  font-size: 13px;",
+		"  line-height: 1.4;",
+		"  min-width: 0;",
+		"  width: 100%;",
+		"  display: flex;",
+		"  flex-direction: column;",
+		"}",
+		"h1, p {",
+		"  margin: 0;",
+		"}",
+		".status-main {",
+		"  flex: 1 1 auto;",
+		"  display: flex;",
+		"  flex-direction: column;",
+		"  gap: 14px;",
+		"  min-width: 0;",
+		"  width: 100%;",
+		"  padding: 20px 22px 18px 22px;",
+		"}",
+		".status-header {",
+		"  display: flex;",
+		"  flex-direction: column;",
+		"  gap: 4px;",
+		"  min-width: 0;",
+		"}",
+		".status-title {",
+		"  font-size: 1.25rem;",
+		"  font-weight: 700;",
+		"  line-height: 1.3;",
+		"  min-width: 0;",
+		"  overflow-wrap: anywhere;",
+		"}",
+		".status-stage {",
+		"  color: GrayText;",
+		"  font-size: 0.95rem;",
+		"  min-width: 0;",
+		"  overflow-wrap: anywhere;",
+		"}",
+		".status-progress-section {",
+		"  display: flex;",
+		"  flex-direction: column;",
+		"  gap: 7px;",
+		"  min-width: 0;",
+		"}",
+		".status-progress {",
+		"  width: 100%;",
+		"  height: 10px;",
+		"}",
+		".status-progress-label {",
+		"  font-size: 0.92rem;",
+		"  font-variant-numeric: tabular-nums;",
+		"  min-width: 0;",
+		"  overflow-wrap: anywhere;",
+		"}",
+		".status-summary {",
+		"  border-top: 1px solid color-mix(in srgb, CanvasText 14%, Canvas);",
+		"  border-bottom: 1px solid color-mix(in srgb, CanvasText 14%, Canvas);",
+		"  padding: 10px 0;",
+		"  display: flex;",
+		"  flex-direction: column;",
+		"  gap: 8px;",
+		"  min-width: 0;",
+		"}",
+		".status-summary-row {",
+		"  display: flex;",
+		"  flex-wrap: wrap;",
+		"  align-items: center;",
+		"  justify-content: space-between;",
+		"  gap: 6px 14px;",
+		"  font-size: 0.92rem;",
+		"  font-variant-numeric: tabular-nums;",
+		"  min-width: 0;",
+		"}",
+		".status-summary-row + .status-summary-row {",
+		"  border-top: 1px solid color-mix(in srgb, CanvasText 8%, Canvas);",
+		"  padding-top: 8px;",
+		"}",
+		".status-metric {",
+		"  white-space: nowrap;",
+		"  min-width: 0;",
+		"  max-width: 100%;",
+		"}",
+		".status-metric-label {",
+		"  color: GrayText;",
+		"}",
+		".status-metric-value {",
+		"  font-weight: 600;",
+		"  color: CanvasText;",
+		"}",
+		".status-alert {",
+		"  border-radius: 4px;",
+		"  padding: 11px 13px;",
+		"  display: flex;",
+		"  flex-direction: column;",
+		"  gap: 3px;",
+		"  min-width: 0;",
+		"  overflow-wrap: anywhere;",
+		"}",
+		".status-alert.is-error {",
+		"  background-color: #fef2f2;",
+		"  border: 1px solid #fecaca;",
+		"  border-left: 3px solid #dc2626;",
+		"  color: #991b1b;",
+		"}",
+		".status-alert.is-warning {",
+		"  background-color: #fffbeb;",
+		"  border: 1px solid #fde68a;",
+		"  border-left: 3px solid #d97706;",
+		"  color: #92400e;",
+		"}",
+		".status-alert-title {",
+		"  font-weight: 600;",
+		"  font-size: 0.92rem;",
+		"  min-width: 0;",
+		"  overflow-wrap: anywhere;",
+		"}",
+		".status-alert-helper {",
+		"  font-size: 0.88rem;",
+		"  opacity: 0.92;",
+		"  min-width: 0;",
+		"  overflow-wrap: anywhere;",
+		"}",
+		".status-readonly-note {",
+		"  color: GrayText;",
+		"  font-size: 0.88rem;",
+		"  min-width: 0;",
+		"  overflow-wrap: anywhere;",
+		"}",
+		".status-updated {",
+		"  color: GrayText;",
+		"  font-size: 0.85rem;",
+		"  font-variant-numeric: tabular-nums;",
+		"  min-width: 0;",
+		"  overflow-wrap: anywhere;",
+		"}",
+		".status-footer {",
+		"  border-top: 1px solid color-mix(in srgb, CanvasText 14%, Canvas);",
+		"  background-color: color-mix(in srgb, CanvasText 3%, Canvas);",
+		"  padding: 12px 22px;",
+		"  display: flex;",
+		"  flex-wrap: wrap;",
+		"  align-items: center;",
+		"  justify-content: space-between;",
+		"  gap: 8px 12px;",
+		"  min-width: 0;",
+		"  width: 100%;",
+		"}",
+		".status-footer-left {",
+		"  display: flex;",
+		"  flex-wrap: wrap;",
+		"  align-items: center;",
+		"  gap: 8px;",
+		"  min-width: 0;",
+		"}",
+		".status-btn {",
+		"  appearance: none;",
+		"  background-color: ButtonFace;",
+		"  color: ButtonText;",
+		"  border: 1px solid color-mix(in srgb, CanvasText 24%, Canvas);",
+		"  border-radius: 5px;",
+		"  padding: 6px 13px;",
+		"  font: inherit;",
+		"  font-size: 0.92rem;",
+		"  font-weight: 500;",
+		"  cursor: pointer;",
+		"  line-height: 1.3;",
+		"}",
+		".status-btn:hover {",
+		"  background-color: color-mix(in srgb, ButtonFace 86%, CanvasText 14%);",
+		"}",
+		".status-btn:active {",
+		"  background-color: color-mix(in srgb, ButtonFace 76%, CanvasText 24%);",
+		"}",
+		".status-btn.is-highlighted {",
+		"  background-color: AccentColor;",
+		"  border-color: AccentColor;",
+		"  color: AccentColorText;",
+		"  font-weight: 600;",
+		"}",
+		"[hidden] {",
+		"  display: none !important;",
+		"}",
+		"@media (prefers-color-scheme: dark) {",
+		"  .status-alert.is-error {",
+		"    background-color: #3b1518;",
+		"    border-color: #7f1d1d;",
+		"    border-left-color: #f87171;",
+		"    color: #fecaca;",
+		"  }",
+		"  .status-alert.is-warning {",
+		"    background-color: #3a2a10;",
+		"    border-color: #92400e;",
+		"    border-left-color: #fbbf24;",
+		"    color: #fde68a;",
+		"  }",
+		"}",
+	].join("\n");
+}
+
+function setButtonHighlighted(button, highlighted) {
+	if (!button) {
+		return;
+	}
+	if (button.classList && typeof button.classList.toggle == "function") {
+		button.classList.toggle("is-highlighted", Boolean(highlighted));
+	}
+	else {
+		button.className = highlighted ? "status-btn is-highlighted" : "status-btn";
+	}
+	if (typeof button.setAttribute == "function" && typeof button.removeAttribute == "function") {
+		if (highlighted) {
+			button.setAttribute("data-highlighted", "true");
+		}
+		else {
+			button.removeAttribute("data-highlighted");
+		}
+	}
 }
 
 function updateLiveRegion(region, previousText, nextText) {
@@ -914,40 +1316,97 @@ function updateLiveRegion(region, previousText, nextText) {
 	return normalized;
 }
 
-function renderStatusWindow(statusState, snapshot) {
+function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	let unavailable = snapshot.state == "unavailable";
 	let failed = snapshot.state == "failed";
+	let stale = !unavailable && isSnapshotStale(snapshot, nowMs);
 	let progress = snapshot.progress || {};
 	let counts = snapshot.counts || {};
 	let processed = Number(progress.processed || 0);
 	let total = Number(progress.total || 0);
 	let percent = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 0;
-	let titleText = statusTitle(snapshot.state);
+	let isRunning = snapshot.state == "running";
+	let isPreparing = isRunning && total <= 0;
+	let titleText = statusTitle(snapshot.state, stale);
 	let stageText = unavailable
 		? "O sincronizador ainda não publicou um status local."
 		: (snapshot.stage || "Aguardando próxima atualização.");
 	let progressText = unavailable
 		? "Abra o log se o sincronizador não estiver em execução."
-		: (total > 0 ? "PDFs processados: " + processed + " de " + total + " (" + percent + "%)" : "Nenhum PDF em processamento.");
+		: (isPreparing
+			? "Preparando arquivos para sincronização..."
+			: (total > 0
+				? "PDFs processados: " + processed + " de " + total + " (" + percent + "%)"
+				: "Nenhum PDF em processamento."));
 
 	statusState.title.textContent = titleText;
 	statusState.stage.textContent = stageText;
+
+	statusState.progressSection.hidden = unavailable;
 	statusState.progress.hidden = unavailable;
-	statusState.progress.value = percent;
-	statusState.progressLabel.textContent = progressText;
-	statusState.counts.textContent = unavailable
-		? "Motivo: " + (snapshot.message || "snapshot ausente")
-		: "Erros: " + Number(counts.errors || 0)
-			+ "  |  Bloqueios de duplicata: " + Number(counts.duplicateBlocks || 0)
-			+ "  |  Revisões: " + Number(counts.duplicateReview || 0);
-	statusState.details.textContent = unavailable
-		? "Esta janela é somente leitura e nunca inicia uma sincronização."
-		: (snapshot.lastError
-			? "Último erro: " + snapshot.lastError
-			: "Adicionados: " + Number(counts.added || 0)
-				+ "  |  Existentes: " + Number(counts.existing || 0)
-				+ "  |  Grupos duplicados: " + Number(counts.duplicateGroups || 0));
+	if (!unavailable) {
+		if (isPreparing) {
+			if (typeof statusState.progress.removeAttribute == "function") {
+				statusState.progress.removeAttribute("value");
+			}
+			statusState.progressLabel.textContent = progressText;
+		}
+		else {
+			statusState.progress.max = 100;
+			statusState.progress.value = percent;
+			if (typeof statusState.progress.setAttribute == "function") {
+				statusState.progress.setAttribute("value", String(percent));
+			}
+			statusState.progressLabel.textContent = progressText;
+		}
+	}
+
+	statusState.summarySection.hidden = unavailable;
+	if (!unavailable) {
+		statusState.metrics.added.textContent = String(Number(counts.added || 0));
+		statusState.metrics.existing.textContent = String(Number(counts.existing || 0));
+		statusState.metrics.pending.textContent = String(Number(counts.pending || 0));
+		statusState.metrics.pendingImports.textContent = String(Number(counts.pendingImports || 0));
+		statusState.metrics.errors.textContent = String(Number(counts.errors || 0));
+		statusState.metrics.duplicateBlocks.textContent = String(Number(counts.duplicateBlocks || 0));
+		statusState.metrics.duplicateReview.textContent = String(Number(counts.duplicateReview || 0));
+		statusState.metrics.duplicateGroups.textContent = String(Number(counts.duplicateGroups || 0));
+	}
+
+	if (unavailable) {
+		statusState.alertBox.hidden = false;
+		statusState.alertBox.className = snapshot.reason == "missing"
+			? "status-alert is-warning"
+			: "status-alert is-error";
+		statusState.alertTitle.textContent = snapshot.message || "O arquivo de status local ainda não foi criado pelo sincronizador.";
+		statusState.alertHelper.textContent = "Abra o log diário para verificar se o sincronizador está em execução.";
+	}
+	else if (snapshot.lastError) {
+		statusState.alertBox.hidden = false;
+		statusState.alertBox.className = "status-alert is-error";
+		statusState.alertTitle.textContent = "Último erro: " + snapshot.lastError;
+		statusState.alertHelper.textContent = stale
+			? "A sincronização não atualiza há mais de 15 minutos. Abra o log diário para investigar."
+			: "Abra o log diário para ver os detalhes desta falha.";
+	}
+	else if (stale) {
+		statusState.alertBox.hidden = false;
+		statusState.alertBox.className = "status-alert is-warning";
+		statusState.alertTitle.textContent = "Sem atualização há mais de 15 minutos.";
+		statusState.alertHelper.textContent = "Abra o log diário para verificar se a sincronização foi interrompida.";
+	}
+	else {
+		statusState.alertBox.hidden = true;
+		statusState.alertTitle.textContent = "";
+		statusState.alertHelper.textContent = "";
+	}
+
+	statusState.readonlyNote.hidden = !unavailable;
 	statusState.updated.textContent = "Atualizado: " + formatTimestamp(snapshot.updatedAt || snapshot.completedAt);
+	if (statusState.openLogButton) {
+		statusState.openLogButton.disabled = false;
+		setButtonHighlighted(statusState.openLogButton, stale);
+	}
 
 	let politeMessage = "";
 	let alertMessage = "";
@@ -962,6 +1421,9 @@ function renderStatusWindow(statusState, snapshot) {
 			: [titleText, stageText, progressText].filter(Boolean).join(". ");
 		if (!unavailable && snapshot.lastError) {
 			alertMessage = "Último erro: " + snapshot.lastError;
+		}
+		else if (stale) {
+			alertMessage = titleText + ". Sem atualização há mais de 15 minutos.";
 		}
 	}
 	statusState.lastPoliteAnnouncement = updateLiveRegion(
@@ -1009,43 +1471,107 @@ function buildStatusWindow(statusState) {
 	while (body.firstChild) {
 		body.firstChild.remove();
 	}
-	body.style.cssText = "color-scheme: light dark; background-color: Canvas; color: CanvasText; font: menu; margin: 0; min-width: 0;";
-	let main = appendStatusElement(doc, body, "main");
-	main.style.cssText = "box-sizing: border-box; display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); padding: 20px; width: 100%;";
-	statusState.title = appendStatusElement(doc, main, "h1");
-	statusState.title.style.cssText = "font-size: 1.15rem; margin: 0; min-width: 0; overflow-wrap: anywhere;";
-	statusState.stage = appendStatusElement(doc, main, "p");
-	statusState.stage.style.cssText = "min-width: 0; overflow-wrap: anywhere;";
-	statusState.progress = appendStatusElement(doc, main, "progress");
+	let styleHost = doc.head || body;
+	if (typeof doc.getElementById == "function") {
+		let existingStyle = doc.getElementById(STATUS_STYLE_ID);
+		if (existingStyle && typeof existingStyle.remove == "function") {
+			existingStyle.remove();
+		}
+	}
+	let styleElement = doc.createElement("style");
+	styleElement.id = STATUS_STYLE_ID;
+	styleElement.textContent = getStatusWindowStyles();
+	styleHost.appendChild(styleElement);
+
+	let main = appendStatusElement(doc, body, "main", "", "status-main");
+	let header = appendStatusElement(doc, main, "header", "", "status-header");
+	statusState.title = appendStatusElement(doc, header, "h1", "", "status-title");
+	statusState.stage = appendStatusElement(doc, header, "p", "", "status-stage");
+
+	statusState.progressSection = appendStatusElement(doc, main, "section", "", "status-progress-section");
+	statusState.progress = appendStatusElement(doc, statusState.progressSection, "progress", "", "status-progress");
 	statusState.progress.max = 100;
 	statusState.progress.value = 0;
-	statusState.progress.style.width = "100%";
-	statusState.progressLabel = appendStatusElement(doc, main, "p");
+	statusState.progressLabel = appendStatusElement(doc, statusState.progressSection, "p", "", "status-progress-label");
 	statusState.progressLabel.id = STATUS_PROGRESS_LABEL_ID;
-	statusState.progressLabel.style.cssText = "min-width: 0; overflow-wrap: anywhere;";
-	statusState.progress.setAttribute("aria-labelledby", statusState.progressLabel.id);
-	statusState.counts = appendStatusElement(doc, main, "p");
-	statusState.counts.style.cssText = "margin: 0; min-width: 0; overflow-wrap: anywhere;";
-	statusState.details = appendStatusElement(doc, main, "p");
-	statusState.details.style.cssText = "min-width: 0; overflow-wrap: anywhere;";
-	statusState.updated = appendStatusElement(doc, main, "p");
-	statusState.updated.style.cssText = "font-size: 0.9em; margin: 0; min-width: 0; overflow-wrap: anywhere;";
+	if (typeof statusState.progress.setAttribute == "function") {
+		statusState.progress.setAttribute("aria-labelledby", statusState.progressLabel.id);
+	}
+
+	statusState.summarySection = appendStatusElement(doc, main, "section", "", "status-summary");
+	let rowPrimary = appendStatusElement(doc, statusState.summarySection, "div", "", "status-summary-row");
+	let rowSecondary = appendStatusElement(doc, statusState.summarySection, "div", "", "status-summary-row");
+	statusState.metrics = {
+		added: appendStatusMetric(doc, rowPrimary, "Adicionados"),
+		existing: appendStatusMetric(doc, rowPrimary, "Existentes"),
+		pending: appendStatusMetric(doc, rowPrimary, "Pendências"),
+		pendingImports: appendStatusMetric(doc, rowPrimary, "Fila"),
+		errors: appendStatusMetric(doc, rowSecondary, "Erros"),
+		duplicateBlocks: appendStatusMetric(doc, rowSecondary, "Bloqueios de duplicata"),
+		duplicateReview: appendStatusMetric(doc, rowSecondary, "Revisões"),
+		duplicateGroups: appendStatusMetric(doc, rowSecondary, "Grupos duplicados"),
+	};
+
+	statusState.alertBox = appendStatusElement(doc, main, "div", "", "status-alert is-error");
+	if (typeof statusState.alertBox.setAttribute == "function") {
+		statusState.alertBox.setAttribute("role", "alert");
+	}
+	statusState.alertBox.hidden = true;
+	statusState.alertTitle = appendStatusElement(doc, statusState.alertBox, "p", "", "status-alert-title");
+	statusState.alertHelper = appendStatusElement(doc, statusState.alertBox, "p", "", "status-alert-helper");
+
+	statusState.readonlyNote = appendStatusElement(
+		doc,
+		main,
+		"p",
+		"Esta janela é somente leitura e nunca inicia uma sincronização.",
+		"status-readonly-note"
+	);
+	statusState.readonlyNote.hidden = true;
+
+	statusState.updated = appendStatusElement(doc, main, "p", "", "status-updated");
+
 	statusState.statusLiveRegion = appendStatusElement(doc, main, "div");
-	statusState.statusLiveRegion.setAttribute("role", "status");
-	statusState.statusLiveRegion.setAttribute("aria-live", "polite");
-	statusState.statusLiveRegion.setAttribute("aria-atomic", "true");
+	if (typeof statusState.statusLiveRegion.setAttribute == "function") {
+		statusState.statusLiveRegion.setAttribute("role", "status");
+		statusState.statusLiveRegion.setAttribute("aria-live", "polite");
+		statusState.statusLiveRegion.setAttribute("aria-atomic", "true");
+	}
 	statusState.statusLiveRegion.style.cssText = VISUALLY_HIDDEN_STYLE;
+
 	statusState.alertLiveRegion = appendStatusElement(doc, main, "div");
-	statusState.alertLiveRegion.setAttribute("role", "alert");
-	statusState.alertLiveRegion.setAttribute("aria-live", "assertive");
-	statusState.alertLiveRegion.setAttribute("aria-atomic", "true");
+	if (typeof statusState.alertLiveRegion.setAttribute == "function") {
+		statusState.alertLiveRegion.setAttribute("role", "alert");
+		statusState.alertLiveRegion.setAttribute("aria-live", "assertive");
+		statusState.alertLiveRegion.setAttribute("aria-atomic", "true");
+	}
 	statusState.alertLiveRegion.style.cssText = VISUALLY_HIDDEN_STYLE;
 	statusState.lastPoliteAnnouncement = "";
 	statusState.lastAlertAnnouncement = "";
-	let footer = appendStatusElement(doc, main, "footer");
-	footer.style.cssText = "display: flex; flex-wrap: wrap; justify-content: flex-end; min-width: 0;";
-	let closeButton = appendStatusElement(doc, footer, "button", "Fechar");
-	closeButton.addEventListener("click", () => statusState.window.close());
+
+	let footer = appendStatusElement(doc, body, "footer", "", "status-footer");
+	let footerLeft = appendStatusElement(doc, footer, "div", "", "status-footer-left");
+	statusState.openLogButton = appendStatusElement(doc, footerLeft, "button", "Abrir log", "status-btn");
+	statusState.openLogButton.type = "button";
+	statusState.openLogButton.addEventListener("click", () => {
+		let outcome = openSyncLog();
+		if (!outcome.ok) {
+			statusState.alertBox.hidden = false;
+			statusState.alertBox.className = "status-alert is-warning";
+			statusState.alertTitle.textContent = "Log diário indisponível.";
+			statusState.alertHelper.textContent = "O arquivo de log e a pasta de logs ainda não existem neste computador.";
+		}
+	});
+
+	statusState.refreshButton = appendStatusElement(doc, footerLeft, "button", "Atualizar", "status-btn");
+	statusState.refreshButton.type = "button";
+	statusState.refreshButton.addEventListener("click", () => {
+		refreshStatusWindow(statusState);
+	});
+
+	statusState.closeButton = appendStatusElement(doc, footer, "button", "Fechar", "status-btn");
+	statusState.closeButton.type = "button";
+	statusState.closeButton.addEventListener("click", () => statusState.window.close());
 	refreshStatusWindow(statusState);
 	statusState.timer = statusState.window.setInterval(
 		() => refreshStatusWindow(statusState),
@@ -1064,7 +1590,7 @@ function openStatusWindow(win) {
 			window: win.openDialog(
 				"about:blank",
 				STATUS_WINDOW_NAME,
-				"chrome,dialog=no,resizable,centerscreen,width=500,height=380"
+				"chrome,dialog=no,resizable,centerscreen,width=560,height=430"
 			),
 			timer: null,
 			refreshing: false,
