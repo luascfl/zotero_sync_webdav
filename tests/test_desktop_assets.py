@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -320,6 +321,15 @@ class DesktopRecognizerAssetsTests(unittest.TestCase):
         parser = zsync.build_cli_parser()
         args = parser.parse_args(["build-xpi"])
         self.assertEqual(args.command, "build-xpi")
+
+    def test_xpi_packages_only_manifest_and_bootstrap_without_install_rdf(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        obsolete_manifest = repo_root / "zotero_sync_recognizer" / "install.rdf"
+        self.assertFalse(obsolete_manifest.exists())
+
+        payload = zsync.build_desktop_recognizer_xpi()
+        with zipfile.ZipFile(io.BytesIO(payload), "r") as archive:
+            self.assertEqual(archive.namelist(), ["manifest.json", "bootstrap.js"])
 
 
 class DesktopImportEndpointSecurityTests(unittest.TestCase):
