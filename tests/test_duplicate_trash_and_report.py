@@ -107,6 +107,76 @@ class MoveItemToZoteroTrashTests(IsolatedAuditTestCase):
         self.assertEqual(line["action"], "dup_partial")
         self.assertEqual(line["children_trashed"], ["CHILD1"])
 
+    def test_preloaded_children_and_item_with_versions_skip_api_fetches(self):
+        zot = SimpleNamespace(
+            children=MagicMock(side_effect=AssertionError("zot.children should not be called")),
+            item=MagicMock(side_effect=AssertionError("zot.item should not be called")),
+        )
+        children = [
+            {"key": "CHILD1", "version": 5, "data": {"key": "CHILD1", "version": 5}},
+            {"key": "CHILD2", "version": 6, "data": {"key": "CHILD2", "deleted": 1}},
+        ]
+        item = {"key": "PARENT", "version": 9, "data": {"key": "PARENT", "version": 9}}
+        calls = []
+        with patch.object(zsync, "patch_item_deleted_flag", side_effect=lambda z, k, v: calls.append((k, v))):
+            result = zsync.move_item_to_zotero_trash(
+                zot,
+                "PARENT",
+                action="dup",
+                reason="r",
+                kept_key="KEEP",
+                title="T",
+                children=children,
+                item=item,
+            )
+
+        self.assertEqual(calls, [("CHILD1", 5), ("PARENT", 9)])
+        self.assertEqual(result, ["CHILD1"])
+        zot.children.assert_not_called()
+        zot.item.assert_not_called()
+
+    def test_preloaded_item_without_version_falls_back_to_zot_item(self):
+        zot = SimpleNamespace(
+            children=MagicMock(side_effect=AssertionError("zot.children should not be called")),
+            item=MagicMock(return_value={"key": "PARENT", "version": 12, "data": {"key": "PARENT"}}),
+        )
+        calls = []
+        with patch.object(zsync, "patch_item_deleted_flag", side_effect=lambda z, k, v: calls.append((k, v))):
+            result = zsync.move_item_to_zotero_trash(
+                zot,
+                "PARENT",
+                action="dup",
+                reason="r",
+                children=[],
+                item={"key": "PARENT", "data": {"key": "PARENT"}},
+            )
+
+        self.assertEqual(calls, [("PARENT", 12)])
+        self.assertEqual(result, [])
+        zot.children.assert_not_called()
+        zot.item.assert_called_once_with("PARENT")
+
+    def test_preloaded_children_without_version_fall_back_to_zot_children(self):
+        zot = SimpleNamespace(
+            children=MagicMock(return_value=[{"key": "CHILD1", "version": 7, "data": {"key": "CHILD1"}}]),
+            item=MagicMock(side_effect=AssertionError("zot.item should not be called")),
+        )
+        calls = []
+        with patch.object(zsync, "patch_item_deleted_flag", side_effect=lambda z, k, v: calls.append((k, v))):
+            result = zsync.move_item_to_zotero_trash(
+                zot,
+                "PARENT",
+                action="dup",
+                reason="r",
+                children=[{"key": "CHILD1", "data": {"key": "CHILD1"}}],
+                item={"key": "PARENT", "version": 9, "data": {"key": "PARENT"}},
+            )
+
+        self.assertEqual(calls, [("CHILD1", 7), ("PARENT", 9)])
+        self.assertEqual(result, ["CHILD1"])
+        zot.children.assert_called_once_with("PARENT")
+        zot.item.assert_not_called()
+
 
 class ManualDuplicateRemovalTests(IsolatedAuditTestCase):
     def test_remove_duplicatas_never_permanently_deletes(self):
@@ -178,6 +248,107 @@ class AutomaticBibliographicCleanupTests(IsolatedAuditTestCase):
         self.assertIsNotNone(zsync.bibliographic_group_auto_delete_block_reason(("title+type", "x")))
         self.assertIsNotNone(zsync.bibliographic_group_auto_delete_block_reason(("title", "x")))
         self.assertIsNotNone(zsync.bibliographic_group_auto_delete_block_reason(None))
+
+    def test_warm_library_cache_eliminates_per_item_children_and_item_fetches(self):
+        pdf_path = os.path.join(self.work, "same.pdf")
+        with open(pdf_path, "wb") as handle:
+            handle.write(b"%PDF-1.4 identical content")
+
+        doi_keep = make_bibliographic_item(
+            "DOIKEEP", "Artigo com doi " + self.LONG_TITLE, doi="10.1000/abc", date_added="2024-01-01T00:00:00Z"
+        )
+        doi_dup = make_bibliographic_item(
+            "DOIDUP", "Artigo com doi " + self.LONG_TITLE, doi="10.1000/abc", date_added="2025-01-01T00:00:00Z"
+        )
+        tit_keep = make_bibliographic_item(
+            "TITKEEP", "Sem doi " + self.LONG_TITLE, date_added="2024-01-01T00:00:00Z"
+        )
+        tit_dup = make_bibliographic_item(
+            "TITDUP", "Sem doi " + self.LONG_TITLE, date_added="2025-01-01T00:00:00Z"
+        )
+        att_keep = {
+            "key": "ATTKEEP",
+            "version": 3,
+            "data": {
+                "key": "ATTKEEP",
+                "version": 3,
+                "itemType": "attachment",
+                "parentItem": "DOIKEEP",
+                "filename": "same.pdf",
+                "contentType": "application/pdf",
+                "dateAdded": "2024-01-02T00:00:00Z",
+            },
+        }
+        att_dup = {
+            "key": "ATTDUP",
+            "version": 4,
+            "data": {
+                "key": "ATTDUP",
+                "version": 4,
+                "itemType": "attachment",
+                "parentItem": "DOIDUP",
+                "filename": "same.pdf",
+                "contentType": "application/pdf",
+                "dateAdded": "2025-01-02T00:00:00Z",
+            },
+        }
+        snapshot_items = [doi_keep, doi_dup, tit_keep, tit_dup, att_keep, att_dup]
+
+        zot = SimpleNamespace(
+            library_type="users",
+            library_id="42",
+            last_modified_version=lambda: 10,
+            items=lambda **kwargs: snapshot_items,
+            everything=lambda results: results,
+            children=MagicMock(side_effect=AssertionError("zot.children should not be called with warm cache")),
+            item=MagicMock(side_effect=AssertionError("zot.item should not be called with warm cache")),
+        )
+        snapshot_path = os.path.join(self.work, "library_snapshot.json")
+        cache = zsync.ZoteroLibraryCache(zot, path=snapshot_path)
+        cache.refresh()
+
+        patched = []
+        stats = {"errors": 0}
+        with patch.object(zsync, "get_library_cache", return_value=cache), \
+                patch.object(zsync, "patch_item_deleted_flag", side_effect=lambda z, k, v: patched.append((k, v))), \
+                patch.object(zsync, "add_review_tag_to_item", return_value=True) as tag, \
+                patch.object(zsync, "merge_duplicate_metadata_into_keeper"), \
+                patch.object(zsync.time, "sleep"):
+            changed = zsync.run_safe_bibliographic_duplicate_cleanup(
+                zot, stats, {"ATTKEEP": pdf_path, "ATTDUP": pdf_path}
+            )
+
+        self.assertTrue(changed)
+        self.assertEqual(stats["library_fetch_mode"], "unchanged")
+        self.assertEqual(stats["auto_removed_bibliographic_duplicates"], 1)
+        self.assertEqual(patched, [("ATTDUP", 4), ("DOIDUP", 1)])
+        zot.children.assert_not_called()
+        zot.item.assert_not_called()
+        tag.assert_called_once()
+        self.assertEqual(tag.call_args.args[1], "TITDUP")
+
+    def test_cache_failure_falls_back_to_zot_children_even_with_prior_cache_mode(self):
+        items = [
+            make_bibliographic_item(
+                "TITKEEP", "Sem doi " + self.LONG_TITLE, date_added="2024-01-01T00:00:00Z"
+            ),
+            make_bibliographic_item(
+                "TITDUP", "Sem doi " + self.LONG_TITLE, date_added="2025-01-01T00:00:00Z"
+            ),
+        ]
+        zot = SimpleNamespace(children=MagicMock(return_value=[]))
+        # Simulate stale library_fetch_mode left over from an earlier collect_all_attachments call.
+        stats = {"errors": 0, "library_fetch_mode": "unchanged"}
+        with patch.object(zsync, "get_library_cache", side_effect=RuntimeError("snapshot offline")), \
+                patch.object(zsync, "collect_all_bibliographic_items_full", return_value=items), \
+                patch.object(zsync, "add_review_tag_to_item", return_value=True) as tag, \
+                patch.object(zsync.time, "sleep"):
+            changed = zsync.run_safe_bibliographic_duplicate_cleanup(zot, stats, {})
+
+        self.assertFalse(changed)
+        self.assertEqual(stats["library_fetch_mode"], "fallback")
+        self.assertEqual({call.args[0] for call in zot.children.call_args_list}, {"TITKEEP", "TITDUP"})
+        tag.assert_called_once()
 
 
 class ClassifyDuplicateCopiesTests(unittest.TestCase):

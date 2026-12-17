@@ -24,7 +24,7 @@ import argparse
 import json
 import os
 import re
-from typing import Dict, Iterable, List
+from collections.abc import Iterable
 
 import zotero_sync_webdav as zsync
 
@@ -114,15 +114,22 @@ def counts_toward_remote_storage(item: dict) -> bool:
 
 
 def resolve_attachment_local_path(item: dict) -> str | None:
-    """Resolve o path local de um anexo, se existir."""
+    """Resolve o path local de um anexo dentro dos diretórios permitidos, se existir."""
+    data = item.get("data", {})
+    raw_path = str(data.get("path") or "").strip()
     path = zsync.get_attachment_file_path(item)
     if path:
         return path
+    if raw_path:
+        return None
 
-    data = item.get("data", {})
     key = item.get("key") or data.get("key")
     if key and zsync.attachment_is_pdf(item):
-        return zsync.get_latest_pdf_path(os.path.join(zsync.LOCAL_COPY_DIR, key))
+        key_dir = zsync.resolve_local_storage_key_dir(key)
+        if not key_dir:
+            return None
+        latest = zsync.get_latest_pdf_path(key_dir)
+        return zsync.resolve_confined_path(key_dir, latest) if latest else None
     return None
 
 
@@ -216,14 +223,14 @@ def summarize_rows(rows: Iterable[dict], storage_settings: dict) -> dict:
     return summary
 
 
-def top_managed_rows(rows: Iterable[dict], limit: int) -> List[dict]:
+def top_managed_rows(rows: Iterable[dict], limit: int) -> list[dict]:
     """Retorna os maiores anexos gerenciados pelo Zotero."""
     eligible = [row for row in rows if row["counts_toward_remote_storage"] and row["size_bytes"] is not None]
     eligible.sort(key=lambda row: row["size_bytes"], reverse=True)
     return eligible[:limit]
 
 
-def print_human_report(summary: dict, rows: List[dict], top_limit: int) -> None:
+def print_human_report(summary: dict, rows: list[dict], top_limit: int) -> None:
     """Imprime relatório legível para terminal."""
     settings = summary["desktop_storage_settings"]
     print("Relatório de armazenamento do Zotero")
@@ -292,8 +299,10 @@ def main() -> None:
     storage_settings = get_desktop_storage_settings()
     zot = zsync.connect_zotero_client()
     stats: dict = {}
-    attachments, _, _ = zsync.collect_all_attachments(zot, stats)
-    parents = zsync.build_item_by_key(zsync.collect_all_bibliographic_items(zot, stats))
+    attachments, _, _ = zsync.collect_all_attachments(zot, stats, read_only=True, include_indexes=False)
+    parents = zsync.build_item_by_key(
+        zsync.collect_all_bibliographic_items(zot, stats, refresh=False, read_only=True)
+    )
     rows = [build_attachment_audit_row(item, parents, storage_settings) for item in attachments]
     summary = summarize_rows(rows, storage_settings)
 

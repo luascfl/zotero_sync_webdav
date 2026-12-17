@@ -508,6 +508,185 @@ class BibliographicMatchingTests(unittest.TestCase):
             self.assertFalse(duplicate.exists())
             self.assertEqual(stats["renamed_webdav"], 1)
 
+    def test_rename_caso3_local_attachment_updates_bookkeeping_without_entry_info(self):
+        entry_info = {"original": "Antigo.pdf", "dateModified": "2025-01-01T00:00:00Z"}
+        entry = {
+            "key": "ATT1",
+            "path": "/tmp/storage/ATT1/Antigo.pdf",
+            "filename": "Antigo.pdf",
+            "info": entry_info,
+        }
+        key_to_path = {"ATT1": "/tmp/storage/ATT1/Antigo.pdf"}
+        stats = {"renamed_local": 0}
+        new_path = "/tmp/storage/ATT1/Canonico.pdf"
+        attachment_item = {"key": "ATT1", "data": {"key": "ATT1", "filename": "Antigo.pdf"}}
+        zot = object()
+
+        with unittest.mock.patch.object(
+            zsync, "rename_local_attachment", return_value=new_path
+        ) as mock_rename, self.assertNoLogs(level="INFO"):
+            result = zsync._rename_caso3_local_attachment(
+                zot,
+                "ATT1",
+                "/tmp/storage/ATT1/Antigo.pdf",
+                "Canonico.pdf",
+                entry,
+                key_to_path,
+                stats,
+                item=attachment_item,
+                entry_info=entry_info,
+                update_entry_info=False,
+            )
+
+        self.assertEqual(result, new_path)
+        mock_rename.assert_called_once_with(
+            zot,
+            "ATT1",
+            "/tmp/storage/ATT1/Antigo.pdf",
+            "Canonico.pdf",
+            item=attachment_item,
+        )
+        self.assertEqual(entry["path"], new_path)
+        self.assertEqual(entry["filename"], "Canonico.pdf")
+        self.assertEqual(key_to_path["ATT1"], new_path)
+        self.assertEqual(stats["renamed_local"], 1)
+        self.assertEqual(entry_info["original"], "Antigo.pdf")
+        self.assertEqual(entry_info["dateModified"], "2025-01-01T00:00:00Z")
+
+    def test_rename_caso3_local_attachment_updates_entry_info_and_logs(self):
+        entry_info = {}
+        entry = {
+            "key": "ATT2",
+            "path": "/tmp/storage/ATT2/Antigo.pdf",
+            "filename": "Antigo.pdf",
+            "info": entry_info,
+        }
+        key_to_path = {"ATT2": "/tmp/storage/ATT2/Antigo.pdf"}
+        stats = {"renamed_local": 0}
+        new_path = "/tmp/storage/ATT2/DriveNovo.pdf"
+
+        with unittest.mock.patch.object(
+            zsync, "rename_local_attachment", return_value=new_path
+        ), self.assertLogs(level="INFO") as logs:
+            result = zsync._rename_caso3_local_attachment(
+                object(),
+                "ATT2",
+                "/tmp/storage/ATT2/Antigo.pdf",
+                "DriveNovo.pdf",
+                entry,
+                key_to_path,
+                stats,
+                entry_info=entry_info,
+                update_entry_info=True,
+                log_message="[CASO 3] Zotero atualizado para o nome mais recente do drive: '%s'.",
+            )
+
+        self.assertEqual(result, new_path)
+        self.assertEqual(entry["path"], new_path)
+        self.assertEqual(entry["filename"], "DriveNovo.pdf")
+        self.assertEqual(key_to_path["ATT2"], new_path)
+        self.assertEqual(stats["renamed_local"], 1)
+        self.assertEqual(entry_info["original"], "DriveNovo.pdf")
+        self.assertTrue(entry_info["dateModified"].endswith("Z"))
+        self.assertTrue(
+            any(
+                "[CASO 3] Zotero atualizado para o nome mais recente do drive: 'DriveNovo.pdf'." in msg
+                for msg in logs.output
+            )
+        )
+
+    def test_rename_caso3_local_attachment_noop_when_path_unchanged(self):
+        entry_info = {"original": "Antigo.pdf", "dateModified": "2025-01-01T00:00:00Z"}
+        original_path = "/tmp/storage/ATT3/Antigo.pdf"
+        entry = {
+            "key": "ATT3",
+            "path": original_path,
+            "filename": "Antigo.pdf",
+            "info": entry_info,
+        }
+        key_to_path = {"ATT3": original_path}
+        stats = {"renamed_local": 0}
+
+        with unittest.mock.patch.object(
+            zsync, "rename_local_attachment", return_value=original_path
+        ), self.assertNoLogs(level="INFO"):
+            result = zsync._rename_caso3_local_attachment(
+                object(),
+                "ATT3",
+                original_path,
+                "DriveNovo.pdf",
+                entry,
+                key_to_path,
+                stats,
+                entry_info=entry_info,
+                update_entry_info=True,
+                log_message="[CASO 3] Zotero atualizado para nome não-cópia do drive: '%s'.",
+            )
+
+        self.assertEqual(result, original_path)
+        self.assertEqual(entry["path"], original_path)
+        self.assertEqual(entry["filename"], "Antigo.pdf")
+        self.assertEqual(key_to_path["ATT3"], original_path)
+        self.assertEqual(stats["renamed_local"], 0)
+        self.assertEqual(entry_info["original"], "Antigo.pdf")
+        self.assertEqual(entry_info["dateModified"], "2025-01-01T00:00:00Z")
+
+    def test_canonicalize_caso3_drive_file_updates_path_name_and_logs(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir)
+            duplicate = folder / "Cópia de Arquivo X.pdf"
+            duplicate.write_bytes(b"same pdf content")
+            stats = {"pruned_drive_duplicates": 0, "renamed_webdav": 0}
+            duplicate_hash = zsync.compute_sha256(str(duplicate), cache={})
+            drive_scan = unittest.mock.MagicMock()
+
+            with self.assertLogs(level="INFO") as logs:
+                new_path, new_name = zsync._canonicalize_caso3_drive_file(
+                    str(duplicate),
+                    duplicate.name,
+                    "Arquivo X.pdf",
+                    duplicate_hash,
+                    stats,
+                    "[CASO 3] Drive atualizado para nome canônico por metadados: '%s'.",
+                    drive_scan=drive_scan,
+                )
+
+            self.assertEqual(Path(new_path), folder / "Arquivo X.pdf")
+            self.assertEqual(new_name, "Arquivo X.pdf")
+            self.assertTrue((folder / "Arquivo X.pdf").exists())
+            self.assertFalse(duplicate.exists())
+            self.assertEqual(stats["renamed_webdav"], 1)
+            drive_scan.invalidate.assert_called_once_with()
+            self.assertTrue(
+                any(
+                    "[CASO 3] Drive atualizado para nome canônico por metadados: 'Arquivo X.pdf'." in msg
+                    for msg in logs.output
+                )
+            )
+
+    def test_canonicalize_caso3_drive_file_noop_when_path_unchanged(self):
+        original_path = "/tmp/drive/Arquivo X.pdf"
+        stats = {"pruned_drive_duplicates": 0, "renamed_webdav": 0}
+        drive_scan = unittest.mock.MagicMock()
+
+        with unittest.mock.patch.object(
+            zsync, "enforce_drive_canonical_name", return_value=original_path
+        ), self.assertNoLogs(level="INFO"):
+            new_path, new_name = zsync._canonicalize_caso3_drive_file(
+                original_path,
+                "Arquivo X.pdf",
+                "Arquivo X.pdf",
+                "deadbeef",
+                stats,
+                "[CASO 3] Drive atualizado para o nome mais recente do Zotero: '%s'.",
+                drive_scan=drive_scan,
+            )
+
+        self.assertEqual(new_path, original_path)
+        self.assertEqual(new_name, "Arquivo X.pdf")
+        self.assertEqual(stats["renamed_webdav"], 0)
+        drive_scan.invalidate.assert_not_called()
+
     def test_preprocess_drive_copy_variants_renames_copy_before_sync(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             folder = Path(temp_dir)
@@ -838,7 +1017,11 @@ class BibliographicMatchingTests(unittest.TestCase):
         self.assertIn("payload.autoRecognize !== false", bootstrap)
         self.assertIn("if (autoRecognize && items.length)", bootstrap)
         self.assertIn("let items = [];", bootstrap)
+        self.assertIn("return await Zotero.Items.getByLibraryAndKeyAsync(libraryID, key);", bootstrap)
         self.assertIn("return Zotero.Items.getAsync(item.id);", bootstrap)
+        self.assertIn("mapWithConcurrency(", bootstrap)
+        self.assertIn("getItemsByIDs(", bootstrap)
+        self.assertIn("Zotero.DB.executeTransaction", bootstrap)
         self.assertIn("fallbackPending: false", bootstrap)
         self.assertIn("result.fallbackPending = true;", bootstrap)
         self.assertIn("discardStandaloneAttachment", bootstrap)
