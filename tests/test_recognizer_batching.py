@@ -638,6 +638,340 @@ class RecognizerBatchingTests(unittest.TestCase):
             )
             self.assertIn("ALL_RECOGNIZER_BATCHING_TESTS_OK", proc.stdout)
 
+    @unittest.skipUnless(shutil.which("node"), "node is required to execute bootstrap.js unit tests")
+    def test_preserves_original_title_over_institutional_recognition(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        bootstrap_path = repo_root / "zotero_sync_recognizer" / "bootstrap.js"
+
+        harness_script = textwrap.dedent(
+            """
+            const assert = require("assert");
+            const crypto = require("crypto");
+            const fs = require("fs");
+            const path = require("path");
+            const vm = require("vm");
+
+            const bootstrapPath = process.argv[1];
+            const fakeHome = process.argv[2];
+            const bootstrapCode = fs.readFileSync(bootstrapPath, "utf8");
+
+            function makeNsIFile(initialPath) {
+                let currentPath = initialPath;
+                return {
+                    get path() { return currentPath; },
+                    get leafName() { return path.basename(currentPath); },
+                    get parent() {
+                        const parentPath = path.dirname(currentPath);
+                        return parentPath === currentPath ? null : makeNsIFile(parentPath);
+                    },
+                    exists() { try { fs.statSync(currentPath); return true; } catch (_e) { return false; } },
+                    isSymlink() { try { return fs.lstatSync(currentPath).isSymbolicLink(); } catch (_e) { return false; } },
+                    isFile() { try { return fs.statSync(currentPath).isFile(); } catch (_e) { return false; } },
+                    isDirectory() { try { return fs.statSync(currentPath).isDirectory(); } catch (_e) { return false; } },
+                    normalize() { currentPath = fs.realpathSync(currentPath); },
+                };
+            }
+
+            function createHarness() {
+                const itemsByKey = new Map();
+                const itemsByID = new Map();
+                const endpoints = {};
+                const renameCalls = [];
+                let nextID = 8000;
+
+                function makeItem({
+                    id,
+                    key,
+                    title = "",
+                    attachmentFilename = "",
+                    isAttachment = true,
+                    isTopLevel = true,
+                    parentID = null,
+                    fields = {},
+                }) {
+                    const itemFields = { title, ...fields };
+                    const item = {
+                        id,
+                        key,
+                        libraryID: 1,
+                        attachmentFilename,
+                        parentID,
+                        parentItemID: parentID,
+                        _isAttachment: isAttachment,
+                        _isTopLevel: isTopLevel,
+                        getField(k) { return itemFields[k] || ""; },
+                        setField(k, v) { itemFields[k] = v; },
+                        isAttachment() { return this._isAttachment; },
+                        isTopLevelItem() { return this._isTopLevel; },
+                        getCollections() { return []; },
+                        addToCollection() {},
+                        async renameAttachmentFile(newName) {
+                            renameCalls.push({ key: this.key, from: this.attachmentFilename, to: newName });
+                            this.attachmentFilename = newName;
+                            return true;
+                        },
+                        async save() {},
+                        async saveTx() {},
+                    };
+                    itemsByKey.set(`1:${key}`, item);
+                    itemsByID.set(id, item);
+                    return item;
+                }
+
+                const recognitionBehavior = new Map();
+
+                const Zotero = {
+                    debug() {},
+                    logError(err) { throw err; },
+                    getMainWindows: () => [],
+                    Libraries: { userLibraryID: 1 },
+                    Server: { Endpoints: endpoints },
+                    DB: {
+                        executeTransaction: async (fn) => fn(),
+                    },
+                    File: {
+                        pathToFile(filePath) { return makeNsIFile(filePath); },
+                        async getContentsAsync(filePath) { return fs.promises.readFile(filePath, "utf8"); },
+                    },
+                    Items: {
+                        getByLibraryAndKeyAsync: async (lib, key) => itemsByKey.get(`${lib}:${key}`) || null,
+                        getAsync: async (ids) => Array.isArray(ids)
+                            ? ids.map((id) => itemsByID.get(id)).filter(Boolean)
+                            : (itemsByID.get(ids) || null),
+                    },
+                    Collections: {
+                        getByLibraryAndKeyAsync: async () => null,
+                    },
+                    Attachments: {
+                        importFromFile: async (opts) => {
+                            const id = nextID++;
+                            const key = "IMP_" + id;
+                            const filename = path.basename(opts.file);
+                            return makeItem({
+                                id,
+                                key,
+                                title: opts.title || filename,
+                                attachmentFilename: filename,
+                                isAttachment: true,
+                                isTopLevel: true,
+                            });
+                        },
+                    },
+                    RecognizeDocument: {
+                        canRecognize: () => true,
+                        recognizeItems: async (items) => {
+                            for (const item of items) {
+                                const spec = recognitionBehavior.get(item.key) || recognitionBehavior.get(item.attachmentFilename);
+                                if (!spec) continue;
+                                const parent = makeItem({
+                                    id: nextID++,
+                                    key: spec.parentKey,
+                                    title: spec.recognizedTitle,
+                                    isAttachment: false,
+                                    isTopLevel: true,
+                                    fields: spec.fields || {},
+                                });
+                                item.parentID = parent.id;
+                                item.parentItemID = parent.id;
+                                item._isTopLevel = false;
+                                if (spec.renamedAttachmentTo) {
+                                    item.attachmentFilename = spec.renamedAttachmentTo;
+                                    item.setField("title", spec.renamedAttachmentTo);
+                                }
+                            }
+                        },
+                    },
+                    Item: function (itemType) {
+                        this.itemType = itemType;
+                        this.id = nextID++;
+                        this.key = "FB_" + this.id;
+                        this.libraryID = 1;
+                        this._fields = {};
+                        this.setField = (k, v) => { this._fields[k] = v; };
+                        this.getField = (k) => this._fields[k] || "";
+                        this.addToCollection = () => {};
+                        this.save = async () => {
+                            itemsByKey.set(`1:${this.key}`, this);
+                            itemsByID.set(this.id, this);
+                        };
+                        this.saveTx = this.save;
+                    },
+                };
+
+                const IOUtils = {
+                    readUTF8: async (p) => fs.promises.readFile(p, "utf8"),
+                    writeUTF8: async (p, data) => fs.promises.writeFile(p, data, "utf8"),
+                    makeDirectory: async (p, opts) => fs.promises.mkdir(p, { recursive: true, mode: (opts && opts.permissions) || 0o700 }),
+                    setPermissions: async (p, mode) => fs.promises.chmod(p, mode),
+                    move: async (src, dst) => fs.promises.rename(src, dst),
+                    read: async (p, opts) => {
+                        const buf = await fs.promises.readFile(p);
+                        const len = opts && opts.maxBytes ? Math.min(opts.maxBytes, buf.length) : buf.length;
+                        return new Uint8Array(buf.subarray(0, len));
+                    },
+                };
+
+                const sandbox = {
+                    Zotero,
+                    IOUtils,
+                    Services: { dirsvc: { get: () => ({ path: fakeHome }) } },
+                    Ci: { nsIFile: {} },
+                    crypto: crypto.webcrypto,
+                    Map,
+                    Set,
+                    Uint8Array,
+                };
+                const tokenDir = path.join(fakeHome, ".config", "zotero_sync_webdav");
+                fs.mkdirSync(tokenDir, { recursive: true, mode: 0o700 });
+                const fixedToken = "b".repeat(64);
+                fs.writeFileSync(path.join(tokenDir, "plugin_auth_token"), fixedToken + "\\n", { mode: 0o600 });
+
+                vm.runInNewContext(bootstrapCode, sandbox, { filename: bootstrapPath });
+                sandbox.startup();
+
+                async function invoke(endpointPath, body, token) {
+                    const EndpointCtor = endpoints[endpointPath];
+                    const ep = new EndpointCtor();
+                    const [status, _ct, raw] = await ep.init({
+                        method: "POST",
+                        headers: {
+                            host: "127.0.0.1:23119",
+                            "content-type": "application/json",
+                            "x-zotero-sync-token": token,
+                        },
+                        data: JSON.stringify(body),
+                    });
+                    return { status, json: JSON.parse(raw) };
+                }
+
+                return { sandbox, itemsByKey, recognitionBehavior, renameCalls, makeItem, invoke };
+            }
+
+            (async () => {
+                const h = createHarness();
+                const token = await h.sandbox.readPluginAuthToken();
+                const stagingDir = path.join(fakeHome, ".cache", "zotero_sync_webdav", "logs", "desktop-import-staging");
+                await fs.promises.mkdir(stagingDir, { recursive: true });
+
+                // Case 1: /import restores original title and attachment filename when Zotero scrapes university header
+                const pdf1 = path.join(stagingDir, "Imagens sobre a fase adulta na velhice - versão PDF enviada ao grupo em 15-12-2026.pdf");
+                await fs.promises.writeFile(pdf1, "%PDF-1.4");
+                h.recognitionBehavior.set(path.basename(pdf1), {
+                    parentKey: "PAR_UNEB",
+                    recognizedTitle: "UNIVERSIDADE DO ESTADO DA BAHIA BACHARELADO EM PSICOLOGIA",
+                    renamedAttachmentTo: "UNIVERSIDADE DO ESTADO DA BAHIA BACHARELADO EM PSICOLOGIA - Reis_Oliveira 2026.pdf",
+                    fields: { libraryCatalog: "Zotero" },
+                });
+                const res1 = await h.invoke("/zoteroSyncRecognize/import", { filePath: pdf1, autoRecognize: true }, token);
+                assert.strictEqual(res1.status, 200);
+                assert.strictEqual(res1.json.parentTitle, "Imagens sobre a fase adulta na velhice - versão PDF enviada ao grupo em 15-12-2026");
+                assert.strictEqual(res1.json.attachmentFilename, path.basename(pdf1));
+                assert.strictEqual(h.itemsByKey.get("1:PAR_UNEB").getField("title"), "Imagens sobre a fase adulta na velhice - versão PDF enviada ao grupo em 15-12-2026");
+
+                // Case 2: /recognize restores original title for standalone attachment
+                h.makeItem({
+                    id: 901,
+                    key: "ATT_UNEB",
+                    title: "Trabalho sobre envelhecimento.pdf",
+                    attachmentFilename: "Trabalho sobre envelhecimento.pdf",
+                });
+                h.recognitionBehavior.set("ATT_UNEB", {
+                    parentKey: "PAR_REC_UNEB",
+                    recognizedTitle: "PROGRAMA DE PÓS-GRADUAÇÃO EM EDUCAÇÃO",
+                    renamedAttachmentTo: "PROGRAMA DE PÓS-GRADUAÇÃO EM EDUCAÇÃO - Silva 2025.pdf",
+                    fields: { libraryCatalog: "Zotero" },
+                });
+                const res2 = await h.invoke("/zoteroSyncRecognize/recognize", { itemKeys: ["ATT_UNEB"] }, token);
+                assert.strictEqual(res2.status, 200);
+                assert.strictEqual(res2.json.createdParents[0].parentTitle, "Trabalho sobre envelhecimento");
+                assert.strictEqual(h.itemsByKey.get("1:ATT_UNEB").attachmentFilename, "Trabalho sobre envelhecimento.pdf");
+
+                // Case 3: Strong DOI / catalog metadata keeps recognized title even if starting with institutional words
+                h.makeItem({
+                    id: 902,
+                    key: "ATT_DOI",
+                    title: "arquivo_qualquer.pdf",
+                    attachmentFilename: "arquivo_qualquer.pdf",
+                });
+                h.recognitionBehavior.set("ATT_DOI", {
+                    parentKey: "PAR_DOI",
+                    recognizedTitle: "Universidade Federal da Bahia",
+                    fields: { libraryCatalog: "DOI.org (Crossref)", DOI: "10.1234/example" },
+                });
+                const res3 = await h.invoke("/zoteroSyncRecognize/recognize", { itemKeys: ["ATT_DOI"] }, token);
+                assert.strictEqual(res3.status, 200);
+                assert.strictEqual(res3.json.createdParents[0].parentTitle, "Universidade Federal da Bahia");
+
+                // Case 4: Real topic title with colon is NOT treated as an institutional header
+                h.makeItem({
+                    id: 903,
+                    key: "ATT_COLON",
+                    title: "meu_resumo.pdf",
+                    attachmentFilename: "meu_resumo.pdf",
+                });
+                h.recognitionBehavior.set("ATT_COLON", {
+                    parentKey: "PAR_COLON",
+                    recognizedTitle: "Universidade Federal da Bahia: história e memória",
+                    fields: { libraryCatalog: "Zotero" },
+                });
+                const res4 = await h.invoke("/zoteroSyncRecognize/recognize", { itemKeys: ["ATT_COLON"] }, token);
+                assert.strictEqual(res4.status, 200);
+                assert.strictEqual(res4.json.createdParents[0].parentTitle, "Universidade Federal da Bahia: história e memória");
+
+                // Case 5: Generic original filename (scan001.pdf) does NOT override recognized title
+                h.makeItem({
+                    id: 904,
+                    key: "ATT_GENERIC",
+                    title: "PDF",
+                    attachmentFilename: "scan001.pdf",
+                });
+                h.recognitionBehavior.set("ATT_GENERIC", {
+                    parentKey: "PAR_GENERIC",
+                    recognizedTitle: "UNIVERSIDADE DO ESTADO DA BAHIA",
+                    fields: { libraryCatalog: "Zotero" },
+                });
+                const res5 = await h.invoke("/zoteroSyncRecognize/recognize", { itemKeys: ["ATT_GENERIC"] }, token);
+                assert.strictEqual(res5.status, 200);
+                assert.strictEqual(res5.json.createdParents[0].parentTitle, "UNIVERSIDADE DO ESTADO DA BAHIA");
+
+                // Case 6: Colophon / docente header with colon IS treated as non-title header
+                h.makeItem({
+                    id: 905,
+                    key: "ATT_COLOPHON",
+                    title: "Antropologia para administradores.pdf",
+                    attachmentFilename: "Antropologia para administradores.pdf",
+                });
+                h.recognitionBehavior.set("ATT_COLOPHON", {
+                    parentKey: "PAR_COLOPHON",
+                    recognizedTitle: "Direitos reservados desta edição: Universidade Federal do Rio Grande do Sul",
+                    fields: { libraryCatalog: "Zotero" },
+                });
+                const res6 = await h.invoke("/zoteroSyncRecognize/recognize", { itemKeys: ["ATT_COLOPHON"] }, token);
+                assert.strictEqual(res6.status, 200);
+                assert.strictEqual(res6.json.createdParents[0].parentTitle, "Antropologia para administradores");
+
+                console.log("ALL_INSTITUTIONAL_TITLE_TESTS_OK");
+            })().catch((err) => {
+                console.error(err && err.stack ? err.stack : err);
+                process.exit(1);
+            });
+            """
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                ["node", "-e", harness_script, str(bootstrap_path), tmp],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"Node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            self.assertIn("ALL_INSTITUTIONAL_TITLE_TESTS_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
