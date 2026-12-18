@@ -21,6 +21,7 @@ MUTATING_SUBCOMMANDS = [
     ("obsidian-export", ["--out", "/tmp/fake-out"]),
     ("obsidian-apply", ["--bundle", "/tmp/fake-bundle"]),
     ("recover-orphans", []),
+    ("reparar-titulos", []),
 ]
 
 
@@ -120,6 +121,17 @@ class MutatingSubcommandContractTests(unittest.TestCase):
         with mock.patch.object(zsync, "run_recover_orphans_mode") as recover_mock:
             zsync.main(["recover-orphans", "--apply"])
         recover_mock.assert_called_once_with(dry_run=False)
+
+    def test_reparar_titulos_defaults_to_dry_run_and_dispatches_apply(self):
+        with mock.patch.object(zsync, "run_repair_titles_mode", return_value=0) as repair_mock:
+            rc = zsync.main(["reparar-titulos"])
+        self.assertEqual(rc, 0)
+        repair_mock.assert_called_once_with(dry_run=True)
+
+        with mock.patch.object(zsync, "run_repair_titles_mode", return_value=0) as repair_mock:
+            rc = zsync.main(["reparar-titulos", "--apply"])
+        self.assertEqual(rc, 0)
+        repair_mock.assert_called_once_with(dry_run=False)
 
         out = io.StringIO()
         with mock.patch.object(zsync, "check_environment_requirements"), \
