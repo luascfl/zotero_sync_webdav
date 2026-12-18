@@ -82,6 +82,11 @@ This repository contains automation scripts for a personal Linux Zotero/WebDAV w
   python3 zotero_sync_webdav.py obsidian-setup --bundle <path> --dry-run
   python3 zotero_sync_webdav.py obsidian-setup --bundle <path> --apply
   ```
+- Retroactive institutional/header title repair (preview by default; pass `--apply` to update Zotero items):
+  ```bash
+  python3 zotero_sync_webdav.py reparar-titulos --dry-run
+  python3 zotero_sync_webdav.py reparar-titulos --apply
+  ```
 
 
 - Storage audit:

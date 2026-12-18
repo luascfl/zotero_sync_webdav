@@ -1632,6 +1632,192 @@ class BibliographicMatchingTests(unittest.TestCase):
             "Trabalho sobre políticas públicas.pdf",
         )
 
+    def test_canonical_parent_pdf_filename_avoids_duplicate_institution_suffix(self):
+        uneb_item = {
+            "data": {
+                "title": "Processo de reconhecimento do curso de Psicologia - UNEB",
+                "creators": [{"creatorType": "author", "name": "UNEB"}],
+                "date": "2015",
+            }
+        }
+        self.assertEqual(
+            zsync.canonical_parent_pdf_filename(uneb_item),
+            "Processo de reconhecimento do curso de Psicologia - UNEB 2015.pdf",
+        )
+        no_year_item = {
+            "data": {
+                "title": "Elaboração de trabalhos acadêmicos - UFRGS",
+                "creators": [{"creatorType": "author", "name": "UFRGS"}],
+                "date": "",
+            }
+        }
+        self.assertEqual(
+            zsync.canonical_parent_pdf_filename(no_year_item),
+            "Elaboração de trabalhos acadêmicos - UFRGS.pdf",
+        )
+
+    def test_extract_title_candidate_from_pdf_text_skips_cover_headers_and_addresses(self):
+        cover_text = (
+            "UNIVERSIDADE DO ESTADO DA BAHIA\n"
+            "Rua Silveira Martins, 2555\n"
+            "CEP: 41.150-000\n"
+            "Salvador - BA\n"
+            "RELATÓRIO DE PESQUISAS: percepção social,\n"
+            "cognição e cooperação para a psicologia\n"
+            "2025\n"
+        )
+        self.assertEqual(
+            zsync.extract_title_candidate_from_pdf_text(cover_text),
+            "RELATÓRIO DE PESQUISAS percepção social, cognição e cooperação para a psicologia",
+        )
+
+    def test_repair_institutional_parent_titles_repairs_from_attachment_and_pdf_fallback(self):
+        class FakeZotero:
+            def __init__(self):
+                self.updated = []
+
+            def update_item(self, payload):
+                self.updated.append(dict(payload))
+                return True
+
+        parent_items_by_key = {
+            "PAR_ATT": {
+                "key": "PAR_ATT",
+                "version": 10,
+                "data": {
+                    "key": "PAR_ATT",
+                    "version": 10,
+                    "itemType": "journalArticle",
+                    "title": "UNIVERSIDADE DO ESTADO DA BAHIA - UNEB",
+                    "libraryCatalog": "Zotero",
+                },
+            },
+            "PAR_PDF": {
+                "key": "PAR_PDF",
+                "version": 11,
+                "data": {
+                    "key": "PAR_PDF",
+                    "version": 11,
+                    "itemType": "journalArticle",
+                    "title": "PROGRAMA DE PÓS-GRADUAÇÃO EM EDUCAÇÃO",
+                    "libraryCatalog": "Zotero",
+                },
+            },
+            "PAR_STRONG": {
+                "key": "PAR_STRONG",
+                "version": 12,
+                "data": {
+                    "key": "PAR_STRONG",
+                    "version": 12,
+                    "itemType": "journalArticle",
+                    "title": "Universidade Federal da Bahia",
+                    "libraryCatalog": "DOI.org (Crossref)",
+                    "DOI": "10.1234/real",
+                },
+            },
+        }
+        attachments = [
+            {
+                "key": "ATT1",
+                "data": {
+                    "key": "ATT1",
+                    "parentItem": "PAR_ATT",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "application/pdf",
+                    "filename": "Resolução nº 2.252-2024 - Atividades Complementares da UNEB.pdf",
+                },
+            },
+            {
+                "key": "ATT2",
+                "data": {
+                    "key": "ATT2",
+                    "parentItem": "PAR_PDF",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "application/pdf",
+                    "filename": "PROGRAMA DE PÓS-GRADUAÇÃO EM EDUCAÇÃO - Checa.pdf",
+                },
+            },
+            {
+                "key": "ATT3",
+                "data": {
+                    "key": "ATT3",
+                    "parentItem": "PAR_STRONG",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "application/pdf",
+                    "filename": "Outro nome qualquer.pdf",
+                },
+            },
+        ]
+
+        # 1. Automatic sync path (include_pdf_fallback=False) repairs PAR_ATT only and skips PAR_STRONG
+        fake_zot = FakeZotero()
+        stats = {}
+        repaired = zsync.repair_institutional_parent_titles(
+            fake_zot,
+            attachments,
+            parent_items_by_key,
+            stats,
+            apply=True,
+            include_pdf_fallback=False,
+        )
+        self.assertEqual(len(repaired), 1)
+        self.assertEqual(repaired[0]["parent_key"], "PAR_ATT")
+        self.assertEqual(repaired[0]["source"], "attachment_filename")
+        self.assertEqual(
+            parent_items_by_key["PAR_ATT"]["data"]["title"],
+            "Resolução nº 2.252-2024 - Atividades Complementares da UNEB",
+        )
+        self.assertEqual(stats["repaired_institutional_titles"], 1)
+        self.assertEqual(parent_items_by_key["PAR_STRONG"]["data"]["title"], "Universidade Federal da Bahia")
+
+        # 2. Explicit CLI repair path (include_pdf_fallback=True) repairs PAR_PDF from local PDF
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage_dir = Path(temp_dir) / "storage"
+            att2_dir = storage_dir / "ATT2"
+            att2_dir.mkdir(parents=True)
+            (att2_dir / "PROGRAMA DE PÓS-GRADUAÇÃO EM EDUCAÇÃO - Checa.pdf").write_bytes(b"%PDF-1.4")
+
+            with unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)), \
+                 unittest.mock.patch.object(
+                     zsync,
+                     "extract_title_candidate_from_pdf",
+                     return_value=("A psicologia diante de demandas escolares", "pdf_first_page"),
+                 ):
+                # Dry-run does not mutate
+                dry_zot = FakeZotero()
+                dry_planned = zsync.repair_institutional_parent_titles(
+                    dry_zot,
+                    attachments,
+                    parent_items_by_key,
+                    {},
+                    apply=False,
+                    include_pdf_fallback=True,
+                )
+                self.assertEqual(len(dry_planned), 1)
+                self.assertEqual(dry_planned[0]["parent_key"], "PAR_PDF")
+                self.assertEqual(dry_zot.updated, [])
+
+                # Apply mutates PAR_PDF
+                apply_zot = FakeZotero()
+                apply_stats = {}
+                applied = zsync.repair_institutional_parent_titles(
+                    apply_zot,
+                    attachments,
+                    parent_items_by_key,
+                    apply_stats,
+                    apply=True,
+                    include_pdf_fallback=True,
+                )
+                self.assertEqual(len(applied), 1)
+                self.assertEqual(
+                    parent_items_by_key["PAR_PDF"]["data"]["title"],
+                    "A psicologia diante de demandas escolares",
+                )
+                self.assertEqual(apply_stats["repaired_institutional_titles"], 1)
+
 
 
 if __name__ == "__main__":
