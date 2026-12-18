@@ -10,6 +10,7 @@ var STATUS_SNAPSHOT_REL_PATH = "/.cache/zotero_sync_webdav/sync_status.json";
 var STATUS_LOG_DIR_REL_PATH = "/.cache/zotero_sync_webdav/logs";
 var STATUS_TODAY_LOG_REL_PATH = "/.cache/zotero_sync_webdav/logs/zotero_sync_today.log";
 var STATUS_STYLE_ID = "zotero-sync-status-style";
+var STATUS_TITLE_ID = "zotero-sync-status-title";
 var STATUS_PROGRESS_LABEL_ID = "zotero-sync-progress-label";
 var VISUALLY_HIDDEN_STYLE = "position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); white-space: nowrap; border: 0;";
 var PLUGIN_AUTH_HEADER = "x-zotero-sync-token";
@@ -1265,6 +1266,8 @@ function getStatusWindowStyles() {
 	return [
 		":root {",
 		"  color-scheme: light dark;",
+		"  --status-muted-text: color-mix(in srgb, CanvasText 70%, Canvas);",
+		"  --status-btn-border: color-mix(in srgb, CanvasText 50%, Canvas);",
 		"}",
 		"*, *::before, *::after {",
 		"  box-sizing: border-box;",
@@ -1301,6 +1304,10 @@ function getStatusWindowStyles() {
 		"  width: 100%;",
 		"  padding: 20px 22px 18px 22px;",
 		"}",
+		".status-main:focus-visible {",
+		"  outline: 2px solid AccentColor;",
+		"  outline-offset: -2px;",
+		"}",
 		".status-header {",
 		"  display: flex;",
 		"  flex-direction: column;",
@@ -1315,7 +1322,7 @@ function getStatusWindowStyles() {
 		"  overflow-wrap: anywhere;",
 		"}",
 		".status-stage {",
-		"  color: GrayText;",
+		"  color: var(--status-muted-text);",
 		"  font-size: 0.95rem;",
 		"  min-width: 0;",
 		"  overflow-wrap: anywhere;",
@@ -1365,7 +1372,7 @@ function getStatusWindowStyles() {
 		"  max-width: 100%;",
 		"}",
 		".status-metric-label {",
-		"  color: GrayText;",
+		"  color: var(--status-muted-text);",
 		"}",
 		".status-metric-value {",
 		"  font-weight: 600;",
@@ -1441,13 +1448,13 @@ function getStatusWindowStyles() {
 		"  overflow-wrap: anywhere;",
 		"}",
 		".status-readonly-note {",
-		"  color: GrayText;",
+		"  color: var(--status-muted-text);",
 		"  font-size: 0.88rem;",
 		"  min-width: 0;",
 		"  overflow-wrap: anywhere;",
 		"}",
 		".status-updated {",
-		"  color: GrayText;",
+		"  color: var(--status-muted-text);",
 		"  font-size: 0.85rem;",
 		"  font-variant-numeric: tabular-nums;",
 		"  min-width: 0;",
@@ -1477,7 +1484,7 @@ function getStatusWindowStyles() {
 		"  appearance: none;",
 		"  background-color: ButtonFace;",
 		"  color: ButtonText;",
-		"  border: 1px solid color-mix(in srgb, CanvasText 24%, Canvas);",
+		"  border: 1px solid var(--status-btn-border);",
 		"  border-radius: 5px;",
 		"  padding: 6px 13px;",
 		"  font: inherit;",
@@ -1486,13 +1493,14 @@ function getStatusWindowStyles() {
 		"  cursor: pointer;",
 		"  line-height: 1.3;",
 		"}",
-		".status-btn:hover {",
+		".status-btn:hover:not(:disabled):not([aria-disabled=\"true\"]) {",
 		"  background-color: color-mix(in srgb, ButtonFace 86%, CanvasText 14%);",
 		"}",
-		".status-btn:active {",
+		".status-btn:active:not(:disabled):not([aria-disabled=\"true\"]) {",
 		"  background-color: color-mix(in srgb, ButtonFace 76%, CanvasText 24%);",
 		"}",
-		".status-btn:disabled {",
+		".status-btn:disabled,",
+		".status-btn[aria-disabled=\"true\"] {",
 		"  opacity: 0.65;",
 		"  cursor: progress;",
 		"}",
@@ -1525,6 +1533,12 @@ function getStatusWindowStyles() {
 		"    outline: 2px solid currentColor;",
 		"    outline-offset: 2px;",
 		"    background-color: color-mix(in srgb, currentColor 14%, transparent);",
+		"  }",
+		"}",
+		"@media (forced-colors: active) {",
+		"  :root {",
+		"    --status-muted-text: CanvasText;",
+		"    --status-btn-border: ButtonBorder;",
 		"  }",
 		"}",
 	].join("\n");
@@ -1801,9 +1815,9 @@ async function refreshStatusWindow(statusState, options = {}) {
 	let manual = Boolean(options && options.manual);
 	statusState.refreshing = true;
 	if (manual && statusState.refreshButton) {
-		statusState.refreshButton.disabled = true;
 		statusState.refreshButton.textContent = STATUS_REFRESH_BUSY_LABEL;
 		if (typeof statusState.refreshButton.setAttribute == "function") {
+			statusState.refreshButton.setAttribute("aria-disabled", "true");
 			statusState.refreshButton.setAttribute("aria-busy", "true");
 		}
 	}
@@ -1815,9 +1829,9 @@ async function refreshStatusWindow(statusState, options = {}) {
 	}
 	finally {
 		if (manual && statusState.refreshButton) {
-			statusState.refreshButton.disabled = false;
 			statusState.refreshButton.textContent = STATUS_REFRESH_LABEL;
 			if (typeof statusState.refreshButton.removeAttribute == "function") {
+				statusState.refreshButton.removeAttribute("aria-disabled");
 				statusState.refreshButton.removeAttribute("aria-busy");
 			}
 		}
@@ -1858,8 +1872,14 @@ function buildStatusWindow(statusState) {
 	styleHost.appendChild(styleElement);
 
 	let main = appendStatusElement(doc, body, "main", "", "status-main");
+	statusState.main = main;
 	let header = appendStatusElement(doc, main, "header", "", "status-header");
 	statusState.title = appendStatusElement(doc, header, "h1", "", "status-title");
+	statusState.title.id = STATUS_TITLE_ID;
+	if (typeof main.setAttribute == "function") {
+		main.setAttribute("tabindex", "0");
+		main.setAttribute("aria-labelledby", statusState.title.id);
+	}
 	statusState.stage = appendStatusElement(doc, header, "p", "", "status-stage");
 
 	statusState.progressSection = appendStatusElement(doc, main, "section", "", "status-progress-section");
