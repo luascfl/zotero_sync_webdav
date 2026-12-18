@@ -934,6 +934,22 @@ class RecognizerBatchingTests(unittest.TestCase):
                 assert.strictEqual(res5.status, 200);
                 assert.strictEqual(res5.json.createdParents[0].parentTitle, "UNIVERSIDADE DO ESTADO DA BAHIA");
 
+                // Case 6: Colophon / docente header with colon IS treated as non-title header
+                h.makeItem({
+                    id: 905,
+                    key: "ATT_COLOPHON",
+                    title: "Antropologia para administradores.pdf",
+                    attachmentFilename: "Antropologia para administradores.pdf",
+                });
+                h.recognitionBehavior.set("ATT_COLOPHON", {
+                    parentKey: "PAR_COLOPHON",
+                    recognizedTitle: "Direitos reservados desta edição: Universidade Federal do Rio Grande do Sul",
+                    fields: { libraryCatalog: "Zotero" },
+                });
+                const res6 = await h.invoke("/zoteroSyncRecognize/recognize", { itemKeys: ["ATT_COLOPHON"] }, token);
+                assert.strictEqual(res6.status, 200);
+                assert.strictEqual(res6.json.createdParents[0].parentTitle, "Antropologia para administradores");
+
                 console.log("ALL_INSTITUTIONAL_TITLE_TESTS_OK");
             })().catch((err) => {
                 console.error(err && err.stack ? err.stack : err);

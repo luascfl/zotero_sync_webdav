@@ -19,6 +19,7 @@ var IMPORT_STAGING_REL_PATH = "/.cache/zotero_sync_webdav/logs/desktop-import-st
 var LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
 var LOOKUP_CONCURRENCY = 8;
 var INSTITUTIONAL_HEADER_PREFIX_RE = /^(?:universidade\s+(?:federal|estadual|catolica|pontificia|metodista|regional|municipal|particular|livre|aberta|de|da|do|dos|das)\b|pontificia\s+universidade\b|university\s+(?:of|for)\b|faculdade\s+(?:de|da|do|dos|das|integrada|educacional|tecnologica)\b|centro\s+universitario\b|instituto\s+(?:federal|estadual|nacional|superior|tecnologico|universitario|de|da|do|dos|das)\b|programa\s+de\s+pos[\s-]+graduacao\b|colegiado\s+de\b|coordenacao\s+de\b|direcao\s+geral\b|reitoria\b|pro[\s-]+reitoria\b|departamento\s+de\b|ministerio\s+(?:da|de|do|dos|das)\b|secretaria\s+(?:estadual|municipal|nacional|especial|de|da|do|dos|das)\b|governo\s+(?:federal|estadual|municipal|da|de|do)\b|prefeitura\s+(?:municipal|de|da|do)\b|republica\s+federativa\s+do\s+brasil\b|conselho\s+(?:federal|regional|nacional|estadual|municipal)\s+de\b)/;
+var NON_TITLE_HEADER_PREFIX_RE = /^(?:(?:docente|discente|discentes|professor(?:a)?|orientador(?:a)?|coordenador(?:a)?)\s*:|(?:todos\s+os\s+)?direitos\s+reservados\b|copyright\b)/;
 var GENERIC_ORIGINAL_TITLE_RE = /^(?:pdf|untitled|sem\s+t[ií]tulo|documento?|document|arquivo|file|scan\d*|img\d*|image\d*|doc\d*|tmp\d*|download(?:\s*\(\d+\))?)$/i;
 
 function log(msg) {
@@ -478,7 +479,13 @@ function normalizeTitleForHeaderCheck(value) {
 
 function isInstitutionalHeaderTitle(title) {
 	let normalized = normalizeTitleForHeaderCheck(title);
-	if (!normalized || normalized.includes(":") || normalized.includes("?") || normalized.includes("!")) {
+	if (!normalized) {
+		return false;
+	}
+	if (NON_TITLE_HEADER_PREFIX_RE.test(normalized)) {
+		return true;
+	}
+	if (normalized.includes(":") || normalized.includes("?") || normalized.includes("!")) {
 		return false;
 	}
 	return INSTITUTIONAL_HEADER_PREFIX_RE.test(normalized);

@@ -1668,6 +1668,10 @@ INSTITUTIONAL_HEADER_PREFIX_RE = re.compile(
     r'|conselho\s+(?:federal|regional|nacional|estadual|municipal)\s+de\b'
     r')'
 )
+NON_TITLE_HEADER_PREFIX_RE = re.compile(
+    r'^(?:(?:docente|discente|discentes|professor(?:a)?|orientador(?:a)?|coordenador(?:a)?)\s*:|'
+    r'(?:todos\s+os\s+)?direitos\s+reservados\b|copyright\b)'
+)
 GENERIC_ORIGINAL_TITLE_RE = re.compile(
     r'^(?:pdf|untitled|sem\s+t[ií]tulo|documento?|document|arquivo|file|scan\d*|img\d*|image\d*|doc\d*|tmp\d*|download(?:\s*\(\d+\))?)$',
     re.IGNORECASE,
@@ -1682,9 +1686,13 @@ def normalize_title_for_header_check(value: str) -> str:
 
 
 def is_institutional_header_title(title: str) -> bool:
-    """Return True when title looks like an institutional cover header rather than a work title."""
+    """Return True when title looks like an institutional cover header or colophon rather than a work title."""
     normalized = normalize_title_for_header_check(title)
-    if not normalized or ':' in normalized or '?' in normalized or '!' in normalized:
+    if not normalized:
+        return False
+    if NON_TITLE_HEADER_PREFIX_RE.match(normalized):
+        return True
+    if ':' in normalized or '?' in normalized or '!' in normalized:
         return False
     return bool(INSTITUTIONAL_HEADER_PREFIX_RE.match(normalized))
 

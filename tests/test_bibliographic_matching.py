@@ -1370,6 +1370,14 @@ class BibliographicMatchingTests(unittest.TestCase):
                 "UNIVERSIDADE DO ESTADO DA BAHIA BACHARELADO EM PSICOLOGIA"
             )
         )
+        self.assertTrue(
+            zsync.is_institutional_header_title("Docente: Larissa Ornellas.")
+        )
+        self.assertTrue(
+            zsync.is_institutional_header_title(
+                "Direitos reservados desta edição: Universidade Federal do Rio Grande do Sul"
+            )
+        )
         self.assertFalse(
             zsync.is_institutional_header_title(
                 "Universidade Federal da Bahia: história e memória"
