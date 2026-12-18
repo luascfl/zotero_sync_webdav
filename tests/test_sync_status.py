@@ -381,7 +381,20 @@ class SyncStatusTests(unittest.TestCase):
         self.assertIn("color-scheme: light dark;", status_ui_source)
         self.assertIn("background-color: Canvas;", status_ui_source)
         self.assertIn("color: CanvasText;", status_ui_source)
-        self.assertIn("color: GrayText;", status_ui_source)
+        self.assertIn(
+            "--status-muted-text: color-mix(in srgb, CanvasText 70%, Canvas);",
+            status_ui_source,
+        )
+        self.assertIn(
+            "--status-btn-border: color-mix(in srgb, CanvasText 50%, Canvas);",
+            status_ui_source,
+        )
+        self.assertIn("color: var(--status-muted-text);", status_ui_source)
+        self.assertIn("border: 1px solid var(--status-btn-border);", status_ui_source)
+        self.assertIn("@media (forced-colors: active)", status_ui_source)
+        self.assertIn("--status-muted-text: CanvasText;", status_ui_source)
+        self.assertIn("--status-btn-border: ButtonBorder;", status_ui_source)
+        self.assertNotIn("color: GrayText;", status_ui_source)
         self.assertIn("h1, p {", status_ui_source)
         self.assertIn("margin: 0;", status_ui_source)
         self.assertNotIn("#6a6a6a", status_ui_source)
