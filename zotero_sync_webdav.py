@@ -53,6 +53,8 @@ import getpass
 import hashlib
 import heapq
 from collections import Counter
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 import io
@@ -66,6 +68,7 @@ import shutil
 import signal
 import stat
 import tempfile
+import threading
 import subprocess
 import sys
 import time
@@ -73,7 +76,6 @@ import unicodedata
 import urllib.error
 import urllib.request
 import zipfile
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote, urlparse, urlsplit
@@ -155,12 +157,18 @@ API_KEY = ""
 TARGET_FOLDER_RAW = ""
 WEB_CACHE_GROUP_ID = ""
 WEB_CACHE_BUDGET_BYTES = 270 * 1024 * 1024
+WEB_CACHE_BATCH_SIZE = 50
+WEB_CACHE_CREATE_ITEMS_TIMEOUT_SECONDS = 60
+WEB_CACHE_UPLOAD_WORKERS_DEFAULT = 4
+WEB_CACHE_UPLOAD_WORKERS_MIN = 1
+WEB_CACHE_UPLOAD_WORKERS_MAX = 8
+WEB_CACHE_UPLOAD_WORKERS = WEB_CACHE_UPLOAD_WORKERS_DEFAULT
 
 _config_loaded = False
 
 def load_config() -> None:
     global LIBRARY_ID, LIBRARY_TYPE, API_KEY, TARGET_FOLDER_RAW, TARGET_FOLDER
-    global WEB_CACHE_GROUP_ID, WEB_CACHE_BUDGET_BYTES, _config_loaded
+    global WEB_CACHE_GROUP_ID, WEB_CACHE_BUDGET_BYTES, WEB_CACHE_UPLOAD_WORKERS, _config_loaded
     if _config_loaded:
         return
     
@@ -181,6 +189,13 @@ def load_config() -> None:
         "ZOTERO_WEB_CACHE_BUDGET_MIB",
         270,
     ) * 1024 * 1024
+    WEB_CACHE_UPLOAD_WORKERS = max(
+        WEB_CACHE_UPLOAD_WORKERS_MIN,
+        min(
+            WEB_CACHE_UPLOAD_WORKERS_MAX,
+            get_env_int("ZOTERO_WEB_CACHE_UPLOAD_WORKERS", WEB_CACHE_UPLOAD_WORKERS_DEFAULT),
+        ),
+    )
     if TARGET_FOLDER_RAW != TARGET_FOLDER:
         logging.info("Pasta alvo configurada: %s (valor original: %s)", TARGET_FOLDER, TARGET_FOLDER_RAW)
     else:
@@ -6234,9 +6249,316 @@ def upload_web_cache_attachment(
     ).upload()
 
 
+def resolve_web_cache_upload_workers(workers: int | None = None) -> int:
+    """Resolve e limita a concorrência de uploads do web cache entre 1 e 8 workers."""
+    if workers is None:
+        raw_env = os.environ.get("ZOTERO_WEB_CACHE_UPLOAD_WORKERS", "").strip()
+        if raw_env:
+            effective = get_env_int(
+                "ZOTERO_WEB_CACHE_UPLOAD_WORKERS",
+                WEB_CACHE_UPLOAD_WORKERS,
+            )
+        else:
+            effective = WEB_CACHE_UPLOAD_WORKERS
+    else:
+        effective = workers
+    return max(WEB_CACHE_UPLOAD_WORKERS_MIN, min(WEB_CACHE_UPLOAD_WORKERS_MAX, effective))
+
+
+class WebCacheBackoffGate:
+    """Coordena janelas de backoff/rate-limit (HTTP 429 / Backoff) entre workers."""
+
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._clock = clock
+        self._sleep = sleep_fn
+        self._lock = threading.Lock()
+        self._until = 0.0
+
+    def trigger(self, duration: str | float) -> float:
+        """Registra uma janela de backoff compartilhada para todos os workers."""
+        try:
+            seconds = float(duration)
+        except (TypeError, ValueError):
+            return 0.0
+        if seconds <= 0.0:
+            return 0.0
+        with self._lock:
+            now = self._clock()
+            target = now + seconds
+            if target > self._until:
+                self._until = target
+            return max(0.0, self._until - now)
+
+    def wait_if_needed(self) -> float:
+        """Aguarda até o término da janela de backoff ativa, se houver."""
+        total_slept = 0.0
+        while True:
+            with self._lock:
+                remaining = self._until - self._clock()
+            if remaining <= 0.0:
+                return total_slept
+            self._sleep(remaining)
+            total_slept += remaining
+
+    def attach(self, zot: zotero.Zotero) -> zotero.Zotero:
+        """Vincula _set_backoff e _check_backoff de um cliente Pyzotero ao gate."""
+        original_set = getattr(zot, "_set_backoff", None)
+
+        def _shared_set_backoff(duration: str | float) -> None:
+            self.trigger(duration)
+            if callable(original_set):
+                original_set(duration)
+
+        def _shared_check_backoff() -> None:
+            self.wait_if_needed()
+
+        zot._set_backoff = _shared_set_backoff
+        zot._check_backoff = _shared_check_backoff
+        return zot
+
+
+def _create_web_cache_client(
+    backoff_gate: WebCacheBackoffGate | None = None,
+) -> zotero.Zotero:
+    """Cria uma instância dedicada de zotero.Zotero para o grupo de web cache."""
+    client = zotero.Zotero(
+        WEB_CACHE_GROUP_ID,
+        "group",
+        API_KEY,
+        upload_timeout=resolve_pyzotero_upload_timeout(),
+    )
+    if backoff_gate is not None:
+        backoff_gate.attach(client)
+    return client
+
+
+def _close_zotero_client(zot: zotero.Zotero) -> None:
+    """Fecha com segurança o cliente HTTP subjacente de uma instância Pyzotero."""
+    http_client = getattr(zot, "client", None)
+    close_fn = getattr(http_client, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+def _chunked(items: list, size: int):
+    """Divide uma lista em blocos de tamanho máximo `size`."""
+    effective_size = max(1, int(size))
+    for start in range(0, len(items), effective_size):
+        yield items[start : start + effective_size]
+
+
+def _extract_response_library_version(zot: zotero.Zotero) -> int | None:
+    """Extrai o cabeçalho Last-Modified-Version da última resposta HTTP do cliente."""
+    req = getattr(zot, "request", None)
+    headers = getattr(req, "headers", None)
+    if not isinstance(headers, Mapping):
+        return None
+    raw_value = headers.get("last-modified-version")
+    if raw_value is None:
+        for header_name, header_val in headers.items():
+            if isinstance(header_name, str) and header_name.lower() == "last-modified-version":
+                raw_value = header_val
+                break
+    if isinstance(raw_value, bool) or not isinstance(raw_value, (int, str)):
+        return None
+    try:
+        return int(raw_value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _resolve_library_version(
+    zot: zotero.Zotero,
+    *,
+    fallback_fetch: bool = False,
+) -> int | None:
+    """Obtém a versão atual da biblioteca a partir da última resposta ou da API."""
+    version = _extract_response_library_version(zot)
+    if version is not None:
+        return version
+    if fallback_fetch:
+        lmv_fn = getattr(zot, "last_modified_version", None)
+        if callable(lmv_fn):
+            try:
+                fetched = lmv_fn()
+            except Exception:
+                return None
+            if not isinstance(fetched, bool) and isinstance(fetched, (int, str)):
+                try:
+                    return int(fetched)
+                except (TypeError, ValueError):
+                    return None
+    return None
+
+
 def delete_web_cache_parent(cache_zot: zotero.Zotero, parent: dict) -> None:
     """Remove somente um pai anteriormente marcado como cache, com seus filhos."""
     cache_zot.delete_item(parent)
+
+
+def delete_web_cache_parents_batch(
+    cache_zot: zotero.Zotero,
+    parents: list[dict],
+    *,
+    batch_size: int = WEB_CACHE_BATCH_SIZE,
+    last_modified: int | None = None,
+    log_prefix: str = "Falha ao remover item de cache",
+) -> tuple[int, int, int | None]:
+    """Remove pais de cache em lotes de até 50 itens com fallback unitário."""
+    if not parents:
+        return 0, 0, last_modified
+
+    library_version = last_modified
+    if library_version is None and len(parents) > 1:
+        library_version = _resolve_library_version(cache_zot, fallback_fetch=True)
+    if library_version is None and len(parents) > 1:
+        versions = [
+            int(p["version"])
+            for p in parents
+            if isinstance(p, dict)
+            and not isinstance(p.get("version"), bool)
+            and isinstance(p.get("version"), int)
+        ]
+        if versions:
+            library_version = max(versions)
+
+    removed_count = 0
+    error_count = 0
+    chunks = list(_chunked(parents, min(WEB_CACHE_BATCH_SIZE, max(1, batch_size))))
+    total_chunks = len(chunks)
+
+    for chunk_index, chunk in enumerate(chunks):
+        if len(chunk) == 1:
+            parent = chunk[0]
+            try:
+                delete_web_cache_parent(cache_zot, parent)
+                removed_count += 1
+                next_version = _extract_response_library_version(cache_zot)
+                if next_version is not None:
+                    library_version = next_version
+            except Exception as exc:
+                error_count += 1
+                logging.error(
+                    "[WEB-CACHE] %s key=%s: %s",
+                    log_prefix,
+                    parent.get("key") if isinstance(parent, dict) else parent,
+                    exc,
+                )
+            continue
+
+        try:
+            if library_version is not None:
+                cache_zot.delete_item(chunk, last_modified=library_version)
+            else:
+                cache_zot.delete_item(chunk)
+            removed_count += len(chunk)
+            next_version = _extract_response_library_version(cache_zot)
+            if next_version is not None:
+                library_version = next_version
+            elif chunk_index + 1 < total_chunks:
+                refreshed = _resolve_library_version(cache_zot, fallback_fetch=True)
+                if refreshed is not None:
+                    library_version = refreshed
+        except Exception as batch_exc:
+            logging.warning(
+                "[WEB-CACHE] Remoção em lote (%d itens) falhou (%s); aplicando fallback unitário.",
+                len(chunk),
+                batch_exc,
+            )
+            for parent in chunk:
+                try:
+                    delete_web_cache_parent(cache_zot, parent)
+                    removed_count += 1
+                    next_version = _extract_response_library_version(cache_zot)
+                    if next_version is not None:
+                        library_version = next_version
+                except Exception as exc:
+                    error_count += 1
+                    logging.error(
+                        "[WEB-CACHE] %s key=%s: %s",
+                        log_prefix,
+                        parent.get("key") if isinstance(parent, dict) else parent,
+                        exc,
+                    )
+            if chunk_index + 1 < total_chunks:
+                refreshed = _resolve_library_version(cache_zot, fallback_fetch=True)
+                if refreshed is not None:
+                    library_version = refreshed
+
+    return removed_count, error_count, library_version
+
+
+def create_web_cache_parents_batch(
+    cache_zot: zotero.Zotero,
+    candidates: list[dict],
+    *,
+    batch_size: int = WEB_CACHE_BATCH_SIZE,
+    timeout: int | float = WEB_CACHE_CREATE_ITEMS_TIMEOUT_SECONDS,
+) -> tuple[list[tuple[dict, str, dict | None]], int]:
+    """Cria pais de cache em lotes de até 50 itens e mapeia chaves por índice."""
+    created: list[tuple[dict, str, dict | None]] = []
+    error_count = 0
+    effective_batch = min(WEB_CACHE_BATCH_SIZE, max(1, batch_size))
+
+    for chunk in _chunked(candidates, effective_batch):
+        payloads = [build_web_cache_parent_payload(candidate) for candidate in chunk]
+        try:
+            result = cache_zot.create_items(payloads, timeout=timeout)
+        except Exception as exc:
+            error_count += len(chunk)
+            logging.error(
+                "[WEB-CACHE] Falha ao criar lote de %d pais de cache: %s",
+                len(chunk),
+                exc,
+            )
+            continue
+
+        result_dict = result if isinstance(result, dict) else {}
+        success_map = result_dict.get("success")
+        if not isinstance(success_map, dict):
+            success_map = {}
+        successful_map = result_dict.get("successful")
+        if not isinstance(successful_map, dict):
+            successful_map = {}
+        failed_map = result_dict.get("failed")
+        if not isinstance(failed_map, dict):
+            failed_map = {}
+
+        for idx, candidate in enumerate(chunk):
+            idx_str = str(idx)
+            parent_key = success_map.get(idx_str)
+            if parent_key is None:
+                parent_key = success_map.get(idx)
+            if parent_key:
+                parent_item = successful_map.get(idx_str)
+                if parent_item is None:
+                    parent_item = successful_map.get(idx)
+                created.append(
+                    (
+                        candidate,
+                        str(parent_key),
+                        parent_item if isinstance(parent_item, dict) else None,
+                    )
+                )
+            else:
+                failure_detail = failed_map.get(idx_str)
+                if failure_detail is None:
+                    failure_detail = failed_map.get(idx)
+                error_count += 1
+                logging.error(
+                    "[WEB-CACHE] Falha ao copiar anexo %s para o cache: %s",
+                    candidate["source_attachment_key"],
+                    failure_detail or "A API não retornou chave para o pai do cache.",
+                )
+
+    return created, error_count
 
 
 def reconcile_zotero_web_cache(
@@ -6264,55 +6586,151 @@ def reconcile_zotero_web_cache(
     )
     stats["web_cache_selected"] = len(selected)
     stats["web_cache_selected_bytes"] = selected_bytes
-    cache_zot = zotero.Zotero(
-        WEB_CACHE_GROUP_ID,
-        "group",
-        API_KEY,
-        upload_timeout=resolve_pyzotero_upload_timeout(),
-    )
+
+    backoff_gate = WebCacheBackoffGate()
+    cache_zot = _create_web_cache_client(backoff_gate)
     cached_parents = collect_web_cache_parent_items(cache_zot)
+    library_version = _resolve_library_version(cache_zot)
     additions, removals = plan_web_cache_reconciliation(selected, cached_parents)
 
-    for parent in removals:
-        try:
-            delete_web_cache_parent(cache_zot, parent)
-            stats["web_cache_removed"] += 1
-        except Exception as exc:
-            stats["web_cache_errors"] += 1
-            logging.error("[WEB-CACHE] Falha ao remover item de cache key=%s: %s", parent.get("key"), exc)
+    if removals:
+        removed_count, remove_errors, library_version = delete_web_cache_parents_batch(
+            cache_zot,
+            removals,
+            last_modified=library_version,
+        )
+        stats["web_cache_removed"] += removed_count
+        stats["web_cache_errors"] += remove_errors
 
-    for candidate in additions:
-        parent_key = None
+    if not additions:
+        return
+
+    created_parents, create_errors = create_web_cache_parents_batch(cache_zot, additions)
+    stats["web_cache_errors"] += create_errors
+    if not created_parents:
+        return
+
+    failed_parents: list[tuple[str, dict | None]] = []
+    worker_count = resolve_web_cache_upload_workers()
+
+    def _upload_one(
+        worker_zot: zotero.Zotero,
+        candidate: dict,
+        parent_key: str,
+        parent_item: dict | None,
+    ) -> tuple[dict, str, dict | None, Exception | None]:
         try:
-            parent_key = created_item_key(
-                cache_zot.create_items([build_web_cache_parent_payload(candidate)])
-            )
-            if not parent_key:
-                raise RuntimeError("A API não retornou chave para o pai do cache.")
+            backoff_gate.wait_if_needed()
             result = upload_web_cache_attachment(
-                cache_zot,
+                worker_zot,
                 candidate["local_path"],
                 parent_key,
             )
             if not web_cache_upload_succeeded(result):
                 raise RuntimeError(f"Upload do PDF para o cache falhou: {result!r}")
-            stats["web_cache_uploaded"] += 1
+            return candidate, parent_key, parent_item, None
         except Exception as exc:
-            stats["web_cache_errors"] += 1
-            logging.error(
-                "[WEB-CACHE] Falha ao copiar anexo %s para o cache: %s",
-                candidate["source_attachment_key"],
-                exc,
+            return candidate, parent_key, parent_item, exc
+
+    if worker_count <= 1 or len(created_parents) <= 1:
+        for candidate, parent_key, parent_item in created_parents:
+            _, failed_key, failed_item, exc = _upload_one(
+                cache_zot, candidate, parent_key, parent_item
             )
-            if parent_key:
-                try:
-                    delete_web_cache_parent(cache_zot, cache_zot.item(parent_key))
-                except Exception as cleanup_exc:
-                    logging.error(
-                        "[WEB-CACHE] Falha ao limpar pai incompleto %s: %s",
-                        parent_key,
-                        cleanup_exc,
-                    )
+            if exc is None:
+                stats["web_cache_uploaded"] += 1
+            else:
+                stats["web_cache_errors"] += 1
+                logging.error(
+                    "[WEB-CACHE] Falha ao copiar anexo %s para o cache: %s",
+                    candidate["source_attachment_key"],
+                    exc,
+                )
+                failed_parents.append((failed_key, failed_item))
+    else:
+        thread_local = threading.local()
+        worker_clients: list[zotero.Zotero] = []
+        clients_lock = threading.Lock()
+
+        def _get_worker_client() -> zotero.Zotero:
+            client = getattr(thread_local, "zot", None)
+            if client is None:
+                client = _create_web_cache_client(backoff_gate)
+                thread_local.zot = client
+                with clients_lock:
+                    worker_clients.append(client)
+            return client
+
+        def _worker_task(
+            candidate: dict,
+            parent_key: str,
+            parent_item: dict | None,
+        ) -> tuple[dict, str, dict | None, Exception | None]:
+            return _upload_one(_get_worker_client(), candidate, parent_key, parent_item)
+
+        pool_size = min(worker_count, len(created_parents))
+        try:
+            with ThreadPoolExecutor(max_workers=pool_size) as executor:
+                futures = [
+                    executor.submit(_worker_task, candidate, parent_key, parent_item)
+                    for candidate, parent_key, parent_item in created_parents
+                ]
+                for future in as_completed(futures):
+                    candidate, parent_key, parent_item, exc = future.result()
+                    if exc is None:
+                        stats["web_cache_uploaded"] += 1
+                    else:
+                        stats["web_cache_errors"] += 1
+                        logging.error(
+                            "[WEB-CACHE] Falha ao copiar anexo %s para o cache: %s",
+                            candidate["source_attachment_key"],
+                            exc,
+                        )
+                        failed_parents.append((parent_key, parent_item))
+        finally:
+            for client in worker_clients:
+                _close_zotero_client(client)
+
+    if failed_parents:
+        parents_to_delete: list[dict] = []
+        for parent_key, parent_item in failed_parents:
+            if (
+                isinstance(parent_item, dict)
+                and parent_item.get("key")
+                and parent_item.get("version") is not None
+            ):
+                parents_to_delete.append(parent_item)
+                continue
+            try:
+                fetched_parent = cache_zot.item(parent_key)
+                if isinstance(fetched_parent, dict):
+                    parents_to_delete.append(fetched_parent)
+            except Exception as cleanup_exc:
+                logging.error(
+                    "[WEB-CACHE] Falha ao limpar pai incompleto %s: %s",
+                    parent_key,
+                    cleanup_exc,
+                )
+
+        if parents_to_delete:
+            cleanup_version = None
+            if len(parents_to_delete) > 1:
+                lmv_fn = getattr(cache_zot, "last_modified_version", None)
+                if callable(lmv_fn):
+                    try:
+                        fetched_version = lmv_fn()
+                        if not isinstance(fetched_version, bool) and isinstance(fetched_version, (int, str)):
+                            cleanup_version = int(fetched_version)
+                    except Exception:
+                        cleanup_version = None
+            if cleanup_version is None:
+                cleanup_version = _resolve_library_version(cache_zot)
+            delete_web_cache_parents_batch(
+                cache_zot,
+                parents_to_delete,
+                last_modified=cleanup_version,
+                log_prefix="Falha ao limpar pai incompleto",
+            )
 def build_drive_hash_index(
     directory: str,
     pdf_paths: list[str],
