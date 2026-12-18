@@ -4,7 +4,6 @@ var STATUS_WINDOWS = new Map();
 var STATUS_WINDOW_NAME = "zotero-sync-recognizer-status";
 var STATUS_POLL_INTERVAL_MS = 2000;
 var STATUS_STALE_THRESHOLD_MS = 15 * 60 * 1000;
-var STATUS_TRANSIENT_NOTICE_TTL_MS = 8000;
 var STATUS_REFRESH_LABEL = "Atualizar";
 var STATUS_REFRESH_BUSY_LABEL = "Atualizando...";
 var STATUS_SNAPSHOT_REL_PATH = "/.cache/zotero_sync_webdav/sync_status.json";
@@ -1172,10 +1171,46 @@ function getStatusWindowStyles() {
 		"  border-radius: 4px;",
 		"  padding: 11px 13px;",
 		"  display: flex;",
+		"  align-items: flex-start;",
+		"  justify-content: space-between;",
+		"  gap: 10px;",
+		"  min-width: 0;",
+		"  overflow-wrap: anywhere;",
+		"}",
+		".status-alert-content {",
+		"  flex: 1 1 auto;",
+		"  display: flex;",
 		"  flex-direction: column;",
 		"  gap: 3px;",
 		"  min-width: 0;",
-		"  overflow-wrap: anywhere;",
+		"}",
+		".status-alert-dismiss {",
+		"  appearance: none;",
+		"  flex-shrink: 0;",
+		"  display: inline-flex;",
+		"  align-items: center;",
+		"  justify-content: center;",
+		"  min-width: 24px;",
+		"  min-height: 24px;",
+		"  padding: 0;",
+		"  border: 1px solid transparent;",
+		"  border-radius: 4px;",
+		"  background: transparent;",
+		"  color: inherit;",
+		"  font: inherit;",
+		"  font-size: 1.1rem;",
+		"  line-height: 1;",
+		"  cursor: pointer;",
+		"}",
+		".status-alert-dismiss:hover {",
+		"  background-color: color-mix(in srgb, currentColor 12%, transparent);",
+		"}",
+		".status-alert-dismiss:active {",
+		"  background-color: color-mix(in srgb, currentColor 20%, transparent);",
+		"}",
+		".status-alert-dismiss:focus-visible {",
+		"  outline: 2px solid currentColor;",
+		"  outline-offset: 2px;",
 		"}",
 		".status-alert.is-error {",
 		"  background-color: #fef2f2;",
@@ -1279,6 +1314,14 @@ function getStatusWindowStyles() {
 		"    border-left-color: #fbbf24;",
 		"    color: #fde68a;",
 		"  }",
+		"  .status-alert-dismiss:hover {",
+		"    background-color: color-mix(in srgb, currentColor 18%, transparent);",
+		"  }",
+		"  .status-alert-dismiss:focus-visible {",
+		"    outline: 2px solid currentColor;",
+		"    outline-offset: 2px;",
+		"    background-color: color-mix(in srgb, currentColor 14%, transparent);",
+		"  }",
 		"}",
 	].join("\n");
 }
@@ -1312,7 +1355,7 @@ function updateLiveRegion(region, previousText, nextText) {
 	return normalized;
 }
 
-function setTransientNotice(statusState, notice, nowMs = Date.now()) {
+function setTransientNotice(statusState, notice) {
 	if (!statusState) {
 		return null;
 	}
@@ -1324,29 +1367,85 @@ function setTransientNotice(statusState, notice, nowMs = Date.now()) {
 		tone: notice.tone == "error" ? "error" : "warning",
 		title: notice.title || "",
 		helper: notice.helper || "",
-		expiresAt: nowMs + STATUS_TRANSIENT_NOTICE_TTL_MS,
 	};
 	return statusState.transientNotice;
 }
 
-function getActiveTransientNotice(statusState, nowMs = Date.now()) {
+function getActiveTransientNotice(statusState) {
 	let notice = statusState && statusState.transientNotice;
-	if (!notice) {
-		return null;
+	return notice || null;
+}
+
+function clearAlertBoxWithoutSnapshot(statusState) {
+	if (!statusState) {
+		return;
 	}
-	if (typeof notice.expiresAt == "number" && nowMs >= notice.expiresAt) {
-		statusState.transientNotice = null;
-		return null;
+	if (statusState.alertBox) {
+		statusState.alertBox.hidden = true;
 	}
-	return notice;
+	if (statusState.alertTitle) {
+		statusState.alertTitle.textContent = "";
+	}
+	if (statusState.alertHelper) {
+		statusState.alertHelper.textContent = "";
+	}
+	if (statusState.alertDismissButton) {
+		statusState.alertDismissButton.hidden = true;
+	}
+	statusState.lastAlertAnnouncement = updateLiveRegion(
+		statusState.alertLiveRegion,
+		statusState.lastAlertAnnouncement,
+		""
+	);
+}
+
+function dismissTransientNotice(statusState, nowMs = Date.now()) {
+	if (!statusState) {
+		return;
+	}
+	setTransientNotice(statusState, null);
+	if (statusState.lastSnapshot) {
+		renderStatusWindow(statusState, statusState.lastSnapshot, nowMs);
+	}
+	else {
+		clearAlertBoxWithoutSnapshot(statusState);
+	}
+	let focusTarget = null;
+	if (
+		statusState.openLogButton &&
+		!statusState.openLogButton.disabled &&
+		!statusState.openLogButton.hidden &&
+		typeof statusState.openLogButton.focus == "function"
+	) {
+		focusTarget = statusState.openLogButton;
+	}
+	else if (
+		statusState.refreshButton &&
+		!statusState.refreshButton.disabled &&
+		!statusState.refreshButton.hidden &&
+		typeof statusState.refreshButton.focus == "function"
+	) {
+		focusTarget = statusState.refreshButton;
+	}
+	if (focusTarget) {
+		focusTarget.focus();
+	}
 }
 
 function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
+	let previousSnapshot = statusState.lastSnapshot;
 	statusState.lastSnapshot = snapshot;
 	let unavailable = snapshot.state == "unavailable";
 	let failed = snapshot.state == "failed";
 	let stale = !unavailable && isSnapshotStale(snapshot, nowMs);
-	let activeNotice = getActiveTransientNotice(statusState, nowMs);
+	if (
+		previousSnapshot &&
+		previousSnapshot.state == "unavailable" &&
+		(snapshot.state == "running" || snapshot.state == "completed")
+	) {
+		setTransientNotice(statusState, null);
+	}
+	let activeNotice = getActiveTransientNotice(statusState);
 	let progress = snapshot.progress || {};
 	let counts = snapshot.counts || {};
 	let processed = Number(progress.processed || 0);
@@ -1407,6 +1506,9 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 			: "status-alert is-warning";
 		statusState.alertTitle.textContent = activeNotice.title;
 		statusState.alertHelper.textContent = activeNotice.helper;
+		if (statusState.alertDismissButton) {
+			statusState.alertDismissButton.hidden = false;
+		}
 	}
 	else if (unavailable) {
 		statusState.alertBox.hidden = false;
@@ -1415,6 +1517,9 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 			: "status-alert is-error";
 		statusState.alertTitle.textContent = snapshot.message || "O arquivo de status local ainda não foi criado pelo sincronizador.";
 		statusState.alertHelper.textContent = "Abra o log diário para verificar se o sincronizador está em execução.";
+		if (statusState.alertDismissButton) {
+			statusState.alertDismissButton.hidden = true;
+		}
 	}
 	else if (snapshot.lastError) {
 		statusState.alertBox.hidden = false;
@@ -1423,17 +1528,26 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		statusState.alertHelper.textContent = stale
 			? "A sincronização não atualiza há mais de 15 minutos. Abra o log diário para investigar."
 			: "Abra o log diário para ver os detalhes desta falha.";
+		if (statusState.alertDismissButton) {
+			statusState.alertDismissButton.hidden = true;
+		}
 	}
 	else if (stale) {
 		statusState.alertBox.hidden = false;
 		statusState.alertBox.className = "status-alert is-warning";
 		statusState.alertTitle.textContent = "Sem atualização há mais de 15 minutos.";
 		statusState.alertHelper.textContent = "Abra o log diário para verificar se a sincronização foi interrompida.";
+		if (statusState.alertDismissButton) {
+			statusState.alertDismissButton.hidden = true;
+		}
 	}
 	else {
 		statusState.alertBox.hidden = true;
 		statusState.alertTitle.textContent = "";
 		statusState.alertHelper.textContent = "";
+		if (statusState.alertDismissButton) {
+			statusState.alertDismissButton.hidden = true;
+		}
 	}
 
 	statusState.readonlyNote.hidden = !unavailable;
@@ -1570,8 +1684,18 @@ function buildStatusWindow(statusState) {
 
 	statusState.alertBox = appendStatusElement(doc, main, "div", "", "status-alert is-error");
 	statusState.alertBox.hidden = true;
-	statusState.alertTitle = appendStatusElement(doc, statusState.alertBox, "p", "", "status-alert-title");
-	statusState.alertHelper = appendStatusElement(doc, statusState.alertBox, "p", "", "status-alert-helper");
+	let alertContent = appendStatusElement(doc, statusState.alertBox, "div", "", "status-alert-content");
+	statusState.alertTitle = appendStatusElement(doc, alertContent, "p", "", "status-alert-title");
+	statusState.alertHelper = appendStatusElement(doc, alertContent, "p", "", "status-alert-helper");
+	statusState.alertDismissButton = appendStatusElement(doc, statusState.alertBox, "button", "\u00d7", "status-alert-dismiss");
+	statusState.alertDismissButton.type = "button";
+	statusState.alertDismissButton.hidden = true;
+	if (typeof statusState.alertDismissButton.setAttribute == "function") {
+		statusState.alertDismissButton.setAttribute("aria-label", "Dispensar aviso");
+	}
+	statusState.alertDismissButton.addEventListener("click", () => {
+		dismissTransientNotice(statusState, Date.now());
+	});
 
 	statusState.readonlyNote = appendStatusElement(
 		doc,
@@ -1616,7 +1740,7 @@ function buildStatusWindow(statusState) {
 				tone: "warning",
 				title: "Log diário indisponível.",
 				helper: "O arquivo de log e a pasta de logs ainda não existem neste computador.",
-			}, nowMs);
+			});
 			if (statusState.lastSnapshot) {
 				renderStatusWindow(statusState, statusState.lastSnapshot, nowMs);
 			}
@@ -1625,6 +1749,9 @@ function buildStatusWindow(statusState) {
 				statusState.alertBox.className = "status-alert is-warning";
 				statusState.alertTitle.textContent = notice.title;
 				statusState.alertHelper.textContent = notice.helper;
+				if (statusState.alertDismissButton) {
+					statusState.alertDismissButton.hidden = false;
+				}
 				statusState.lastAlertAnnouncement = updateLiveRegion(
 					statusState.alertLiveRegion,
 					statusState.lastAlertAnnouncement,
@@ -1633,9 +1760,12 @@ function buildStatusWindow(statusState) {
 			}
 		}
 		else if (statusState.transientNotice) {
-			setTransientNotice(statusState, null, nowMs);
+			setTransientNotice(statusState, null);
 			if (statusState.lastSnapshot) {
 				renderStatusWindow(statusState, statusState.lastSnapshot, nowMs);
+			}
+			else {
+				clearAlertBoxWithoutSnapshot(statusState);
 			}
 		}
 	});
