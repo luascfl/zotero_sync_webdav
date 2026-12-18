@@ -11,6 +11,7 @@ var STATUS_SNAPSHOT_REL_PATH = "/.cache/zotero_sync_webdav/sync_status.json";
 var STATUS_LOG_DIR_REL_PATH = "/.cache/zotero_sync_webdav/logs";
 var STATUS_TODAY_LOG_REL_PATH = "/.cache/zotero_sync_webdav/logs/zotero_sync_today.log";
 var STATUS_STYLE_ID = "zotero-sync-status-style";
+var STATUS_TITLE_ID = "zotero-sync-status-title";
 var STATUS_PROGRESS_LABEL_ID = "zotero-sync-progress-label";
 var VISUALLY_HIDDEN_STYLE = "position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); white-space: nowrap; border: 0;";
 var PLUGIN_AUTH_HEADER = "x-zotero-sync-token";
@@ -1304,6 +1305,10 @@ function getStatusWindowStyles() {
 		"  width: 100%;",
 		"  padding: 20px 22px 18px 22px;",
 		"}",
+		".status-main:focus-visible {",
+		"  outline: 2px solid AccentColor;",
+		"  outline-offset: -2px;",
+		"}",
 		".status-header {",
 		"  display: flex;",
 		"  flex-direction: column;",
@@ -1453,13 +1458,14 @@ function getStatusWindowStyles() {
 		"  cursor: pointer;",
 		"  line-height: 1.3;",
 		"}",
-		".status-btn:hover {",
+		".status-btn:hover:not(:disabled):not([aria-disabled=\"true\"]) {",
 		"  background-color: color-mix(in srgb, ButtonFace 86%, CanvasText 14%);",
 		"}",
-		".status-btn:active {",
+		".status-btn:active:not(:disabled):not([aria-disabled=\"true\"]) {",
 		"  background-color: color-mix(in srgb, ButtonFace 76%, CanvasText 24%);",
 		"}",
-		".status-btn:disabled {",
+		".status-btn:disabled,",
+		".status-btn[aria-disabled=\"true\"] {",
 		"  opacity: 0.65;",
 		"  cursor: progress;",
 		"}",
@@ -1695,9 +1701,9 @@ async function refreshStatusWindow(statusState, options = {}) {
 	let manual = Boolean(options && options.manual);
 	statusState.refreshing = true;
 	if (manual && statusState.refreshButton) {
-		statusState.refreshButton.disabled = true;
 		statusState.refreshButton.textContent = STATUS_REFRESH_BUSY_LABEL;
 		if (typeof statusState.refreshButton.setAttribute == "function") {
+			statusState.refreshButton.setAttribute("aria-disabled", "true");
 			statusState.refreshButton.setAttribute("aria-busy", "true");
 		}
 	}
@@ -1709,9 +1715,9 @@ async function refreshStatusWindow(statusState, options = {}) {
 	}
 	finally {
 		if (manual && statusState.refreshButton) {
-			statusState.refreshButton.disabled = false;
 			statusState.refreshButton.textContent = STATUS_REFRESH_LABEL;
 			if (typeof statusState.refreshButton.removeAttribute == "function") {
+				statusState.refreshButton.removeAttribute("aria-disabled");
 				statusState.refreshButton.removeAttribute("aria-busy");
 			}
 		}
@@ -1752,8 +1758,14 @@ function buildStatusWindow(statusState) {
 	styleHost.appendChild(styleElement);
 
 	let main = appendStatusElement(doc, body, "main", "", "status-main");
+	statusState.main = main;
 	let header = appendStatusElement(doc, main, "header", "", "status-header");
 	statusState.title = appendStatusElement(doc, header, "h1", "", "status-title");
+	statusState.title.id = STATUS_TITLE_ID;
+	if (typeof main.setAttribute == "function") {
+		main.setAttribute("tabindex", "0");
+		main.setAttribute("aria-labelledby", statusState.title.id);
+	}
 	statusState.stage = appendStatusElement(doc, header, "p", "", "status-stage");
 
 	statusState.progressSection = appendStatusElement(doc, main, "section", "", "status-progress-section");

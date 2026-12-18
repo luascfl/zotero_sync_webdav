@@ -777,17 +777,25 @@ class SyncStatusTests(unittest.TestCase):
             const vm = require("vm");
 
             const bootstrapPath = process.argv[1];
+            let doc = null;
             function makeElement(tagName) {
                 const attrs = new Map();
                 const listeners = new Map();
-                return {
+                let _disabled = false;
+                const el = {
                     tagName: String(tagName || "").toUpperCase(),
                     id: "",
                     className: "",
                     _textContent: "",
                     textWrites: [],
                     hidden: false,
-                    disabled: false,
+                    get disabled() { return _disabled; },
+                    set disabled(v) {
+                        _disabled = Boolean(v);
+                        if (_disabled && doc && doc.activeElement === el) {
+                            doc.activeElement = doc.body;
+                        }
+                    },
                     type: "",
                     max: 0,
                     value: 0,
@@ -811,17 +819,24 @@ class SyncStatusTests(unittest.TestCase):
                         if (!listeners.has(type)) listeners.set(type, []);
                         listeners.get(type).push(fn);
                     },
+                    focus() {
+                        if (!_disabled && doc) {
+                            doc.activeElement = el;
+                        }
+                    },
                     click() { for (const fn of listeners.get("click") || []) fn(); },
                 };
+                return el;
             }
 
             const head = makeElement("head");
             const body = makeElement("body");
-            const doc = {
+            doc = {
                 documentElement: makeElement("html"),
                 title: "",
                 head,
                 body,
+                activeElement: body,
                 createElement: makeElement,
                 getElementById() { return null; },
             };
@@ -834,6 +849,8 @@ class SyncStatusTests(unittest.TestCase):
             };
             let pendingResolve = null;
             let holdNextRead = false;
+            let failNextRead = false;
+            let readCount = 0;
             const snapshot = JSON.stringify({
                 state: "completed",
                 stage: "Sincronização finalizada",
@@ -850,6 +867,11 @@ class SyncStatusTests(unittest.TestCase):
                     logError() {},
                     File: {
                         getContentsAsync() {
+                            readCount += 1;
+                            if (failNextRead) {
+                                failNextRead = false;
+                                return Promise.reject(new Error("read failure"));
+                            }
                             if (holdNextRead) {
                                 holdNextRead = false;
                                 return new Promise((resolve) => { pendingResolve = () => resolve(snapshot); });
@@ -868,29 +890,56 @@ class SyncStatusTests(unittest.TestCase):
                 await new Promise(r => setImmediate(r));
 
                 assert.strictEqual(statusState.refreshButton.disabled, false);
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-disabled"), null);
                 assert.strictEqual(statusState.refreshButton.textContent, "Atualizar");
                 assert.strictEqual(statusState.refreshButton.getAttribute("aria-busy"), null);
 
-                // Click Atualizar while read is pending -> busy state must be active.
+                // Focus Atualizar and click while read is pending -> busy state active, focus preserved.
+                statusState.refreshButton.focus();
+                assert.strictEqual(doc.activeElement, statusState.refreshButton);
+                const readsBeforeClick = readCount;
                 holdNextRead = true;
                 statusState.refreshButton.click();
-                assert.strictEqual(statusState.refreshButton.disabled, true);
+                assert.strictEqual(readCount, readsBeforeClick + 1);
+                assert.strictEqual(statusState.refreshButton.disabled, false);
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-disabled"), "true");
                 assert.strictEqual(statusState.refreshButton.textContent, "Atualizando...");
                 assert.strictEqual(statusState.refreshButton.getAttribute("aria-busy"), "true");
+                assert.strictEqual(doc.activeElement, statusState.refreshButton);
 
-                // Resolve read -> button restored and polite confirmation announced.
+                // Duplicate click while busy must be ignored without starting another read or dropping focus.
+                statusState.refreshButton.click();
+                assert.strictEqual(readCount, readsBeforeClick + 1);
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-disabled"), "true");
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-busy"), "true");
+                assert.strictEqual(doc.activeElement, statusState.refreshButton);
+
+                // Resolve read -> button restored, focus retained, and polite confirmation announced.
                 pendingResolve();
                 await new Promise(r => setImmediate(r));
                 assert.strictEqual(statusState.refreshButton.disabled, false);
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-disabled"), null);
                 assert.strictEqual(statusState.refreshButton.textContent, "Atualizar");
                 assert.strictEqual(statusState.refreshButton.getAttribute("aria-busy"), null);
+                assert.strictEqual(doc.activeElement, statusState.refreshButton);
                 assert.strictEqual(statusState.statusLiveRegion.textContent, "Status atualizado.");
 
                 // Background poll with unchanged snapshot must not toggle busy or re-announce.
                 const writesBeforePoll = statusState.statusLiveRegion.textWrites.length;
                 await pollFn();
                 assert.strictEqual(statusState.refreshButton.disabled, false);
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-disabled"), null);
                 assert.strictEqual(statusState.statusLiveRegion.textWrites.length, writesBeforePoll);
+
+                // Rejected read must still clear aria-disabled/aria-busy and restore label + focus.
+                failNextRead = true;
+                statusState.refreshButton.click();
+                await new Promise(r => setImmediate(r));
+                assert.strictEqual(statusState.refreshButton.disabled, false);
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-disabled"), null);
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-busy"), null);
+                assert.strictEqual(statusState.refreshButton.textContent, "Atualizar");
+                assert.strictEqual(doc.activeElement, statusState.refreshButton);
             })().catch(err => {
                 console.error(err);
                 process.exit(1);
@@ -1183,6 +1232,34 @@ class StatusWindowAccessibilityTests(unittest.TestCase):
 
                 // 1. Document language (WCAG 3.1.1 / H57).
                 assert.strictEqual(doc.documentElement.lang, "pt-BR");
+
+                // 1b. Focusable main scroll region with heading label and visible focus ring (WCAG 2.1.1 / 2.4.3 / 2.4.7).
+                assert(statusState.main, "statusState.main must be set");
+                assert.strictEqual(statusState.main.tagName, "main");
+                assert.strictEqual(statusState.main.getAttribute("tabindex"), "0");
+                assert.strictEqual(statusState.title.id, "zotero-sync-status-title");
+                assert.strictEqual(
+                    statusState.main.getAttribute("aria-labelledby"),
+                    statusState.title.id
+                );
+
+                const cssText = sandbox.getStatusWindowStyles();
+                assert(
+                    /\\.status-main:focus-visible\\s*\\{[^}]*outline:\\s*2px solid AccentColor;[^}]*outline-offset:\\s*-2px;/s.test(cssText),
+                    "getStatusWindowStyles() must define .status-main:focus-visible with inset AccentColor outline"
+                );
+                assert(
+                    /\\.status-btn:disabled,\\s*\\.status-btn\\[aria-disabled="true"\\]\\s*\\{[^}]*opacity:\\s*0\\.65;[^}]*cursor:\\s*progress;/s.test(cssText),
+                    "getStatusWindowStyles() must style .status-btn[aria-disabled='true']"
+                );
+                assert(
+                    cssText.includes('.status-btn:hover:not(:disabled):not([aria-disabled="true"])'),
+                    "getStatusWindowStyles() must exclude aria-disabled from :hover"
+                );
+                assert(
+                    cssText.includes('.status-btn:active:not(:disabled):not([aria-disabled="true"])'),
+                    "getStatusWindowStyles() must exclude aria-disabled from :active"
+                );
 
                 // 2. Progress bar accessible name (WCAG 4.1.2 / ARIA16).
                 assert.strictEqual(statusState.progressLabel.id, "zotero-sync-progress-label");
