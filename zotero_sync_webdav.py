@@ -1649,6 +1649,102 @@ def canonical_parent_pdf_filename(parent_item: dict | None) -> str | None:
     return f"{stem}.pdf"
 
 
+INSTITUTIONAL_HEADER_PREFIX_RE = re.compile(
+    r'^(?:'
+    r'universidade\s+(?:federal|estadual|catolica|pontificia|metodista|regional|municipal|particular|livre|aberta|de|da|do|dos|das)\b'
+    r'|pontificia\s+universidade\b'
+    r'|university\s+(?:of|for)\b'
+    r'|faculdade\s+(?:de|da|do|dos|das|integrada|educacional|tecnologica)\b'
+    r'|centro\s+universitario\b'
+    r'|instituto\s+(?:federal|estadual|nacional|superior|tecnologico|universitario|de|da|do|dos|das)\b'
+    r'|programa\s+de\s+pos[\s-]+graduacao\b'
+    r'|colegiado\s+de\b|coordenacao\s+de\b|direcao\s+geral\b|reitoria\b|pro[\s-]+reitoria\b'
+    r'|departamento\s+de\b'
+    r'|ministerio\s+(?:da|de|do|dos|das)\b'
+    r'|secretaria\s+(?:estadual|municipal|nacional|especial|de|da|do|dos|das)\b'
+    r'|governo\s+(?:federal|estadual|municipal|da|de|do)\b'
+    r'|prefeitura\s+(?:municipal|de|da|do)\b'
+    r'|republica\s+federativa\s+do\s+brasil\b'
+    r'|conselho\s+(?:federal|regional|nacional|estadual|municipal)\s+de\b'
+    r')'
+)
+GENERIC_ORIGINAL_TITLE_RE = re.compile(
+    r'^(?:pdf|untitled|sem\s+t[ií]tulo|documento?|document|arquivo|file|scan\d*|img\d*|image\d*|doc\d*|tmp\d*|download(?:\s*\(\d+\))?)$',
+    re.IGNORECASE,
+)
+
+
+def normalize_title_for_header_check(value: str) -> str:
+    """Normalize a title for institutional-header comparisons."""
+    decomposed = unicodedata.normalize('NFD', str(value or ''))
+    without_accents = ''.join(ch for ch in decomposed if unicodedata.category(ch) != 'Mn')
+    return re.sub(r'\s+', ' ', without_accents.lower()).strip()
+
+
+def is_institutional_header_title(title: str) -> bool:
+    """Return True when title looks like an institutional cover header rather than a work title."""
+    normalized = normalize_title_for_header_check(title)
+    if not normalized or ':' in normalized or '?' in normalized or '!' in normalized:
+        return False
+    return bool(INSTITUTIONAL_HEADER_PREFIX_RE.match(normalized))
+
+
+def is_meaningful_original_title(title: str) -> bool:
+    """Return True when an original title/filename stem is meaningful enough to preserve."""
+    cleaned = str(title or '').strip()
+    if len(cleaned) < 4 or GENERIC_ORIGINAL_TITLE_RE.match(cleaned):
+        return False
+    if not re.search(r'[A-Za-z\u00C0-\u024F]{3,}', cleaned):
+        return False
+    return not is_institutional_header_title(cleaned)
+
+
+def has_strong_bibliographic_metadata(parent_item: dict | None) -> bool:
+    """Return True when parent_item carries verified catalog or identifier metadata."""
+    if not parent_item:
+        return False
+    data = parent_item.get('data', parent_item)
+    catalog = str(data.get('libraryCatalog') or '').strip().lower()
+    if catalog and catalog != 'zotero':
+        return True
+    for field in (
+        'DOI',
+        'ISBN',
+        'ISSN',
+        'PMID',
+        'PMCID',
+        'url',
+        'publicationTitle',
+        'bookTitle',
+        'proceedingsTitle',
+        'publisher',
+    ):
+        if str(data.get(field) or '').strip():
+            return True
+    return False
+
+
+def should_preserve_original_title_over_parent(parent_item: dict | None, original_title: str) -> bool:
+    """Return True when an unverified institutional parent title should not replace original_title."""
+    if not parent_item or not is_meaningful_original_title(original_title):
+        return False
+    if has_strong_bibliographic_metadata(parent_item):
+        return False
+    data = parent_item.get('data', parent_item)
+    recognized_title = str(data.get('title') or '').strip()
+    if not is_institutional_header_title(recognized_title):
+        return False
+    return normalize_title_for_header_check(recognized_title) != normalize_title_for_header_check(original_title)
+
+
+def should_skip_institutional_rename(parent_item: dict | None, current_filename: str) -> bool:
+    """Avoid renaming a meaningful attachment/drive file to a weak institutional parent title."""
+    if not parent_item or not current_filename:
+        return False
+    current_stem = Path(canonical_duplicate_filename(os.path.basename(current_filename))).stem.strip()
+    return should_preserve_original_title_over_parent(parent_item, current_stem)
+
+
 def canonical_standalone_attachment_filename(item: dict) -> str | None:
     """Remove marcadores de cópia de anexos PDF standalone sem inventar metadados."""
     data = item.get('data', {})
@@ -5596,9 +5692,85 @@ def normalize_standalone_attachment_names(
     return changed
 
 
+def reconcile_post_recognition_institutional_title(
+    zot: zotero.Zotero | None,
+    attachment_key: str,
+    parent_key: str,
+    original_filename: str,
+    recognized_parent_title: str = "",
+    *,
+    parent_item: dict | None = None,
+    attachment_item: dict | None = None,
+) -> tuple[bool, str]:
+    """Restore original title when Zotero metadata recognition replaced it with an institutional header."""
+    if not zot or not parent_key or not original_filename:
+        return False, original_filename
+
+    original_title = Path(canonical_duplicate_filename(os.path.basename(original_filename))).stem.strip()
+    if not is_meaningful_original_title(original_title):
+        return False, original_filename
+    if recognized_parent_title and not is_institutional_header_title(recognized_parent_title):
+        return False, original_filename
+
+    if parent_item is None:
+        try:
+            parent_item = zot.item(parent_key)
+        except Exception as exc:
+            logging.warning("[DESKTOP] Falha ao consultar item pai %s para validar título: %s", parent_key, exc)
+            return False, original_filename
+
+    if not should_preserve_original_title_over_parent(parent_item, original_title):
+        return False, original_filename
+
+    parent_data = dict(parent_item.get('data', parent_item))
+    previous_title = str(parent_data.get('title') or '').strip()
+    parent_data['title'] = original_title
+    try:
+        zot.update_item(sanitize_zotero_update_payload(parent_data))
+        parent_item['data'] = parent_data
+    except Exception as exc:
+        logging.warning("[DESKTOP] Falha ao restaurar título original de %s: %s", parent_key, exc)
+        return False, original_filename
+
+    restored_name = canonical_parent_pdf_filename(parent_item) or os.path.basename(original_filename)
+    if attachment_key:
+        if attachment_item is None:
+            try:
+                attachment_item = zot.item(attachment_key)
+            except Exception as exc:
+                logging.warning("[DESKTOP] Falha ao consultar anexo %s após restauração do título: %s", attachment_key, exc)
+                attachment_item = None
+        if attachment_item is not None:
+            current_att_name = os.path.basename(get_filename_from_item(attachment_item) or '')
+            if current_att_name != restored_name:
+                att_data = attachment_item.get('data', {})
+                if att_data.get('linkMode') == 'linked_file':
+                    linked_path = get_attachment_file_path(attachment_item)
+                    if linked_path and os.path.exists(linked_path):
+                        rename_linked_attachment_file(zot, attachment_key, linked_path, restored_name, item=attachment_item)
+                    else:
+                        update_zotero_attachment_filename(zot, attachment_key, restored_name, attachment_item)
+                else:
+                    key_dir = resolve_local_storage_key_dir(attachment_key)
+                    local_path = get_latest_pdf_path(key_dir) if key_dir else None
+                    if local_path and os.path.exists(local_path):
+                        rename_local_attachment(zot, attachment_key, local_path, restored_name, item=attachment_item)
+                    else:
+                        update_zotero_attachment_filename(zot, attachment_key, restored_name, attachment_item)
+
+    logging.info(
+        "[DESKTOP] Título original restaurado em %s após reconhecimento institucional ('%s' -> '%s').",
+        parent_key,
+        previous_title,
+        original_title,
+    )
+    return True, restored_name
+
+
 def recognize_standalone_pdf_attachments(
     attachments: list[dict],
     stats: dict,
+    zot: zotero.Zotero | None = None,
 ) -> bool:
     """Aciona o Zotero Desktop para reconhecer PDFs standalone."""
     stats.setdefault('desktop_recognition_requested', 0)
@@ -5607,12 +5779,16 @@ def recognize_standalone_pdf_attachments(
     stats.setdefault('desktop_parent_fallbacks', 0)
 
     candidates: list[str] = []
+    original_name_by_key: dict[str, str] = {}
     for item in attachments:
         data = item.get('data', {})
         key = item.get('key') or data.get('key')
         if not key or data.get('parentItem') or not attachment_is_pdf(item):
             continue
         candidates.append(key)
+        original_name = os.path.basename(get_filename_from_item(item) or data.get('title') or '')
+        if original_name:
+            original_name_by_key[key] = original_name
 
     if not candidates:
         return False
@@ -5632,6 +5808,26 @@ def recognize_standalone_pdf_attachments(
         logging.warning("[DESKTOP] Falha ao acionar reconhecimento local: %s", payload)
         return False
 
+    restored_count = 0
+    if zot is not None:
+        for created in payload.get("createdParents") or []:
+            if not isinstance(created, dict) or created.get("source") != "recognized":
+                continue
+            att_key = str(created.get("attachmentKey") or "").strip()
+            par_key = str(created.get("parentKey") or "").strip()
+            par_title = str(created.get("parentTitle") or "").strip()
+            orig_name = original_name_by_key.get(att_key, "")
+            if att_key and par_key and orig_name:
+                restored, _ = reconcile_post_recognition_institutional_title(
+                    zot,
+                    att_key,
+                    par_key,
+                    orig_name,
+                    par_title,
+                )
+                if restored:
+                    restored_count += 1
+
     processed = int(payload.get("processed", 0) or 0)
     skipped = int(payload.get("skipped", 0) or 0)
     fallback_parents = int(payload.get("fallbackParents", 0) or 0)
@@ -5639,13 +5835,14 @@ def recognize_standalone_pdf_attachments(
     stats['desktop_recognition_skipped'] += skipped
     stats['desktop_parent_fallbacks'] += fallback_parents
     logging.info(
-        "[DESKTOP] Reconhecimento de PDFs standalone concluído. solicitados=%d processados=%d ignorados=%d pais_fallback=%d.",
+        "[DESKTOP] Reconhecimento de PDFs standalone concluído. solicitados=%d processados=%d ignorados=%d pais_fallback=%d restaurados=%d.",
         len(candidates),
         processed,
         skipped,
         fallback_parents,
+        restored_count,
     )
-    return processed > 0 or fallback_parents > 0
+    return processed > 0 or fallback_parents > 0 or restored_count > 0
 
 
 def build_item_by_key(items: list[dict]) -> dict[str, dict]:
@@ -5719,12 +5916,20 @@ def enforce_attachment_metadata_filenames(
         if not key or not parent_key or not attachment_is_pdf(item):
             continue
 
-        desired_name = canonical_parent_pdf_filename(parent_items_by_key.get(parent_key))
+        parent_item = parent_items_by_key.get(parent_key)
+        desired_name = canonical_parent_pdf_filename(parent_item)
         if not desired_name:
             continue
 
         current_name = os.path.basename(get_filename_from_item(item))
         if current_name == desired_name:
+            continue
+        if should_skip_institutional_rename(parent_item, current_name):
+            logging.info(
+                "[NOME-CANONICO] Mantendo nome atual de '%s' em vez do cabeçalho institucional do pai %s.",
+                current_name,
+                parent_key,
+            )
             continue
 
         changed_this_item = False
@@ -9551,6 +9756,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
     desktop_recognition_changed = recognize_standalone_pdf_attachments(
         all_attachments,
         stats,
+        zot=zot,
     )
     if desktop_recognition_changed:
         logging.info("[DESKTOP] Recarregando anexos após reconhecimento local de PDFs standalone.")
@@ -9944,9 +10150,10 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                     attachment_parent_key = (
                         (attachment_item or {}).get('data', {}).get('parentItem')
                     )
-                    metadata_name = canonical_parent_pdf_filename(
-                        parent_items_by_key.get(attachment_parent_key)
-                    )
+                    attachment_parent_item = parent_items_by_key.get(attachment_parent_key)
+                    metadata_name = canonical_parent_pdf_filename(attachment_parent_item)
+                    if metadata_name and should_skip_institutional_rename(attachment_parent_item, file_name):
+                        metadata_name = None
                     if metadata_name:
                         if local_copy_name != metadata_name:
                             updated_path = _rename_caso3_local_attachment(
@@ -10209,6 +10416,16 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
 
                 final_name = desktop_result.get("attachmentFilename") or file_name
                 final_parent_key = desktop_result.get("parentKey") or parent_key or ""
+                if not parent_key and final_parent_key:
+                    restored, restored_name = reconcile_post_recognition_institutional_title(
+                        zot,
+                        new_key,
+                        final_parent_key,
+                        file_name,
+                        str(desktop_result.get("parentTitle") or ""),
+                    )
+                    if restored:
+                        final_name = restored_name
                 info = {
                     'original': final_name,
                     'key': new_key,

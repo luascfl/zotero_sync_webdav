@@ -821,6 +821,11 @@ class RecognizerBatchingTests(unittest.TestCase):
                     Set,
                     Uint8Array,
                 };
+                const tokenDir = path.join(fakeHome, ".config", "zotero_sync_webdav");
+                fs.mkdirSync(tokenDir, { recursive: true, mode: 0o700 });
+                const fixedToken = "b".repeat(64);
+                fs.writeFileSync(path.join(tokenDir, "plugin_auth_token"), fixedToken + "\\n", { mode: 0o600 });
+
                 vm.runInNewContext(bootstrapCode, sandbox, { filename: bootstrapPath });
                 sandbox.startup();
 
@@ -844,7 +849,7 @@ class RecognizerBatchingTests(unittest.TestCase):
 
             (async () => {
                 const h = createHarness();
-                const token = await h.sandbox.ensurePluginAuthToken();
+                const token = await h.sandbox.readPluginAuthToken();
                 const stagingDir = path.join(fakeHome, ".cache", "zotero_sync_webdav", "logs", "desktop-import-staging");
                 await fs.promises.mkdir(stagingDir, { recursive: true });
 
