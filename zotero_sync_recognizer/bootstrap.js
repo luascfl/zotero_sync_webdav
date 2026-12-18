@@ -3,6 +3,7 @@ var STATUS_MENU_ID = "zotero-sync-recognizer-status-menuitem";
 var STATUS_WINDOWS = new Map();
 var STATUS_WINDOW_NAME = "zotero-sync-recognizer-status";
 var STATUS_POLL_INTERVAL_MS = 2000;
+var STATUS_IDLE_POLL_INTERVAL_MS = 15000;
 var STATUS_STALE_THRESHOLD_MS = 15 * 60 * 1000;
 var STATUS_TRANSIENT_NOTICE_TTL_MS = 8000;
 var STATUS_REFRESH_LABEL = "Atualizar";
@@ -945,29 +946,19 @@ function classifySnapshotReadError(error) {
 	};
 }
 
-async function readSyncStatusSnapshot() {
+async function readSyncStatusSnapshot(cache = null) {
+	let hasCache = Boolean(cache && typeof cache == "object");
 	let snapshotPath = getStatusSnapshotPath();
 	if (!snapshotPath) {
+		if (hasCache) {
+			cache.raw = null;
+			cache.snapshot = null;
+		}
 		return {
 			state: "unavailable",
 			reason: "unreadable",
 			message: "Não foi possível localizar o arquivo de status local.",
 		};
-	}
-	try {
-		if (typeof Zotero != "undefined" && Zotero && Zotero.File && typeof Zotero.File.pathToFile == "function") {
-			let snapshotFile = Zotero.File.pathToFile(snapshotPath);
-			if (snapshotFile && typeof snapshotFile.exists == "function" && !snapshotFile.exists()) {
-				return {
-					state: "unavailable",
-					reason: "missing",
-					message: "O arquivo de status local ainda não foi criado pelo sincronizador.",
-				};
-			}
-		}
-	}
-	catch (_existsError) {
-		// Fall through to getContentsAsync so read errors are classified uniformly.
 	}
 
 	let raw;
@@ -975,6 +966,10 @@ async function readSyncStatusSnapshot() {
 		raw = await Zotero.File.getContentsAsync(snapshotPath);
 	}
 	catch (error) {
+		if (hasCache) {
+			cache.raw = null;
+			cache.snapshot = null;
+		}
 		log("falha ao ler arquivo de status local: " + (error && error.message ? error.message : error));
 		let classified = classifySnapshotReadError(error);
 		return {
@@ -982,6 +977,10 @@ async function readSyncStatusSnapshot() {
 			reason: classified.reason,
 			message: classified.message,
 		};
+	}
+
+	if (hasCache && typeof raw == "string" && cache.raw === raw && cache.snapshot) {
+		return cache.snapshot;
 	}
 
 	try {
@@ -992,9 +991,17 @@ async function readSyncStatusSnapshot() {
 		if (!snapshot || typeof snapshot != "object" || Array.isArray(snapshot)) {
 			throw new Error("O arquivo de status não contém um objeto JSON.");
 		}
+		if (hasCache) {
+			cache.raw = raw;
+			cache.snapshot = snapshot;
+		}
 		return snapshot;
 	}
 	catch (error) {
+		if (hasCache) {
+			cache.raw = null;
+			cache.snapshot = null;
+		}
 		log("falha ao interpretar arquivo de status local: " + (error && error.message ? error.message : error));
 		return {
 			state: "unavailable",
@@ -1031,12 +1038,21 @@ function statusTitle(state, stale = false) {
 	}
 }
 
+var LAST_FORMATTED_TIMESTAMP_KEY = null;
+var LAST_FORMATTED_TIMESTAMP_VALUE = "";
+
 function formatTimestamp(value) {
 	if (!value) {
 		return "Sem execução concluída registrada.";
 	}
+	if (value === LAST_FORMATTED_TIMESTAMP_KEY) {
+		return LAST_FORMATTED_TIMESTAMP_VALUE;
+	}
 	let timestamp = new Date(value);
-	return isNaN(timestamp.getTime()) ? value : timestamp.toLocaleString();
+	let formatted = isNaN(timestamp.getTime()) ? value : timestamp.toLocaleString();
+	LAST_FORMATTED_TIMESTAMP_KEY = value;
+	LAST_FORMATTED_TIMESTAMP_VALUE = formatted;
+	return formatted;
 }
 
 function appendStatusElement(doc, parent, name, text, className) {
@@ -1341,12 +1357,45 @@ function getActiveTransientNotice(statusState, nowMs = Date.now()) {
 	return notice;
 }
 
+function buildStatusRenderKey(snapshot, stale, activeNotice) {
+	let progress = snapshot && snapshot.progress ? snapshot.progress : {};
+	let counts = snapshot && snapshot.counts ? snapshot.counts : {};
+	return JSON.stringify([
+		snapshot && snapshot.state ? snapshot.state : "",
+		snapshot && snapshot.reason ? snapshot.reason : "",
+		snapshot && snapshot.message ? snapshot.message : "",
+		snapshot && snapshot.stage ? snapshot.stage : "",
+		snapshot && snapshot.lastError ? snapshot.lastError : "",
+		snapshot && snapshot.updatedAt ? snapshot.updatedAt : "",
+		snapshot && snapshot.completedAt ? snapshot.completedAt : "",
+		Number(progress.processed || 0),
+		Number(progress.total || 0),
+		Number(counts.added || 0),
+		Number(counts.existing || 0),
+		Number(counts.pending || 0),
+		Number(counts.pendingImports || 0),
+		Number(counts.errors || 0),
+		Number(counts.duplicateBlocks || 0),
+		Number(counts.duplicateReview || 0),
+		Number(counts.duplicateGroups || 0),
+		Boolean(stale),
+		activeNotice ? activeNotice.tone : "",
+		activeNotice ? activeNotice.title : "",
+		activeNotice ? activeNotice.helper : "",
+	]);
+}
+
 function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	statusState.lastSnapshot = snapshot;
 	let unavailable = snapshot.state == "unavailable";
 	let failed = snapshot.state == "failed";
 	let stale = !unavailable && isSnapshotStale(snapshot, nowMs);
 	let activeNotice = getActiveTransientNotice(statusState, nowMs);
+	let renderKey = buildStatusRenderKey(snapshot, stale, activeNotice);
+	if (statusState.lastRenderKey === renderKey) {
+		return false;
+	}
+	statusState.lastRenderKey = renderKey;
 	let progress = snapshot.progress || {};
 	let counts = snapshot.counts || {};
 	let processed = Number(progress.processed || 0);
@@ -1474,6 +1523,70 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		statusState.lastAlertAnnouncement,
 		alertMessage
 	);
+	return true;
+}
+
+function isStatusDocumentHidden(statusState) {
+	let doc = statusState && statusState.window && statusState.window.document;
+	return Boolean(doc && doc.hidden === true);
+}
+
+function pauseStatusPolling(statusState) {
+	if (!statusState) {
+		return;
+	}
+	if (statusState.timer && statusState.window && typeof statusState.window.clearInterval == "function") {
+		statusState.window.clearInterval(statusState.timer);
+	}
+	statusState.timer = null;
+	statusState.pollIntervalMs = null;
+}
+
+function scheduleStatusPolling(statusState, intervalMs) {
+	if (!statusState || statusState.stopped || !statusState.window || typeof statusState.window.setInterval != "function") {
+		return;
+	}
+	if (isStatusDocumentHidden(statusState)) {
+		pauseStatusPolling(statusState);
+		return;
+	}
+	if (statusState.timer && statusState.pollIntervalMs === intervalMs) {
+		return;
+	}
+	if (statusState.timer && typeof statusState.window.clearInterval == "function") {
+		statusState.window.clearInterval(statusState.timer);
+	}
+	statusState.pollIntervalMs = intervalMs;
+	statusState.timer = statusState.window.setInterval(
+		() => refreshStatusWindow(statusState),
+		intervalMs
+	);
+}
+
+function updateStatusPollingInterval(statusState, snapshot, changed, options = {}) {
+	if (!statusState || statusState.stopped) {
+		return;
+	}
+	if (isStatusDocumentHidden(statusState)) {
+		pauseStatusPolling(statusState);
+		return;
+	}
+	let manual = Boolean(options && options.manual);
+	let nowMs = options && options.nowMs !== undefined ? options.nowMs : Date.now();
+	let activeNotice = getActiveTransientNotice(statusState, nowMs);
+	let isIdleState = !snapshot
+		|| snapshot.state == "completed"
+		|| snapshot.state == "failed"
+		|| snapshot.state == "unavailable";
+	if (manual || (snapshot && snapshot.state == "running") || activeNotice) {
+		scheduleStatusPolling(statusState, STATUS_POLL_INTERVAL_MS);
+	}
+	else if (isIdleState && !changed) {
+		scheduleStatusPolling(statusState, STATUS_IDLE_POLL_INTERVAL_MS);
+	}
+	else {
+		scheduleStatusPolling(statusState, STATUS_POLL_INTERVAL_MS);
+	}
 }
 
 async function refreshStatusWindow(statusState, options = {}) {
@@ -1481,6 +1594,16 @@ async function refreshStatusWindow(statusState, options = {}) {
 		return;
 	}
 	let manual = Boolean(options && options.manual);
+	if (!manual && isStatusDocumentHidden(statusState)) {
+		pauseStatusPolling(statusState);
+		return;
+	}
+	if (!statusState.snapshotCache || typeof statusState.snapshotCache != "object") {
+		statusState.snapshotCache = { raw: null, snapshot: null };
+	}
+	if (manual) {
+		scheduleStatusPolling(statusState, STATUS_POLL_INTERVAL_MS);
+	}
 	statusState.refreshing = true;
 	if (manual && statusState.refreshButton) {
 		statusState.refreshButton.disabled = true;
@@ -1490,7 +1613,10 @@ async function refreshStatusWindow(statusState, options = {}) {
 		}
 	}
 	try {
-		renderStatusWindow(statusState, await readSyncStatusSnapshot());
+		let snapshot = await readSyncStatusSnapshot(statusState.snapshotCache);
+		let nowMs = Date.now();
+		let changed = renderStatusWindow(statusState, snapshot, nowMs);
+		updateStatusPollingInterval(statusState, snapshot, changed, { manual, nowMs });
 		if (manual && statusState.statusLiveRegion) {
 			statusState.statusLiveRegion.textContent = "Status atualizado.";
 		}
@@ -1508,9 +1634,17 @@ async function refreshStatusWindow(statusState, options = {}) {
 }
 
 function stopStatusPolling(statusState) {
-	if (statusState.timer) {
-		statusState.window.clearInterval(statusState.timer);
-		statusState.timer = null;
+	if (!statusState) {
+		return;
+	}
+	statusState.stopped = true;
+	pauseStatusPolling(statusState);
+	if (statusState.visibilityListener) {
+		let doc = statusState.window && statusState.window.document;
+		if (doc && typeof doc.removeEventListener == "function") {
+			doc.removeEventListener("visibilitychange", statusState.visibilityListener);
+		}
+		statusState.visibilityListener = null;
 	}
 }
 
@@ -1603,6 +1737,14 @@ function buildStatusWindow(statusState) {
 	statusState.lastAlertAnnouncement = "";
 	statusState.transientNotice = null;
 	statusState.lastSnapshot = null;
+	statusState.lastRenderKey = null;
+	statusState.snapshotCache = { raw: null, snapshot: null };
+	statusState.pollIntervalMs = null;
+	statusState.stopped = false;
+	if (statusState.visibilityListener && typeof doc.removeEventListener == "function") {
+		doc.removeEventListener("visibilitychange", statusState.visibilityListener);
+		statusState.visibilityListener = null;
+	}
 
 	let footer = appendStatusElement(doc, body, "footer", "", "status-footer");
 	let footerLeft = appendStatusElement(doc, footer, "div", "", "status-footer-left");
@@ -1617,10 +1759,12 @@ function buildStatusWindow(statusState) {
 				title: "Log diário indisponível.",
 				helper: "O arquivo de log e a pasta de logs ainda não existem neste computador.",
 			}, nowMs);
+			scheduleStatusPolling(statusState, STATUS_POLL_INTERVAL_MS);
 			if (statusState.lastSnapshot) {
 				renderStatusWindow(statusState, statusState.lastSnapshot, nowMs);
 			}
 			else if (notice) {
+				statusState.lastRenderKey = null;
 				statusState.alertBox.hidden = false;
 				statusState.alertBox.className = "status-alert is-warning";
 				statusState.alertTitle.textContent = notice.title;
@@ -1649,11 +1793,20 @@ function buildStatusWindow(statusState) {
 	statusState.closeButton = appendStatusElement(doc, footer, "button", "Fechar", "status-btn");
 	statusState.closeButton.type = "button";
 	statusState.closeButton.addEventListener("click", () => statusState.window.close());
+	if (typeof doc.addEventListener == "function") {
+		statusState.visibilityListener = () => {
+			if (isStatusDocumentHidden(statusState)) {
+				pauseStatusPolling(statusState);
+			}
+			else if (!statusState.stopped) {
+				scheduleStatusPolling(statusState, STATUS_POLL_INTERVAL_MS);
+				refreshStatusWindow(statusState);
+			}
+		};
+		doc.addEventListener("visibilitychange", statusState.visibilityListener);
+	}
 	refreshStatusWindow(statusState);
-	statusState.timer = statusState.window.setInterval(
-		() => refreshStatusWindow(statusState),
-		STATUS_POLL_INTERVAL_MS
-	);
+	scheduleStatusPolling(statusState, STATUS_POLL_INTERVAL_MS);
 }
 
 function openStatusWindow(win) {
@@ -1670,9 +1823,14 @@ function openStatusWindow(win) {
 				"chrome,dialog=no,resizable,scrollbars=yes,centerscreen,width=560,height=430"
 			),
 			timer: null,
+			pollIntervalMs: null,
+			visibilityListener: null,
+			stopped: false,
 			refreshing: false,
 			transientNotice: null,
 			lastSnapshot: null,
+			lastRenderKey: null,
+			snapshotCache: { raw: null, snapshot: null },
 		};
 		STATUS_WINDOWS.set(win, statusState);
 		let setup = () => {
