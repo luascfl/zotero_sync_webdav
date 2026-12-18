@@ -381,7 +381,20 @@ class SyncStatusTests(unittest.TestCase):
         self.assertIn("color-scheme: light dark;", status_ui_source)
         self.assertIn("background-color: Canvas;", status_ui_source)
         self.assertIn("color: CanvasText;", status_ui_source)
-        self.assertIn("color: GrayText;", status_ui_source)
+        self.assertIn(
+            "--status-muted-text: color-mix(in srgb, CanvasText 70%, Canvas);",
+            status_ui_source,
+        )
+        self.assertIn(
+            "--status-btn-border: color-mix(in srgb, CanvasText 50%, Canvas);",
+            status_ui_source,
+        )
+        self.assertIn("color: var(--status-muted-text);", status_ui_source)
+        self.assertIn("border: 1px solid var(--status-btn-border);", status_ui_source)
+        self.assertIn("@media (forced-colors: active)", status_ui_source)
+        self.assertIn("--status-muted-text: CanvasText;", status_ui_source)
+        self.assertIn("--status-btn-border: ButtonBorder;", status_ui_source)
+        self.assertNotIn("color: GrayText;", status_ui_source)
         self.assertIn("h1, p {", status_ui_source)
         self.assertIn("margin: 0;", status_ui_source)
         self.assertNotIn("#6a6a6a", status_ui_source)
@@ -764,17 +777,25 @@ class SyncStatusTests(unittest.TestCase):
             const vm = require("vm");
 
             const bootstrapPath = process.argv[1];
+            let doc = null;
             function makeElement(tagName) {
                 const attrs = new Map();
                 const listeners = new Map();
-                return {
+                let _disabled = false;
+                const el = {
                     tagName: String(tagName || "").toUpperCase(),
                     id: "",
                     className: "",
                     _textContent: "",
                     textWrites: [],
                     hidden: false,
-                    disabled: false,
+                    get disabled() { return _disabled; },
+                    set disabled(v) {
+                        _disabled = Boolean(v);
+                        if (_disabled && doc && doc.activeElement === el) {
+                            doc.activeElement = doc.body;
+                        }
+                    },
                     type: "",
                     max: 0,
                     value: 0,
@@ -798,17 +819,24 @@ class SyncStatusTests(unittest.TestCase):
                         if (!listeners.has(type)) listeners.set(type, []);
                         listeners.get(type).push(fn);
                     },
+                    focus() {
+                        if (!_disabled && doc) {
+                            doc.activeElement = el;
+                        }
+                    },
                     click() { for (const fn of listeners.get("click") || []) fn(); },
                 };
+                return el;
             }
 
             const head = makeElement("head");
             const body = makeElement("body");
-            const doc = {
+            doc = {
                 documentElement: makeElement("html"),
                 title: "",
                 head,
                 body,
+                activeElement: body,
                 createElement: makeElement,
                 getElementById() { return null; },
             };
@@ -821,6 +849,8 @@ class SyncStatusTests(unittest.TestCase):
             };
             let pendingResolve = null;
             let holdNextRead = false;
+            let failNextRead = false;
+            let readCount = 0;
             const snapshot = JSON.stringify({
                 state: "completed",
                 stage: "Sincronização finalizada",
@@ -837,6 +867,11 @@ class SyncStatusTests(unittest.TestCase):
                     logError() {},
                     File: {
                         getContentsAsync() {
+                            readCount += 1;
+                            if (failNextRead) {
+                                failNextRead = false;
+                                return Promise.reject(new Error("read failure"));
+                            }
                             if (holdNextRead) {
                                 holdNextRead = false;
                                 return new Promise((resolve) => { pendingResolve = () => resolve(snapshot); });
@@ -855,29 +890,56 @@ class SyncStatusTests(unittest.TestCase):
                 await new Promise(r => setImmediate(r));
 
                 assert.strictEqual(statusState.refreshButton.disabled, false);
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-disabled"), null);
                 assert.strictEqual(statusState.refreshButton.textContent, "Atualizar");
                 assert.strictEqual(statusState.refreshButton.getAttribute("aria-busy"), null);
 
-                // Click Atualizar while read is pending -> busy state must be active.
+                // Focus Atualizar and click while read is pending -> busy state active, focus preserved.
+                statusState.refreshButton.focus();
+                assert.strictEqual(doc.activeElement, statusState.refreshButton);
+                const readsBeforeClick = readCount;
                 holdNextRead = true;
                 statusState.refreshButton.click();
-                assert.strictEqual(statusState.refreshButton.disabled, true);
+                assert.strictEqual(readCount, readsBeforeClick + 1);
+                assert.strictEqual(statusState.refreshButton.disabled, false);
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-disabled"), "true");
                 assert.strictEqual(statusState.refreshButton.textContent, "Atualizando...");
                 assert.strictEqual(statusState.refreshButton.getAttribute("aria-busy"), "true");
+                assert.strictEqual(doc.activeElement, statusState.refreshButton);
 
-                // Resolve read -> button restored and polite confirmation announced.
+                // Duplicate click while busy must be ignored without starting another read or dropping focus.
+                statusState.refreshButton.click();
+                assert.strictEqual(readCount, readsBeforeClick + 1);
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-disabled"), "true");
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-busy"), "true");
+                assert.strictEqual(doc.activeElement, statusState.refreshButton);
+
+                // Resolve read -> button restored, focus retained, and polite confirmation announced.
                 pendingResolve();
                 await new Promise(r => setImmediate(r));
                 assert.strictEqual(statusState.refreshButton.disabled, false);
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-disabled"), null);
                 assert.strictEqual(statusState.refreshButton.textContent, "Atualizar");
                 assert.strictEqual(statusState.refreshButton.getAttribute("aria-busy"), null);
+                assert.strictEqual(doc.activeElement, statusState.refreshButton);
                 assert.strictEqual(statusState.statusLiveRegion.textContent, "Status atualizado.");
 
                 // Background poll with unchanged snapshot must not toggle busy or re-announce.
                 const writesBeforePoll = statusState.statusLiveRegion.textWrites.length;
                 await pollFn();
                 assert.strictEqual(statusState.refreshButton.disabled, false);
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-disabled"), null);
                 assert.strictEqual(statusState.statusLiveRegion.textWrites.length, writesBeforePoll);
+
+                // Rejected read must still clear aria-disabled/aria-busy and restore label + focus.
+                failNextRead = true;
+                statusState.refreshButton.click();
+                await new Promise(r => setImmediate(r));
+                assert.strictEqual(statusState.refreshButton.disabled, false);
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-disabled"), null);
+                assert.strictEqual(statusState.refreshButton.getAttribute("aria-busy"), null);
+                assert.strictEqual(statusState.refreshButton.textContent, "Atualizar");
+                assert.strictEqual(doc.activeElement, statusState.refreshButton);
             })().catch(err => {
                 console.error(err);
                 process.exit(1);
@@ -1170,6 +1232,34 @@ class StatusWindowAccessibilityTests(unittest.TestCase):
 
                 // 1. Document language (WCAG 3.1.1 / H57).
                 assert.strictEqual(doc.documentElement.lang, "pt-BR");
+
+                // 1b. Focusable main scroll region with heading label and visible focus ring (WCAG 2.1.1 / 2.4.3 / 2.4.7).
+                assert(statusState.main, "statusState.main must be set");
+                assert.strictEqual(statusState.main.tagName, "main");
+                assert.strictEqual(statusState.main.getAttribute("tabindex"), "0");
+                assert.strictEqual(statusState.title.id, "zotero-sync-status-title");
+                assert.strictEqual(
+                    statusState.main.getAttribute("aria-labelledby"),
+                    statusState.title.id
+                );
+
+                const cssText = sandbox.getStatusWindowStyles();
+                assert(
+                    /\\.status-main:focus-visible\\s*\\{[^}]*outline:\\s*2px solid AccentColor;[^}]*outline-offset:\\s*-2px;/s.test(cssText),
+                    "getStatusWindowStyles() must define .status-main:focus-visible with inset AccentColor outline"
+                );
+                assert(
+                    /\\.status-btn:disabled,\\s*\\.status-btn\\[aria-disabled="true"\\]\\s*\\{[^}]*opacity:\\s*0\\.65;[^}]*cursor:\\s*progress;/s.test(cssText),
+                    "getStatusWindowStyles() must style .status-btn[aria-disabled='true']"
+                );
+                assert(
+                    cssText.includes('.status-btn:hover:not(:disabled):not([aria-disabled="true"])'),
+                    "getStatusWindowStyles() must exclude aria-disabled from :hover"
+                );
+                assert(
+                    cssText.includes('.status-btn:active:not(:disabled):not([aria-disabled="true"])'),
+                    "getStatusWindowStyles() must exclude aria-disabled from :active"
+                );
 
                 // 2. Progress bar accessible name (WCAG 4.1.2 / ARIA16).
                 assert.strictEqual(statusState.progressLabel.id, "zotero-sync-progress-label");
@@ -1824,3 +1914,463 @@ window.addEventListener("load", () => {{
                 open_log_btn = next(b for b in item["buttons"] if b["text"] == "Abrir log")
                 self.assertTrue(open_log_btn["highlighted"])
                 self.assertEqual(open_log_btn["dataHighlighted"], "true")
+
+
+class StatusWindowPollingOptimizationTests(unittest.TestCase):
+    """Verify sync I/O removal, parse/DOM deduplication, idle backoff, and visibility pause."""
+
+    @unittest.skipUnless(shutil.which("node"), "node is required to execute bootstrap.js harness")
+    def test_snapshot_read_avoids_sync_exists_and_deduplicates_json_parse_with_error_recovery(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            status_file = home / ".cache" / "zotero_sync_webdav" / "sync_status.json"
+
+            script = textwrap.dedent(
+                r"""
+                const assert = require("assert");
+                const fs = require("fs");
+                const vm = require("vm");
+
+                const bootstrapPath = process.argv[1];
+                const homeDir = process.argv[2];
+                const statusPath = process.argv[3];
+
+                let pathToFileCalls = 0;
+                let existsCalls = 0;
+                let jsonParseCalls = 0;
+                const CountingJSON = {
+                    stringify: JSON.stringify.bind(JSON),
+                    parse(...args) {
+                        jsonParseCalls += 1;
+                        return JSON.parse(...args);
+                    },
+                };
+
+                const sandbox = {
+                    console, Map, Set, Date, Number, Error, String, Array, Boolean, Math,
+                    JSON: CountingJSON,
+                    Ci: { nsIFile: "nsIFile" },
+                    Services: { dirsvc: { get: () => ({ path: homeDir }) } },
+                    Zotero: {
+                        debug() {},
+                        logError() {},
+                        File: {
+                            pathToFile(p) {
+                                pathToFileCalls += 1;
+                                return {
+                                    path: p,
+                                    exists() {
+                                        existsCalls += 1;
+                                        return fs.existsSync(p);
+                                    },
+                                };
+                            },
+                            async getContentsAsync(p) {
+                                return fs.readFileSync(p, "utf8");
+                            },
+                        },
+                    },
+                };
+                vm.createContext(sandbox);
+                vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: bootstrapPath });
+
+                (async () => {
+                    const cache = { raw: null, snapshot: null };
+
+                    // Missing file must classify asynchronously without pathToFile / exists().
+                    const missing = await sandbox.readSyncStatusSnapshot(cache);
+                    assert.strictEqual(missing.state, "unavailable");
+                    assert.strictEqual(missing.reason, "missing");
+                    assert.strictEqual(pathToFileCalls, 0);
+                    assert.strictEqual(existsCalls, 0);
+                    assert.strictEqual(jsonParseCalls, 0);
+                    assert.strictEqual(cache.raw, null);
+                    assert.strictEqual(cache.snapshot, null);
+
+                    // Zero-arg signature remains supported and still avoids exists().
+                    const missingZeroArg = await sandbox.readSyncStatusSnapshot();
+                    assert.strictEqual(missingZeroArg.state, "unavailable");
+                    assert.strictEqual(missingZeroArg.reason, "missing");
+                    assert.strictEqual(existsCalls, 0);
+
+                    // Create valid snapshot -> parses once, second identical read skips JSON.parse.
+                    fs.mkdirSync(require("path").dirname(statusPath), { recursive: true });
+                    const payload = JSON.stringify({
+                        state: "completed",
+                        stage: "Sincronização finalizada",
+                        updatedAt: "2026-12-16T11:30:00Z",
+                    });
+                    fs.writeFileSync(statusPath, payload);
+
+                    const snap1 = await sandbox.readSyncStatusSnapshot(cache);
+                    assert.strictEqual(snap1.state, "completed");
+                    assert.strictEqual(jsonParseCalls, 1);
+                    assert.strictEqual(existsCalls, 0);
+
+                    const snap2 = await sandbox.readSyncStatusSnapshot(cache);
+                    assert.strictEqual(snap2, snap1);
+                    assert.strictEqual(jsonParseCalls, 1);
+                    assert.strictEqual(existsCalls, 0);
+
+                    // Corrupt JSON clears cache so subsequent recovery with identical original payload parses fresh.
+                    fs.writeFileSync(statusPath, "{corrupt");
+                    const invalid = await sandbox.readSyncStatusSnapshot(cache);
+                    assert.strictEqual(invalid.state, "unavailable");
+                    assert.strictEqual(invalid.reason, "invalid");
+                    assert.strictEqual(cache.raw, null);
+                    assert.strictEqual(cache.snapshot, null);
+                    const parsesAfterInvalid = jsonParseCalls;
+
+                    fs.writeFileSync(statusPath, payload);
+                    const recovered = await sandbox.readSyncStatusSnapshot(cache);
+                    assert.strictEqual(recovered.state, "completed");
+                    assert.strictEqual(jsonParseCalls, parsesAfterInvalid + 1);
+                    assert.strictEqual(existsCalls, 0);
+
+                    // Read error (deleted file) also clears cache so restoring original payload parses fresh.
+                    fs.unlinkSync(statusPath);
+                    const deleted = await sandbox.readSyncStatusSnapshot(cache);
+                    assert.strictEqual(deleted.state, "unavailable");
+                    assert.strictEqual(deleted.reason, "missing");
+                    assert.strictEqual(cache.raw, null);
+
+                    fs.writeFileSync(statusPath, payload);
+                    const recoveredAfterMissing = await sandbox.readSyncStatusSnapshot(cache);
+                    assert.strictEqual(recoveredAfterMissing.state, "completed");
+                    assert.strictEqual(jsonParseCalls, parsesAfterInvalid + 2);
+                    assert.strictEqual(existsCalls, 0);
+                })().catch(err => {
+                    console.error(err);
+                    process.exit(1);
+                });
+                """
+            )
+            proc = subprocess.run(
+                ["node", "-e", script, str(PLUGIN_BOOTSTRAP_PATH), str(home), str(status_file)],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Snapshot cache test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+    @unittest.skipUnless(shutil.which("node"), "node is required to execute bootstrap.js harness")
+    def test_idle_backoff_visibility_pause_deduplicated_dom_and_1h_simulation(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            status_file = home / ".cache" / "zotero_sync_webdav" / "sync_status.json"
+            status_file.parent.mkdir(parents=True)
+            status_file.write_text(
+                json.dumps({
+                    "state": "completed",
+                    "stage": "Sincronização finalizada",
+                    "updatedAt": "2026-12-16T11:30:00Z",
+                    "progress": {"processed": 10, "total": 10},
+                    "counts": {"added": 2, "existing": 8},
+                }),
+                encoding="utf-8",
+            )
+
+            script = textwrap.dedent(
+                r"""
+                const assert = require("assert");
+                const fs = require("fs");
+                const vm = require("vm");
+
+                const bootstrapPath = process.argv[1];
+                const homeDir = process.argv[2];
+                const statusPath = process.argv[3];
+
+                let currentNowMs = 1797420660000; // 2026-12-16T11:31:00Z
+                let toLocaleStringCalls = 0;
+                const RealDate = Date;
+                class FakeDate extends RealDate {
+                    constructor(...args) {
+                        if (args.length === 0) super(currentNowMs);
+                        else super(...args);
+                    }
+                    static now() { return currentNowMs; }
+                    toLocaleString(...args) {
+                        toLocaleStringCalls += 1;
+                        return super.toLocaleString(...args);
+                    }
+                }
+
+                let jsonParseCalls = 0;
+                const CountingJSON = {
+                    stringify: JSON.stringify.bind(JSON),
+                    parse(...args) {
+                        jsonParseCalls += 1;
+                        return JSON.parse(...args);
+                    },
+                };
+
+                let totalStatusTextWrites = 0;
+                let existsCalls = 0;
+                function makeElement(tagName) {
+                    const attrs = new Map();
+                    const listeners = new Map();
+                    const el = {
+                        tagName: String(tagName || "").toUpperCase(),
+                        id: "",
+                        className: "",
+                        _textContent: "",
+                        textWrites: [],
+                        hidden: false,
+                        disabled: false,
+                        type: "",
+                        max: 0,
+                        value: 0,
+                        children: [],
+                        parentNode: null,
+                        style: {},
+                        get textContent() { return this._textContent; },
+                        set textContent(v) {
+                            this._textContent = String(v);
+                            this.textWrites.push(this._textContent);
+                            totalStatusTextWrites += 1;
+                        },
+                        get firstChild() { return this.children[0] || null; },
+                        appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
+                        remove() {
+                            if (this.parentNode) {
+                                this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+                                this.parentNode = null;
+                            }
+                        },
+                        setAttribute(n, v) { attrs.set(n, String(v)); },
+                        getAttribute(n) { return attrs.has(n) ? attrs.get(n) : null; },
+                        hasAttribute(n) { return attrs.has(n); },
+                        removeAttribute(n) { attrs.delete(n); },
+                        classList: {
+                            toggle(cls, force) {
+                                const parts = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
+                                const shouldAdd = force === undefined ? !parts.has(cls) : Boolean(force);
+                                if (shouldAdd) parts.add(cls); else parts.delete(cls);
+                                el.className = Array.from(parts).join(" ");
+                                return shouldAdd;
+                            },
+                            contains(cls) { return String(el.className || "").split(/\s+/).includes(cls); },
+                        },
+                        addEventListener(type, fn) {
+                            if (!listeners.has(type)) listeners.set(type, []);
+                            listeners.get(type).push(fn);
+                        },
+                        click() { for (const fn of listeners.get("click") || []) fn(); },
+                    };
+                    return el;
+                }
+
+                const docListeners = new Map();
+                const head = makeElement("head");
+                const body = makeElement("body");
+                const doc = {
+                    documentElement: makeElement("html"),
+                    title: "",
+                    hidden: false,
+                    head,
+                    body,
+                    createElement: makeElement,
+                    getElementById() { return null; },
+                    addEventListener(type, fn) {
+                        if (!docListeners.has(type)) docListeners.set(type, new Set());
+                        docListeners.get(type).add(fn);
+                    },
+                    removeEventListener(type, fn) {
+                        if (docListeners.has(type)) docListeners.get(type).delete(fn);
+                    },
+                    dispatchVisibilityChange() {
+                        for (const fn of docListeners.get("visibilitychange") || []) fn();
+                    },
+                };
+
+                let nextTimerId = 1;
+                let activeTimer = null;
+                const scheduledIntervals = [];
+                const clearedTimerIds = [];
+                const win = {
+                    document: doc,
+                    setInterval(fn, ms) {
+                        const id = nextTimerId++;
+                        activeTimer = { id, fn, ms };
+                        scheduledIntervals.push(ms);
+                        return id;
+                    },
+                    clearInterval(id) {
+                        clearedTimerIds.push(id);
+                        if (activeTimer && activeTimer.id === id) {
+                            activeTimer = null;
+                        }
+                    },
+                    close() {},
+                };
+
+                function makeNsIFile(initialPath) {
+                    let currentPath = initialPath;
+                    return {
+                        get path() { return currentPath; },
+                        initWithPath(p) { currentPath = p; },
+                        exists() {
+                            existsCalls += 1;
+                            return fs.existsSync(currentPath);
+                        },
+                        launch() {},
+                        reveal() {},
+                    };
+                }
+
+                const sandbox = {
+                    console, Map, Set, Number, Error, String, Array, Boolean, Math,
+                    JSON: CountingJSON,
+                    Date: FakeDate,
+                    Ci: { nsIFile: "nsIFile" },
+                    Cc: { "@mozilla.org/file/local;1": { createInstance: () => makeNsIFile("") } },
+                    Services: { dirsvc: { get: () => makeNsIFile(homeDir) } },
+                    Zotero: {
+                        debug() {},
+                        logError() {},
+                        File: {
+                            pathToFile: (p) => makeNsIFile(p),
+                            async getContentsAsync(p) { return fs.readFileSync(p, "utf8"); },
+                        },
+                    },
+                };
+                vm.createContext(sandbox);
+                vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: bootstrapPath });
+
+                (async () => {
+                    const statusState = { window: win, timer: null, refreshing: false };
+                    sandbox.buildStatusWindow(statusState);
+                    await new Promise(r => setImmediate(r));
+
+                    // Initial timer must be 2000ms.
+                    assert.strictEqual(activeTimer.ms, 2000);
+                    assert.strictEqual(existsCalls, 0);
+                    assert.strictEqual(jsonParseCalls, 1);
+                    assert.strictEqual(toLocaleStringCalls, 1);
+                    const writesAfterInitial = totalStatusTextWrites;
+
+                    // Simulated 1-hour idle window (3,600,000 ms) in completed state.
+                    let simulatedMs = 0;
+                    let pollTicks = 0;
+                    while (simulatedMs < 3600000) {
+                        const step = activeTimer.ms;
+                        simulatedMs += step;
+                        currentNowMs += step;
+                        pollTicks += 1;
+                        await activeTimer.fn();
+                    }
+
+                    // After first unchanged idle tick, polling must have backed off to 15,000ms.
+                    assert.strictEqual(activeTimer.ms, 15000);
+                    assert(clearedTimerIds.length >= 1, "expected clearInterval when backing off");
+                    assert.strictEqual(existsCalls, 0, "zero sync exists() calls during 1h idle");
+                    assert.strictEqual(jsonParseCalls, 1, "zero repeat JSON.parse calls during 1h idle");
+                    assert.strictEqual(toLocaleStringCalls, 1, "zero repeat toLocaleString calls during 1h idle");
+                    assert.strictEqual(totalStatusTextWrites, writesAfterInitial, "zero DOM text writes during 1h idle");
+                    // 1 tick at 2s + 240 ticks at 15s = 241 ticks (vs 1,800 ticks before).
+                    assert(pollTicks <= 245, `expected <= 245 idle polls in 1h, got ${pollTicks}`);
+
+                    // Manual refresh must immediately switch back to 2,000ms.
+                    statusState.refreshButton.click();
+                    assert.strictEqual(activeTimer.ms, 2000);
+                    await new Promise(r => setImmediate(r));
+                    assert.strictEqual(activeTimer.ms, 2000);
+                    assert.strictEqual(statusState.statusLiveRegion.textContent, "Status atualizado.");
+
+                    // Unchanged idle tick backs off to 15,000ms again.
+                    currentNowMs += 2000;
+                    await activeTimer.fn();
+                    assert.strictEqual(activeTimer.ms, 15000);
+
+                    // Transient notice (missing log) switches immediately back to 2,000ms and expires after 8,000ms.
+                    statusState.openLogButton.click();
+                    assert.strictEqual(activeTimer.ms, 2000);
+                    assert.strictEqual(statusState.alertBox.hidden, false);
+
+                    currentNowMs += 2000;
+                    await activeTimer.fn();
+                    assert.strictEqual(activeTimer.ms, 2000);
+                    assert.strictEqual(statusState.alertBox.hidden, false);
+
+                    currentNowMs += 7000;
+                    await activeTimer.fn();
+                    assert.strictEqual(statusState.alertBox.hidden, true);
+
+                    // Subsequent unchanged idle tick backs off to 15,000ms.
+                    currentNowMs += 2000;
+                    await activeTimer.fn();
+                    assert.strictEqual(activeTimer.ms, 15000);
+
+                    // Transition to running switches immediately to 2,000ms and preserves 15-min stale detection.
+                    const runningStartIso = new RealDate(currentNowMs).toISOString();
+                    fs.writeFileSync(statusPath, JSON.stringify({
+                        state: "running",
+                        stage: "Processando PDFs",
+                        updatedAt: runningStartIso,
+                        progress: { processed: 5, total: 20 },
+                        counts: { added: 1, existing: 4 },
+                    }));
+                    currentNowMs += 15000;
+                    await activeTimer.fn();
+                    assert.strictEqual(activeTimer.ms, 2000);
+                    assert.strictEqual(statusState.title.textContent, "Sincronização em andamento");
+                    assert.strictEqual(statusState.alertBox.hidden, true);
+
+                    // Even with identical raw JSON, crossing the 15-min stale threshold triggers a re-render.
+                    const parsesBeforeStale = jsonParseCalls;
+                    currentNowMs += 16 * 60 * 1000;
+                    await activeTimer.fn();
+                    assert.strictEqual(jsonParseCalls, parsesBeforeStale, "stale check must reuse cached parsed JSON");
+                    assert.strictEqual(activeTimer.ms, 2000, "running state stays at 2000ms");
+                    assert.strictEqual(statusState.title.textContent, "Sincronização possivelmente interrompida");
+                    assert.strictEqual(statusState.alertBox.hidden, false);
+
+                    // Hiding document pauses polling; restoring visibility refreshes and resumes polling.
+                    doc.hidden = true;
+                    doc.dispatchVisibilityChange();
+                    assert.strictEqual(activeTimer, null, "polling must pause while document is hidden");
+
+                    fs.writeFileSync(statusPath, JSON.stringify({
+                        state: "failed",
+                        stage: "Erro fatal",
+                        updatedAt: new RealDate(currentNowMs).toISOString(),
+                        lastError: "Mount offline",
+                    }));
+                    doc.hidden = false;
+                    doc.dispatchVisibilityChange();
+                    await new Promise(r => setImmediate(r));
+                    assert(activeTimer !== null && activeTimer.ms === 2000, "polling must resume on visibility restore");
+                    assert.strictEqual(statusState.title.textContent, "Sincronização interrompida");
+
+                    // Unchanged failed state backs off to 15,000ms.
+                    currentNowMs += 2000;
+                    await activeTimer.fn();
+                    assert.strictEqual(activeTimer.ms, 15000);
+
+                    // stopStatusPolling clears timer and removes visibilitychange listener.
+                    assert.strictEqual(docListeners.get("visibilitychange").size, 1);
+                    sandbox.stopStatusPolling(statusState);
+                    assert.strictEqual(activeTimer, null);
+                    assert.strictEqual(docListeners.get("visibilitychange").size, 0);
+                })().catch(err => {
+                    console.error(err);
+                    process.exit(1);
+                });
+                """
+            )
+            proc = subprocess.run(
+                ["node", "-e", script, str(PLUGIN_BOOTSTRAP_PATH), str(home), str(status_file)],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Polling optimization test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+

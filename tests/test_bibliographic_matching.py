@@ -1364,6 +1364,460 @@ class BibliographicMatchingTests(unittest.TestCase):
             )
             self.assertEqual(stats["created_zotero_collections_from_drive"], 2)
 
+    def test_institutional_header_guard_distinguishes_weak_scrapes_from_valid_metadata(self):
+        self.assertTrue(
+            zsync.is_institutional_header_title(
+                "UNIVERSIDADE DO ESTADO DA BAHIA BACHARELADO EM PSICOLOGIA"
+            )
+        )
+        self.assertTrue(
+            zsync.is_institutional_header_title("Docente: Larissa Ornellas.")
+        )
+        self.assertTrue(
+            zsync.is_institutional_header_title(
+                "Direitos reservados desta edição: Universidade Federal do Rio Grande do Sul"
+            )
+        )
+        self.assertFalse(
+            zsync.is_institutional_header_title(
+                "Universidade Federal da Bahia: história e memória"
+            )
+        )
+        weak_parent = {
+            "key": "PAR1",
+            "version": 10,
+            "data": {
+                "key": "PAR1",
+                "version": 10,
+                "itemType": "journalArticle",
+                "title": "UNIVERSIDADE DO ESTADO DA BAHIA BACHARELADO EM PSICOLOGIA",
+                "libraryCatalog": "Zotero",
+                "DOI": "",
+                "publicationTitle": "",
+            },
+        }
+        self.assertTrue(
+            zsync.should_preserve_original_title_over_parent(
+                weak_parent,
+                "Imagens sobre a fase adulta na velhice",
+            )
+        )
+        self.assertFalse(
+            zsync.should_preserve_original_title_over_parent(weak_parent, "scan001")
+        )
+        strong_parent = {
+            "key": "PAR2",
+            "version": 11,
+            "data": {
+                "key": "PAR2",
+                "version": 11,
+                "itemType": "journalArticle",
+                "title": "Universidade Federal da Bahia",
+                "libraryCatalog": "DOI.org (Crossref)",
+                "DOI": "10.1234/example",
+            },
+        }
+        self.assertFalse(
+            zsync.should_preserve_original_title_over_parent(
+                strong_parent,
+                "Imagens sobre a fase adulta na velhice",
+            )
+        )
+
+    def test_reconcile_post_recognition_institutional_title_restores_parent_and_attachment(self):
+        class FakeZotero:
+            def __init__(self, items):
+                self.items = items
+                self.updated = []
+
+            def item(self, key):
+                return self.items[key]
+
+            def update_item(self, payload):
+                self.updated.append(dict(payload))
+                key = payload["key"]
+                self.items[key]["data"] = dict(payload)
+                return True
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage_dir = Path(temp_dir) / "storage"
+            att_dir = storage_dir / "ATT1"
+            att_dir.mkdir(parents=True)
+            bad_pdf = att_dir / "UNIVERSIDADE DO ESTADO DA BAHIA BACHARELADO EM PSICOLOGIA - Reis 2026.pdf"
+            bad_pdf.write_bytes(b"%PDF-1.4")
+
+            fake_zot = FakeZotero(
+                {
+                    "PAR1": {
+                        "key": "PAR1",
+                        "version": 10,
+                        "data": {
+                            "key": "PAR1",
+                            "version": 10,
+                            "itemType": "journalArticle",
+                            "title": "UNIVERSIDADE DO ESTADO DA BAHIA BACHARELADO EM PSICOLOGIA",
+                            "creators": [{"creatorType": "author", "firstName": "Giulia", "lastName": "Reis"}],
+                            "date": "2026",
+                            "libraryCatalog": "Zotero",
+                            "dateAdded": "2026-12-17T20:00:00Z",
+                        },
+                    },
+                    "ATT1": {
+                        "key": "ATT1",
+                        "version": 11,
+                        "data": {
+                            "key": "ATT1",
+                            "version": 11,
+                            "parentItem": "PAR1",
+                            "itemType": "attachment",
+                            "linkMode": "imported_file",
+                            "title": bad_pdf.name,
+                            "filename": bad_pdf.name,
+                            "contentType": "application/pdf",
+                        },
+                    },
+                }
+            )
+            with unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)):
+                restored, final_name = zsync.reconcile_post_recognition_institutional_title(
+                    fake_zot,
+                    "ATT1",
+                    "PAR1",
+                    "Imagens sobre a fase adulta na velhice.pdf",
+                    "UNIVERSIDADE DO ESTADO DA BAHIA BACHARELADO EM PSICOLOGIA",
+                )
+
+            self.assertTrue(restored)
+            self.assertEqual(final_name, "Imagens sobre a fase adulta na velhice - Reis 2026.pdf")
+            self.assertEqual(
+                fake_zot.items["PAR1"]["data"]["title"],
+                "Imagens sobre a fase adulta na velhice",
+            )
+            self.assertTrue((att_dir / final_name).exists())
+            self.assertFalse(bad_pdf.exists())
+            self.assertEqual(
+                fake_zot.items["ATT1"]["data"]["filename"],
+                final_name,
+            )
+
+    def test_enforce_attachment_metadata_filenames_skips_institutional_overwrite(self):
+        class NeverUpdateZotero:
+            def update_item(self, _payload):
+                raise AssertionError("update_item must not overwrite meaningful filename with institutional header")
+
+        parent_items_by_key = {
+            "PAR_UNEB": {
+                "key": "PAR_UNEB",
+                "version": 5,
+                "data": {
+                    "key": "PAR_UNEB",
+                    "version": 5,
+                    "itemType": "journalArticle",
+                    "title": "UNIVERSIDADE DO ESTADO DA BAHIA - UNEB",
+                    "creators": [{"creatorType": "author", "firstName": "Rua Silveira", "lastName": "Martins"}],
+                    "date": "2025",
+                    "libraryCatalog": "Zotero",
+                },
+            }
+        }
+        attachments = [
+            {
+                "key": "ATT_RES",
+                "version": 6,
+                "data": {
+                    "key": "ATT_RES",
+                    "version": 6,
+                    "parentItem": "PAR_UNEB",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "title": "Resolução nº 2.252-2024 - Atividades Complementares da UNEB.pdf",
+                    "filename": "Resolução nº 2.252-2024 - Atividades Complementares da UNEB.pdf",
+                    "contentType": "application/pdf",
+                },
+            }
+        ]
+        stats = {}
+        changed = zsync.enforce_attachment_metadata_filenames(
+            NeverUpdateZotero(),
+            attachments,
+            parent_items_by_key,
+            stats,
+        )
+        self.assertFalse(changed)
+        self.assertEqual(stats["canonical_attachment_names"], 0)
+
+    def test_recognize_standalone_pdf_attachments_restores_institutional_title_via_api(self):
+        class FakeZotero:
+            def __init__(self):
+                self.items = {
+                    "PAR_REC": {
+                        "key": "PAR_REC",
+                        "version": 3,
+                        "data": {
+                            "key": "PAR_REC",
+                            "version": 3,
+                            "itemType": "journalArticle",
+                            "title": "UNIVERSIDADE FEDERAL DA BAHIA",
+                            "libraryCatalog": "Zotero",
+                        },
+                    },
+                    "ATT_SOLO": {
+                        "key": "ATT_SOLO",
+                        "version": 4,
+                        "data": {
+                            "key": "ATT_SOLO",
+                            "version": 4,
+                            "parentItem": "PAR_REC",
+                            "itemType": "attachment",
+                            "linkMode": "imported_file",
+                            "title": "UNIVERSIDADE FEDERAL DA BAHIA.pdf",
+                            "filename": "UNIVERSIDADE FEDERAL DA BAHIA.pdf",
+                            "contentType": "application/pdf",
+                        },
+                    },
+                }
+
+            def item(self, key):
+                return self.items[key]
+
+            def update_item(self, payload):
+                self.items[payload["key"]]["data"] = dict(payload)
+                return True
+
+        fake_zot = FakeZotero()
+        attachments = [
+            {
+                "key": "ATT_SOLO",
+                "data": {
+                    "key": "ATT_SOLO",
+                    "itemType": "attachment",
+                    "contentType": "application/pdf",
+                    "filename": "Trabalho sobre políticas públicas.pdf",
+                    "title": "Trabalho sobre políticas públicas.pdf",
+                },
+            }
+        ]
+        stats = {}
+        with unittest.mock.patch.object(zsync, "ensure_desktop_recognizer_available", return_value=True), \
+             unittest.mock.patch.object(
+                 zsync,
+                 "request_local_json",
+                 return_value=(
+                     200,
+                     {
+                         "processed": 1,
+                         "skipped": 0,
+                         "fallbackParents": 0,
+                         "createdParents": [
+                             {
+                                 "attachmentKey": "ATT_SOLO",
+                                 "parentKey": "PAR_REC",
+                                 "parentTitle": "UNIVERSIDADE FEDERAL DA BAHIA",
+                                 "source": "recognized",
+                             }
+                         ],
+                     },
+                 ),
+             ), \
+             unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", ""):
+            changed = zsync.recognize_standalone_pdf_attachments(attachments, stats, zot=fake_zot)
+
+        self.assertTrue(changed)
+        self.assertEqual(
+            fake_zot.items["PAR_REC"]["data"]["title"],
+            "Trabalho sobre políticas públicas",
+        )
+        self.assertEqual(
+            fake_zot.items["ATT_SOLO"]["data"]["filename"],
+            "Trabalho sobre políticas públicas.pdf",
+        )
+
+    def test_canonical_parent_pdf_filename_avoids_duplicate_institution_suffix(self):
+        uneb_item = {
+            "data": {
+                "title": "Processo de reconhecimento do curso de Psicologia - UNEB",
+                "creators": [{"creatorType": "author", "name": "UNEB"}],
+                "date": "2015",
+            }
+        }
+        self.assertEqual(
+            zsync.canonical_parent_pdf_filename(uneb_item),
+            "Processo de reconhecimento do curso de Psicologia - UNEB 2015.pdf",
+        )
+        no_year_item = {
+            "data": {
+                "title": "Elaboração de trabalhos acadêmicos - UFRGS",
+                "creators": [{"creatorType": "author", "name": "UFRGS"}],
+                "date": "",
+            }
+        }
+        self.assertEqual(
+            zsync.canonical_parent_pdf_filename(no_year_item),
+            "Elaboração de trabalhos acadêmicos - UFRGS.pdf",
+        )
+
+    def test_extract_title_candidate_from_pdf_text_skips_cover_headers_and_addresses(self):
+        cover_text = (
+            "UNIVERSIDADE DO ESTADO DA BAHIA\n"
+            "Rua Silveira Martins, 2555\n"
+            "CEP: 41.150-000\n"
+            "Salvador - BA\n"
+            "RELATÓRIO DE PESQUISAS: percepção social,\n"
+            "cognição e cooperação para a psicologia\n"
+            "2025\n"
+        )
+        self.assertEqual(
+            zsync.extract_title_candidate_from_pdf_text(cover_text),
+            "RELATÓRIO DE PESQUISAS percepção social, cognição e cooperação para a psicologia",
+        )
+
+    def test_repair_institutional_parent_titles_repairs_from_attachment_and_pdf_fallback(self):
+        class FakeZotero:
+            def __init__(self):
+                self.updated = []
+
+            def update_item(self, payload):
+                self.updated.append(dict(payload))
+                return True
+
+        parent_items_by_key = {
+            "PAR_ATT": {
+                "key": "PAR_ATT",
+                "version": 10,
+                "data": {
+                    "key": "PAR_ATT",
+                    "version": 10,
+                    "itemType": "journalArticle",
+                    "title": "UNIVERSIDADE DO ESTADO DA BAHIA - UNEB",
+                    "libraryCatalog": "Zotero",
+                },
+            },
+            "PAR_PDF": {
+                "key": "PAR_PDF",
+                "version": 11,
+                "data": {
+                    "key": "PAR_PDF",
+                    "version": 11,
+                    "itemType": "journalArticle",
+                    "title": "PROGRAMA DE PÓS-GRADUAÇÃO EM EDUCAÇÃO",
+                    "libraryCatalog": "Zotero",
+                },
+            },
+            "PAR_STRONG": {
+                "key": "PAR_STRONG",
+                "version": 12,
+                "data": {
+                    "key": "PAR_STRONG",
+                    "version": 12,
+                    "itemType": "journalArticle",
+                    "title": "Universidade Federal da Bahia",
+                    "libraryCatalog": "DOI.org (Crossref)",
+                    "DOI": "10.1234/real",
+                },
+            },
+        }
+        attachments = [
+            {
+                "key": "ATT1",
+                "data": {
+                    "key": "ATT1",
+                    "parentItem": "PAR_ATT",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "application/pdf",
+                    "filename": "Resolução nº 2.252-2024 - Atividades Complementares da UNEB.pdf",
+                },
+            },
+            {
+                "key": "ATT2",
+                "data": {
+                    "key": "ATT2",
+                    "parentItem": "PAR_PDF",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "application/pdf",
+                    "filename": "PROGRAMA DE PÓS-GRADUAÇÃO EM EDUCAÇÃO - Checa.pdf",
+                },
+            },
+            {
+                "key": "ATT3",
+                "data": {
+                    "key": "ATT3",
+                    "parentItem": "PAR_STRONG",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "application/pdf",
+                    "filename": "Outro nome qualquer.pdf",
+                },
+            },
+        ]
+
+        # 1. Automatic sync path (include_pdf_fallback=False) repairs PAR_ATT only and skips PAR_STRONG
+        fake_zot = FakeZotero()
+        stats = {}
+        repaired = zsync.repair_institutional_parent_titles(
+            fake_zot,
+            attachments,
+            parent_items_by_key,
+            stats,
+            apply=True,
+            include_pdf_fallback=False,
+        )
+        self.assertEqual(len(repaired), 1)
+        self.assertEqual(repaired[0]["parent_key"], "PAR_ATT")
+        self.assertEqual(repaired[0]["source"], "attachment_filename")
+        self.assertEqual(
+            parent_items_by_key["PAR_ATT"]["data"]["title"],
+            "Resolução nº 2.252-2024 - Atividades Complementares da UNEB",
+        )
+        self.assertEqual(stats["repaired_institutional_titles"], 1)
+        self.assertEqual(parent_items_by_key["PAR_STRONG"]["data"]["title"], "Universidade Federal da Bahia")
+
+        # 2. Explicit CLI repair path (include_pdf_fallback=True) repairs PAR_PDF from local PDF
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage_dir = Path(temp_dir) / "storage"
+            att2_dir = storage_dir / "ATT2"
+            att2_dir.mkdir(parents=True)
+            (att2_dir / "PROGRAMA DE PÓS-GRADUAÇÃO EM EDUCAÇÃO - Checa.pdf").write_bytes(b"%PDF-1.4")
+
+            with unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)), \
+                 unittest.mock.patch.object(
+                     zsync,
+                     "extract_title_candidate_from_pdf",
+                     return_value=("A psicologia diante de demandas escolares", "pdf_first_page"),
+                 ):
+                # Dry-run does not mutate
+                dry_zot = FakeZotero()
+                dry_planned = zsync.repair_institutional_parent_titles(
+                    dry_zot,
+                    attachments,
+                    parent_items_by_key,
+                    {},
+                    apply=False,
+                    include_pdf_fallback=True,
+                )
+                self.assertEqual(len(dry_planned), 1)
+                self.assertEqual(dry_planned[0]["parent_key"], "PAR_PDF")
+                self.assertEqual(dry_zot.updated, [])
+
+                # Apply mutates PAR_PDF
+                apply_zot = FakeZotero()
+                apply_stats = {}
+                applied = zsync.repair_institutional_parent_titles(
+                    apply_zot,
+                    attachments,
+                    parent_items_by_key,
+                    apply_stats,
+                    apply=True,
+                    include_pdf_fallback=True,
+                )
+                self.assertEqual(len(applied), 1)
+                self.assertEqual(
+                    parent_items_by_key["PAR_PDF"]["data"]["title"],
+                    "A psicologia diante de demandas escolares",
+                )
+                self.assertEqual(apply_stats["repaired_institutional_titles"], 1)
+
 
 
 if __name__ == "__main__":

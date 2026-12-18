@@ -3,6 +3,7 @@ var STATUS_MENU_ID = "zotero-sync-recognizer-status-menuitem";
 var STATUS_WINDOWS = new Map();
 var STATUS_WINDOW_NAME = "zotero-sync-recognizer-status";
 var STATUS_POLL_INTERVAL_MS = 2000;
+var STATUS_IDLE_POLL_INTERVAL_MS = 15000;
 var STATUS_STALE_THRESHOLD_MS = 15 * 60 * 1000;
 var STATUS_TRANSIENT_NOTICE_TTL_MS = 8000;
 var STATUS_REFRESH_LABEL = "Atualizar";
@@ -11,6 +12,7 @@ var STATUS_SNAPSHOT_REL_PATH = "/.cache/zotero_sync_webdav/sync_status.json";
 var STATUS_LOG_DIR_REL_PATH = "/.cache/zotero_sync_webdav/logs";
 var STATUS_TODAY_LOG_REL_PATH = "/.cache/zotero_sync_webdav/logs/zotero_sync_today.log";
 var STATUS_STYLE_ID = "zotero-sync-status-style";
+var STATUS_TITLE_ID = "zotero-sync-status-title";
 var STATUS_PROGRESS_LABEL_ID = "zotero-sync-progress-label";
 var VISUALLY_HIDDEN_STYLE = "position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); white-space: nowrap; border: 0;";
 var PLUGIN_AUTH_HEADER = "x-zotero-sync-token";
@@ -18,6 +20,9 @@ var PLUGIN_AUTH_TOKEN_REL_PATH = "/.config/zotero_sync_webdav/plugin_auth_token"
 var IMPORT_STAGING_REL_PATH = "/.cache/zotero_sync_webdav/logs/desktop-import-staging";
 var LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
 var LOOKUP_CONCURRENCY = 8;
+var INSTITUTIONAL_HEADER_PREFIX_RE = /^(?:universidade\s+(?:federal|estadual|catolica|pontificia|metodista|regional|municipal|particular|livre|aberta|de|da|do|dos|das)\b|pontificia\s+universidade\b|university\s+(?:of|for)\b|faculdade\s+(?:de|da|do|dos|das|integrada|educacional|tecnologica)\b|centro\s+universitario\b|instituto\s+(?:federal|estadual|nacional|superior|tecnologico|universitario|de|da|do|dos|das)\b|programa\s+de\s+pos[\s-]+graduacao\b|colegiado\s+de\b|coordenacao\s+de\b|direcao\s+geral\b|reitoria\b|pro[\s-]+reitoria\b|departamento\s+de\b|ministerio\s+(?:da|de|do|dos|das)\b|secretaria\s+(?:estadual|municipal|nacional|especial|de|da|do|dos|das)\b|governo\s+(?:federal|estadual|municipal|da|de|do)\b|prefeitura\s+(?:municipal|de|da|do)\b|republica\s+federativa\s+do\s+brasil\b|conselho\s+(?:federal|regional|nacional|estadual|municipal)\s+de\b)/;
+var NON_TITLE_HEADER_PREFIX_RE = /^(?:(?:docente|discente|discentes|professor(?:a)?|orientador(?:a)?|coordenador(?:a)?)\s*:|(?:todos\s+os\s+)?direitos\s+reservados\b|copyright\b)/;
+var GENERIC_ORIGINAL_TITLE_RE = /^(?:pdf|untitled|sem\s+t[ií]tulo|documento?|document|arquivo|file|scan\d*|img\d*|image\d*|doc\d*|tmp\d*|download(?:\s*\(\d+\))?)$/i;
 
 function log(msg) {
 	Zotero.debug("Zotero Sync Recognizer: " + msg);
@@ -452,6 +457,117 @@ function prepareFallbackParent(item) {
 	return parentItem;
 }
 
+function getFieldSafe(item, field) {
+	if (!item || typeof item.getField != "function") {
+		return "";
+	}
+	try {
+		let value = item.getField(field);
+		return typeof value == "string" ? value.trim() : String(value || "").trim();
+	}
+	catch (_e) {
+		return "";
+	}
+}
+
+function normalizeTitleForHeaderCheck(value) {
+	return String(value || "")
+		.normalize("NFD")
+		.replace(/[\u0300-\u036f]/g, "")
+		.toLowerCase()
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+function isInstitutionalHeaderTitle(title) {
+	let normalized = normalizeTitleForHeaderCheck(title);
+	if (!normalized) {
+		return false;
+	}
+	if (NON_TITLE_HEADER_PREFIX_RE.test(normalized)) {
+		return true;
+	}
+	if (normalized.includes(":") || normalized.includes("?") || normalized.includes("!")) {
+		return false;
+	}
+	return INSTITUTIONAL_HEADER_PREFIX_RE.test(normalized);
+}
+
+function isMeaningfulOriginalTitle(title) {
+	let cleaned = String(title || "").trim();
+	if (cleaned.length < 4 || GENERIC_ORIGINAL_TITLE_RE.test(cleaned)) {
+		return false;
+	}
+	if (!/[a-zA-Z\u00C0-\u024F]{3,}/.test(cleaned)) {
+		return false;
+	}
+	return !isInstitutionalHeaderTitle(cleaned);
+}
+
+function hasStrongBibliographicMetadata(parentItem) {
+	let catalog = getFieldSafe(parentItem, "libraryCatalog").toLowerCase();
+	if (catalog && catalog !== "zotero") {
+		return true;
+	}
+	let proofFields = [
+		"DOI",
+		"ISBN",
+		"ISSN",
+		"PMID",
+		"PMCID",
+		"url",
+		"publicationTitle",
+		"bookTitle",
+		"proceedingsTitle",
+		"publisher",
+	];
+	for (let field of proofFields) {
+		if (getFieldSafe(parentItem, field)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function captureOriginalAttachmentMeta(item) {
+	if (!item || !item.key) {
+		return null;
+	}
+	return {
+		title: fallbackParentTitleFromAttachment(item),
+		rawTitle: getFieldSafe(item, "title"),
+		filename: item.attachmentFilename || "",
+	};
+}
+
+function captureOriginalAttachmentMetaMap(items) {
+	let byKey = new Map();
+	if (!Array.isArray(items)) {
+		return byKey;
+	}
+	for (let item of items) {
+		let meta = captureOriginalAttachmentMeta(item);
+		if (meta) {
+			byKey.set(item.key, meta);
+		}
+	}
+	return byKey;
+}
+
+function shouldRestoreOriginalTitle(parentItem, originalMeta) {
+	if (!parentItem || !originalMeta || !isMeaningfulOriginalTitle(originalMeta.title)) {
+		return false;
+	}
+	if (hasStrongBibliographicMetadata(parentItem)) {
+		return false;
+	}
+	let recognizedTitle = getFieldSafe(parentItem, "title");
+	if (!isInstitutionalHeaderTitle(recognizedTitle)) {
+		return false;
+	}
+	return normalizeTitleForHeaderCheck(recognizedTitle) !== normalizeTitleForHeaderCheck(originalMeta.title);
+}
+
 async function saveFallbackParentPair(parentItem, item, useSave) {
 	if (useSave) {
 		await parentItem.save();
@@ -462,6 +578,44 @@ async function saveFallbackParentPair(parentItem, item, useSave) {
 		await parentItem.saveTx();
 		item.parentID = parentItem.id;
 		await item.saveTx();
+	}
+}
+
+async function saveItemPairs(pairs) {
+	if (!pairs.length) {
+		return;
+	}
+	let savePair = async (pair, useSave) => {
+		if (pair.linkParent) {
+			await saveFallbackParentPair(pair.primary, pair.secondary, useSave);
+			return;
+		}
+		if (useSave) {
+			await pair.primary.save();
+			await pair.secondary.save();
+		}
+		else {
+			await pair.primary.saveTx();
+			await pair.secondary.saveTx();
+		}
+	};
+	let canUseTransaction = Boolean(
+		Zotero.DB
+		&& typeof Zotero.DB.executeTransaction == "function"
+		&& pairs.every(
+			pair => typeof pair.primary.save == "function" && typeof pair.secondary.save == "function"
+		)
+	);
+	if (canUseTransaction) {
+		await Zotero.DB.executeTransaction(async () => {
+			for (let pair of pairs) {
+				await savePair(pair, true);
+			}
+		});
+		return;
+	}
+	for (let pair of pairs) {
+		await savePair(pair, false);
 	}
 }
 
@@ -487,7 +641,7 @@ async function revealItems(items) {
 	}
 }
 
-async function postRecognizeFallback(libraryID, attachments) {
+async function postRecognizeFallback(libraryID, attachments, originalMetaByKey = null) {
 	if (!attachments || !attachments.length) {
 		return [];
 	}
@@ -519,30 +673,81 @@ async function postRecognizeFallback(libraryID, attachments) {
 
 	let recognizedParentsByID = await getItemsByIDs(recognizedParentIDs);
 
-	let fallbackParentsByIndex = new Map();
-	if (fallbackCandidates.length) {
-		let canUseTransaction = Boolean(
-			Zotero.DB
-			&& typeof Zotero.DB.executeTransaction == "function"
-			&& fallbackCandidates.every(
-				candidate => typeof candidate.parentItem.save == "function" && typeof candidate.latest.save == "function"
-			)
-		);
-		if (canUseTransaction) {
-			await Zotero.DB.executeTransaction(async () => {
-				for (let candidate of fallbackCandidates) {
-					await saveFallbackParentPair(candidate.parentItem, candidate.latest, true);
-				}
-			});
+	let restoredTitleCandidates = [];
+	let restoredParentKeys = new Set();
+	for (let i = 0; i < attachments.length; i++) {
+		let item = attachments[i];
+		let latest = refreshedItems[i];
+		if (!latest || (latest.isTopLevelItem() && latest.isAttachment())) {
+			continue;
 		}
-		else {
-			for (let candidate of fallbackCandidates) {
-				await saveFallbackParentPair(candidate.parentItem, candidate.latest, false);
+		let parentID = latest.parentItemID || latest.parentID;
+		let parentItem = parentID ? recognizedParentsByID.get(parentID) : null;
+		let originalMeta = originalMetaByKey && item && item.key ? originalMetaByKey.get(item.key) : null;
+		if (!parentItem || !shouldRestoreOriginalTitle(parentItem, originalMeta)) {
+			continue;
+		}
+		restoredTitleCandidates.push({ latest, parentItem, originalMeta });
+	}
+
+	for (let candidate of restoredTitleCandidates) {
+		let { latest, originalMeta } = candidate;
+		if (
+			originalMeta.filename
+			&& latest.attachmentFilename
+			&& latest.attachmentFilename !== originalMeta.filename
+			&& typeof latest.renameAttachmentFile == "function"
+		) {
+			try {
+				await latest.renameAttachmentFile(originalMeta.filename);
+			}
+			catch (renameError) {
+				Zotero.logError(renameError);
 			}
 		}
-		for (let candidate of fallbackCandidates) {
-			fallbackParentsByIndex.set(candidate.index, candidate.parentItem);
+	}
+
+	let pairsToSave = fallbackCandidates.map(candidate => ({
+		primary: candidate.parentItem,
+		secondary: candidate.latest,
+		linkParent: true,
+	}));
+
+	for (let candidate of restoredTitleCandidates) {
+		let { latest, parentItem, originalMeta } = candidate;
+		let badTitle = getFieldSafe(parentItem, "title");
+		let parentDedupKey = parentItem.id !== undefined && parentItem.id !== null
+			? "id:" + parentItem.id
+			: (parentItem.key ? "key:" + parentItem.key : "");
+		if (!parentDedupKey || !restoredParentKeys.has(parentDedupKey)) {
+			if (parentDedupKey) {
+				restoredParentKeys.add(parentDedupKey);
+			}
+			parentItem.setField("title", originalMeta.title);
+			log(
+				"Preserving original title over institutional recognition for "
+				+ (parentItem.key || latest.key || "item")
+				+ ": '" + badTitle + "' -> '" + originalMeta.title + "'"
+			);
 		}
+		if (typeof latest.setField == "function") {
+			let restoredAttachmentTitle = originalMeta.rawTitle && originalMeta.rawTitle !== "PDF"
+				? originalMeta.rawTitle
+				: (originalMeta.filename || originalMeta.title);
+			latest.setField("title", restoredAttachmentTitle);
+		}
+		pairsToSave.push({
+			primary: parentItem,
+			secondary: latest,
+			linkParent: false,
+		});
+	}
+
+	await saveItemPairs(pairsToSave);
+
+	let fallbackParentsByIndex = new Map();
+	for (let candidate of fallbackCandidates) {
+		fallbackParentsByIndex.set(candidate.index, candidate.parentItem);
 	}
 
 	let createdParents = [];
@@ -797,8 +1002,9 @@ async function importAttachment(payload) {
 		result.fallbackPending = true;
 	}
 	else if (!parentItem && Zotero.RecognizeDocument.canRecognize(attachment)) {
+		let originalMetaByKey = captureOriginalAttachmentMetaMap([attachment]);
 		await Zotero.RecognizeDocument.recognizeItems([attachment]);
-		result.fallbackParents = await postRecognizeFallback(libraryID, [attachment]);
+		result.fallbackParents = await postRecognizeFallback(libraryID, [attachment], originalMetaByKey);
 		if (result.fallbackParents.length) {
 			let latestAttachment = await getItemByLibraryAndKey(libraryID, attachment.key);
 			result.attachmentTitle = latestAttachment ? latestAttachment.getField("title") : result.attachmentTitle;
@@ -945,29 +1151,19 @@ function classifySnapshotReadError(error) {
 	};
 }
 
-async function readSyncStatusSnapshot() {
+async function readSyncStatusSnapshot(cache = null) {
+	let hasCache = Boolean(cache && typeof cache == "object");
 	let snapshotPath = getStatusSnapshotPath();
 	if (!snapshotPath) {
+		if (hasCache) {
+			cache.raw = null;
+			cache.snapshot = null;
+		}
 		return {
 			state: "unavailable",
 			reason: "unreadable",
 			message: "Não foi possível localizar o arquivo de status local.",
 		};
-	}
-	try {
-		if (typeof Zotero != "undefined" && Zotero && Zotero.File && typeof Zotero.File.pathToFile == "function") {
-			let snapshotFile = Zotero.File.pathToFile(snapshotPath);
-			if (snapshotFile && typeof snapshotFile.exists == "function" && !snapshotFile.exists()) {
-				return {
-					state: "unavailable",
-					reason: "missing",
-					message: "O arquivo de status local ainda não foi criado pelo sincronizador.",
-				};
-			}
-		}
-	}
-	catch (_existsError) {
-		// Fall through to getContentsAsync so read errors are classified uniformly.
 	}
 
 	let raw;
@@ -975,6 +1171,10 @@ async function readSyncStatusSnapshot() {
 		raw = await Zotero.File.getContentsAsync(snapshotPath);
 	}
 	catch (error) {
+		if (hasCache) {
+			cache.raw = null;
+			cache.snapshot = null;
+		}
 		log("falha ao ler arquivo de status local: " + (error && error.message ? error.message : error));
 		let classified = classifySnapshotReadError(error);
 		return {
@@ -982,6 +1182,10 @@ async function readSyncStatusSnapshot() {
 			reason: classified.reason,
 			message: classified.message,
 		};
+	}
+
+	if (hasCache && typeof raw == "string" && cache.raw === raw && cache.snapshot) {
+		return cache.snapshot;
 	}
 
 	try {
@@ -992,9 +1196,17 @@ async function readSyncStatusSnapshot() {
 		if (!snapshot || typeof snapshot != "object" || Array.isArray(snapshot)) {
 			throw new Error("O arquivo de status não contém um objeto JSON.");
 		}
+		if (hasCache) {
+			cache.raw = raw;
+			cache.snapshot = snapshot;
+		}
 		return snapshot;
 	}
 	catch (error) {
+		if (hasCache) {
+			cache.raw = null;
+			cache.snapshot = null;
+		}
 		log("falha ao interpretar arquivo de status local: " + (error && error.message ? error.message : error));
 		return {
 			state: "unavailable",
@@ -1031,12 +1243,21 @@ function statusTitle(state, stale = false) {
 	}
 }
 
+var LAST_FORMATTED_TIMESTAMP_KEY = null;
+var LAST_FORMATTED_TIMESTAMP_VALUE = "";
+
 function formatTimestamp(value) {
 	if (!value) {
 		return "Sem execução concluída registrada.";
 	}
+	if (value === LAST_FORMATTED_TIMESTAMP_KEY) {
+		return LAST_FORMATTED_TIMESTAMP_VALUE;
+	}
 	let timestamp = new Date(value);
-	return isNaN(timestamp.getTime()) ? value : timestamp.toLocaleString();
+	let formatted = isNaN(timestamp.getTime()) ? value : timestamp.toLocaleString();
+	LAST_FORMATTED_TIMESTAMP_KEY = value;
+	LAST_FORMATTED_TIMESTAMP_VALUE = formatted;
+	return formatted;
 }
 
 function appendStatusElement(doc, parent, name, text, className) {
@@ -1062,6 +1283,8 @@ function getStatusWindowStyles() {
 	return [
 		":root {",
 		"  color-scheme: light dark;",
+		"  --status-muted-text: color-mix(in srgb, CanvasText 70%, Canvas);",
+		"  --status-btn-border: color-mix(in srgb, CanvasText 50%, Canvas);",
 		"}",
 		"*, *::before, *::after {",
 		"  box-sizing: border-box;",
@@ -1098,6 +1321,10 @@ function getStatusWindowStyles() {
 		"  width: 100%;",
 		"  padding: 20px 22px 18px 22px;",
 		"}",
+		".status-main:focus-visible {",
+		"  outline: 2px solid AccentColor;",
+		"  outline-offset: -2px;",
+		"}",
 		".status-header {",
 		"  display: flex;",
 		"  flex-direction: column;",
@@ -1112,7 +1339,7 @@ function getStatusWindowStyles() {
 		"  overflow-wrap: anywhere;",
 		"}",
 		".status-stage {",
-		"  color: GrayText;",
+		"  color: var(--status-muted-text);",
 		"  font-size: 0.95rem;",
 		"  min-width: 0;",
 		"  overflow-wrap: anywhere;",
@@ -1162,7 +1389,7 @@ function getStatusWindowStyles() {
 		"  max-width: 100%;",
 		"}",
 		".status-metric-label {",
-		"  color: GrayText;",
+		"  color: var(--status-muted-text);",
 		"}",
 		".status-metric-value {",
 		"  font-weight: 600;",
@@ -1202,13 +1429,13 @@ function getStatusWindowStyles() {
 		"  overflow-wrap: anywhere;",
 		"}",
 		".status-readonly-note {",
-		"  color: GrayText;",
+		"  color: var(--status-muted-text);",
 		"  font-size: 0.88rem;",
 		"  min-width: 0;",
 		"  overflow-wrap: anywhere;",
 		"}",
 		".status-updated {",
-		"  color: GrayText;",
+		"  color: var(--status-muted-text);",
 		"  font-size: 0.85rem;",
 		"  font-variant-numeric: tabular-nums;",
 		"  min-width: 0;",
@@ -1238,7 +1465,7 @@ function getStatusWindowStyles() {
 		"  appearance: none;",
 		"  background-color: ButtonFace;",
 		"  color: ButtonText;",
-		"  border: 1px solid color-mix(in srgb, CanvasText 24%, Canvas);",
+		"  border: 1px solid var(--status-btn-border);",
 		"  border-radius: 5px;",
 		"  padding: 6px 13px;",
 		"  font: inherit;",
@@ -1247,13 +1474,14 @@ function getStatusWindowStyles() {
 		"  cursor: pointer;",
 		"  line-height: 1.3;",
 		"}",
-		".status-btn:hover {",
+		".status-btn:hover:not(:disabled):not([aria-disabled=\"true\"]) {",
 		"  background-color: color-mix(in srgb, ButtonFace 86%, CanvasText 14%);",
 		"}",
-		".status-btn:active {",
+		".status-btn:active:not(:disabled):not([aria-disabled=\"true\"]) {",
 		"  background-color: color-mix(in srgb, ButtonFace 76%, CanvasText 24%);",
 		"}",
-		".status-btn:disabled {",
+		".status-btn:disabled,",
+		".status-btn[aria-disabled=\"true\"] {",
 		"  opacity: 0.65;",
 		"  cursor: progress;",
 		"}",
@@ -1278,6 +1506,12 @@ function getStatusWindowStyles() {
 		"    border-color: #92400e;",
 		"    border-left-color: #fbbf24;",
 		"    color: #fde68a;",
+		"  }",
+		"}",
+		"@media (forced-colors: active) {",
+		"  :root {",
+		"    --status-muted-text: CanvasText;",
+		"    --status-btn-border: ButtonBorder;",
 		"  }",
 		"}",
 	].join("\n");
@@ -1341,12 +1575,45 @@ function getActiveTransientNotice(statusState, nowMs = Date.now()) {
 	return notice;
 }
 
+function buildStatusRenderKey(snapshot, stale, activeNotice) {
+	let progress = snapshot && snapshot.progress ? snapshot.progress : {};
+	let counts = snapshot && snapshot.counts ? snapshot.counts : {};
+	return JSON.stringify([
+		snapshot && snapshot.state ? snapshot.state : "",
+		snapshot && snapshot.reason ? snapshot.reason : "",
+		snapshot && snapshot.message ? snapshot.message : "",
+		snapshot && snapshot.stage ? snapshot.stage : "",
+		snapshot && snapshot.lastError ? snapshot.lastError : "",
+		snapshot && snapshot.updatedAt ? snapshot.updatedAt : "",
+		snapshot && snapshot.completedAt ? snapshot.completedAt : "",
+		Number(progress.processed || 0),
+		Number(progress.total || 0),
+		Number(counts.added || 0),
+		Number(counts.existing || 0),
+		Number(counts.pending || 0),
+		Number(counts.pendingImports || 0),
+		Number(counts.errors || 0),
+		Number(counts.duplicateBlocks || 0),
+		Number(counts.duplicateReview || 0),
+		Number(counts.duplicateGroups || 0),
+		Boolean(stale),
+		activeNotice ? activeNotice.tone : "",
+		activeNotice ? activeNotice.title : "",
+		activeNotice ? activeNotice.helper : "",
+	]);
+}
+
 function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	statusState.lastSnapshot = snapshot;
 	let unavailable = snapshot.state == "unavailable";
 	let failed = snapshot.state == "failed";
 	let stale = !unavailable && isSnapshotStale(snapshot, nowMs);
 	let activeNotice = getActiveTransientNotice(statusState, nowMs);
+	let renderKey = buildStatusRenderKey(snapshot, stale, activeNotice);
+	if (statusState.lastRenderKey === renderKey) {
+		return false;
+	}
+	statusState.lastRenderKey = renderKey;
 	let progress = snapshot.progress || {};
 	let counts = snapshot.counts || {};
 	let processed = Number(progress.processed || 0);
@@ -1474,6 +1741,70 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		statusState.lastAlertAnnouncement,
 		alertMessage
 	);
+	return true;
+}
+
+function isStatusDocumentHidden(statusState) {
+	let doc = statusState && statusState.window && statusState.window.document;
+	return Boolean(doc && doc.hidden === true);
+}
+
+function pauseStatusPolling(statusState) {
+	if (!statusState) {
+		return;
+	}
+	if (statusState.timer && statusState.window && typeof statusState.window.clearInterval == "function") {
+		statusState.window.clearInterval(statusState.timer);
+	}
+	statusState.timer = null;
+	statusState.pollIntervalMs = null;
+}
+
+function scheduleStatusPolling(statusState, intervalMs) {
+	if (!statusState || statusState.stopped || !statusState.window || typeof statusState.window.setInterval != "function") {
+		return;
+	}
+	if (isStatusDocumentHidden(statusState)) {
+		pauseStatusPolling(statusState);
+		return;
+	}
+	if (statusState.timer && statusState.pollIntervalMs === intervalMs) {
+		return;
+	}
+	if (statusState.timer && typeof statusState.window.clearInterval == "function") {
+		statusState.window.clearInterval(statusState.timer);
+	}
+	statusState.pollIntervalMs = intervalMs;
+	statusState.timer = statusState.window.setInterval(
+		() => refreshStatusWindow(statusState),
+		intervalMs
+	);
+}
+
+function updateStatusPollingInterval(statusState, snapshot, changed, options = {}) {
+	if (!statusState || statusState.stopped) {
+		return;
+	}
+	if (isStatusDocumentHidden(statusState)) {
+		pauseStatusPolling(statusState);
+		return;
+	}
+	let manual = Boolean(options && options.manual);
+	let nowMs = options && options.nowMs !== undefined ? options.nowMs : Date.now();
+	let activeNotice = getActiveTransientNotice(statusState, nowMs);
+	let isIdleState = !snapshot
+		|| snapshot.state == "completed"
+		|| snapshot.state == "failed"
+		|| snapshot.state == "unavailable";
+	if (manual || (snapshot && snapshot.state == "running") || activeNotice) {
+		scheduleStatusPolling(statusState, STATUS_POLL_INTERVAL_MS);
+	}
+	else if (isIdleState && !changed) {
+		scheduleStatusPolling(statusState, STATUS_IDLE_POLL_INTERVAL_MS);
+	}
+	else {
+		scheduleStatusPolling(statusState, STATUS_POLL_INTERVAL_MS);
+	}
 }
 
 async function refreshStatusWindow(statusState, options = {}) {
@@ -1481,25 +1812,38 @@ async function refreshStatusWindow(statusState, options = {}) {
 		return;
 	}
 	let manual = Boolean(options && options.manual);
+	if (!manual && isStatusDocumentHidden(statusState)) {
+		pauseStatusPolling(statusState);
+		return;
+	}
+	if (!statusState.snapshotCache || typeof statusState.snapshotCache != "object") {
+		statusState.snapshotCache = { raw: null, snapshot: null };
+	}
+	if (manual) {
+		scheduleStatusPolling(statusState, STATUS_POLL_INTERVAL_MS);
+	}
 	statusState.refreshing = true;
 	if (manual && statusState.refreshButton) {
-		statusState.refreshButton.disabled = true;
 		statusState.refreshButton.textContent = STATUS_REFRESH_BUSY_LABEL;
 		if (typeof statusState.refreshButton.setAttribute == "function") {
+			statusState.refreshButton.setAttribute("aria-disabled", "true");
 			statusState.refreshButton.setAttribute("aria-busy", "true");
 		}
 	}
 	try {
-		renderStatusWindow(statusState, await readSyncStatusSnapshot());
+		let snapshot = await readSyncStatusSnapshot(statusState.snapshotCache);
+		let nowMs = Date.now();
+		let changed = renderStatusWindow(statusState, snapshot, nowMs);
+		updateStatusPollingInterval(statusState, snapshot, changed, { manual, nowMs });
 		if (manual && statusState.statusLiveRegion) {
 			statusState.statusLiveRegion.textContent = "Status atualizado.";
 		}
 	}
 	finally {
 		if (manual && statusState.refreshButton) {
-			statusState.refreshButton.disabled = false;
 			statusState.refreshButton.textContent = STATUS_REFRESH_LABEL;
 			if (typeof statusState.refreshButton.removeAttribute == "function") {
+				statusState.refreshButton.removeAttribute("aria-disabled");
 				statusState.refreshButton.removeAttribute("aria-busy");
 			}
 		}
@@ -1508,9 +1852,17 @@ async function refreshStatusWindow(statusState, options = {}) {
 }
 
 function stopStatusPolling(statusState) {
-	if (statusState.timer) {
-		statusState.window.clearInterval(statusState.timer);
-		statusState.timer = null;
+	if (!statusState) {
+		return;
+	}
+	statusState.stopped = true;
+	pauseStatusPolling(statusState);
+	if (statusState.visibilityListener) {
+		let doc = statusState.window && statusState.window.document;
+		if (doc && typeof doc.removeEventListener == "function") {
+			doc.removeEventListener("visibilitychange", statusState.visibilityListener);
+		}
+		statusState.visibilityListener = null;
 	}
 }
 
@@ -1540,8 +1892,14 @@ function buildStatusWindow(statusState) {
 	styleHost.appendChild(styleElement);
 
 	let main = appendStatusElement(doc, body, "main", "", "status-main");
+	statusState.main = main;
 	let header = appendStatusElement(doc, main, "header", "", "status-header");
 	statusState.title = appendStatusElement(doc, header, "h1", "", "status-title");
+	statusState.title.id = STATUS_TITLE_ID;
+	if (typeof main.setAttribute == "function") {
+		main.setAttribute("tabindex", "0");
+		main.setAttribute("aria-labelledby", statusState.title.id);
+	}
 	statusState.stage = appendStatusElement(doc, header, "p", "", "status-stage");
 
 	statusState.progressSection = appendStatusElement(doc, main, "section", "", "status-progress-section");
@@ -1603,6 +1961,14 @@ function buildStatusWindow(statusState) {
 	statusState.lastAlertAnnouncement = "";
 	statusState.transientNotice = null;
 	statusState.lastSnapshot = null;
+	statusState.lastRenderKey = null;
+	statusState.snapshotCache = { raw: null, snapshot: null };
+	statusState.pollIntervalMs = null;
+	statusState.stopped = false;
+	if (statusState.visibilityListener && typeof doc.removeEventListener == "function") {
+		doc.removeEventListener("visibilitychange", statusState.visibilityListener);
+		statusState.visibilityListener = null;
+	}
 
 	let footer = appendStatusElement(doc, body, "footer", "", "status-footer");
 	let footerLeft = appendStatusElement(doc, footer, "div", "", "status-footer-left");
@@ -1617,10 +1983,12 @@ function buildStatusWindow(statusState) {
 				title: "Log diário indisponível.",
 				helper: "O arquivo de log e a pasta de logs ainda não existem neste computador.",
 			}, nowMs);
+			scheduleStatusPolling(statusState, STATUS_POLL_INTERVAL_MS);
 			if (statusState.lastSnapshot) {
 				renderStatusWindow(statusState, statusState.lastSnapshot, nowMs);
 			}
 			else if (notice) {
+				statusState.lastRenderKey = null;
 				statusState.alertBox.hidden = false;
 				statusState.alertBox.className = "status-alert is-warning";
 				statusState.alertTitle.textContent = notice.title;
@@ -1649,11 +2017,20 @@ function buildStatusWindow(statusState) {
 	statusState.closeButton = appendStatusElement(doc, footer, "button", "Fechar", "status-btn");
 	statusState.closeButton.type = "button";
 	statusState.closeButton.addEventListener("click", () => statusState.window.close());
+	if (typeof doc.addEventListener == "function") {
+		statusState.visibilityListener = () => {
+			if (isStatusDocumentHidden(statusState)) {
+				pauseStatusPolling(statusState);
+			}
+			else if (!statusState.stopped) {
+				scheduleStatusPolling(statusState, STATUS_POLL_INTERVAL_MS);
+				refreshStatusWindow(statusState);
+			}
+		};
+		doc.addEventListener("visibilitychange", statusState.visibilityListener);
+	}
 	refreshStatusWindow(statusState);
-	statusState.timer = statusState.window.setInterval(
-		() => refreshStatusWindow(statusState),
-		STATUS_POLL_INTERVAL_MS
-	);
+	scheduleStatusPolling(statusState, STATUS_POLL_INTERVAL_MS);
 }
 
 function openStatusWindow(win) {
@@ -1670,9 +2047,14 @@ function openStatusWindow(win) {
 				"chrome,dialog=no,resizable,scrollbars=yes,centerscreen,width=560,height=430"
 			),
 			timer: null,
+			pollIntervalMs: null,
+			visibilityListener: null,
+			stopped: false,
 			refreshing: false,
 			transientNotice: null,
 			lastSnapshot: null,
+			lastRenderKey: null,
+			snapshotCache: { raw: null, snapshot: null },
 		};
 		STATUS_WINDOWS.set(win, statusState);
 		let setup = () => {
@@ -1806,11 +2188,12 @@ function installEndpoints() {
 				items.push(item);
 			}
 
+			let originalMetaByKey = captureOriginalAttachmentMetaMap(items);
 			if (autoRecognize && items.length) {
 				await Zotero.RecognizeDocument.recognizeItems(items);
 			}
 
-			let createdParents = await postRecognizeFallback(libraryID, items);
+			let createdParents = await postRecognizeFallback(libraryID, items, originalMetaByKey);
 			return {
 				requested: itemKeys.length,
 				processed: items.length,
