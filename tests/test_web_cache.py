@@ -1,8 +1,13 @@
+import os
 import random
 import tempfile
+import threading
+import time
+import types
 import unittest
 from operator import itemgetter
 from pathlib import Path
+from unittest.mock import patch
 
 import zotero_sync_webdav as zsync
 
@@ -275,6 +280,410 @@ class WebCachePolicyTests(unittest.TestCase):
 
         self.assertEqual(additions, [])
         self.assertEqual([item["key"] for item in removals], ["cache-stale"])
+
+
+class _CountingFakeZotero:
+    """Fake thread-safe Zotero client tracking metadata write batches and versions."""
+
+    def __init__(
+        self,
+        *,
+        cached_parents: list[dict] | None = None,
+        initial_version: int = 100,
+        fail_batch_delete_once: bool = False,
+        fail_single_delete_keys: set[str] | None = None,
+        fail_create_indices: set[int] | None = None,
+        return_successful_items: bool = True,
+    ) -> None:
+        self.cached_parents = list(cached_parents or [])
+        self.library_version = initial_version
+        self.fail_batch_delete_once = fail_batch_delete_once
+        self.fail_single_delete_keys = set(fail_single_delete_keys or set())
+        self.fail_create_indices = set(fail_create_indices or set())
+        self.return_successful_items = return_successful_items
+
+        self.lock = threading.Lock()
+        self.delete_calls: list[dict] = []
+        self.create_calls: list[dict] = []
+        self.item_calls: list[str] = []
+        self.created_items_by_key: dict[str, dict] = {}
+        self.deleted_keys: list[str] = []
+        self.client_instances: list[_CountingFakeClient] = []
+        self._next_id = 0
+
+    def make_client(self, *args, **kwargs):
+        client = _CountingFakeClient(self, args=args, kwargs=kwargs)
+        with self.lock:
+            self.client_instances.append(client)
+        return client
+
+
+class _CountingFakeClient:
+    def __init__(self, state: _CountingFakeZotero, *, args=(), kwargs=None) -> None:
+        self.state = state
+        self.args = args
+        self.kwargs = kwargs or {}
+        self.request = types.SimpleNamespace(
+            headers={"Last-Modified-Version": str(state.library_version)}
+        )
+        self.backoff_until = 0.0
+        self.closed = False
+        self.client = types.SimpleNamespace(close=self._close)
+
+    def _close(self) -> None:
+        self.closed = True
+
+    def _set_backoff(self, duration) -> None:
+        self.backoff_until = time.time() + float(duration)
+
+    def _check_backoff(self) -> None:
+        return None
+
+    def top(self, **kwargs):
+        start = kwargs.get("start", 0)
+        limit = kwargs.get("limit", 100)
+        with self.state.lock:
+            self.request = types.SimpleNamespace(
+                headers={"Last-Modified-Version": str(self.state.library_version)}
+            )
+            return self.state.cached_parents[start : start + limit]
+
+    def last_modified_version(self) -> int:
+        with self.state.lock:
+            return self.state.library_version
+
+    def delete_item(self, payload, last_modified=None):
+        with self.state.lock:
+            is_batch = isinstance(payload, list)
+            keys = [p["key"] for p in payload] if is_batch else [payload["key"]]
+            self.state.delete_calls.append(
+                {
+                    "is_batch": is_batch,
+                    "count": len(keys),
+                    "keys": keys,
+                    "last_modified": last_modified,
+                }
+            )
+            if is_batch:
+                if last_modified is not None and int(last_modified) != self.state.library_version:
+                    raise zsync.zotero_errors.PreConditionFailedError(
+                        f"Version mismatch: sent {last_modified}, current {self.state.library_version}"
+                    )
+                if self.state.fail_batch_delete_once:
+                    self.state.fail_batch_delete_once = False
+                    raise zsync.zotero_errors.PreConditionFailedError("Simulated batch conflict")
+            else:
+                if keys[0] in self.state.fail_single_delete_keys:
+                    raise RuntimeError(f"Simulated single delete failure for {keys[0]}")
+
+            self.state.library_version += 1
+            self.state.deleted_keys.extend(keys)
+            self.request = types.SimpleNamespace(
+                headers={"Last-Modified-Version": str(self.state.library_version)}
+            )
+            return True
+
+    def create_items(self, payload, parentid=None, last_modified=None, timeout=None):
+        with self.state.lock:
+            self.state.create_calls.append(
+                {
+                    "count": len(payload),
+                    "timeout": timeout,
+                }
+            )
+            self.state.library_version += 1
+            success = {}
+            successful = {}
+            failed = {}
+            for idx, item in enumerate(payload):
+                global_idx = self.state._next_id
+                self.state._next_id += 1
+                if global_idx in self.state.fail_create_indices:
+                    failed[str(idx)] = {"code": 400, "message": f"invalid item {global_idx}"}
+                    continue
+                key = f"CREATED{global_idx:04d}"
+                success[str(idx)] = key
+                created_obj = {
+                    "key": key,
+                    "version": self.state.library_version,
+                    "data": dict(item, key=key, version=self.state.library_version),
+                }
+                self.state.created_items_by_key[key] = created_obj
+                if self.state.return_successful_items:
+                    successful[str(idx)] = created_obj
+            self.request = types.SimpleNamespace(
+                headers={"Last-Modified-Version": str(self.state.library_version)}
+            )
+            response = {"success": success, "failed": failed}
+            if self.state.return_successful_items:
+                response["successful"] = successful
+            return response
+
+    def item(self, key: str):
+        with self.state.lock:
+            self.state.item_calls.append(key)
+            return self.state.created_items_by_key[key]
+
+
+def _make_candidates(count: int, temp_dir: Path) -> list[dict]:
+    candidates = []
+    for idx in range(count):
+        pdf_path = temp_dir / f"doc-{idx:03d}.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4\n")
+        candidates.append(
+            {
+                "source_attachment_key": f"SRC{idx:04d}",
+                "source_parent_key": f"PAR{idx:04d}",
+                "source_attachment": {
+                    "key": f"SRC{idx:04d}",
+                    "data": {
+                        "key": f"SRC{idx:04d}",
+                        "itemType": "attachment",
+                        "contentType": "application/pdf",
+                        "filename": pdf_path.name,
+                        "dateAdded": f"2026-09-{(idx % 28) + 1:02d}T00:00:00Z",
+                    },
+                },
+                "source_parent": {
+                    "key": f"PAR{idx:04d}",
+                    "data": {"itemType": "journalArticle", "title": f"Paper {idx}"},
+                },
+                "local_path": str(pdf_path),
+                "size_bytes": pdf_path.stat().st_size,
+                "date_added": f"2026-09-{(idx % 28) + 1:02d}T00:00:00Z",
+                "source_md5": f"md5-{idx:04d}",
+            }
+        )
+    return candidates
+
+
+def _make_stale_parents(count: int, *, version: int = 100) -> list[dict]:
+    return [
+        {
+            "key": f"STALE{idx:04d}",
+            "version": version,
+            "data": {
+                "key": f"STALE{idx:04d}",
+                "version": version,
+                "extra": (
+                    f"Zotero Sync Web Cache source attachment: OLD{idx:04d}\n"
+                    f"Zotero Sync Web Cache source MD5: old-md5-{idx:04d}"
+                ),
+            },
+        }
+        for idx in range(count)
+    ]
+
+
+class WebCacheBatchAndConcurrencyTests(unittest.TestCase):
+    def test_resolve_web_cache_upload_workers_clamps_and_honors_env(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ZOTERO_WEB_CACHE_UPLOAD_WORKERS", None)
+            with patch.object(zsync, "WEB_CACHE_UPLOAD_WORKERS", 4):
+                self.assertEqual(zsync.resolve_web_cache_upload_workers(), 4)
+                self.assertEqual(zsync.resolve_web_cache_upload_workers(0), 1)
+                self.assertEqual(zsync.resolve_web_cache_upload_workers(99), 8)
+            with patch.dict(os.environ, {"ZOTERO_WEB_CACHE_UPLOAD_WORKERS": "1"}):
+                self.assertEqual(zsync.resolve_web_cache_upload_workers(), 1)
+            with patch.dict(os.environ, {"ZOTERO_WEB_CACHE_UPLOAD_WORKERS": "16"}):
+                self.assertEqual(zsync.resolve_web_cache_upload_workers(), 8)
+            with patch.dict(os.environ, {"ZOTERO_WEB_CACHE_UPLOAD_WORKERS": "0"}):
+                self.assertEqual(zsync.resolve_web_cache_upload_workers(), 1)
+
+    def test_delete_batching_chunks_50_and_tracks_library_version(self):
+        stale = _make_stale_parents(100, version=50)
+        state = _CountingFakeZotero(cached_parents=stale, initial_version=50)
+        client = state.make_client()
+
+        removed, errors, final_version = zsync.delete_web_cache_parents_batch(
+            client, stale, last_modified=50
+        )
+
+        self.assertEqual(removed, 100)
+        self.assertEqual(errors, 0)
+        self.assertEqual(final_version, 52)
+        self.assertEqual(len(state.delete_calls), 2)
+        self.assertEqual([call["count"] for call in state.delete_calls], [50, 50])
+        self.assertEqual([call["last_modified"] for call in state.delete_calls], [50, 51])
+
+    def test_delete_batch_conflict_falls_back_to_single_item_deletion(self):
+        stale = _make_stale_parents(5, version=20)
+        state = _CountingFakeZotero(
+            cached_parents=stale,
+            initial_version=20,
+            fail_batch_delete_once=True,
+            fail_single_delete_keys={"STALE0002"},
+        )
+        client = state.make_client()
+
+        removed, errors, _ = zsync.delete_web_cache_parents_batch(
+            client, stale, last_modified=20
+        )
+
+        self.assertEqual(removed, 4)
+        self.assertEqual(errors, 1)
+        # 1 failed batch call + 5 single-item fallback calls
+        self.assertEqual(len(state.delete_calls), 6)
+        self.assertTrue(state.delete_calls[0]["is_batch"])
+        self.assertTrue(all(not call["is_batch"] for call in state.delete_calls[1:]))
+        self.assertNotIn("STALE0002", state.deleted_keys)
+
+    def test_create_batching_chunks_50_passes_timeout_and_records_partial_failures(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            candidates = _make_candidates(100, Path(temp_dir))
+            state = _CountingFakeZotero(fail_create_indices={3, 57})
+            client = state.make_client()
+
+            created, errors = zsync.create_web_cache_parents_batch(client, candidates)
+
+        self.assertEqual(len(state.create_calls), 2)
+        self.assertEqual([call["count"] for call in state.create_calls], [50, 50])
+        self.assertTrue(
+            all(call["timeout"] == zsync.WEB_CACHE_CREATE_ITEMS_TIMEOUT_SECONDS for call in state.create_calls)
+        )
+        self.assertEqual(len(created), 98)
+        self.assertEqual(errors, 2)
+        created_src_keys = {cand["source_attachment_key"] for cand, _, _ in created}
+        self.assertNotIn("SRC0003", created_src_keys)
+        self.assertNotIn("SRC0057", created_src_keys)
+
+    def test_reconcile_100_pdf_rotation_batches_metadata_writes_and_overlaps_uploads(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            candidates = _make_candidates(100, temp_path)
+            stale_parents = _make_stale_parents(100, version=200)
+
+            def _run_rotation(workers: int, upload_delay: float) -> tuple[dict, _CountingFakeZotero, float, set[int]]:
+                state = _CountingFakeZotero(cached_parents=stale_parents, initial_version=200)
+                upload_clients_lock = threading.Lock()
+                upload_client_ids: set[int] = set()
+                active_uploads = 0
+                max_concurrent_uploads = 0
+
+                def _fake_upload(worker_zot, local_path, parent_key):
+                    nonlocal active_uploads, max_concurrent_uploads
+                    with upload_clients_lock:
+                        upload_client_ids.add(id(worker_zot))
+                        active_uploads += 1
+                        max_concurrent_uploads = max(max_concurrent_uploads, active_uploads)
+                    if upload_delay > 0:
+                        time.sleep(upload_delay)
+                    with upload_clients_lock:
+                        active_uploads -= 1
+                    return {"success": [{"key": parent_key}]}
+
+                stats = {}
+                started = time.monotonic()
+                with (
+                    patch.object(zsync, "web_cache_enabled", return_value=True),
+                    patch.object(zsync, "WEB_CACHE_GROUP_ID", "99999"),
+                    patch.object(zsync, "API_KEY", "secret-key"),
+                    patch.object(zsync, "WEB_CACHE_BUDGET_BYTES", 270 * 1024 * 1024),
+                    patch.object(zsync, "build_web_cache_candidates", return_value=candidates),
+                    patch.object(zsync.zotero, "Zotero", side_effect=state.make_client),
+                    patch.object(zsync, "upload_web_cache_attachment", side_effect=_fake_upload),
+                    patch.dict(os.environ, {"ZOTERO_WEB_CACHE_UPLOAD_WORKERS": str(workers)}),
+                ):
+                    zsync.reconcile_zotero_web_cache([], {}, stats)
+                elapsed = time.monotonic() - started
+                return stats, state, elapsed, upload_client_ids
+
+            stats_seq, state_seq, elapsed_seq, clients_seq = _run_rotation(workers=1, upload_delay=0.004)
+            stats_par, state_par, elapsed_par, clients_par = _run_rotation(workers=4, upload_delay=0.004)
+
+            for stats, state in ((stats_seq, state_seq), (stats_par, state_par)):
+                self.assertEqual(stats["web_cache_selected"], 100)
+                self.assertEqual(stats["web_cache_removed"], 100)
+                self.assertEqual(stats["web_cache_uploaded"], 100)
+                self.assertEqual(stats["web_cache_errors"], 0)
+                # 2 delete batches (50+50) + 2 create batches (50+50) = 4 metadata writes
+                self.assertEqual(len(state.delete_calls), 2)
+                self.assertEqual(len(state.create_calls), 2)
+                self.assertEqual(len(state.delete_calls) + len(state.create_calls), 4)
+
+            # workers=1 uses the single main client; workers=4 uses dedicated worker clients
+            self.assertEqual(len(clients_seq), 1)
+            self.assertGreaterEqual(len(clients_par), 2)
+            self.assertLessEqual(len(clients_par), 4)
+            self.assertTrue(all(client.closed for client in state_par.client_instances[1:]))
+            # Concurrent uploads with 4 workers should complete significantly faster than serial
+            self.assertLess(elapsed_par, elapsed_seq * 0.65)
+
+    def test_concurrent_upload_error_isolation_and_batched_parent_cleanup(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            candidates = _make_candidates(12, Path(temp_dir))
+            state = _CountingFakeZotero(
+                cached_parents=[],
+                initial_version=10,
+                return_successful_items=False,
+            )
+            client_by_thread: dict[int, int] = {}
+            lock = threading.Lock()
+
+            def _fake_upload(worker_zot, local_path, parent_key):
+                tid = threading.get_ident()
+                with lock:
+                    if tid in client_by_thread:
+                        assert client_by_thread[tid] == id(worker_zot)
+                    else:
+                        client_by_thread[tid] = id(worker_zot)
+                if parent_key == "CREATED0002":
+                    raise RuntimeError("upload timeout")
+                if parent_key == "CREATED0007":
+                    return {"failure": [{"message": "storage error"}]}
+                return {"success": [{}]}
+
+            stats = {}
+            with (
+                patch.object(zsync, "web_cache_enabled", return_value=True),
+                patch.object(zsync, "WEB_CACHE_GROUP_ID", "99999"),
+                patch.object(zsync, "API_KEY", "secret-key"),
+                patch.object(zsync, "WEB_CACHE_BUDGET_BYTES", 270 * 1024 * 1024),
+                patch.object(zsync, "build_web_cache_candidates", return_value=candidates),
+                patch.object(zsync.zotero, "Zotero", side_effect=state.make_client),
+                patch.object(zsync, "upload_web_cache_attachment", side_effect=_fake_upload),
+                patch.dict(os.environ, {"ZOTERO_WEB_CACHE_UPLOAD_WORKERS": "4"}),
+            ):
+                zsync.reconcile_zotero_web_cache([], {}, stats)
+
+            # Each worker thread used its own distinct client instance
+            self.assertEqual(len(set(client_by_thread.values())), len(client_by_thread))
+            self.assertEqual(stats["web_cache_selected"], 12)
+            self.assertEqual(stats["web_cache_uploaded"], 10)
+            self.assertEqual(stats["web_cache_errors"], 2)
+            # Cleanup of failed parents must not inflate web_cache_removed
+            self.assertEqual(stats["web_cache_removed"], 0)
+            # Both failed parents were fetched and deleted in a single batch call
+            self.assertEqual(set(state.item_calls), {"CREATED0002", "CREATED0007"})
+            self.assertEqual(len(state.delete_calls), 1)
+            self.assertTrue(state.delete_calls[0]["is_batch"])
+            self.assertEqual(set(state.deleted_keys), {"CREATED0002", "CREATED0007"})
+
+    def test_shared_backoff_gate_pauses_all_workers(self):
+        now = [100.0]
+        sleeps: list[float] = []
+
+        def fake_clock() -> float:
+            return now[0]
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        gate = zsync.WebCacheBackoffGate(clock=fake_clock, sleep_fn=fake_sleep)
+        worker_a = types.SimpleNamespace(_set_backoff=lambda d: None, _check_backoff=lambda: None)
+        worker_b = types.SimpleNamespace(_set_backoff=lambda d: None, _check_backoff=lambda: None)
+        gate.attach(worker_a)
+        gate.attach(worker_b)
+
+        # Worker A observes a 3-second server backoff (e.g. HTTP 429 Retry-After: 3)
+        worker_a._set_backoff("3")
+        # Worker B immediately checks backoff before its next request and must sleep 3s
+        worker_b._check_backoff()
+        self.assertEqual(sleeps, [3.0])
+        # Once backoff window has elapsed, subsequent checks do not sleep
+        worker_a._check_backoff()
+        self.assertEqual(sleeps, [3.0])
 
 
 if __name__ == "__main__":
