@@ -558,7 +558,7 @@ class SyncStatusTests(unittest.TestCase):
             self.assertTrue(rendered_running_err["openLogHighlighted"])
             self.assertEqual(rendered_running_err["openLogDataHighlighted"], "true")
 
-    def test_missing_log_transient_notice_survives_polls_and_clears_on_expiry_or_success(self):
+    def test_missing_log_transient_notice_persists_until_dismissed_or_resolved(self):
         node = shutil.which("node")
         self.assertIsNotNone(node, "node is required to test bootstrap.js status window")
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -598,6 +598,7 @@ class SyncStatusTests(unittest.TestCase):
                     static now() { return currentNowMs; }
                 }
 
+                let focusedElement = null;
                 function makeElement(tagName) {
                     const attrs = new Map();
                     const listeners = new Map();
@@ -629,6 +630,7 @@ class SyncStatusTests(unittest.TestCase):
                         getAttribute(n) { return attrs.has(n) ? attrs.get(n) : null; },
                         hasAttribute(n) { return attrs.has(n); },
                         removeAttribute(n) { attrs.delete(n); },
+                        focus() { focusedElement = el; },
                         classList: {
                             toggle(cls, force) {
                                 const parts = new Set(String(el.className || "").split(/\\s+/).filter(Boolean));
@@ -701,17 +703,42 @@ class SyncStatusTests(unittest.TestCase):
                 (async () => {
                     const statusState = { window: win, timer: null, refreshing: false };
                     sandbox.buildStatusWindow(statusState);
+
+                    // Dismiss button metadata & WCAG 4.1.2 / single role="alert" invariant.
+                    assert.strictEqual(statusState.alertDismissButton.tagName, "BUTTON");
+                    assert.strictEqual(statusState.alertDismissButton.type, "button");
+                    assert.strictEqual(statusState.alertDismissButton.getAttribute("aria-label"), "Dispensar aviso");
+                    assert.strictEqual(statusState.alertBox.getAttribute("role"), null);
+
+                    // Edge case: trigger and dismiss before first snapshot loads (lastSnapshot === null).
+                    assert.strictEqual(statusState.lastSnapshot, null);
+                    statusState.openLogButton.click();
+                    assert.strictEqual(statusState.alertBox.hidden, false);
+                    assert.strictEqual(statusState.alertDismissButton.hidden, false);
+                    assert(statusState.alertLiveRegion.textContent.includes("Log diário indisponível."));
+
+                    focusedElement = statusState.alertDismissButton;
+                    statusState.alertDismissButton.click();
+                    assert.strictEqual(statusState.transientNotice, null);
+                    assert.strictEqual(statusState.alertBox.hidden, true);
+                    assert.strictEqual(statusState.alertDismissButton.hidden, true);
+                    assert.strictEqual(statusState.alertLiveRegion.textContent, "");
+                    assert.strictEqual(focusedElement, statusState.openLogButton);
+
+                    // Allow initial snapshot load to complete.
                     await new Promise(r => setImmediate(r));
                     assert.strictEqual(statusState.alertBox.hidden, true);
+                    assert.strictEqual(statusState.alertDismissButton.hidden, true);
 
                     // Click Abrir log while logs directory does not exist.
                     statusState.openLogButton.click();
                     assert.strictEqual(statusState.alertBox.hidden, false);
+                    assert.strictEqual(statusState.alertDismissButton.hidden, false);
                     assert.strictEqual(statusState.alertTitle.textContent, "Log diário indisponível.");
                     assert(statusState.alertLiveRegion.textContent.includes("Log diário indisponível."));
                     const writesAfterClick = statusState.alertLiveRegion.textWrites.length;
 
-                    // Update snapshot metrics and run two 2000ms polling cycles: notice must survive.
+                    // Update snapshot metrics and run polling cycles well past 8000ms: notice must persist without re-announcing.
                     fs.writeFileSync(statusPath, JSON.stringify({
                         state: "completed",
                         stage: "Sincronização finalizada",
@@ -723,23 +750,86 @@ class SyncStatusTests(unittest.TestCase):
                     await pollFn();
                     assert.strictEqual(statusState.metrics.added.textContent, "3");
                     assert.strictEqual(statusState.alertBox.hidden, false);
+                    assert.strictEqual(statusState.alertDismissButton.hidden, false);
                     assert.strictEqual(statusState.alertTitle.textContent, "Log diário indisponível.");
                     assert.strictEqual(statusState.alertLiveRegion.textWrites.length, writesAfterClick);
 
+                    currentNowMs += 10000;
+                    await pollFn();
+                    assert.strictEqual(statusState.alertBox.hidden, false);
+                    assert.strictEqual(statusState.alertDismissButton.hidden, false);
+                    assert.strictEqual(statusState.alertTitle.textContent, "Log diário indisponível.");
+                    assert.strictEqual(statusState.alertLiveRegion.textWrites.length, writesAfterClick);
+
+                    // Dismissing when openLogButton is hidden falls back to focusing refreshButton.
+                    statusState.openLogButton.hidden = true;
+                    focusedElement = statusState.alertDismissButton;
+                    statusState.alertDismissButton.click();
+                    assert.strictEqual(statusState.transientNotice, null);
+                    assert.strictEqual(statusState.alertBox.hidden, true);
+                    assert.strictEqual(statusState.alertDismissButton.hidden, true);
+                    assert.strictEqual(statusState.alertLiveRegion.textContent, "");
+                    assert.strictEqual(focusedElement, statusState.refreshButton);
+                    statusState.openLogButton.hidden = false;
+
+                    // Underlying snapshot alert (lastError) hides dismiss button and is revealed when notice is dismissed.
+                    fs.writeFileSync(statusPath, JSON.stringify({
+                        state: "failed",
+                        stage: "Processando PDFs",
+                        updatedAt: "2026-12-16T11:30:12Z",
+                        lastError: "Falha ao importar pending.pdf",
+                        progress: { processed: 5, total: 10 },
+                        counts: { added: 1, existing: 4, errors: 1 },
+                    }));
                     currentNowMs += 2000;
                     await pollFn();
                     assert.strictEqual(statusState.alertBox.hidden, false);
+                    assert.strictEqual(statusState.alertDismissButton.hidden, true);
+                    assert(statusState.alertTitle.textContent.includes("Falha ao importar pending.pdf"));
+
+                    statusState.openLogButton.click();
+                    assert.strictEqual(statusState.alertBox.hidden, false);
+                    assert.strictEqual(statusState.alertDismissButton.hidden, false);
                     assert.strictEqual(statusState.alertTitle.textContent, "Log diário indisponível.");
 
-                    // After 8000ms TTL expires, next poll clears the transient notice.
-                    currentNowMs += 5000;
+                    focusedElement = statusState.alertDismissButton;
+                    statusState.alertDismissButton.click();
+                    assert.strictEqual(statusState.transientNotice, null);
+                    assert.strictEqual(statusState.alertBox.hidden, false);
+                    assert.strictEqual(statusState.alertDismissButton.hidden, true);
+                    assert(statusState.alertTitle.textContent.includes("Falha ao importar pending.pdf"));
+                    assert.strictEqual(focusedElement, statusState.openLogButton);
+
+                    // Recovery from unavailable -> running clears transientNotice automatically.
+                    fs.unlinkSync(statusPath);
+                    currentNowMs += 2000;
                     await pollFn();
+                    assert.strictEqual(statusState.lastSnapshot.state, "unavailable");
+                    assert.strictEqual(statusState.alertBox.hidden, false);
+                    assert.strictEqual(statusState.alertDismissButton.hidden, true);
+
+                    statusState.openLogButton.click();
+                    assert.strictEqual(statusState.alertBox.hidden, false);
+                    assert.strictEqual(statusState.alertDismissButton.hidden, false);
+                    assert.strictEqual(statusState.alertTitle.textContent, "Log diário indisponível.");
+
+                    fs.writeFileSync(statusPath, JSON.stringify({
+                        state: "running",
+                        stage: "Processando PDFs",
+                        updatedAt: new RealDate(currentNowMs + 2000).toISOString(),
+                        progress: { processed: 1, total: 5 },
+                        counts: { added: 1, existing: 0 },
+                    }));
+                    currentNowMs += 2000;
+                    await pollFn();
+                    assert.strictEqual(statusState.transientNotice, null);
                     assert.strictEqual(statusState.alertBox.hidden, true);
-                    assert.strictEqual(statusState.alertLiveRegion.textContent, "");
+                    assert.strictEqual(statusState.alertDismissButton.hidden, true);
 
                     // Trigger missing-log notice again, then create logs dir and succeed -> clears immediately.
                     statusState.openLogButton.click();
                     assert.strictEqual(statusState.alertBox.hidden, false);
+                    assert.strictEqual(statusState.alertDismissButton.hidden, false);
                     assert.strictEqual(statusState.alertTitle.textContent, "Log diário indisponível.");
 
                     fs.mkdirSync(logsDir, { recursive: true });
@@ -748,6 +838,7 @@ class SyncStatusTests(unittest.TestCase):
                     assert.strictEqual(fileActions.length, 1);
                     assert.strictEqual(fileActions[0].action, "reveal");
                     assert.strictEqual(statusState.alertBox.hidden, true);
+                    assert.strictEqual(statusState.alertDismissButton.hidden, true);
                     assert.strictEqual(statusState.transientNotice, null);
                 })().catch(err => {
                     console.error(err);
@@ -1915,6 +2006,138 @@ window.addEventListener("load", () => {{
                 self.assertTrue(open_log_btn["highlighted"])
                 self.assertEqual(open_log_btn["dataHighlighted"], "true")
 
+    def test_rendered_dismiss_button_meets_target_size_and_returns_focus(self):
+        browser = _find_chromium_binary()
+        if not browser:
+            self.skipTest("Chrome/Chromium is required to verify rendered dismiss button geometry")
+
+        repo_root = Path(__file__).resolve().parent.parent
+        bootstrap_src = (repo_root / "zotero_sync_recognizer" / "bootstrap.js").read_text(encoding="utf-8")
+
+        completed_snapshot = {
+            "state": "completed",
+            "stage": "Sincronização finalizada",
+            "progress": {"processed": 10, "total": 10},
+            "counts": {"added": 1, "existing": 9},
+            "updatedAt": "2026-12-16T11:30:00Z",
+        }
+
+        inner_doc = f"""<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Status</title></head>
+<body>
+<script>
+window.Zotero = {{
+  debug() {{}},
+  logError() {{}},
+  getMainWindows() {{ return []; }},
+  Server: {{ Endpoints: {{}} }},
+  File: {{
+    pathToFile: (p) => ({{ exists: () => String(p || "").endsWith("sync_status.json") }}),
+    getContentsAsync: async () => {json.dumps(json.dumps(completed_snapshot))},
+  }},
+}};
+window.IOUtils = {{ readUTF8: async () => {json.dumps(json.dumps(completed_snapshot))} }};
+window.Services = {{ dirsvc: {{ get: () => ({{ path: "/tmp" }}) }} }};
+window.Ci = {{ nsIFile: {{}} }};
+</script>
+<script>
+{bootstrap_src}
+</script>
+<script>
+const statusState = {{
+  window: {{
+    document,
+    setInterval: () => 1,
+    clearInterval: () => {{}},
+    close: () => {{}},
+  }},
+  timer: null,
+  refreshing: false,
+}};
+buildStatusWindow(statusState);
+renderStatusWindow(statusState, {json.dumps(completed_snapshot)}, 1797420660000);
+statusState.openLogButton.click();
+
+window.__dismissMetrics = () => {{
+  const dismissBtn = statusState.alertDismissButton;
+  const rect = dismissBtn.getBoundingClientRect();
+  const before = {{
+    hidden: dismissBtn.hidden,
+    ariaLabel: dismissBtn.getAttribute("aria-label"),
+    width: rect.width,
+    height: rect.height,
+    docScrollWidth: document.documentElement.scrollWidth,
+    docClientWidth: document.documentElement.clientWidth,
+  }};
+  dismissBtn.focus();
+  dismissBtn.click();
+  const after = {{
+    alertHidden: statusState.alertBox.hidden,
+    dismissHidden: dismissBtn.hidden,
+    activeElementIsOpenLog: document.activeElement === statusState.openLogButton,
+  }};
+  return {{ before, after }};
+}};
+</script>
+</body>
+</html>
+"""
+        escaped_doc = html.escape(inner_doc, quote=True)
+        wrapper_html = f"""<!doctype html>
+<html><body style="margin:0;">
+<iframe id="v560" srcdoc="{escaped_doc}" style="width:560px;height:430px;border:0;display:block;"></iframe>
+<iframe id="v320" srcdoc="{escaped_doc}" style="width:320px;height:380px;border:0;display:block;"></iframe>
+<script>
+window.addEventListener("load", () => {{
+  const payload = {{
+    v560: document.getElementById("v560").contentWindow.__dismissMetrics(),
+    v320: document.getElementById("v320").contentWindow.__dismissMetrics(),
+  }};
+  document.documentElement.dataset.metrics = JSON.stringify(payload);
+}});
+</script>
+</body></html>
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            wrapper_path = Path(tmp) / "dismiss_check.html"
+            wrapper_path.write_text(wrapper_html, encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    browser,
+                    "--headless",
+                    "--no-sandbox",
+                    "--disable-gpu",
+                    "--virtual-time-budget=2000",
+                    "--dump-dom",
+                    wrapper_path.as_uri(),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        self.assertEqual(proc.returncode, 0, f"Headless browser failed:\n{proc.stderr}")
+        match = re.search(r'data-metrics="([^"]+)"', proc.stdout)
+        self.assertIsNotNone(match, "Headless browser did not emit dismiss button metrics")
+        metrics = json.loads(html.unescape(match.group(1)))
+
+        for vid in ("v560", "v320"):
+            item = metrics[vid]
+            with self.subTest(viewport=vid):
+                self.assertFalse(item["before"]["hidden"])
+                self.assertEqual(item["before"]["ariaLabel"], "Dispensar aviso")
+                self.assertGreaterEqual(item["before"]["width"], 24, f"{vid}: dismiss button width < 24px ({item})")
+                self.assertGreaterEqual(item["before"]["height"], 24, f"{vid}: dismiss button height < 24px ({item})")
+                self.assertLessEqual(
+                    item["before"]["docScrollWidth"],
+                    item["before"]["docClientWidth"],
+                    f"{vid}: horizontal overflow with dismissible alert ({item})",
+                )
+                self.assertTrue(item["after"]["alertHidden"])
+                self.assertTrue(item["after"]["dismissHidden"])
+                self.assertTrue(item["after"]["activeElementIsOpenLog"])
+
 
 class StatusWindowPollingOptimizationTests(unittest.TestCase):
     """Verify sync I/O removal, parse/DOM deduplication, idle backoff, and visibility pause."""
@@ -2286,7 +2509,7 @@ class StatusWindowPollingOptimizationTests(unittest.TestCase):
                     await activeTimer.fn();
                     assert.strictEqual(activeTimer.ms, 15000);
 
-                    // Transient notice (missing log) switches immediately back to 2,000ms and expires after 8,000ms.
+                    // Transient notice (missing log) switches immediately back to 2,000ms and persists until dismissed.
                     statusState.openLogButton.click();
                     assert.strictEqual(activeTimer.ms, 2000);
                     assert.strictEqual(statusState.alertBox.hidden, false);
@@ -2298,6 +2521,9 @@ class StatusWindowPollingOptimizationTests(unittest.TestCase):
 
                     currentNowMs += 7000;
                     await activeTimer.fn();
+                    assert.strictEqual(statusState.alertBox.hidden, false);
+
+                    statusState.alertDismissButton.click();
                     assert.strictEqual(statusState.alertBox.hidden, true);
 
                     // Subsequent unchanged idle tick backs off to 15,000ms.
@@ -2373,4 +2599,3 @@ class StatusWindowPollingOptimizationTests(unittest.TestCase):
                 0,
                 f"Polling optimization test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
             )
-
