@@ -17,6 +17,9 @@ var PLUGIN_AUTH_TOKEN_REL_PATH = "/.config/zotero_sync_webdav/plugin_auth_token"
 var IMPORT_STAGING_REL_PATH = "/.cache/zotero_sync_webdav/logs/desktop-import-staging";
 var LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
 var LOOKUP_CONCURRENCY = 8;
+var INSTITUTIONAL_HEADER_PREFIX_RE = /^(?:universidade\s+(?:federal|estadual|catolica|pontificia|metodista|regional|municipal|particular|livre|aberta|de|da|do|dos|das)\b|pontificia\s+universidade\b|university\s+(?:of|for)\b|faculdade\s+(?:de|da|do|dos|das|integrada|educacional|tecnologica)\b|centro\s+universitario\b|instituto\s+(?:federal|estadual|nacional|superior|tecnologico|universitario|de|da|do|dos|das)\b|programa\s+de\s+pos[\s-]+graduacao\b|colegiado\s+de\b|coordenacao\s+de\b|direcao\s+geral\b|reitoria\b|pro[\s-]+reitoria\b|departamento\s+de\b|ministerio\s+(?:da|de|do|dos|das)\b|secretaria\s+(?:estadual|municipal|nacional|especial|de|da|do|dos|das)\b|governo\s+(?:federal|estadual|municipal|da|de|do)\b|prefeitura\s+(?:municipal|de|da|do)\b|republica\s+federativa\s+do\s+brasil\b|conselho\s+(?:federal|regional|nacional|estadual|municipal)\s+de\b)/;
+var NON_TITLE_HEADER_PREFIX_RE = /^(?:(?:docente|discente|discentes|professor(?:a)?|orientador(?:a)?|coordenador(?:a)?)\s*:|(?:todos\s+os\s+)?direitos\s+reservados\b|copyright\b)/;
+var GENERIC_ORIGINAL_TITLE_RE = /^(?:pdf|untitled|sem\s+t[ií]tulo|documento?|document|arquivo|file|scan\d*|img\d*|image\d*|doc\d*|tmp\d*|download(?:\s*\(\d+\))?)$/i;
 
 function log(msg) {
 	Zotero.debug("Zotero Sync Recognizer: " + msg);
@@ -451,6 +454,117 @@ function prepareFallbackParent(item) {
 	return parentItem;
 }
 
+function getFieldSafe(item, field) {
+	if (!item || typeof item.getField != "function") {
+		return "";
+	}
+	try {
+		let value = item.getField(field);
+		return typeof value == "string" ? value.trim() : String(value || "").trim();
+	}
+	catch (_e) {
+		return "";
+	}
+}
+
+function normalizeTitleForHeaderCheck(value) {
+	return String(value || "")
+		.normalize("NFD")
+		.replace(/[\u0300-\u036f]/g, "")
+		.toLowerCase()
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+function isInstitutionalHeaderTitle(title) {
+	let normalized = normalizeTitleForHeaderCheck(title);
+	if (!normalized) {
+		return false;
+	}
+	if (NON_TITLE_HEADER_PREFIX_RE.test(normalized)) {
+		return true;
+	}
+	if (normalized.includes(":") || normalized.includes("?") || normalized.includes("!")) {
+		return false;
+	}
+	return INSTITUTIONAL_HEADER_PREFIX_RE.test(normalized);
+}
+
+function isMeaningfulOriginalTitle(title) {
+	let cleaned = String(title || "").trim();
+	if (cleaned.length < 4 || GENERIC_ORIGINAL_TITLE_RE.test(cleaned)) {
+		return false;
+	}
+	if (!/[a-zA-Z\u00C0-\u024F]{3,}/.test(cleaned)) {
+		return false;
+	}
+	return !isInstitutionalHeaderTitle(cleaned);
+}
+
+function hasStrongBibliographicMetadata(parentItem) {
+	let catalog = getFieldSafe(parentItem, "libraryCatalog").toLowerCase();
+	if (catalog && catalog !== "zotero") {
+		return true;
+	}
+	let proofFields = [
+		"DOI",
+		"ISBN",
+		"ISSN",
+		"PMID",
+		"PMCID",
+		"url",
+		"publicationTitle",
+		"bookTitle",
+		"proceedingsTitle",
+		"publisher",
+	];
+	for (let field of proofFields) {
+		if (getFieldSafe(parentItem, field)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function captureOriginalAttachmentMeta(item) {
+	if (!item || !item.key) {
+		return null;
+	}
+	return {
+		title: fallbackParentTitleFromAttachment(item),
+		rawTitle: getFieldSafe(item, "title"),
+		filename: item.attachmentFilename || "",
+	};
+}
+
+function captureOriginalAttachmentMetaMap(items) {
+	let byKey = new Map();
+	if (!Array.isArray(items)) {
+		return byKey;
+	}
+	for (let item of items) {
+		let meta = captureOriginalAttachmentMeta(item);
+		if (meta) {
+			byKey.set(item.key, meta);
+		}
+	}
+	return byKey;
+}
+
+function shouldRestoreOriginalTitle(parentItem, originalMeta) {
+	if (!parentItem || !originalMeta || !isMeaningfulOriginalTitle(originalMeta.title)) {
+		return false;
+	}
+	if (hasStrongBibliographicMetadata(parentItem)) {
+		return false;
+	}
+	let recognizedTitle = getFieldSafe(parentItem, "title");
+	if (!isInstitutionalHeaderTitle(recognizedTitle)) {
+		return false;
+	}
+	return normalizeTitleForHeaderCheck(recognizedTitle) !== normalizeTitleForHeaderCheck(originalMeta.title);
+}
+
 async function saveFallbackParentPair(parentItem, item, useSave) {
 	if (useSave) {
 		await parentItem.save();
@@ -461,6 +575,44 @@ async function saveFallbackParentPair(parentItem, item, useSave) {
 		await parentItem.saveTx();
 		item.parentID = parentItem.id;
 		await item.saveTx();
+	}
+}
+
+async function saveItemPairs(pairs) {
+	if (!pairs.length) {
+		return;
+	}
+	let savePair = async (pair, useSave) => {
+		if (pair.linkParent) {
+			await saveFallbackParentPair(pair.primary, pair.secondary, useSave);
+			return;
+		}
+		if (useSave) {
+			await pair.primary.save();
+			await pair.secondary.save();
+		}
+		else {
+			await pair.primary.saveTx();
+			await pair.secondary.saveTx();
+		}
+	};
+	let canUseTransaction = Boolean(
+		Zotero.DB
+		&& typeof Zotero.DB.executeTransaction == "function"
+		&& pairs.every(
+			pair => typeof pair.primary.save == "function" && typeof pair.secondary.save == "function"
+		)
+	);
+	if (canUseTransaction) {
+		await Zotero.DB.executeTransaction(async () => {
+			for (let pair of pairs) {
+				await savePair(pair, true);
+			}
+		});
+		return;
+	}
+	for (let pair of pairs) {
+		await savePair(pair, false);
 	}
 }
 
@@ -486,7 +638,7 @@ async function revealItems(items) {
 	}
 }
 
-async function postRecognizeFallback(libraryID, attachments) {
+async function postRecognizeFallback(libraryID, attachments, originalMetaByKey = null) {
 	if (!attachments || !attachments.length) {
 		return [];
 	}
@@ -518,30 +670,81 @@ async function postRecognizeFallback(libraryID, attachments) {
 
 	let recognizedParentsByID = await getItemsByIDs(recognizedParentIDs);
 
-	let fallbackParentsByIndex = new Map();
-	if (fallbackCandidates.length) {
-		let canUseTransaction = Boolean(
-			Zotero.DB
-			&& typeof Zotero.DB.executeTransaction == "function"
-			&& fallbackCandidates.every(
-				candidate => typeof candidate.parentItem.save == "function" && typeof candidate.latest.save == "function"
-			)
-		);
-		if (canUseTransaction) {
-			await Zotero.DB.executeTransaction(async () => {
-				for (let candidate of fallbackCandidates) {
-					await saveFallbackParentPair(candidate.parentItem, candidate.latest, true);
-				}
-			});
+	let restoredTitleCandidates = [];
+	let restoredParentKeys = new Set();
+	for (let i = 0; i < attachments.length; i++) {
+		let item = attachments[i];
+		let latest = refreshedItems[i];
+		if (!latest || (latest.isTopLevelItem() && latest.isAttachment())) {
+			continue;
 		}
-		else {
-			for (let candidate of fallbackCandidates) {
-				await saveFallbackParentPair(candidate.parentItem, candidate.latest, false);
+		let parentID = latest.parentItemID || latest.parentID;
+		let parentItem = parentID ? recognizedParentsByID.get(parentID) : null;
+		let originalMeta = originalMetaByKey && item && item.key ? originalMetaByKey.get(item.key) : null;
+		if (!parentItem || !shouldRestoreOriginalTitle(parentItem, originalMeta)) {
+			continue;
+		}
+		restoredTitleCandidates.push({ latest, parentItem, originalMeta });
+	}
+
+	for (let candidate of restoredTitleCandidates) {
+		let { latest, originalMeta } = candidate;
+		if (
+			originalMeta.filename
+			&& latest.attachmentFilename
+			&& latest.attachmentFilename !== originalMeta.filename
+			&& typeof latest.renameAttachmentFile == "function"
+		) {
+			try {
+				await latest.renameAttachmentFile(originalMeta.filename);
+			}
+			catch (renameError) {
+				Zotero.logError(renameError);
 			}
 		}
-		for (let candidate of fallbackCandidates) {
-			fallbackParentsByIndex.set(candidate.index, candidate.parentItem);
+	}
+
+	let pairsToSave = fallbackCandidates.map(candidate => ({
+		primary: candidate.parentItem,
+		secondary: candidate.latest,
+		linkParent: true,
+	}));
+
+	for (let candidate of restoredTitleCandidates) {
+		let { latest, parentItem, originalMeta } = candidate;
+		let badTitle = getFieldSafe(parentItem, "title");
+		let parentDedupKey = parentItem.id !== undefined && parentItem.id !== null
+			? "id:" + parentItem.id
+			: (parentItem.key ? "key:" + parentItem.key : "");
+		if (!parentDedupKey || !restoredParentKeys.has(parentDedupKey)) {
+			if (parentDedupKey) {
+				restoredParentKeys.add(parentDedupKey);
+			}
+			parentItem.setField("title", originalMeta.title);
+			log(
+				"Preserving original title over institutional recognition for "
+				+ (parentItem.key || latest.key || "item")
+				+ ": '" + badTitle + "' -> '" + originalMeta.title + "'"
+			);
 		}
+		if (typeof latest.setField == "function") {
+			let restoredAttachmentTitle = originalMeta.rawTitle && originalMeta.rawTitle !== "PDF"
+				? originalMeta.rawTitle
+				: (originalMeta.filename || originalMeta.title);
+			latest.setField("title", restoredAttachmentTitle);
+		}
+		pairsToSave.push({
+			primary: parentItem,
+			secondary: latest,
+			linkParent: false,
+		});
+	}
+
+	await saveItemPairs(pairsToSave);
+
+	let fallbackParentsByIndex = new Map();
+	for (let candidate of fallbackCandidates) {
+		fallbackParentsByIndex.set(candidate.index, candidate.parentItem);
 	}
 
 	let createdParents = [];
@@ -796,8 +999,9 @@ async function importAttachment(payload) {
 		result.fallbackPending = true;
 	}
 	else if (!parentItem && Zotero.RecognizeDocument.canRecognize(attachment)) {
+		let originalMetaByKey = captureOriginalAttachmentMetaMap([attachment]);
 		await Zotero.RecognizeDocument.recognizeItems([attachment]);
-		result.fallbackParents = await postRecognizeFallback(libraryID, [attachment]);
+		result.fallbackParents = await postRecognizeFallback(libraryID, [attachment], originalMetaByKey);
 		if (result.fallbackParents.length) {
 			let latestAttachment = await getItemByLibraryAndKey(libraryID, attachment.key);
 			result.attachmentTitle = latestAttachment ? latestAttachment.getField("title") : result.attachmentTitle;
@@ -1936,11 +2140,12 @@ function installEndpoints() {
 				items.push(item);
 			}
 
+			let originalMetaByKey = captureOriginalAttachmentMetaMap(items);
 			if (autoRecognize && items.length) {
 				await Zotero.RecognizeDocument.recognizeItems(items);
 			}
 
-			let createdParents = await postRecognizeFallback(libraryID, items);
+			let createdParents = await postRecognizeFallback(libraryID, items, originalMetaByKey);
 			return {
 				requested: itemKeys.length,
 				processed: items.length,
