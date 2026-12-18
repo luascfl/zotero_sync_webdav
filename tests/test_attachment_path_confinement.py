@@ -314,6 +314,78 @@ class AttachmentPathConfinementTests(unittest.TestCase):
             )
             mock_run.assert_not_called()
 
+    def test_resolve_direct_local_pdf_accepts_regular_and_rejects_symlinks_and_unsafe_names(self):
+        key_dir = self.local_storage / "ABCD1234"
+        key_dir.mkdir()
+        regular_pdf = key_dir / "paper.pdf"
+        regular_pdf.write_bytes(b"%PDF-1.4 ok")
+
+        canary = self.outside_dir / "canary.pdf"
+        canary.write_bytes(b"%PDF-1.4 secret")
+        escape_file_link = key_dir / "escape.pdf"
+        escape_file_link.symlink_to(canary)
+
+        escape_dir_link = self.local_storage / "LINKDIR1"
+        escape_dir_link.symlink_to(self.outside_dir)
+
+        resolved_base = str(self.local_storage.resolve())
+        found_path, found_stat = zsync._resolve_direct_local_pdf(resolved_base, "ABCD1234", "paper.pdf")
+        self.assertEqual(found_path, str(regular_pdf))
+        self.assertIsInstance(found_stat, os.stat_result)
+        self.assertEqual(found_stat.st_size, len(b"%PDF-1.4 ok"))
+
+        # Symlink candidate PDF returns (None, None)
+        self.assertEqual(
+            zsync._resolve_direct_local_pdf(resolved_base, "ABCD1234", "escape.pdf"),
+            (None, None),
+        )
+        # Symlink key directory returns (None, None) and resolve_local_storage_key_dir rejects it
+        self.assertEqual(
+            zsync._resolve_direct_local_pdf(resolved_base, "LINKDIR1", "canary.pdf"),
+            (None, None),
+        )
+        self.assertIsNone(zsync.resolve_local_storage_key_dir("LINKDIR1"))
+
+        # Unsafe keys and filenames are rejected before touching the filesystem
+        for bad_key in ("../outside", "AB/CD", "", None):
+            self.assertEqual(
+                zsync._resolve_direct_local_pdf(resolved_base, bad_key, "paper.pdf"),
+                (None, None),
+            )
+        for bad_name in ("../canary.pdf", "sub/paper.pdf", "notes.txt", "", None):
+            self.assertEqual(
+                zsync._resolve_direct_local_pdf(resolved_base, "ABCD1234", bad_name),
+                (None, None),
+            )
+
+    def test_get_latest_pdf_path_skips_getmtime_for_single_pdf_and_rejects_escaping_symlinks(self):
+        key_dir = self.local_storage / "SINGLE01"
+        key_dir.mkdir()
+        only_pdf = key_dir / "only.pdf"
+        only_pdf.write_bytes(b"%PDF-1.4 single")
+
+        with mock.patch.object(os.path, "getmtime", side_effect=AssertionError("should not call getmtime")):
+            self.assertEqual(zsync.get_latest_pdf_path(str(key_dir)), str(only_pdf))
+
+        # Escaping symlink PDF inside key_dir is rejected
+        sym_dir = self.local_storage / "SYMLNK01"
+        sym_dir.mkdir()
+        canary = self.outside_dir / "secret.pdf"
+        canary.write_bytes(b"%PDF-1.4 secret")
+        (sym_dir / "escape.pdf").symlink_to(canary)
+        self.assertIsNone(zsync.get_latest_pdf_path(str(sym_dir)))
+
+        # Multiple regular PDFs still return the newest by mtime
+        multi_dir = self.local_storage / "MULTI001"
+        multi_dir.mkdir()
+        older = multi_dir / "older.pdf"
+        newer = multi_dir / "newer.pdf"
+        older.write_bytes(b"%PDF-1.4 old")
+        newer.write_bytes(b"%PDF-1.4 new")
+        os.utime(older, (1700000000, 1700000000))
+        os.utime(newer, (1700000500, 1700000500))
+        self.assertEqual(zsync.get_latest_pdf_path(str(multi_dir)), str(newer))
+
 
 if __name__ == "__main__":
     unittest.main()

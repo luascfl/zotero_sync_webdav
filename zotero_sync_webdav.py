@@ -2650,18 +2650,30 @@ class DriveScan:
         self.stats = stats
         self.scans = 0
         self._paths: list[str] | None = None
+        self._stats: dict[str, os.stat_result] = {}
 
     def paths(self) -> list[str]:
         if self._paths is None:
-            self._paths = collect_all_pdfs(self.root, self.stats)
+            stat_map: dict[str, os.stat_result] = {}
+            self._paths = collect_all_pdfs(self.root, self.stats, stat_map=stat_map)
+            self._stats = stat_map
             self.scans += 1
         return self._paths
 
-    def replace(self, paths: list[str]) -> None:
+    def stat_for(self, path: str) -> os.stat_result | None:
+        return self._stats.get(path)
+
+    def replace(
+        self,
+        paths: list[str],
+        stat_map: dict[str, os.stat_result] | None = None,
+    ) -> None:
         self._paths = list(paths)
+        self._stats = dict(stat_map) if stat_map is not None else {}
 
     def invalidate(self) -> None:
         self._paths = None
+        self._stats.clear()
 
 
 def _is_skipped_drive_dir(name: str) -> bool:
@@ -2669,7 +2681,11 @@ def _is_skipped_drive_dir(name: str) -> bool:
     return name.startswith('.') or name in {'__pycache__', 'trash'}
 
 
-def collect_all_pdfs(directory: str, stats: dict) -> list[str]:
+def collect_all_pdfs(
+    directory: str,
+    stats: dict,
+    stat_map: dict[str, os.stat_result] | None = None,
+) -> list[str]:
     """Retorna todos os PDFs da pasta, incluindo subpastas, ordenados do mais recente ao mais antigo."""
     logging.info("[SCAN] Iniciando varredura recursiva de PDFs em %s", directory)
 
@@ -2683,11 +2699,13 @@ def collect_all_pdfs(directory: str, stats: dict) -> list[str]:
                     continue
                 file_path = os.path.join(root, name)
                 try:
-                    mtime = os.path.getmtime(file_path)
+                    file_stat = os.stat(file_path)
                 except OSError as exc:
                     logging.warning("[SCAN] Não foi possível ler mtime de '%s': %s", file_path, exc)
                     continue
-                entries.append((mtime, file_path))
+                if stat_map is not None:
+                    stat_map[file_path] = file_stat
+                entries.append((file_stat.st_mtime, file_path))
     except FileNotFoundError:
         logging.error("A pasta alvo não foi encontrada: %s", directory)
         return []
@@ -4953,15 +4971,19 @@ def compute_sha256(
     path: str,
     cache: dict[str, dict] | None = None,
     timeout_seconds: int | None = None,
+    stat_result: os.stat_result | None = None,
 ) -> str | None:
     """Calcula o hash SHA-256 do arquivo fornecido com suporte a cache e timeout."""
     cache_ref = cache if cache is not None else HASH_CACHE
     abspath = _normalize_cache_path(path)
-    try:
-        stat = os.stat(abspath)
-    except OSError as exc:
-        logging.warning("[HASH] Não foi possível acessar '%s': %s", path, exc)
-        return None
+    if stat_result is not None:
+        stat = stat_result
+    else:
+        try:
+            stat = os.stat(abspath)
+        except OSError as exc:
+            logging.warning("[HASH] Não foi possível acessar '%s': %s", path, exc)
+            return None
 
     if cache_ref is not None:
         cached = get_cached_hash(abspath, cache_ref, stat)
@@ -5049,27 +5071,84 @@ HASH_CACHE.update(load_hash_cache())
 atexit.register(save_hash_cache, HASH_CACHE)
 
 
+def _resolve_direct_local_pdf(
+    resolved_local_copy_dir: str,
+    zotero_key: str | None,
+    expected_filename: str | None,
+) -> tuple[str | None, os.stat_result | None]:
+    """Verifica diretamente LOCAL_COPY_DIR/<zotero_key>/<expected_filename> via os.lstat.
+
+    Retorna (caminho, stat_result) apenas quando tanto o diretório da chave quanto o PDF
+    esperado são entradas regulares (não symlinks) sob resolved_local_copy_dir. Em qualquer
+    miss, symlink ou entrada inválida retorna (None, None) para o chamador cair no fallback.
+    """
+    if (
+        not resolved_local_copy_dir
+        or not is_safe_zotero_key(zotero_key)
+        or not is_safe_storage_filename(expected_filename)
+        or not expected_filename.lower().endswith(".pdf")
+    ):
+        return None, None
+    key_dir = os.path.join(resolved_local_copy_dir, zotero_key)
+    try:
+        dir_stat = os.lstat(key_dir)
+    except OSError:
+        return None, None
+    if not stat.S_ISDIR(dir_stat.st_mode):
+        return None, None
+    candidate = os.path.join(key_dir, expected_filename)
+    try:
+        file_stat = os.lstat(candidate)
+    except OSError:
+        return None, None
+    if not stat.S_ISREG(file_stat.st_mode):
+        return None, None
+    return candidate, file_stat
+
+
 def get_latest_pdf_path(directory: str) -> str | None:
     """Retorna o PDF mais recente dentro de um diretório."""
-    if not directory or not os.path.isdir(directory):
+    if not directory:
         return None
     try:
-        candidates = []
-        for name in os.listdir(directory):
-            if not name.lower().endswith('.pdf'):
-                continue
-            confined = resolve_confined_path(directory, name)
-            if confined and os.path.isfile(confined):
-                candidates.append(confined)
-    except OSError as exc:
+        resolved_dir = str(Path(directory).expanduser().resolve())
+        if not os.path.isdir(resolved_dir):
+            return None
+        candidates: list[tuple[str, os.DirEntry[str] | None]] = []
+        with os.scandir(resolved_dir) as it:
+            for entry in it:
+                name = entry.name
+                if not name.lower().endswith('.pdf'):
+                    continue
+                if entry.is_symlink():
+                    confined = resolve_confined_path(resolved_dir, name)
+                    if confined and os.path.isfile(confined):
+                        candidates.append((confined, None))
+                elif entry.is_file(follow_symlinks=False):
+                    candidates.append((entry.path, entry))
+    except (OSError, ValueError, RuntimeError) as exc:
         logging.warning("[HASH] Falha ao listar '%s': %s", directory, exc)
         return None
 
     if not candidates:
         return None
+    if len(candidates) == 1:
+        return candidates[0][0]
 
-    candidates.sort(key=lambda path: os.path.getmtime(path), reverse=True)
-    return candidates[0]
+    def _candidate_mtime(item: tuple[str, os.DirEntry[str] | None]) -> float:
+        path, entry = item
+        if entry is not None:
+            try:
+                return entry.stat(follow_symlinks=False).st_mtime
+            except OSError:
+                pass
+        try:
+            return os.path.getmtime(path)
+        except OSError:
+            return 0.0
+
+    candidates.sort(key=_candidate_mtime, reverse=True)
+    return candidates[0][0]
 
 
 def build_local_storage_index(existing_filenames: dict[str, dict]) -> tuple[dict[str, list[dict]], dict[str, str]]:
@@ -10119,6 +10198,7 @@ def preprocess_drive_duplicate_folders(
     walked_dirs: list[tuple[str, list[str]]] = []
     pdf_counts_by_dir: dict[str, int] = {}
     pdf_entries: list[tuple[float, str]] = []
+    pdf_stats: dict[str, os.stat_result] = {}
 
     try:
         for root, dirnames, filenames in os.walk(target_folder):
@@ -10132,11 +10212,12 @@ def preprocess_drive_duplicate_folders(
                 if drive_scan is not None:
                     file_path = os.path.join(root, name)
                     try:
-                        mtime = os.path.getmtime(file_path)
+                        file_stat = os.stat(file_path)
                     except OSError as exc:
                         logging.warning("[SCAN] Não foi possível ler mtime de '%s': %s", file_path, exc)
                         continue
-                    pdf_entries.append((mtime, file_path))
+                    pdf_stats[file_path] = file_stat
+                    pdf_entries.append((file_stat.st_mtime, file_path))
             pdf_counts_by_dir[root] = pdf_count
     except FileNotFoundError:
         logging.error("A pasta alvo não foi encontrada: %s", target_folder)
@@ -10230,7 +10311,7 @@ def preprocess_drive_duplicate_folders(
                 stats['folder_total_pdfs'] = len(pdf_entries)
                 stats['folder_checked_pdfs'] = len(pdf_entries)
                 logging.info("[SCAN] PDFs encontrados: %d", len(pdf_entries))
-                drive_scan.replace([path for _, path in pdf_entries])
+                drive_scan.replace([path for _, path in pdf_entries], stat_map=pdf_stats)
             else:
                 logging.info("[SCAN] Nenhum PDF encontrado em %s.", target_folder)
                 drive_scan.replace([])
@@ -10371,9 +10452,14 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
     drive_scan = DriveScan(TARGET_FOLDER, stats)
     preprocess_drive_duplicate_folders(TARGET_FOLDER, stats, drive_scan=drive_scan)
     if os.path.isdir(TARGET_FOLDER):
-        drive_scan.replace(
-            preprocess_drive_copy_variants(drive_scan.paths(), stats, trust_existing=True)
+        original_drive_paths = drive_scan.paths()
+        normalized_drive_paths = preprocess_drive_copy_variants(
+            original_drive_paths,
+            stats,
+            trust_existing=True,
         )
+        if normalized_drive_paths != original_drive_paths:
+            drive_scan.replace(normalized_drive_paths)
 
     # 1. Conectar ao Zotero
     try:
@@ -10623,6 +10709,10 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         # Em mounts FUSE/rclone isso pode ler o PDF inteiro pela rede; logs e timeout ajudam a diferenciar lentidão de travamento.
 
         total_files_to_process = len(files_to_process)
+        try:
+            resolved_local_copy_dir = str(Path(LOCAL_COPY_DIR).expanduser().resolve()) if LOCAL_COPY_DIR else ""
+        except (OSError, ValueError, RuntimeError):
+            resolved_local_copy_dir = ""
 
         for index, file_path in enumerate(tqdm(files_to_process, desc="Verificando arquivos locais"), start=1):
             stats['processed'] += 1
@@ -10687,17 +10777,48 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                 desired_relpath = nome_info.get('relative_path') or desired_location['relative_path']
                 desired_drive_path = os.path.join(TARGET_FOLDER, *desired_relpath.split('/'))
                 local_file = key_to_path.get(zotero_key)
-                if not local_file or not os.path.exists(local_file):
-                    local_file = get_latest_pdf_path(local_dir)
-                    if local_file and os.path.exists(local_file):
+                local_stat: os.stat_result | None = None
+                if local_file:
+                    try:
+                        cached_stat = os.stat(local_file)
+                        if stat.S_ISREG(cached_stat.st_mode):
+                            local_stat = cached_stat
+                        else:
+                            local_file = None
+                    except OSError:
+                        local_file = None
+                if not local_file:
+                    direct_path, direct_stat = _resolve_direct_local_pdf(
+                        resolved_local_copy_dir,
+                        zotero_key,
+                        expected_filename or file_name,
+                    )
+                    if direct_path and direct_stat is not None:
+                        local_file = direct_path
+                        local_stat = direct_stat
                         key_to_path[zotero_key] = local_file
                     else:
-                        key_to_path.pop(zotero_key, None)
+                        confined_local_dir = resolve_local_storage_key_dir(zotero_key)
+                        local_file = get_latest_pdf_path(confined_local_dir) if confined_local_dir else None
+                        if local_file:
+                            try:
+                                fallback_stat = os.stat(local_file)
+                                if stat.S_ISREG(fallback_stat.st_mode):
+                                    local_stat = fallback_stat
+                                    key_to_path[zotero_key] = local_file
+                                else:
+                                    local_file = None
+                                    key_to_path.pop(zotero_key, None)
+                            except OSError:
+                                local_file = None
+                                key_to_path.pop(zotero_key, None)
+                        else:
+                            key_to_path.pop(zotero_key, None)
 
-                if local_file and os.path.exists(local_file):
+                if local_file:
                     # Temos cópia local — compara hash para detectar atualização de conteúdo
-                    local_hash = compute_sha256(local_file)
-                    webdav_hash = compute_sha256(file_path)
+                    local_hash = compute_sha256(local_file, stat_result=local_stat)
+                    webdav_hash = compute_sha256(file_path, stat_result=drive_scan.stat_for(file_path))
 
                     if not local_hash or not webdav_hash:
                         stats['recoverable_hash_skips'] += 1
@@ -10748,7 +10869,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                 else:
                     # CASO 5: nome encontrado no Zotero mas sem cópia local
                     logging.info("[CASO 5] '%s' existe no Zotero mas sem cópia local. Copiando (key=%s).", relative_drive_path, zotero_key)
-                    webdav_hash = compute_sha256(file_path)
+                    webdav_hash = compute_sha256(file_path, stat_result=drive_scan.stat_for(file_path))
                     if not webdav_hash:
                         stats['recoverable_hash_skips'] += 1
                         logging.warning(
@@ -10774,7 +10895,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                     continue
 
             # Nome não encontrado — calcula hash para casos 3 e 4
-            file_hash = compute_sha256(file_path)
+            file_hash = compute_sha256(file_path, stat_result=drive_scan.stat_for(file_path))
             if not file_hash:
                 stats['recoverable_hash_skips'] += 1
                 logging.warning("[HASH] Falha recuperável ao obter hash de '%s'. Arquivo ignorado.", file_name)
