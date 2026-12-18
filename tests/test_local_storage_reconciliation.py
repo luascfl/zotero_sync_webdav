@@ -194,7 +194,7 @@ class LocalStorageReconciliationTests(unittest.TestCase):
 
         mock_build_idx.assert_not_called()
         mock_build_unidx.assert_not_called()
-        self.assertEqual(mock_latest.call_count, 1)
+        self.assertEqual(mock_latest.call_count, 0)
         self.assertEqual(captured_key_to_path.get("KEYA"), str(local_a))
 
     def test_early_exit_empty_drive_performs_zero_local_storage_scans(self):

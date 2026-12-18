@@ -708,6 +708,226 @@ class RunSyncModeDriveScanInvalidationTests(unittest.TestCase):
             drive_pdf,
         )
 
+    def test_drive_scan_stat_for_populates_and_clears_on_invalidate_and_replace(self):
+        pdf_a = self.write(self.drive_root, "A/doc_a.pdf", b"%PDF-1.4 a")
+        pdf_b = self.write(self.drive_root, "B/doc_b.pdf", b"%PDF-1.4 b")
+        scan = zsync.DriveScan(self.drive_root, {})
+
+        paths = scan.paths()
+        self.assertCountEqual(paths, [pdf_a, pdf_b])
+        stat_a = scan.stat_for(pdf_a)
+        self.assertIsInstance(stat_a, os.stat_result)
+        self.assertEqual(stat_a.st_size, len(b"%PDF-1.4 a"))
+        self.assertIsNone(scan.stat_for(os.path.join(self.drive_root, "missing.pdf")))
+
+        # replace() without stat_map clears cached stats
+        scan.replace([pdf_a])
+        self.assertIsNone(scan.stat_for(pdf_a))
+
+        # replace() with stat_map installs the provided stats
+        fresh_stat = os.stat(pdf_a)
+        scan.replace([pdf_a], stat_map={pdf_a: fresh_stat})
+        self.assertIs(scan.stat_for(pdf_a), fresh_stat)
+
+        # invalidate() clears cached paths and stats
+        scan.invalidate()
+        self.assertIsNone(scan.stat_for(pdf_a))
+
+    def test_drive_scan_stat_for_returns_none_when_collect_all_pdfs_is_mocked(self):
+        pdf_a = self.write(self.drive_root, "Mocked.pdf", b"%PDF-1.4 mocked")
+        scan = zsync.DriveScan(self.drive_root, {})
+        with patch.object(zsync, "collect_all_pdfs", return_value=[pdf_a]):
+            self.assertEqual(scan.paths(), [pdf_a])
+        self.assertIsNone(scan.stat_for(pdf_a))
+
+        # compute_sha256 falls back to os.stat when stat_result is None
+        cache = {}
+        with patch.object(zsync.os, "stat", wraps=os.stat) as mock_stat:
+            digest = zsync.compute_sha256(pdf_a, cache=cache, stat_result=scan.stat_for(pdf_a))
+        self.assertTrue(digest)
+        self.assertGreaterEqual(mock_stat.call_count, 1)
+
+    def test_compute_sha256_skips_os_stat_when_stat_result_is_provided(self):
+        pdf_a = self.write(self.drive_root, "StatReuse.pdf", b"%PDF-1.4 stat reuse")
+        st = os.stat(pdf_a)
+        cache = {}
+
+        # Cache miss with stat_result: reads file without calling os.stat
+        with patch.object(zsync.os, "stat", side_effect=AssertionError("os.stat should not be called")):
+            first_hash = zsync.compute_sha256(pdf_a, cache=cache, stat_result=st)
+        self.assertTrue(first_hash)
+
+        # Warm cache hit with stat_result: returns cached hash without os.stat or open
+        with (
+            patch.object(zsync.os, "stat", side_effect=AssertionError("os.stat should not be called")),
+            patch("builtins.open", side_effect=AssertionError("open should not be called on cache hit")),
+        ):
+            second_hash = zsync.compute_sha256(pdf_a, cache=cache, stat_result=st)
+        self.assertEqual(second_hash, first_hash)
+
+    def test_caso1_fallback_when_local_pdf_has_different_name_than_expected(self):
+        content = b"%PDF-1.4 renamed local"
+        drive_pdf = self.write(self.drive_root, "ExpectedName.pdf", content)
+        local_renamed = self.write(self.local_root, "ATT1/DifferentLocalName.pdf", content)
+        attachments = [{
+            "key": "ATT1",
+            "data": {
+                "key": "ATT1",
+                "itemType": "attachment",
+                "contentType": "application/pdf",
+                "filename": "ExpectedName.pdf",
+                "title": "ExpectedName.pdf",
+                "dateModified": "2026-01-01T00:00:00Z",
+            },
+        }]
+        existing = {
+            zsync.normalize_filename("ExpectedName.pdf"): {
+                "original": "ExpectedName.pdf",
+                "key": "ATT1",
+                "dateModified": "2026-01-01T00:00:00Z",
+            }
+        }
+
+        captured_stats = {}
+        orig_finalize = zsync.finalize_execution
+
+        def _capture_finalize(stats, *args, **kwargs):
+            captured_stats.update(stats)
+            return None
+
+        with (
+            patch.object(zsync, "get_latest_pdf_path", wraps=zsync.get_latest_pdf_path) as mock_latest,
+            patch.object(zsync, "finalize_execution", side_effect=_capture_finalize),
+        ):
+            _ = orig_finalize
+            captured = self._run_sync_with_mocks(attachments, existing)
+
+        self.assertEqual(mock_latest.call_count, 1)
+        self.assertEqual(captured["walk_calls"], 1)
+        self.assertEqual(
+            captured["drive_path_index"].get(zsync.normalize_relative_path_key("ExpectedName.pdf")),
+            drive_pdf,
+        )
+        self.assertTrue(os.path.exists(local_renamed))
+
+    def test_caso1_warm_cache_per_pdf_metadata_syscalls_and_drive_stat_reuse(self):
+        num_pdfs = 10
+        attachments = []
+        existing = {}
+        warm_cache = {}
+        drive_paths = set()
+
+        for idx in range(num_pdfs):
+            key = f"ATT{idx:04d}"
+            filename = f"Aligned_{idx:04d}.pdf"
+            content = f"%PDF-1.4 aligned {idx}".encode("utf-8")
+            drive_pdf = self.write(self.drive_root, filename, content)
+            local_pdf = self.write(self.local_root, f"{key}/{filename}", content)
+            drive_paths.add(os.path.abspath(drive_pdf))
+            zsync.compute_sha256(drive_pdf, cache=warm_cache)
+            zsync.compute_sha256(local_pdf, cache=warm_cache)
+            attachments.append({
+                "key": key,
+                "data": {
+                    "key": key,
+                    "itemType": "attachment",
+                    "contentType": "application/pdf",
+                    "filename": filename,
+                    "title": filename,
+                    "dateModified": "2026-01-01T00:00:00Z",
+                },
+            })
+            existing[zsync.normalize_filename(filename)] = {
+                "original": filename,
+                "key": key,
+                "dateModified": "2026-01-01T00:00:00Z",
+            }
+
+        existing_agg = {
+            zsync.normalize_aggressive(info["original"]): info
+            for info in existing.values()
+        }
+        drive_stat_calls = 0
+        local_lstat_calls = 0
+        real_stat = os.stat
+        real_lstat = os.lstat
+        resolved_local_root = os.path.realpath(self.local_root)
+        captured_stats = {}
+
+        def counting_stat(path, *args, **kwargs):
+            nonlocal drive_stat_calls
+            if isinstance(path, (str, os.PathLike)) and os.path.abspath(os.fspath(path)) in drive_paths:
+                drive_stat_calls += 1
+            return real_stat(path, *args, **kwargs)
+
+        def counting_lstat(path, *args, **kwargs):
+            nonlocal local_lstat_calls
+            if isinstance(path, (str, os.PathLike)):
+                p = os.fspath(path)
+                if p.startswith(resolved_local_root + os.sep):
+                    local_lstat_calls += 1
+            return real_lstat(path, *args, **kwargs)
+
+        def capture_finalize(stats, *args, **kwargs):
+            captured_stats.update(stats)
+            return None
+
+        fake_zot = unittest.mock.MagicMock()
+        with ExitStack() as stack:
+            for cm in [
+                patch.object(zsync, "TARGET_FOLDER", self.drive_root),
+                patch.object(zsync, "LOCAL_COPY_DIR", self.local_root),
+                patch.object(zsync, "QUARANTINE_DIR", self.quarantine_root),
+                patch.object(zsync, "HASH_CACHE", warm_cache),
+                patch.object(zsync, "ensure_single_instance"),
+                patch.object(zsync, "purge_quarantine"),
+                patch.object(zsync, "purge_old_logs"),
+                patch.object(zsync, "preflight_checks", return_value=[]),
+                patch.object(zsync, "publish_sync_status"),
+                patch.object(zsync, "preprocess_drive_duplicate_folders"),
+                patch.object(zsync, "check_environment_requirements"),
+                patch.object(zsync, "connect_zotero_client", return_value=fake_zot),
+                patch.object(
+                    zsync,
+                    "collect_all_attachments",
+                    return_value=(attachments, dict(existing), dict(existing_agg)),
+                ),
+                patch.object(zsync, "normalize_standalone_attachment_names", return_value=False),
+                patch.object(zsync, "recognize_standalone_pdf_attachments", return_value=False),
+                patch.object(zsync, "collect_all_bibliographic_items", return_value=[]),
+                patch.object(zsync, "enforce_attachment_metadata_filenames", return_value=False),
+                patch.object(zsync, "fetch_zotero_collections", return_value=[]),
+                patch.object(zsync, "reconcile_collection_folder_renames", return_value=False),
+                patch.object(zsync, "ensure_drive_content_collections", return_value=False),
+                patch.object(zsync, "ensure_unified_vault_collection_directories"),
+                patch.object(zsync, "reconcile_drive_collection_paths"),
+                patch.object(zsync, "ensure_desktop_recognizer_available", return_value=False),
+                patch.object(zsync, "probe_pdf_content_read", return_value=True),
+                patch.object(zsync, "run_safe_bibliographic_duplicate_cleanup", return_value=False),
+                patch.object(zsync, "clear_stale_review_duplicate_tags"),
+                patch.object(zsync, "prune_superseded_collections", return_value=False),
+                patch.object(zsync, "web_cache_enabled", return_value=False),
+                patch.object(zsync, "finalize_execution", side_effect=capture_finalize),
+                patch.object(zsync, "materialize_zotero_attachments_to_drive"),
+            ]:
+                stack.enter_context(cm)
+            mock_latest = stack.enter_context(
+                patch.object(zsync, "get_latest_pdf_path", wraps=zsync.get_latest_pdf_path)
+            )
+            stack.enter_context(patch.object(os, "stat", side_effect=counting_stat))
+            stack.enter_context(patch.object(os, "lstat", side_effect=counting_lstat))
+            zsync.run_sync_mode()
+
+        # All PDFs matched in CASO 1
+        self.assertEqual(captured_stats.get("hash_matches"), num_pdfs)
+        self.assertEqual(captured_stats.get("local_copies"), 0)
+        # Zero fallback scans via get_latest_pdf_path
+        self.assertEqual(mock_latest.call_count, 0)
+        # Exactly 1 Drive os.stat per PDF (during collect_all_pdfs), 0 duplicate Drive stats in compute_sha256
+        self.assertEqual(drive_stat_calls, num_pdfs)
+        # Exactly 2 local os.lstat calls per PDF (key_dir + expected_filename)
+        self.assertEqual(local_lstat_calls, 2 * num_pdfs)
+
 
 if __name__ == "__main__":
     unittest.main()
