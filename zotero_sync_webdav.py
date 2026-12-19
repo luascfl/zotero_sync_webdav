@@ -89,6 +89,28 @@ PROJECT_ENV_FILE = SCRIPT_DIR / ".env"
 env_file_from_env = os.environ.get("ZOTERO_ENV_FILE")
 
 
+def _unescape_env_value(raw_value: str) -> str:
+    """Remove aspas externas e desescapa valores de um arquivo .env."""
+    value = raw_value.strip()
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        inner = value[1:-1]
+        out: list[str] = []
+        i = 0
+        n = len(inner)
+        while i < n:
+            ch = inner[i]
+            if ch == "\\" and i + 1 < n and inner[i + 1] in ("\\", '"', "$", "`"):
+                out.append(inner[i + 1])
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out)
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1]
+    return value
+
+
 def load_env_file(env_path: os.PathLike[str] | str, override: bool = False) -> None:
     """Carrega variáveis de ambiente a partir de um arquivo .env simples."""
     if not env_path:
@@ -103,7 +125,7 @@ def load_env_file(env_path: os.PathLike[str] | str, override: bool = False) -> N
                 continue
             key, _, value = line.partition("=")
             key = key.strip()
-            value = value.strip().strip('"').strip("'")
+            value = _unescape_env_value(value)
             if key and (override or key not in os.environ):
                 os.environ[key] = value
     except OSError as exc:
@@ -4312,6 +4334,9 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
     print(f"\n{'═'*60}\n")
 
 
+_ENV_API_KEY_DISALLOWED_RE = re.compile(r'[\s\x00-\x1f\x7f$`"\'\\;&|<>(){}\[\]*?~!#]')
+
+
 def _sanitize_env_value(value: str) -> str:
     return value.replace("\r", "").replace("\n", "").strip()
 
@@ -4324,10 +4349,35 @@ def write_zotero_env_file(
     library_type: str = "user",
 ) -> Path:
     """Escreve o arquivo zotero_sync.env com permissões restritas (0o700 dir / 0o600 arquivo)."""
+    if "\r" in library_id or "\n" in library_id:
+        raise ValueError("ZOTERO_LIBRARY_ID inválido: deve conter apenas dígitos.")
     clean_lib_id = _sanitize_env_value(library_id)
+    if not re.fullmatch(r"[0-9]+", clean_lib_id):
+        raise ValueError("ZOTERO_LIBRARY_ID inválido: deve conter apenas dígitos.")
+
+    if "\r" in library_type or "\n" in library_type:
+        raise ValueError("ZOTERO_LIBRARY_TYPE inválido: deve ser 'user' ou 'group'.")
     clean_lib_type = _sanitize_env_value(library_type) or "user"
+    if clean_lib_type not in {"user", "group"}:
+        raise ValueError("ZOTERO_LIBRARY_TYPE inválido: deve ser 'user' ou 'group'.")
+
+    if "\r" in api_key or "\n" in api_key:
+        raise ValueError(
+            "ZOTERO_API_KEY inválida: não pode conter quebras de linha, espaços ou metacaracteres de shell."
+        )
     clean_api_key = _sanitize_env_value(api_key)
-    clean_target = _sanitize_env_value(target_folder).replace("\\", "\\\\").replace('"', '\\"')
+    if not clean_api_key or _ENV_API_KEY_DISALLOWED_RE.search(clean_api_key):
+        raise ValueError(
+            "ZOTERO_API_KEY inválida: não pode conter espaços ou metacaracteres de shell."
+        )
+
+    clean_target = (
+        _sanitize_env_value(target_folder)
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+    )
 
     env_content = (
         f"ZOTERO_LIBRARY_ID={clean_lib_id}\n"
@@ -4351,7 +4401,7 @@ def _parse_env_file_values(env_file: Path) -> dict[str, str]:
                 continue
             key, _, value = line.partition("=")
             key = key.strip()
-            value = value.strip().strip('"').strip("'")
+            value = _unescape_env_value(value)
             if key:
                 values[key] = value
     except OSError as exc:
@@ -4370,9 +4420,6 @@ def render_launcher_script(source_script: Path, python_bin: str) -> str:
         "\n"
         'ENV_FILE="$HOME/.config/zotero_sync_webdav/zotero_sync.env"\n'
         '[[ -f "$ENV_FILE" ]] || { echo "Arquivo de configuração não encontrado: $ENV_FILE" >&2; exit 1; }\n'
-        "\n"
-        "# shellcheck disable=SC1090\n"
-        'source "$ENV_FILE"\n'
         "\n"
         f"PYTHON_BIN={quoted_python}\n"
         f"SOURCE_SCRIPT={quoted_script}\n"
@@ -4573,13 +4620,17 @@ def run_setup_autostart_mode(
             return 1
 
         if not dry_run:
-            write_zotero_env_file(
-                env_file=env_file,
-                library_id=lib_id,
-                api_key=api_key,
-                target_folder=target_folder,
-                library_type=lib_type,
-            )
+            try:
+                write_zotero_env_file(
+                    env_file=env_file,
+                    library_id=lib_id,
+                    api_key=api_key,
+                    target_folder=target_folder,
+                    library_type=lib_type,
+                )
+            except ValueError as exc:
+                print(f"Erro: {exc}", file=sys.stderr)
+                return 1
 
     if dry_run:
         print("Simulação (--dry-run): nenhum arquivo ou serviço systemd foi alterado.")
@@ -9665,15 +9716,18 @@ def run_bootstrap() -> None:
             elif not api_key:
                 print("  ✗ ZOTERO_API_KEY é obrigatória.")
             else:
-                write_zotero_env_file(
-                    env_file=env_file,
-                    library_id=lib_id,
-                    api_key=api_key,
-                    target_folder=target,
-                    library_type="user",
-                )
-                print(f"  ✔ Salvo em {env_file}")
-                env_ok = True
+                try:
+                    write_zotero_env_file(
+                        env_file=env_file,
+                        library_id=lib_id,
+                        api_key=api_key,
+                        target_folder=target,
+                        library_type="user",
+                    )
+                    print(f"  ✔ Salvo em {env_file}")
+                    env_ok = True
+                except ValueError as exc:
+                    print(f"  ✗ {exc}")
         except (EOFError, KeyboardInterrupt):
             print("  ✗ Entrada interrompida. Crie manualmente:")
             print(f"    {env_file}")
