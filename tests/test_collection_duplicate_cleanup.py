@@ -329,14 +329,14 @@ class CollectionOccupancyShortCircuitTests(unittest.TestCase):
 
         collections_payload = [
             {**make_collection("OCC", "PastaOcupada"), "meta": {"numItems": 3}},
-            {**make_collection("ZERO_EMPTY", "PastaVaziaZero"), "meta": {"numItems": 0}},
-            {**make_collection("ZERO_STALE", "PastaStaleZero"), "meta": {"numItems": 0}},
-            {**make_collection("ERR_KEY", "PastaErroAPI"), "meta": {"numItems": 0}},
+            {**make_collection("ZEROEMPTY", "PastaVaziaZero"), "meta": {"numItems": 0}},
+            {**make_collection("ZEROSTALE", "PastaStaleZero"), "meta": {"numItems": 0}},
+            {**make_collection("ERRKEY", "PastaErroAPI"), "meta": {"numItems": 0}},
         ]
         zot = DriveFakeZotero(
             collections_payload,
-            nonempty_keys={"ZERO_STALE"},
-            error_keys={"ERR_KEY"},
+            nonempty_keys={"ZEROSTALE"},
+            error_keys={"ERRKEY"},
         )
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -350,7 +350,7 @@ class CollectionOccupancyShortCircuitTests(unittest.TestCase):
             self.assertEqual(skipped, 3)
             self.assertCountEqual(
                 zot.collection_item_calls,
-                [("ZERO_EMPTY", 1), ("ZERO_STALE", 1), ("ERR_KEY", 1)],
+                [("ZEROEMPTY", 1), ("ZEROSTALE", 1), ("ERRKEY", 1)],
             )
             self.assertTrue((root / "PastaOcupada").exists())
             self.assertFalse((root / "PastaVaziaZero").exists())

@@ -190,7 +190,8 @@ class DriveScanTests(unittest.TestCase):
 
         # Copy variants are still checked and normalized when trust_existing=True
         copy_pdf = self.write("A/Cópia de doc3.pdf", b"copy")
-        result_copy = zsync.preprocess_drive_copy_variants([p1, copy_pdf], stats, trust_existing=True)
+        with patch.object(zsync, "TARGET_FOLDER", self.root):
+            result_copy = zsync.preprocess_drive_copy_variants([p1, copy_pdf], stats, trust_existing=True)
         self.assertEqual(result_copy, [p1, os.path.join(self.root, "A", "doc3.pdf")])
         self.assertEqual(stats["preprocessed_drive_copy_variants"], 1)
 
