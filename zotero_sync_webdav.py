@@ -53,7 +53,7 @@ import getpass
 import hashlib
 import heapq
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -5363,10 +5363,10 @@ def _extract_last_modified_version(zot: object) -> int | None:
         raw_version = headers.get('last-modified-version')
     if raw_version is None and hasattr(headers, 'items'):
         for header_name, header_value in headers.items():
-            if str(header_name).lower() == 'last-modified-version':
+            if isinstance(header_name, str) and header_name.lower() == 'last-modified-version':
                 raw_version = header_value
                 break
-    if raw_version is None:
+    if isinstance(raw_version, bool) or not isinstance(raw_version, (int, str)):
         return None
     try:
         return int(raw_version)
@@ -6883,33 +6883,13 @@ def _chunked(items: list, size: int):
         yield items[start : start + effective_size]
 
 
-def _extract_response_library_version(zot: zotero.Zotero) -> int | None:
-    """Extrai o cabeçalho Last-Modified-Version da última resposta HTTP do cliente."""
-    req = getattr(zot, "request", None)
-    headers = getattr(req, "headers", None)
-    if not isinstance(headers, Mapping):
-        return None
-    raw_value = headers.get("last-modified-version")
-    if raw_value is None:
-        for header_name, header_val in headers.items():
-            if isinstance(header_name, str) and header_name.lower() == "last-modified-version":
-                raw_value = header_val
-                break
-    if isinstance(raw_value, bool) or not isinstance(raw_value, (int, str)):
-        return None
-    try:
-        return int(raw_value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _resolve_library_version(
     zot: zotero.Zotero,
     *,
     fallback_fetch: bool = False,
 ) -> int | None:
     """Obtém a versão atual da biblioteca a partir da última resposta ou da API."""
-    version = _extract_response_library_version(zot)
+    version = _extract_last_modified_version(zot)
     if version is not None:
         return version
     if fallback_fetch:
@@ -6969,7 +6949,7 @@ def delete_web_cache_parents_batch(
             try:
                 delete_web_cache_parent(cache_zot, parent)
                 removed_count += 1
-                next_version = _extract_response_library_version(cache_zot)
+                next_version = _extract_last_modified_version(cache_zot)
                 if next_version is not None:
                     library_version = next_version
             except Exception as exc:
@@ -6988,7 +6968,7 @@ def delete_web_cache_parents_batch(
             else:
                 cache_zot.delete_item(chunk)
             removed_count += len(chunk)
-            next_version = _extract_response_library_version(cache_zot)
+            next_version = _extract_last_modified_version(cache_zot)
             if next_version is not None:
                 library_version = next_version
             elif chunk_index + 1 < total_chunks:
@@ -7005,7 +6985,7 @@ def delete_web_cache_parents_batch(
                 try:
                     delete_web_cache_parent(cache_zot, parent)
                     removed_count += 1
-                    next_version = _extract_response_library_version(cache_zot)
+                    next_version = _extract_last_modified_version(cache_zot)
                     if next_version is not None:
                         library_version = next_version
                 except Exception as exc:
