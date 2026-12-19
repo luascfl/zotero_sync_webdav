@@ -406,10 +406,226 @@ class ViewMemoizationAndFlagsTests(LibraryCacheTestCase):
         self.assertNotIn("_timestamp", items[0])
         self.assertNotIn("_parsed_date_added", items[0])
 
-    def test_read_only_with_include_indexes_true_raises_value_error_without_fallback(self):
-        with patch.object(zsync, "collect_all_attachments_full", side_effect=AssertionError("must not fall back")):
-            with self.assertRaises(ValueError):
-                zsync.collect_all_attachments(object(), {}, read_only=True, include_indexes=True)
+    def test_read_only_with_include_indexes_true_succeeds_without_deepcopy_or_mutation(self):
+        library, cache = self.build_with_library()
+        before_items = copy.deepcopy(cache.items)
+        stats_rw = {}
+        stats_ro = {}
+
+        with patch.object(zsync, "get_library_cache", return_value=cache):
+            rw_items, rw_basic, rw_agg = zsync.collect_all_attachments(
+                library, stats_rw, refresh=False, read_only=False, include_indexes=True,
+            )
+            with patch.object(
+                zsync.copy,
+                "deepcopy",
+                side_effect=AssertionError("deepcopy must not be called for read_only=True"),
+            ), patch.object(
+                zsync,
+                "parse_zotero_date",
+                side_effect=AssertionError("parse_zotero_date must not be called by index_attachment_items"),
+            ):
+                ro_items, ro_basic, ro_agg = zsync.collect_all_attachments(
+                    library, stats_ro, refresh=False, read_only=True, include_indexes=True,
+                )
+
+        self.assertEqual([i["key"] for i in ro_items], [i["key"] for i in rw_items])
+        self.assertEqual(ro_basic, rw_basic)
+        self.assertEqual(ro_agg, rw_agg)
+        self.assertIsNot(ro_basic, rw_basic)
+        self.assertIsNot(ro_agg, rw_agg)
+        self.assertEqual(stats_ro["zotero_attachments_scanned"], 2)
+        self.assertEqual(cache.items, before_items)
+        for item in ro_items:
+            self.assertNotIn("_timestamp", item)
+            self.assertNotIn("_parsed_date_added", item)
+
+    def test_rename_helpers_do_not_mutate_cached_items_in_library_cache(self):
+        import hashlib
+
+        class UpdatingFakeLibrary(FakeLibrary):
+            def __init__(self, items=()):
+                super().__init__(items)
+                self.updated = []
+
+            def update_item(self, payload):
+                self.updated.append(copy.deepcopy(payload))
+                return True
+
+        local_dir = os.path.join(self.dir, "storage")
+        drive_dir = os.path.join(self.dir, "drive")
+        os.makedirs(local_dir, exist_ok=True)
+        os.makedirs(drive_dir, exist_ok=True)
+
+        par1 = {
+            "key": "PAR1",
+            "version": 10,
+            "data": {
+                "key": "PAR1",
+                "version": 10,
+                "itemType": "journalArticle",
+                "title": "Study One",
+                "creators": [{"creatorType": "author", "lastName": "Silva"}],
+                "date": "2024",
+                "dateAdded": "2024-01-01T00:00:00Z",
+            },
+        }
+        par2 = {
+            "key": "PAR2",
+            "version": 10,
+            "data": {
+                "key": "PAR2",
+                "version": 10,
+                "itemType": "journalArticle",
+                "title": "Materialized Two",
+                "creators": [{"creatorType": "author", "lastName": "Souza"}],
+                "date": "2025",
+                "dateAdded": "2025-01-01T00:00:00Z",
+            },
+        }
+        att_st = {
+            "key": "ST1",
+            "version": 10,
+            "data": {
+                "key": "ST1",
+                "version": 10,
+                "itemType": "attachment",
+                "contentType": "application/pdf",
+                "linkMode": "imported_file",
+                "title": "Cópia de Standalone.pdf",
+                "filename": "Cópia de Standalone.pdf",
+                "path": "storage:Cópia de Standalone.pdf",
+                "dateAdded": "2025-01-02T00:00:00Z",
+            },
+        }
+        att_mt = {
+            "key": "MT1",
+            "version": 10,
+            "data": {
+                "key": "MT1",
+                "version": 10,
+                "itemType": "attachment",
+                "contentType": "application/pdf",
+                "linkMode": "imported_file",
+                "parentItem": "PAR1",
+                "title": "raw.pdf",
+                "filename": "raw.pdf",
+                "path": "storage:raw.pdf",
+                "dateAdded": "2025-01-03T00:00:00Z",
+            },
+        }
+        att_mz = {
+            "key": "MZ1",
+            "version": 10,
+            "data": {
+                "key": "MZ1",
+                "version": 10,
+                "itemType": "attachment",
+                "contentType": "application/pdf",
+                "linkMode": "imported_file",
+                "parentItem": "PAR2",
+                "title": "raw_mat.pdf",
+                "filename": "raw_mat.pdf",
+                "path": "storage:raw_mat.pdf",
+                "dateAdded": "2025-01-04T00:00:00Z",
+            },
+        }
+
+        library = UpdatingFakeLibrary([par1, par2, att_st, att_mt, att_mz])
+        cache = self.cache(library)
+        cache.refresh()
+        before_snapshot = copy.deepcopy(cache.items)
+
+        os.makedirs(os.path.join(local_dir, "MZ1"), exist_ok=True)
+        mz_content = b"%PDF-1.4 materialized-content"
+        mz_local_path = os.path.join(local_dir, "MZ1", "raw_mat.pdf")
+        mz_drive_path = os.path.join(drive_dir, "raw_mat.pdf")
+        for path in (mz_local_path, mz_drive_path):
+            with open(path, "wb") as handle:
+                handle.write(mz_content)
+        mz_hash = hashlib.sha256(mz_content).hexdigest()
+
+        ro_by_key = {item["key"]: item for item in cache.attachments(read_only=True)}
+        parent_items_by_key = zsync.build_item_by_key(cache.bibliographic_items(read_only=True))
+        stats = {
+            "renamed_local": 0,
+            "renamed_webdav": 0,
+            "canonical_attachment_names": 0,
+            "errors": 0,
+            "mtime_ties": 0,
+            "materialized_from_zotero": 0,
+            "downloaded_from_zotero": 0,
+        }
+
+        with patch.object(zsync, "LOCAL_COPY_DIR", local_dir), \
+                patch.object(zsync, "TARGET_FOLDER", drive_dir), \
+                patch.object(zsync, "_LIBRARY_CACHE", cache):
+            self.assertTrue(zsync.normalize_standalone_attachment_names(library, [ro_by_key["ST1"]], stats))
+            self.assertTrue(
+                zsync.enforce_attachment_metadata_filenames(library, [ro_by_key["MT1"]], parent_items_by_key, stats)
+            )
+            before_materialize_canonical = stats["canonical_attachment_names"]
+            zsync.materialize_zotero_attachments_to_drive(
+                zot=library,
+                attachments=[ro_by_key["MZ1"]],
+                parent_items_by_key=parent_items_by_key,
+                collection_by_key={},
+                drive_name_index={zsync.normalize_filename("raw_mat.pdf"): mz_drive_path},
+                drive_aggressive_index={zsync.normalize_aggressive("raw_mat.pdf"): mz_drive_path},
+                drive_path_index={},
+                drive_path_aggressive_index={},
+                drive_hash_index={
+                    mz_hash: [{
+                        "path": mz_drive_path,
+                        "filename": "raw_mat.pdf",
+                        "mtime": os.path.getmtime(mz_drive_path),
+                    }],
+                },
+                key_to_path={"MZ1": mz_local_path},
+                stats=stats,
+                tie_conflicts=[],
+            )
+            self.assertEqual(stats["canonical_attachment_names"], before_materialize_canonical + 1)
+            # Even a direct call passing a live cache dict must not mutate ZoteroLibraryCache.items
+            self.assertTrue(
+                zsync.update_zotero_attachment_filename(library, "ST1", "DirectRename.pdf", ro_by_key["ST1"])
+            )
+
+        self.assertEqual(cache.items, before_snapshot)
+
+    def test_run_repair_titles_mode_uses_read_only_without_indexes_or_deepcopy(self):
+        import io
+        from contextlib import redirect_stdout
+
+        library, cache = self.build_with_library()
+        recorded_kwargs = []
+        original_collect = zsync.collect_all_attachments
+
+        def spy_collect(*args, **kwargs):
+            recorded_kwargs.append(dict(kwargs))
+            return original_collect(*args, **kwargs)
+
+        with patch.object(zsync, "load_config"), \
+                patch.object(zsync, "check_environment_requirements", return_value=[]), \
+                patch.object(zsync, "connect_zotero_client", return_value=library), \
+                patch.object(zsync, "get_library_cache", return_value=cache), \
+                patch.object(zsync, "collect_all_attachments", side_effect=spy_collect), \
+                patch.object(
+                    zsync.copy,
+                    "deepcopy",
+                    side_effect=AssertionError("deepcopy must not be called in run_repair_titles_mode"),
+                ), \
+                patch.object(
+                    zsync,
+                    "index_attachment_items",
+                    side_effect=AssertionError("index_attachment_items must not be called in run_repair_titles_mode"),
+                ), \
+                patch.object(zsync, "repair_institutional_parent_titles", return_value=[]), \
+                redirect_stdout(io.StringIO()):
+            rc = zsync.run_repair_titles_mode(dry_run=True)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(recorded_kwargs, [{"read_only": True, "include_indexes": False}])
 
     def test_library_health_mode_requests_read_only_view_when_supported(self):
         _, cache = self.build_with_library()
