@@ -6932,6 +6932,30 @@ def delete_web_cache_parent(cache_zot: zotero.Zotero, parent: dict) -> None:
     cache_zot.delete_item(parent)
 
 
+def _delete_single_web_cache_parent(
+    cache_zot: zotero.Zotero,
+    parent: dict,
+    *,
+    library_version: int | None,
+    log_prefix: str,
+) -> tuple[bool, int | None]:
+    """Remove um único pai de cache e retorna (sucesso, library_version atualizado)."""
+    try:
+        delete_web_cache_parent(cache_zot, parent)
+        next_version = _extract_response_library_version(cache_zot)
+        if next_version is not None:
+            library_version = next_version
+        return True, library_version
+    except Exception as exc:
+        logging.error(
+            "[WEB-CACHE] %s key=%s: %s",
+            log_prefix,
+            parent.get("key") if isinstance(parent, dict) else parent,
+            exc,
+        )
+        return False, library_version
+
+
 def delete_web_cache_parents_batch(
     cache_zot: zotero.Zotero,
     parents: list[dict],
@@ -6965,21 +6989,16 @@ def delete_web_cache_parents_batch(
 
     for chunk_index, chunk in enumerate(chunks):
         if len(chunk) == 1:
-            parent = chunk[0]
-            try:
-                delete_web_cache_parent(cache_zot, parent)
+            deleted, library_version = _delete_single_web_cache_parent(
+                cache_zot,
+                chunk[0],
+                library_version=library_version,
+                log_prefix=log_prefix,
+            )
+            if deleted:
                 removed_count += 1
-                next_version = _extract_response_library_version(cache_zot)
-                if next_version is not None:
-                    library_version = next_version
-            except Exception as exc:
+            else:
                 error_count += 1
-                logging.error(
-                    "[WEB-CACHE] %s key=%s: %s",
-                    log_prefix,
-                    parent.get("key") if isinstance(parent, dict) else parent,
-                    exc,
-                )
             continue
 
         try:
@@ -7002,20 +7021,16 @@ def delete_web_cache_parents_batch(
                 batch_exc,
             )
             for parent in chunk:
-                try:
-                    delete_web_cache_parent(cache_zot, parent)
+                deleted, library_version = _delete_single_web_cache_parent(
+                    cache_zot,
+                    parent,
+                    library_version=library_version,
+                    log_prefix=log_prefix,
+                )
+                if deleted:
                     removed_count += 1
-                    next_version = _extract_response_library_version(cache_zot)
-                    if next_version is not None:
-                        library_version = next_version
-                except Exception as exc:
+                else:
                     error_count += 1
-                    logging.error(
-                        "[WEB-CACHE] %s key=%s: %s",
-                        log_prefix,
-                        parent.get("key") if isinstance(parent, dict) else parent,
-                        exc,
-                    )
             if chunk_index + 1 < total_chunks:
                 refreshed = _resolve_library_version(cache_zot, fallback_fetch=True)
                 if refreshed is not None:

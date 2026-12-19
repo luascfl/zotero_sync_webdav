@@ -528,6 +528,89 @@ class WebCacheBatchAndConcurrencyTests(unittest.TestCase):
         self.assertTrue(all(not call["is_batch"] for call in state.delete_calls[1:]))
         self.assertNotIn("STALE0002", state.deleted_keys)
 
+    def test_delete_single_item_succeeds_and_refreshes_library_version(self):
+        stale = _make_stale_parents(1, version=20)
+        state = _CountingFakeZotero(cached_parents=stale, initial_version=20)
+        client = state.make_client()
+
+        removed, errors, final_version = zsync.delete_web_cache_parents_batch(
+            client, stale, last_modified=20
+        )
+
+        self.assertEqual(removed, 1)
+        self.assertEqual(errors, 0)
+        self.assertEqual(final_version, 21)
+        self.assertEqual(len(state.delete_calls), 1)
+        self.assertFalse(state.delete_calls[0]["is_batch"])
+        self.assertEqual(state.deleted_keys, ["STALE0000"])
+
+    def test_delete_single_item_preserves_library_version_when_response_has_none(self):
+        stale = _make_stale_parents(1, version=20)
+        state = _CountingFakeZotero(cached_parents=stale, initial_version=20)
+        client = state.make_client()
+
+        with patch.object(zsync, "_extract_response_library_version", return_value=None):
+            removed, errors, final_version = zsync.delete_web_cache_parents_batch(
+                client, stale, last_modified=20
+            )
+
+        self.assertEqual(removed, 1)
+        self.assertEqual(errors, 0)
+        self.assertEqual(final_version, 20)
+        self.assertEqual(state.deleted_keys, ["STALE0000"])
+
+    def test_delete_single_item_failure_logs_custom_prefix_and_handles_non_dict_parent(self):
+        stale = _make_stale_parents(1, version=20)
+        state = _CountingFakeZotero(
+            cached_parents=stale,
+            initial_version=20,
+            fail_single_delete_keys={"STALE0000"},
+        )
+        client = state.make_client()
+
+        with self.assertLogs(level="ERROR") as logs:
+            removed, errors, final_version = zsync.delete_web_cache_parents_batch(
+                client,
+                stale,
+                last_modified=20,
+                log_prefix="Falha ao limpar pai incompleto",
+            )
+
+        self.assertEqual(removed, 0)
+        self.assertEqual(errors, 1)
+        self.assertEqual(final_version, 20)
+        self.assertEqual(state.deleted_keys, [])
+        self.assertTrue(
+            any(
+                "[WEB-CACHE] Falha ao limpar pai incompleto key=STALE0000: "
+                "Simulated single delete failure for STALE0000" in msg
+                for msg in logs.output
+            )
+        )
+
+        class _FailingNonDictClient:
+            def delete_item(self, payload):
+                raise RuntimeError("non-dict boom")
+
+        with self.assertLogs(level="ERROR") as non_dict_logs:
+            removed, errors, final_version = zsync.delete_web_cache_parents_batch(
+                _FailingNonDictClient(),
+                ["RAW_KEY_123"],
+                last_modified=20,
+                log_prefix="Falha ao limpar pai incompleto",
+            )
+
+        self.assertEqual(removed, 0)
+        self.assertEqual(errors, 1)
+        self.assertEqual(final_version, 20)
+        self.assertTrue(
+            any(
+                "[WEB-CACHE] Falha ao limpar pai incompleto key=RAW_KEY_123: non-dict boom"
+                in msg
+                for msg in non_dict_logs.output
+            )
+        )
+
     def test_create_batching_chunks_50_passes_timeout_and_records_partial_failures(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             candidates = _make_candidates(100, Path(temp_dir))
