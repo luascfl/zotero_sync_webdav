@@ -60,7 +60,7 @@ Duplicatas e arquivos removidos nunca são apagados de imediato. O arquivo vai p
 python3 zotero_sync_webdav.py                      # sincronização principal
 python3 zotero_sync_webdav.py diagnostico          # diagnóstico
 python3 zotero_sync_webdav.py duplicatas-relatorio # relatório de duplicatas, só leitura
-python3 zotero_sync_webdav.py remove-duplicatas    # simulação; --executar move para a lixeira
+python3 zotero_sync_webdav.py remove-duplicatas    # simulação; --apply move para a lixeira
 python3 zotero_sync_webdav.py setup-autostart      # launcher, timer e watcher systemd
 ZOTERO_FOLDER_SYNC_DRY_RUN=1 python3 zotero_sync_webdav.py sync
 ```
