@@ -517,12 +517,13 @@ class BibliographicMatchingTests(unittest.TestCase):
             stats = {"pruned_drive_duplicates": 0, "renamed_webdav": 0}
             duplicate_hash = zsync.compute_sha256(str(duplicate), cache={})
 
-            result = zsync.enforce_drive_canonical_name(
-                str(duplicate),
-                canonical.name,
-                duplicate_hash,
-                stats,
-            )
+            with unittest.mock.patch.object(zsync, "TARGET_FOLDER", temp_dir):
+                result = zsync.enforce_drive_canonical_name(
+                    str(duplicate),
+                    canonical.name,
+                    duplicate_hash,
+                    stats,
+                )
 
             self.assertEqual(Path(result), canonical)
             self.assertTrue(canonical.exists())
@@ -537,12 +538,13 @@ class BibliographicMatchingTests(unittest.TestCase):
             stats = {"pruned_drive_duplicates": 0, "renamed_webdav": 0}
             duplicate_hash = zsync.compute_sha256(str(duplicate), cache={})
 
-            result = zsync.enforce_drive_canonical_name(
-                str(duplicate),
-                "Arquivo X.pdf",
-                duplicate_hash,
-                stats,
-            )
+            with unittest.mock.patch.object(zsync, "TARGET_FOLDER", temp_dir):
+                result = zsync.enforce_drive_canonical_name(
+                    str(duplicate),
+                    "Arquivo X.pdf",
+                    duplicate_hash,
+                    stats,
+                )
 
             self.assertEqual(Path(result), folder / "Arquivo X.pdf")
             self.assertTrue((folder / "Arquivo X.pdf").exists())
@@ -681,7 +683,7 @@ class BibliographicMatchingTests(unittest.TestCase):
             duplicate_hash = zsync.compute_sha256(str(duplicate), cache={})
             drive_scan = unittest.mock.MagicMock()
 
-            with self.assertLogs(level="INFO") as logs:
+            with unittest.mock.patch.object(zsync, "TARGET_FOLDER", temp_dir), self.assertLogs(level="INFO") as logs:
                 new_path, new_name = zsync._canonicalize_caso3_drive_file(
                     str(duplicate),
                     duplicate.name,
@@ -739,7 +741,8 @@ class BibliographicMatchingTests(unittest.TestCase):
                 "preprocessed_drive_copy_variants": 0,
                 "blocked_drive_copy_variants": 0,
             }
-            result = zsync.preprocess_drive_copy_variants([str(duplicate)], stats)
+            with unittest.mock.patch.object(zsync, "TARGET_FOLDER", temp_dir):
+                result = zsync.preprocess_drive_copy_variants([str(duplicate)], stats)
 
             self.assertEqual(result, [str(folder / "Arquivo X.pdf")])
             self.assertTrue((folder / "Arquivo X.pdf").exists())
@@ -759,7 +762,8 @@ class BibliographicMatchingTests(unittest.TestCase):
                 "preprocessed_drive_copy_variants": 0,
                 "blocked_drive_copy_variants": 0,
             }
-            result = zsync.preprocess_drive_copy_variants([str(duplicate)], stats)
+            with unittest.mock.patch.object(zsync, "TARGET_FOLDER", temp_dir):
+                result = zsync.preprocess_drive_copy_variants([str(duplicate)], stats)
 
             self.assertEqual(result, [str(duplicate)])
             self.assertTrue(duplicate.exists())
