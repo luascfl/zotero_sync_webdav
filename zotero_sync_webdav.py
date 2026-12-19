@@ -4339,6 +4339,192 @@ def write_zotero_env_file(
     return env_file
 
 
+def _is_interactive_stdin() -> bool:
+    """Retorna True quando sys.stdin é um TTY interativo."""
+    return sys.stdin is not None and bool(getattr(sys.stdin, "isatty", lambda: False)())
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    """Remove qualquer ocorrência literal do segredo antes de exibir mensagens de erro."""
+    if secret and secret in text:
+        return text.replace(secret, "***")
+    return text
+
+
+def _prompt_yes_no(prompt: str, *, default: bool = False) -> bool:
+    """Solicita confirmação sim/não no terminal."""
+    answer = _sanitize_env_value(input(prompt)).lower()
+    if not answer:
+        return default
+    return answer in ("s", "sim", "y", "yes")
+
+
+def _resolve_config_env_values(
+    *,
+    home_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> tuple[dict[str, str], Path | None]:
+    """Resolve variáveis de configuração usando a mesma precedência de load_config().
+
+    Precedência (sem mutar os.environ):
+    1. Se ZOTERO_ENV_FILE estiver definido, ele sobrescreve valores do ambiente.
+    2. Caso contrário, ~/.config/zotero_sync_webdav/zotero_sync.env sobrescreve o ambiente,
+       e o .env local do projeto preenche apenas chaves ainda ausentes.
+    """
+    home = Path(home_dir) if home_dir is not None else Path.home()
+    working_dir = Path(cwd) if cwd is not None else Path.cwd()
+    config_env = home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+    local_env = working_dir / ".env"
+
+    env_keys = (
+        "ZOTERO_LIBRARY_ID",
+        "ZOTERO_LIBRARY_TYPE",
+        "ZOTERO_API_KEY",
+        "ZOTERO_SYNC_TARGET_FOLDER",
+    )
+    values: dict[str, str] = {}
+    for key in env_keys:
+        raw = _sanitize_env_value(os.environ.get(key, ""))
+        if raw:
+            values[key] = raw
+
+    active_source: Path | None = None
+    explicit_env_raw = _sanitize_env_value(os.environ.get("ZOTERO_ENV_FILE", ""))
+    if explicit_env_raw:
+        explicit_env = Path(explicit_env_raw).expanduser()
+        if explicit_env.is_file():
+            active_source = explicit_env
+            for key, val in _parse_env_file_values(explicit_env).items():
+                values[key] = _sanitize_env_value(val)
+        return values, active_source
+
+    if config_env.is_file():
+        active_source = config_env
+        for key, val in _parse_env_file_values(config_env).items():
+            values[key] = _sanitize_env_value(val)
+
+    fallback_candidates: list[Path] = []
+    if local_env.is_file():
+        fallback_candidates.append(local_env)
+    if PROJECT_ENV_FILE.is_file():
+        try:
+            same_as_local = local_env.is_file() and PROJECT_ENV_FILE.resolve() == local_env.resolve()
+        except OSError:
+            same_as_local = False
+        if not same_as_local:
+            fallback_candidates.append(PROJECT_ENV_FILE)
+
+    for candidate in fallback_candidates:
+        if active_source is None:
+            active_source = candidate
+        for key, val in _parse_env_file_values(candidate).items():
+            clean_val = _sanitize_env_value(val)
+            if clean_val and not values.get(key):
+                values[key] = clean_val
+
+    return values, active_source
+
+
+def _validate_zotero_credentials(
+    library_id: str,
+    library_type: str,
+    api_key: str,
+) -> tuple[bool, str]:
+    """Valida credenciais via pyzotero.zotero.Zotero.key_info() sem expor a chave."""
+    clean_lib_id = _sanitize_env_value(library_id)
+    clean_lib_type = _sanitize_env_value(library_type) or "user"
+    clean_api_key = _sanitize_env_value(api_key)
+    if not clean_lib_id or not clean_api_key:
+        return False, "ZOTERO_LIBRARY_ID ou ZOTERO_API_KEY vazios"
+    try:
+        from pyzotero import zotero as _z
+
+        prev_level = logging.getLogger().getEffectiveLevel()
+        logging.getLogger().setLevel(logging.WARNING)
+        try:
+            _zot = _z.Zotero(clean_lib_id, clean_lib_type, clean_api_key)
+            _zot.key_info()
+        finally:
+            logging.getLogger().setLevel(prev_level)
+        return True, ""
+    except Exception as exc:
+        return False, _redact_secret(str(exc), clean_api_key)
+
+
+def _prompt_and_validate_bootstrap_credentials(
+    *,
+    env_file: Path,
+    default_target_folder: str,
+    default_library_type: str = "user",
+    can_validate_api: bool = True,
+) -> tuple[bool, bool, dict[str, str]]:
+    """Solicita, valida via API Zotero e salva credenciais em env_file com retry inline.
+
+    Retorna (saved_ok, api_validated, saved_values).
+    """
+    if not _is_interactive_stdin():
+        print("  ✗ Terminal não interativo: não é possível solicitar credenciais.")
+        print("    Crie ou edite o arquivo manualmente e rode bootstrap novamente:")
+        print(f"    {env_file}")
+        return False, False, {}
+
+    if not can_validate_api:
+        print("  ✗ pyzotero não está instalado; instale as dependências Python antes de validar credenciais.")
+        return False, False, {}
+
+    clean_lib_type = _sanitize_env_value(default_library_type) or "user"
+    while True:
+        try:
+            lib_id = _sanitize_env_value(input("    ZOTERO_LIBRARY_ID (número): "))
+            if not lib_id:
+                print("  ✗ ZOTERO_LIBRARY_ID é obrigatório.")
+                if not _prompt_yes_no("  Tentar novamente? [s/N]: ", default=False):
+                    return False, False, {}
+                continue
+
+            api_key = _sanitize_env_value(_prompt_secret("    ZOTERO_API_KEY: "))
+            if not api_key:
+                print("  ✗ ZOTERO_API_KEY é obrigatória.")
+                if not _prompt_yes_no("  Tentar novamente? [s/N]: ", default=False):
+                    return False, False, {}
+                continue
+
+            target = _sanitize_env_value(
+                input(f"    Pasta de sync [{default_target_folder}]: ")
+            ) or default_target_folder
+
+            ok, err_msg = _validate_zotero_credentials(lib_id, clean_lib_type, api_key)
+            if ok:
+                write_zotero_env_file(
+                    env_file=env_file,
+                    library_id=lib_id,
+                    api_key=api_key,
+                    target_folder=target,
+                    library_type=clean_lib_type,
+                )
+                print(f"  ✔ Credenciais validadas e salvas em {env_file}")
+                return (
+                    True,
+                    True,
+                    {
+                        "ZOTERO_LIBRARY_ID": lib_id,
+                        "ZOTERO_LIBRARY_TYPE": clean_lib_type,
+                        "ZOTERO_API_KEY": api_key,
+                        "ZOTERO_SYNC_TARGET_FOLDER": target,
+                    },
+                )
+
+            print(f"  ✗ Falha na validação das credenciais: {err_msg}")
+            print("    Nenhum arquivo de configuração foi gravado ou alterado.")
+            if not _prompt_yes_no("  Tentar novamente? [s/N]: ", default=False):
+                return False, False, {}
+        except (EOFError, KeyboardInterrupt):
+            print()
+            print("  ✗ Entrada interrompida. Crie ou edite manualmente:")
+            print(f"    {env_file}")
+            return False, False, {}
+
+
 def _parse_env_file_values(env_file: Path) -> dict[str, str]:
     """Lê pares chave=valor de um arquivo .env sem modificar os.environ."""
     values: dict[str, str] = {}
@@ -4546,24 +4732,37 @@ def run_setup_autostart_mode(
             )
             return 1
     else:
-        lib_id = _sanitize_env_value(os.environ.get("ZOTERO_LIBRARY_ID", ""))
-        lib_type = _sanitize_env_value(os.environ.get("ZOTERO_LIBRARY_TYPE", "user")) or "user"
-        api_key = _sanitize_env_value(os.environ.get("ZOTERO_API_KEY", ""))
-        target_folder = _sanitize_env_value(os.environ.get("ZOTERO_SYNC_TARGET_FOLDER", ""))
+        resolved_values, _ = _resolve_config_env_values(home_dir=home)
+        lib_id = _sanitize_env_value(resolved_values.get("ZOTERO_LIBRARY_ID", ""))
+        lib_type = _sanitize_env_value(resolved_values.get("ZOTERO_LIBRARY_TYPE", "user")) or "user"
+        api_key = _sanitize_env_value(resolved_values.get("ZOTERO_API_KEY", ""))
+        target_folder = _sanitize_env_value(resolved_values.get("ZOTERO_SYNC_TARGET_FOLDER", ""))
 
-        try:
-            if not lib_id:
-                lib_id = _sanitize_env_value(input("ZOTERO_LIBRARY_ID (número): "))
-            if not api_key:
-                api_key = _sanitize_env_value(_prompt_secret("ZOTERO_API_KEY: "))
-            if not target_folder:
-                entered_target = _sanitize_env_value(
-                    input(f"Pasta de sync [{default_drive_path}]: ")
+        needs_prompt = not lib_id or not api_key or not target_folder
+        if needs_prompt and not _is_interactive_stdin():
+            if not lib_id or not api_key:
+                print(
+                    "Erro: Terminal não interativo e credenciais ausentes. "
+                    f"Defina ZOTERO_LIBRARY_ID e ZOTERO_API_KEY em {env_file} ou .env.",
+                    file=sys.stderr,
                 )
-                target_folder = entered_target or str(default_drive_path)
-        except (EOFError, KeyboardInterrupt):
-            print("Erro: Entrada interrompida ao configurar credenciais.", file=sys.stderr)
-            return 1
+                return 1
+            if not target_folder:
+                target_folder = str(default_drive_path)
+        elif needs_prompt:
+            try:
+                if not lib_id:
+                    lib_id = _sanitize_env_value(input("ZOTERO_LIBRARY_ID (número): "))
+                if not api_key:
+                    api_key = _sanitize_env_value(_prompt_secret("ZOTERO_API_KEY: "))
+                if not target_folder:
+                    entered_target = _sanitize_env_value(
+                        input(f"Pasta de sync [{default_drive_path}]: ")
+                    )
+                    target_folder = entered_target or str(default_drive_path)
+            except (EOFError, KeyboardInterrupt):
+                print("Erro: Entrada interrompida ao configurar credenciais.", file=sys.stderr)
+                return 1
 
         if not lib_id:
             print("Erro: ZOTERO_LIBRARY_ID é obrigatório.", file=sys.stderr)
@@ -9562,13 +9761,19 @@ def run_obsidian_setup_mode(args: argparse.Namespace) -> None:
         )
 
 
-def run_bootstrap() -> None:
+def run_bootstrap() -> int:
     """Configura um PC Linux novo para sync automático do Zotero."""
     import importlib
 
     script_path = Path(__file__).resolve()
-    config_dir = Path.home() / ".config" / "zotero_sync_webdav"
+    home_dir = Path.home()
+    config_dir = home_dir / ".config" / "zotero_sync_webdav"
     env_file = config_dir / "zotero_sync.env"
+    default_drive_path = home_dir / "Google Drive" / "zoterodb"
+    env_values, active_env_source = _resolve_config_env_values(home_dir=home_dir)
+    configured_lib_type = _sanitize_env_value(env_values.get("ZOTERO_LIBRARY_TYPE", "user")) or "user"
+    configured_target_raw = _sanitize_env_value(env_values.get("ZOTERO_SYNC_TARGET_FOLDER", ""))
+    drive_path = Path(resolve_target_folder(configured_target_raw)) if configured_target_raw else default_drive_path
 
     print("=" * 60)
     print("  BOOTSTRAP — Zotero Sync WebDAV")
@@ -9634,7 +9839,6 @@ def run_bootstrap() -> None:
         print("    1. rclone config  (criar remote 'Google Drive:')")
         print("    2. Criar ~/.config/systemd/user/rclone-google-drive.service")
         print("    3. systemctl --user enable --now rclone-google-drive.service")
-    drive_path = Path.home() / "Google Drive" / "zoterodb"
     if drive_path.is_dir():
         print(f"  ✔ Pasta do drive: {drive_path}")
     else:
@@ -9644,67 +9848,92 @@ def run_bootstrap() -> None:
     # --- Step 4: .env / credentials ---
     print("4/6  Credenciais Zotero (.env)")
     print("-" * 40)
-    env_ok = True
-    if env_file.is_file():
-        print(f"  ✔ {env_file}")
-    elif Path(".env").is_file():
-        print("  ✔ .env local (projeto)")
+    env_ok = False
+    api_ok = False
+    validated_in_step4 = False
+    if active_env_source is not None:
+        if active_env_source == env_file:
+            print(f"  ✔ {env_file}")
+        elif active_env_source == Path.cwd() / ".env":
+            print("  ✔ .env local (projeto)")
+        else:
+            print(f"  ✔ {active_env_source}")
+        env_ok = True
     else:
-        env_ok = False
         print("  ✗ Nenhum .env encontrado")
         print()
-        print("  Criando .env interativamente...")
-        try:
-            lib_id = _sanitize_env_value(input("    ZOTERO_LIBRARY_ID (número): "))
-            api_key = _sanitize_env_value(_prompt_secret("    ZOTERO_API_KEY: "))
-            target = _sanitize_env_value(
-                input(f"    Pasta de sync [{drive_path}]: ")
-            ) or str(drive_path)
-            if not lib_id:
-                print("  ✗ ZOTERO_LIBRARY_ID é obrigatório.")
-            elif not api_key:
-                print("  ✗ ZOTERO_API_KEY é obrigatória.")
-            else:
-                write_zotero_env_file(
-                    env_file=env_file,
-                    library_id=lib_id,
-                    api_key=api_key,
-                    target_folder=target,
-                    library_type="user",
-                )
-                print(f"  ✔ Salvo em {env_file}")
-                env_ok = True
-        except (EOFError, KeyboardInterrupt):
-            print("  ✗ Entrada interrompida. Crie manualmente:")
-            print(f"    {env_file}")
+        if _is_interactive_stdin():
+            print("  Criando .env interativamente...")
+        saved_ok, validated_ok, new_values = _prompt_and_validate_bootstrap_credentials(
+            env_file=env_file,
+            default_target_folder=str(drive_path),
+            default_library_type=configured_lib_type,
+            can_validate_api="pyzotero" not in missing_py,
+        )
+        if saved_ok:
+            env_ok = True
+            api_ok = validated_ok
+            validated_in_step4 = validated_ok
+            env_values.update(new_values)
+            active_env_source = env_file
+            configured_lib_type = new_values.get("ZOTERO_LIBRARY_TYPE", configured_lib_type)
+            if new_values.get("ZOTERO_SYNC_TARGET_FOLDER"):
+                drive_path = Path(resolve_target_folder(new_values["ZOTERO_SYNC_TARGET_FOLDER"]))
     print()
 
     # --- Step 5: Validate Zotero API connection ---
     print("5/6  Conexão com Zotero API")
     print("-" * 40)
-    api_ok = False
-    if env_ok and not missing_py:
-        try:
-            from dotenv import load_dotenv as _ld
-            _ld(str(env_file) if env_file.is_file() else ".env", override=True)
-            from pyzotero import zotero as _z
-            _lib = os.environ.get("ZOTERO_LIBRARY_ID", "")
-            _key = os.environ.get("ZOTERO_API_KEY", "")
-            if _lib and _key:
-                # Silence httpx debug logs for the connection test
-                prev_level = logging.getLogger().getEffectiveLevel()
-                logging.getLogger().setLevel(logging.WARNING)
-                try:
-                    _zot = _z.Zotero(_lib, "user", _key)
-                    _zot.key_info()
-                finally:
-                    logging.getLogger().setLevel(prev_level)
-                print(f"  ✔ Conectado à biblioteca {_lib}")
+    if validated_in_step4 and api_ok:
+        _lib = _sanitize_env_value(env_values.get("ZOTERO_LIBRARY_ID", ""))
+        _lib_type = _sanitize_env_value(env_values.get("ZOTERO_LIBRARY_TYPE", configured_lib_type)) or "user"
+        print(f"  ✔ Conectado à biblioteca {_lib} ({_lib_type})")
+    elif env_ok and not missing_py:
+        _lib = _sanitize_env_value(env_values.get("ZOTERO_LIBRARY_ID", ""))
+        _lib_type = _sanitize_env_value(env_values.get("ZOTERO_LIBRARY_TYPE", configured_lib_type)) or "user"
+        _key = _sanitize_env_value(env_values.get("ZOTERO_API_KEY", ""))
+        if _lib and _key:
+            ok, err_msg = _validate_zotero_credentials(_lib, _lib_type, _key)
+            if ok:
+                print(f"  ✔ Conectado à biblioteca {_lib} ({_lib_type})")
                 api_ok = True
             else:
-                print("  ✗ ZOTERO_LIBRARY_ID ou ZOTERO_API_KEY vazios")
-        except Exception as exc:
-            print(f"  ✗ Falha na conexão: {exc}")
+                print(f"  ✗ Falha na conexão: {err_msg}")
+        else:
+            print("  ✗ ZOTERO_LIBRARY_ID ou ZOTERO_API_KEY vazios")
+
+        if not api_ok:
+            broken_path = active_env_source or env_file
+            print(f"    Arquivo de configuração atual: {broken_path}")
+            if _is_interactive_stdin():
+                try:
+                    wants_repair = _prompt_yes_no(
+                        "  Deseja atualizar as credenciais agora? [s/N]: ",
+                        default=False,
+                    )
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    wants_repair = False
+                if wants_repair:
+                    saved_ok, validated_ok, new_values = _prompt_and_validate_bootstrap_credentials(
+                        env_file=env_file,
+                        default_target_folder=str(drive_path),
+                        default_library_type=_lib_type,
+                        can_validate_api=True,
+                    )
+                    if saved_ok and validated_ok:
+                        api_ok = True
+                        env_ok = True
+                        env_values.update(new_values)
+                        active_env_source = env_file
+                        print(
+                            f"  ✔ Conectado à biblioteca {new_values['ZOTERO_LIBRARY_ID']} "
+                            f"({new_values['ZOTERO_LIBRARY_TYPE']})"
+                        )
+            else:
+                print(
+                    f"    Edite {broken_path} com credenciais válidas e rode bootstrap novamente."
+                )
     else:
         print("  ⏭️  Pulando (dependências ou .env ausentes)")
     print()
@@ -9760,6 +9989,7 @@ def run_bootstrap() -> None:
     else:
         print("  ⚠️  Há itens pendentes acima. Resolva e rode bootstrap novamente.")
     print("=" * 60)
+    return 0 if all_ok else 1
 def add_dry_run_apply_flags(
     subparser: argparse.ArgumentParser,
     *,
@@ -11642,8 +11872,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == 'reparar-titulos':
         return run_repair_titles_mode(dry_run=resolve_cli_dry_run(args))
     if args.command == 'bootstrap':
-        run_bootstrap()
-        return
+        return run_bootstrap()
     if args.command == 'watch-zotero':
         run_zotero_open_watch()
         return

@@ -19,10 +19,15 @@ class BootstrapTests(unittest.TestCase):
         *,
         fake_home: Path,
         fake_cwd: Path,
-        inputs: list[str],
-        api_key: str,
+        inputs: list[str] | object = (),
+        api_key: str = "secret-key",
+        api_keys: list[str] | None = None,
         timer_post_install: str = "active",
         watcher_post_install: str = "enabled",
+        zotero_key_info_side_effect=None,
+        is_tty: bool = True,
+        env_overrides: dict[str, str] | None = None,
+        via_main: bool = False,
     ) -> str:
         installed = {"done": False}
 
@@ -62,27 +67,53 @@ class BootstrapTests(unittest.TestCase):
             return None
 
         fake_zot_instance = MagicMock()
-        fake_zot_instance.key_info.return_value = {"key": api_key}
+        if zotero_key_info_side_effect is not None:
+            fake_zot_instance.key_info.side_effect = zotero_key_info_side_effect
+        else:
+            fake_zot_instance.key_info.return_value = {"key": api_key}
 
         buf = io.StringIO()
         fake_tty = io.StringIO()
-        fake_tty.isatty = lambda: True  # type: ignore[method-assign]
+        fake_tty.isatty = lambda: is_tty  # type: ignore[method-assign]
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("ZOTERO_", "ZSW_"))
+        }
+        if env_overrides:
+            clean_env.update(env_overrides)
+
+        getpass_kwargs = (
+            {"side_effect": list(api_keys)} if api_keys is not None else {"return_value": api_key}
+        )
+        input_kwargs = (
+            {"side_effect": inputs}
+            if callable(inputs) or isinstance(inputs, (list, tuple, BaseException))
+            else {"side_effect": list(inputs)}
+        )
+
         old_cwd = os.getcwd()
         try:
             os.chdir(fake_cwd)
             with (
+                patch.dict(os.environ, clean_env, clear=True),
                 patch.object(Path, "home", return_value=fake_home),
                 patch.object(zsync.sys, "stdin", fake_tty),
                 patch.object(zsync.shutil, "which", side_effect=fake_which),
                 patch.object(zsync.subprocess, "run", side_effect=fake_subprocess_run),
-                patch("builtins.input", side_effect=inputs),
-                patch.object(zsync.getpass, "getpass", return_value=api_key) as mock_getpass,
-                patch("pyzotero.zotero.Zotero", return_value=fake_zot_instance),
+                patch("builtins.input", **input_kwargs) as mock_input,
+                patch.object(zsync.getpass, "getpass", **getpass_kwargs) as mock_getpass,
+                patch("pyzotero.zotero.Zotero", return_value=fake_zot_instance) as mock_zotero_cls,
                 patch.object(zsync, "stage_desktop_recognizer_assets"),
                 contextlib.redirect_stdout(buf),
             ):
-                zsync.run_bootstrap()
+                rc = zsync.main(["bootstrap"]) if via_main else zsync.run_bootstrap()
+                self._last_rc = rc
                 self._last_getpass_mock = mock_getpass
+                self._last_input_mock = mock_input
+                self._last_zotero_cls_mock = mock_zotero_cls
+                self._last_zotero_instance = fake_zot_instance
         finally:
             os.chdir(old_cwd)
         return buf.getvalue()
@@ -188,6 +219,386 @@ class BootstrapTests(unittest.TestCase):
     def test_no_hardcoded_personal_library_id_in_source(self):
         source = Path(zsync.__file__).read_text(encoding="utf-8")
         self.assertNotIn("10830189", source)
+
+    def test_bootstrap_invalid_credentials_do_not_persist_and_redact_api_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            (fake_home / "Google Drive" / "zoterodb").mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            bad_key = "LEAK_TEST_SECRET_KEY_999"
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=["5551234", "", "n"],
+                api_key=bad_key,
+                zotero_key_info_side_effect=RuntimeError(f"403 Forbidden for key {bad_key}"),
+            )
+
+            self.assertEqual(self._last_rc, 1)
+            self.assertNotIn(bad_key, output)
+            self.assertIn("Falha na validação das credenciais", output)
+            self.assertIn("Há itens pendentes acima", output)
+            self.assertFalse(
+                (fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env").exists()
+            )
+            self.assertFalse((fake_cwd / ".env").exists())
+
+    def test_bootstrap_inline_retry_recovers_writes_0600_and_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            drive_dir = fake_home / "Google Drive" / "zoterodb"
+            drive_dir.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=[
+                    "5551234",  # attempt 1 library id
+                    "",         # attempt 1 target folder
+                    "s",        # retry? yes
+                    "5559999",  # attempt 2 library id
+                    "",         # attempt 2 target folder
+                ],
+                api_keys=["bad-secret-key", "good-secret-key"],
+                zotero_key_info_side_effect=[
+                    RuntimeError("403 Unauthorized: bad-secret-key"),
+                    {"key": "good-secret-key"},
+                ],
+            )
+
+            self.assertEqual(self._last_rc, 0)
+            self.assertEqual(self._last_getpass_mock.call_count, 2)
+            self.assertNotIn("bad-secret-key", output)
+            self.assertNotIn("good-secret-key", output)
+            self.assertIn("Tudo configurado!", output)
+
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            self.assertTrue(env_file.is_file())
+            self.assertEqual(stat.S_IMODE(os.stat(env_file).st_mode), 0o600)
+            env_text = env_file.read_text(encoding="utf-8")
+            self.assertIn("ZOTERO_LIBRARY_ID=5559999", env_text)
+            self.assertIn("ZOTERO_API_KEY=good-secret-key", env_text)
+
+    def test_bootstrap_repairs_broken_existing_config_inline_on_tty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            drive_dir = fake_home / "Google Drive" / "zoterodb"
+            drive_dir.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            zsync.write_zotero_env_file(
+                env_file=env_file,
+                library_id="111111",
+                api_key="old-broken-key",
+                target_folder=str(drive_dir),
+                library_type="user",
+            )
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=[
+                    "s",        # repair existing broken config? yes
+                    "222222",   # new library id
+                    "",         # keep default target folder
+                ],
+                api_key="repaired-valid-key",
+                zotero_key_info_side_effect=[
+                    RuntimeError("403 Invalid key old-broken-key"),
+                    {"key": "repaired-valid-key"},
+                ],
+            )
+
+            self.assertEqual(self._last_rc, 0)
+            self.assertNotIn("old-broken-key", output)
+            self.assertNotIn("repaired-valid-key", output)
+            self.assertIn("Tudo configurado!", output)
+            env_text = env_file.read_text(encoding="utf-8")
+            self.assertIn("ZOTERO_LIBRARY_ID=222222", env_text)
+            self.assertIn("ZOTERO_API_KEY=repaired-valid-key", env_text)
+            self.assertEqual(stat.S_IMODE(os.stat(env_file).st_mode), 0o600)
+
+    def test_bootstrap_keeps_existing_config_untouched_when_repair_declined_or_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            drive_dir = fake_home / "Google Drive" / "zoterodb"
+            drive_dir.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            zsync.write_zotero_env_file(
+                env_file=env_file,
+                library_id="111111",
+                api_key="original-broken-key",
+                target_folder=str(drive_dir),
+            )
+            original_content = env_file.read_text(encoding="utf-8")
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=["n"],  # decline repair
+                zotero_key_info_side_effect=RuntimeError("403 Invalid key"),
+            )
+
+            self.assertEqual(self._last_rc, 1)
+            self.assertEqual(env_file.read_text(encoding="utf-8"), original_content)
+            self.assertIn(str(env_file), output)
+            self.assertIn("Há itens pendentes acima", output)
+
+    def test_bootstrap_non_interactive_broken_config_does_not_prompt_and_returns_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            drive_dir = fake_home / "Google Drive" / "zoterodb"
+            drive_dir.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            zsync.write_zotero_env_file(
+                env_file=env_file,
+                library_id="111111",
+                api_key="broken-key",
+                target_folder=str(drive_dir),
+            )
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=AssertionError("input() must not be called in non-interactive mode"),
+                is_tty=False,
+                zotero_key_info_side_effect=RuntimeError("403 Forbidden"),
+            )
+
+            self.assertEqual(self._last_rc, 1)
+            self._last_input_mock.assert_not_called()
+            self.assertIn(str(env_file), output)
+            self.assertIn("Há itens pendentes acima", output)
+
+    def test_bootstrap_uses_group_library_type_and_custom_target_folder_from_project_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            custom_sync_dir = fake_cwd / "custom_sync_folder"
+            fake_home.mkdir(parents=True)
+            custom_sync_dir.mkdir(parents=True)
+
+            local_env = fake_cwd / ".env"
+            local_env.write_text(
+                "ZOTERO_LIBRARY_ID=777888\n"
+                "ZOTERO_LIBRARY_TYPE=group\n"
+                "ZOTERO_API_KEY=group-secret-key\n"
+                f'ZOTERO_SYNC_TARGET_FOLDER="{custom_sync_dir}"\n',
+                encoding="utf-8",
+            )
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=AssertionError("input() should not be called when project .env is complete"),
+                api_key="group-secret-key",
+            )
+
+            self.assertEqual(self._last_rc, 0)
+            self._last_input_mock.assert_not_called()
+            self._last_zotero_cls_mock.assert_called_once_with(
+                "777888", "group", "group-secret-key"
+            )
+            self.assertIn(f"✔ Pasta do drive: {custom_sync_dir}", output)
+            self.assertIn("Tudo configurado!", output)
+
+            # Step 6 handoff via setup-autostart should have written zotero_sync.env preserving group type
+            config_env = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            self.assertTrue(config_env.is_file())
+            self.assertEqual(stat.S_IMODE(os.stat(config_env).st_mode), 0o600)
+            config_text = config_env.read_text(encoding="utf-8")
+            self.assertIn("ZOTERO_LIBRARY_ID=777888", config_text)
+            self.assertIn("ZOTERO_LIBRARY_TYPE=group", config_text)
+            self.assertIn(f'ZOTERO_SYNC_TARGET_FOLDER="{custom_sync_dir}"', config_text)
+
+    def test_setup_autostart_directly_loads_project_local_env_without_prompting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            custom_dir = fake_cwd / "my_zotero_drive"
+            fake_home.mkdir(parents=True)
+            custom_dir.mkdir(parents=True)
+
+            (fake_cwd / ".env").write_text(
+                "ZOTERO_LIBRARY_ID=333444\n"
+                "ZOTERO_LIBRARY_TYPE=group\n"
+                "ZOTERO_API_KEY=local-env-secret\n"
+                f'ZOTERO_SYNC_TARGET_FOLDER="{custom_dir}"\n',
+                encoding="utf-8",
+            )
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith(("ZOTERO_", "ZSW_"))
+            }
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(fake_cwd)
+                with (
+                    patch.dict(os.environ, clean_env, clear=True),
+                    patch("builtins.input", side_effect=AssertionError("must not prompt")) as mock_in,
+                    patch.object(
+                        zsync.getpass,
+                        "getpass",
+                        side_effect=AssertionError("must not prompt secret"),
+                    ) as mock_gp,
+                    patch.object(zsync, "stage_desktop_recognizer_assets"),
+                    patch.object(
+                        zsync.subprocess,
+                        "run",
+                        return_value=SimpleNamespace(returncode=0),
+                    ),
+                ):
+                    rc = zsync.run_setup_autostart_mode([], home_dir=fake_home)
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertEqual(rc, 0)
+            mock_in.assert_not_called()
+            mock_gp.assert_not_called()
+
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            self.assertTrue(env_file.is_file())
+            self.assertEqual(stat.S_IMODE(os.stat(env_file).st_mode), 0o600)
+            text = env_file.read_text(encoding="utf-8")
+            self.assertIn("ZOTERO_LIBRARY_ID=333444", text)
+            self.assertIn("ZOTERO_LIBRARY_TYPE=group", text)
+            self.assertIn("ZOTERO_API_KEY=local-env-secret", text)
+            self.assertIn(f'ZOTERO_SYNC_TARGET_FOLDER="{custom_dir}"', text)
+
+    def test_main_bootstrap_propagates_exit_codes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            (fake_home / "Google Drive" / "zoterodb").mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=["5551234", ""],
+                api_key="valid-key",
+                timer_post_install="active",
+                watcher_post_install="enabled",
+                via_main=True,
+            )
+            self.assertEqual(self._last_rc, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            (fake_home / "Google Drive" / "zoterodb").mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=["5551234", ""],
+                api_key="valid-key",
+                timer_post_install="inactive",
+                watcher_post_install="enabled",
+                via_main=True,
+            )
+            self.assertEqual(self._last_rc, 1)
+
+
+    def test_bootstrap_aborts_cleanly_on_keyboard_interrupt_and_returns_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            (fake_home / "Google Drive" / "zoterodb").mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=["5551234", "", KeyboardInterrupt()],
+                api_key="interrupted-secret-key",
+                zotero_key_info_side_effect=RuntimeError("403 Unauthorized"),
+            )
+
+            self.assertEqual(self._last_rc, 1)
+            self.assertNotIn("interrupted-secret-key", output)
+            self.assertIn("Entrada interrompida", output)
+            self.assertFalse(
+                (fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env").exists()
+            )
+
+    def test_setup_autostart_respects_zotero_env_file_precedence_over_project_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            explicit_dir = fake_cwd / "explicit_drive"
+            project_dir = fake_cwd / "project_drive"
+            fake_home.mkdir(parents=True)
+            explicit_dir.mkdir(parents=True)
+            project_dir.mkdir(parents=True)
+
+            (fake_cwd / ".env").write_text(
+                "ZOTERO_LIBRARY_ID=111111\n"
+                "ZOTERO_LIBRARY_TYPE=user\n"
+                "ZOTERO_API_KEY=project-key\n"
+                f'ZOTERO_SYNC_TARGET_FOLDER="{project_dir}"\n',
+                encoding="utf-8",
+            )
+            explicit_env = fake_cwd / "custom.env"
+            explicit_env.write_text(
+                "ZOTERO_LIBRARY_ID=999999\n"
+                "ZOTERO_LIBRARY_TYPE=group\n"
+                "ZOTERO_API_KEY=explicit-key\n"
+                f'ZOTERO_SYNC_TARGET_FOLDER="{explicit_dir}"\n',
+                encoding="utf-8",
+            )
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith(("ZOTERO_", "ZSW_"))
+            }
+            clean_env["ZOTERO_ENV_FILE"] = str(explicit_env)
+
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(fake_cwd)
+                with (
+                    patch.dict(os.environ, clean_env, clear=True),
+                    patch("builtins.input", side_effect=AssertionError("must not prompt")),
+                    patch.object(
+                        zsync.getpass,
+                        "getpass",
+                        side_effect=AssertionError("must not prompt secret"),
+                    ),
+                    patch.object(zsync, "stage_desktop_recognizer_assets"),
+                    patch.object(
+                        zsync.subprocess,
+                        "run",
+                        return_value=SimpleNamespace(returncode=0),
+                    ),
+                ):
+                    rc = zsync.run_setup_autostart_mode([], home_dir=fake_home)
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertEqual(rc, 0)
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            text = env_file.read_text(encoding="utf-8")
+            self.assertIn("ZOTERO_LIBRARY_ID=999999", text)
+            self.assertIn("ZOTERO_LIBRARY_TYPE=group", text)
+            self.assertIn("ZOTERO_API_KEY=explicit-key", text)
+            self.assertIn(f'ZOTERO_SYNC_TARGET_FOLDER="{explicit_dir}"', text)
 
 
 if __name__ == "__main__":

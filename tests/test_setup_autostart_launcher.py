@@ -157,6 +157,7 @@ class SetupAutostartLauncherTests(unittest.TestCase):
                 patch("builtins.input", side_effect=["", ""]),
                 patch.object(zsync.getpass, "getpass", return_value="secret-key"),
             ):
+                os.environ.pop("ZOTERO_ENV_FILE", None)
                 os.environ.pop("ZOTERO_LIBRARY_ID", None)
                 os.environ.pop("ZOTERO_API_KEY", None)
                 os.environ.pop("ZOTERO_SYNC_TARGET_FOLDER", None)
