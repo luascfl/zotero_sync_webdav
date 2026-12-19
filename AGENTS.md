@@ -19,23 +19,18 @@ This repository contains automation scripts for a personal Linux Zotero/WebDAV w
   ```bash
   git config core.hooksPath .githooks
   ```
-- Install pinned dependencies:
+- Install pinned runtime dependencies and Ruff linter (required for local verification and pre-commit):
   ```bash
   python3 -m pip install -r requirements.txt
+  python3 -m pip install ruff==0.17.6
   ```
 - Verify Pyzotero upload timeout support:
   ```bash
   python3 -c "import inspect, zotero_sync_webdav as z; assert 'upload_timeout' in inspect.signature(z.zotero.Zotero.__init__).parameters; z.resolve_pyzotero_upload_timeout()"
   ```
-- Syntax check active scripts and run unit tests (matches `.github/workflows/tests.yml` and `.githooks/pre-commit`):
+- Full offline verification (shared entrypoint executed by `.github/workflows/tests.yml` and `.githooks/pre-commit`):
   ```bash
-  python3 -c "import inspect, zotero_sync_webdav as z; assert 'upload_timeout' in inspect.signature(z.zotero.Zotero.__init__).parameters; z.resolve_pyzotero_upload_timeout()"
-  python3 -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py bench_web_cache_selection.py
-  bash -n <(python3 -c "from pathlib import Path; import zotero_sync_webdav as z; print(z.render_launcher_script(Path(z.__file__).resolve(), 'python3'))")
-  bash -n run_sync_until_done.sh autoresearch.sh
-  node --check zotero_sync_recognizer/bootstrap.js
-  sha256sum -c zotero-sync-recognizer.xpi.sha256
-  python3 -m unittest discover -s tests
+  ./scripts/verify.sh
   ```
 - Run unit tests:
   ```bash
