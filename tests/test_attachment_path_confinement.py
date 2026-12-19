@@ -291,6 +291,52 @@ class AttachmentPathConfinementTests(unittest.TestCase):
         self.assertTrue(canary_rename.exists())
         self.assertEqual(stub_zot2.updated, [])
 
+    def test_rename_local_attachment_returns_silently_when_key_dir_is_none(self):
+        canary = self.outside_dir / "canary.pdf"
+        canary.write_bytes(b"secret")
+        escape_dir_link = self.local_storage / "LINKDIR1"
+        escape_dir_link.symlink_to(self.outside_dir)
+
+        stub_zot = _StubZotero({
+            "LINKDIR1": {
+                "key": "LINKDIR1",
+                "data": {
+                    "key": "LINKDIR1",
+                    "version": 1,
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "filename": "canary.pdf",
+                    "title": "canary.pdf",
+                    "path": "storage:canary.pdf",
+                },
+            }
+        })
+
+        with self.assertNoLogs(level="WARNING"):
+            result = zsync.rename_local_attachment(stub_zot, "LINKDIR1", str(canary), "renamed.pdf")
+
+        self.assertEqual(result, str(canary))
+        self.assertTrue(canary.exists())
+        self.assertFalse((self.outside_dir / "renamed.pdf").exists())
+        self.assertEqual(stub_zot.updated, [])
+
+        # Also silent when LOCAL_COPY_DIR is empty so resolve_local_storage_key_dir returns None
+        with mock.patch.object(zsync, "LOCAL_COPY_DIR", ""):
+            with self.assertNoLogs(level="WARNING"):
+                result_empty = zsync.rename_local_attachment(stub_zot, "ABCD1234", str(canary), "renamed.pdf")
+        self.assertEqual(result_empty, str(canary))
+        self.assertEqual(stub_zot.updated, [])
+
+        # When key_dir is valid, an external current_path logs a confinement warning and is rejected
+        valid_key_dir = self.local_storage / "ABCD1234"
+        valid_key_dir.mkdir()
+        with self.assertLogs(level="WARNING") as logs:
+            result_ext = zsync.rename_local_attachment(stub_zot, "ABCD1234", str(canary), "renamed.pdf")
+        self.assertEqual(result_ext, str(canary))
+        self.assertTrue(any("LOCAL_COPY_DIR/ABCD1234" in msg for msg in logs.output))
+        self.assertTrue(canary.exists())
+        self.assertEqual(stub_zot.updated, [])
+
     def test_extract_pdf_content_preview_blocks_traversal_and_symlinks(self):
         key_dir = self.local_storage / "ABCD1234"
         key_dir.mkdir()
