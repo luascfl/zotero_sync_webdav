@@ -549,7 +549,7 @@ class WebCacheBatchAndConcurrencyTests(unittest.TestCase):
         state = _CountingFakeZotero(cached_parents=stale, initial_version=20)
         client = state.make_client()
 
-        with patch.object(zsync, "_extract_response_library_version", return_value=None):
+        with patch.object(zsync, "_extract_last_modified_version", return_value=None):
             removed, errors, final_version = zsync.delete_web_cache_parents_batch(
                 client, stale, last_modified=20
             )
@@ -767,6 +767,106 @@ class WebCacheBatchAndConcurrencyTests(unittest.TestCase):
         # Once backoff window has elapsed, subsequent checks do not sleep
         worker_a._check_backoff()
         self.assertEqual(sleeps, [3.0])
+
+
+class LastModifiedVersionHeaderParsingTests(unittest.TestCase):
+    @staticmethod
+    def _make_client(headers):
+        return types.SimpleNamespace(request=types.SimpleNamespace(headers=headers))
+
+    def test_parses_header_casing_variants_and_int_or_str_values(self):
+        cases = [
+            ({"Last-Modified-Version": "42"}, 42),
+            ({"last-modified-version": "108"}, 108),
+            ({"LAST-MODIFIED-VERSION": "7"}, 7),
+            ({"LaSt-MoDiFiEd-VeRsIoN": " 99 "}, 99),
+            ({"Last-Modified-Version": 123}, 123),
+            ({"last-modified-version": 0}, 0),
+        ]
+        for headers, expected in cases:
+            with self.subTest(headers=headers):
+                self.assertEqual(
+                    zsync._extract_last_modified_version(self._make_client(headers)),
+                    expected,
+                )
+
+    def test_rejects_bool_float_and_invalid_values(self):
+        invalid_values = [True, False, 42.0, 42.9, "42.5", "not-a-number", "", None, ["42"], {"v": 42}]
+        for value in invalid_values:
+            with self.subTest(value=value):
+                client = self._make_client({"Last-Modified-Version": value})
+                self.assertIsNone(zsync._extract_last_modified_version(client))
+
+    def test_handles_missing_headers_and_non_string_header_keys(self):
+        class _SpoofedKey:
+            def __str__(self) -> str:
+                return "Last-Modified-Version"
+
+        self.assertIsNone(zsync._extract_last_modified_version(None))
+        self.assertIsNone(zsync._extract_last_modified_version(types.SimpleNamespace()))
+        self.assertIsNone(zsync._extract_last_modified_version(types.SimpleNamespace(request=None)))
+        self.assertIsNone(zsync._extract_last_modified_version(self._make_client(None)))
+        self.assertIsNone(zsync._extract_last_modified_version(self._make_client({})))
+        self.assertIsNone(zsync._extract_last_modified_version(self._make_client(12345)))
+        self.assertIsNone(
+            zsync._extract_last_modified_version(self._make_client({_SpoofedKey(): "55", 1: "66"}))
+        )
+        self.assertEqual(
+            zsync._extract_last_modified_version(
+                self._make_client({1: "ignore", None: "ignore", "LAST-MODIFIED-VERSION": "77"})
+            ),
+            77,
+        )
+
+    def test_supports_duck_typed_header_containers(self):
+        class _DuckHeaders:
+            def __init__(self, pairs):
+                self._pairs = list(pairs)
+
+            def get(self, key, default=None):
+                for k, v in self._pairs:
+                    if k == key:
+                        return v
+                return default
+
+            def items(self):
+                return list(self._pairs)
+
+        class _GetOnlyHeaders:
+            def __init__(self, data):
+                self._data = data
+
+            def get(self, key, default=None):
+                return self._data.get(key, default)
+
+        self.assertEqual(
+            zsync._extract_last_modified_version(
+                self._make_client(_DuckHeaders([("Last-Modified-Version", "31")]))
+            ),
+            31,
+        )
+        self.assertEqual(
+            zsync._extract_last_modified_version(
+                self._make_client(_DuckHeaders([("LAST-MODIFIED-VERSION", 32)]))
+            ),
+            32,
+        )
+        self.assertIsNone(
+            zsync._extract_last_modified_version(
+                self._make_client(_DuckHeaders([("Last-Modified-Version", True)]))
+            )
+        )
+        self.assertEqual(
+            zsync._extract_last_modified_version(
+                self._make_client(_GetOnlyHeaders({"last-modified-version": "33"}))
+            ),
+            33,
+        )
+        self.assertIsNone(
+            zsync._extract_last_modified_version(
+                self._make_client(_GetOnlyHeaders({"OTHER": "33"}))
+            )
+        )
 
 
 if __name__ == "__main__":

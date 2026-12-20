@@ -259,7 +259,7 @@ class RunSyncModeFailureContractTests(unittest.TestCase):
 
     def test_unhandled_unexpected_exception_in_sync_body(self):
         with tempfile.TemporaryDirectory() as drive_dir:
-            def _boom(_zot):
+            def _boom(_zot, **_kwargs):
                 raise ValueError("unexpected schema boom")
 
             code, snapshot, mock_notify = self._run_sync_and_capture(
