@@ -99,6 +99,7 @@ class BootstrapTests(unittest.TestCase):
             with (
                 patch.dict(os.environ, clean_env, clear=True),
                 patch.object(Path, "home", return_value=fake_home),
+                patch.object(zsync, "PROJECT_ENV_FILE", fake_cwd / ".env"),
                 patch.object(zsync.sys, "stdin", fake_tty),
                 patch.object(zsync.shutil, "which", side_effect=fake_which),
                 patch.object(zsync.subprocess, "run", side_effect=fake_subprocess_run),

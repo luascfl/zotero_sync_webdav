@@ -155,6 +155,8 @@ class SetupAutostartLauncherTests(unittest.TestCase):
             fake_tty = type("_FakeTTY", (), {"isatty": lambda self: True})()
             with (
                 patch.dict(os.environ, {}, clear=False),
+                patch.object(Path, "cwd", return_value=fake_home),
+                patch.object(zsync, "PROJECT_ENV_FILE", fake_home / ".nonexistent_project.env"),
                 patch.object(zsync.sys, "stdin", fake_tty),
                 patch("builtins.input", side_effect=["", ""]),
                 patch.object(zsync.getpass, "getpass", return_value="secret-key"),
