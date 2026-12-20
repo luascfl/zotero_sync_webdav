@@ -253,11 +253,20 @@ vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: boo
 			metrics: Object.fromEntries(
 				Object.entries(statusState.metrics).map(([k, el]) => [k, el.textContent])
 			),
+			metricClasses: Object.fromEntries(
+				Object.entries(statusState.metrics).map(([k, el]) => [
+					k,
+					el.parentNode ? el.parentNode.className : "",
+				])
+			),
 			summaryText: collectText(statusState.summarySection),
 			alertHidden: statusState.alertBox.hidden,
 			alertClass: statusState.alertBox.className,
 			alertTitle: statusState.alertTitle.textContent,
 			alertHelper: statusState.alertHelper.textContent,
+			alertDismissHidden: statusState.alertDismissButton ? statusState.alertDismissButton.hidden : true,
+			politeAnnouncement: statusState.statusLiveRegion ? statusState.statusLiveRegion.textContent : "",
+			alertAnnouncement: statusState.alertLiveRegion ? statusState.alertLiveRegion.textContent : "",
 			readonlyHidden: statusState.readonlyNote.hidden,
 			updated: statusState.updated.textContent,
 			openLogDisabled: statusState.openLogButton.disabled,
@@ -1133,6 +1142,272 @@ class SyncStatusTests(unittest.TestCase):
             rendered["fileActions"],
             [{"action": "reveal", "path": str(logs_dir)}],
         )
+
+    def test_completed_sync_with_zero_attention_counters_stays_calm(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            snapshot = {
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-18T14:32:10Z",
+                "progress": {"processed": 24, "total": 24},
+                "counts": {
+                    "added": 6,
+                    "existing": 18,
+                    "pending": 0,
+                    "pendingImports": 0,
+                    "errors": 0,
+                    "duplicateBlocks": 0,
+                    "duplicateReview": 0,
+                    "duplicateGroups": 0,
+                },
+            }
+            rendered = self._run_status_harness(home, {"mode": "render", "snapshot": snapshot})
+
+        self.assertEqual(rendered["title"], "Última sincronização concluída")
+        self.assertTrue(rendered["alertHidden"])
+        self.assertTrue(rendered["alertDismissHidden"])
+        self.assertEqual(rendered["alertTitle"], "")
+        self.assertEqual(rendered["alertHelper"], "")
+        for key, cls in rendered["metricClasses"].items():
+            self.assertNotIn("is-warning", cls, f"metric {key} should be neutral")
+            self.assertNotIn("is-error", cls, f"metric {key} should be neutral")
+        self.assertIn("Última sincronização concluída", rendered["politeAnnouncement"])
+        self.assertNotIn("Atenção após a sincronização", rendered["politeAnnouncement"])
+        self.assertEqual(rendered["alertAnnouncement"], "")
+
+    def test_completed_sync_with_duplicate_warnings_shows_banner_and_tag_guidance(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            snapshot = {
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-18T14:32:10Z",
+                "progress": {"processed": 24, "total": 24},
+                "counts": {
+                    "added": 6,
+                    "existing": 15,
+                    "pending": 0,
+                    "pendingImports": 0,
+                    "errors": 0,
+                    "duplicateBlocks": 1,
+                    "duplicateReview": 3,
+                    "duplicateGroups": 1,
+                },
+            }
+            rendered = self._run_status_harness(home, {"mode": "render", "snapshot": snapshot})
+
+        self.assertEqual(rendered["title"], "Sincronização concluída com avisos")
+        self.assertFalse(rendered["alertHidden"])
+        self.assertEqual(rendered["alertClass"], "status-alert is-warning")
+        self.assertTrue(rendered["alertDismissHidden"])
+        self.assertEqual(rendered["alertTitle"], "Atenção após a sincronização")
+        self.assertIn("3 itens precisam de revisão de duplicata (1 bloqueio)", rendered["alertHelper"])
+        self.assertIn(zsync.REVIEW_DUPLICATE_TAG, rendered["alertHelper"])
+        self.assertIn("is-warning", rendered["metricClasses"]["duplicateReview"])
+        self.assertIn("is-warning", rendered["metricClasses"]["duplicateBlocks"])
+        self.assertIn("is-warning", rendered["metricClasses"]["duplicateGroups"])
+        for neutral_key in ("added", "existing", "pending", "pendingImports", "errors"):
+            self.assertNotIn("is-warning", rendered["metricClasses"][neutral_key])
+            self.assertNotIn("is-error", rendered["metricClasses"][neutral_key])
+        self.assertIn("Sincronização concluída com avisos", rendered["politeAnnouncement"])
+        self.assertIn(zsync.REVIEW_DUPLICATE_TAG, rendered["politeAnnouncement"])
+        self.assertEqual(rendered["alertAnnouncement"], "")
+
+    def test_completed_sync_with_queued_and_pending_items_shows_queue_guidance(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            snapshot = {
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-18T14:32:10Z",
+                "progress": {"processed": 10, "total": 10},
+                "counts": {
+                    "added": 2,
+                    "existing": 5,
+                    "pending": 1,
+                    "pendingImports": 2,
+                    "errors": 0,
+                    "duplicateBlocks": 0,
+                    "duplicateReview": 0,
+                    "duplicateGroups": 0,
+                },
+            }
+            rendered = self._run_status_harness(home, {"mode": "render", "snapshot": snapshot})
+
+        self.assertEqual(rendered["title"], "Sincronização concluída com avisos")
+        self.assertFalse(rendered["alertHidden"])
+        self.assertEqual(rendered["alertClass"], "status-alert is-warning")
+        self.assertTrue(rendered["alertDismissHidden"])
+        self.assertIn("2 PDFs seguem na fila", rendered["alertHelper"])
+        self.assertIn("Zotero aberto", rendered["alertHelper"])
+        self.assertIn("1 item continua pendente", rendered["alertHelper"])
+        self.assertIn("is-warning", rendered["metricClasses"]["pendingImports"])
+        self.assertIn("is-warning", rendered["metricClasses"]["pending"])
+        self.assertNotIn("is-warning", rendered["metricClasses"]["duplicateReview"])
+
+    def test_completed_sync_with_combined_warnings_and_error_emphasis(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            combined_snapshot = {
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-18T14:32:10Z",
+                "progress": {"processed": 24, "total": 24},
+                "counts": {
+                    "added": 6,
+                    "existing": 15,
+                    "pending": 0,
+                    "pendingImports": 2,
+                    "errors": 0,
+                    "duplicateBlocks": 1,
+                    "duplicateReview": 3,
+                    "duplicateGroups": 1,
+                },
+            }
+            rendered = self._run_status_harness(
+                home, {"mode": "render", "snapshot": combined_snapshot}
+            )
+            self.assertEqual(rendered["title"], "Sincronização concluída com avisos")
+            self.assertFalse(rendered["alertHidden"])
+            self.assertEqual(rendered["alertClass"], "status-alert is-warning")
+            self.assertTrue(rendered["alertDismissHidden"])
+            self.assertIn(zsync.REVIEW_DUPLICATE_TAG, rendered["alertHelper"])
+            self.assertIn("2 PDFs seguem na fila", rendered["alertHelper"])
+            self.assertIn("is-warning", rendered["metricClasses"]["pendingImports"])
+            self.assertIn("is-warning", rendered["metricClasses"]["duplicateBlocks"])
+            self.assertIn("is-warning", rendered["metricClasses"]["duplicateReview"])
+            self.assertIn("is-warning", rendered["metricClasses"]["duplicateGroups"])
+
+            errors_snapshot = {
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-18T14:32:10Z",
+                "progress": {"processed": 5, "total": 5},
+                "counts": {
+                    "added": 4,
+                    "existing": 0,
+                    "pending": 0,
+                    "pendingImports": 0,
+                    "errors": 2,
+                    "duplicateBlocks": 0,
+                    "duplicateReview": 0,
+                    "duplicateGroups": 0,
+                },
+            }
+            rendered_err = self._run_status_harness(
+                home, {"mode": "render", "snapshot": errors_snapshot}
+            )
+            self.assertEqual(rendered_err["title"], "Sincronização concluída com avisos")
+            self.assertIn("is-error", rendered_err["metricClasses"]["errors"])
+            self.assertNotIn("is-warning", rendered_err["metricClasses"]["errors"])
+            self.assertIn("2 erros registrados", rendered_err["alertHelper"])
+
+            groups_only_snapshot = {
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-18T14:32:10Z",
+                "progress": {"processed": 5, "total": 5},
+                "counts": {
+                    "added": 0,
+                    "existing": 5,
+                    "duplicateGroups": 2,
+                },
+            }
+            rendered_groups = self._run_status_harness(
+                home, {"mode": "render", "snapshot": groups_only_snapshot}
+            )
+            self.assertEqual(rendered_groups["title"], "Sincronização concluída com avisos")
+            self.assertIn("is-warning", rendered_groups["metricClasses"]["duplicateGroups"])
+            self.assertIn("2 grupos bibliográficos duplicados", rendered_groups["alertHelper"])
+
+    def test_higher_priority_alerts_take_precedence_over_completed_warning(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            # 1. lastError takes precedence over completed-run warning guidance
+            completed_with_error = {
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-18T14:32:10Z",
+                "progress": {"processed": 10, "total": 10},
+                "counts": {"added": 1, "existing": 9, "duplicateReview": 2, "pendingImports": 1},
+                "lastError": "Falha temporária no WebDAV",
+            }
+            rendered_err = self._run_status_harness(
+                home, {"mode": "render", "snapshot": completed_with_error}
+            )
+            self.assertFalse(rendered_err["alertHidden"])
+            self.assertEqual(rendered_err["alertClass"], "status-alert is-error")
+            self.assertIn("Último erro: Falha temporária no WebDAV", rendered_err["alertTitle"])
+            self.assertTrue(rendered_err["alertDismissHidden"])
+
+            # 2. activeNotice (missing log click) takes precedence over completed warning, and is dismissible
+            completed_with_warnings = {
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-18T14:32:10Z",
+                "progress": {"processed": 10, "total": 10},
+                "counts": {"added": 1, "existing": 9, "duplicateReview": 2},
+            }
+            rendered_notice = self._run_status_harness(
+                home,
+                {"mode": "render", "snapshot": completed_with_warnings, "clickOpenLog": True},
+            )
+            self.assertFalse(rendered_notice["alertHidden"])
+            self.assertEqual(rendered_notice["alertTitle"], "Log diário indisponível.")
+            self.assertFalse(rendered_notice["alertDismissHidden"])
+
+            # 3. stale running run with attention counts keeps stale alert precedence
+            stale_with_attention = {
+                "state": "running",
+                "stage": "Processando PDFs",
+                "updatedAt": "2026-12-16T11:00:00Z",
+                "progress": {"processed": 5, "total": 10},
+                "counts": {"added": 1, "existing": 4, "duplicateReview": 2},
+            }
+            rendered_stale = self._run_status_harness(
+                home,
+                {"mode": "render", "snapshot": stale_with_attention, "nowMs": 1797420000000},
+            )
+            self.assertEqual(rendered_stale["title"], "Sincronização possivelmente interrompida")
+            self.assertIn("15 minutos", rendered_stale["alertTitle"])
+            self.assertTrue(rendered_stale["alertDismissHidden"])
+
+            # 4. unavailable state keeps unavailable alert precedence
+            unavailable_snapshot = {
+                "state": "unavailable",
+                "reason": "missing",
+                "message": "O arquivo de status local ainda não foi criado pelo sincronizador.",
+                "counts": {"duplicateReview": 2},
+            }
+            rendered_unavail = self._run_status_harness(
+                home, {"mode": "render", "snapshot": unavailable_snapshot}
+            )
+            self.assertEqual(rendered_unavail["title"], "Status indisponível")
+            self.assertIn("ainda não foi criado", rendered_unavail["alertTitle"])
+            self.assertTrue(rendered_unavail["alertDismissHidden"])
+
+    def test_status_window_styles_include_dark_and_forced_colors_metric_emphasis(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            snapshot = {
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-18T14:32:10Z",
+                "progress": {"processed": 1, "total": 1},
+                "counts": {"duplicateReview": 1},
+            }
+            rendered = self._run_status_harness(home, {"mode": "render", "snapshot": snapshot})
+
+        css = rendered["styleText"]
+        self.assertIn(".status-metric.is-warning", css)
+        self.assertIn(".status-metric.is-error", css)
+        dark_idx = css.index("@media (prefers-color-scheme: dark)")
+        forced_idx = css.index("@media (forced-colors: active)")
+        self.assertIn(".status-metric.is-warning", css[dark_idx:forced_idx])
+        self.assertIn(".status-metric.is-error", css[dark_idx:forced_idx])
+        self.assertIn(".status-metric.is-warning", css[forced_idx:])
+        self.assertIn(".status-metric.is-error", css[forced_idx:])
 
     def test_finalize_execution_publishes_failed_sync_outcome_to_status_file(self):
         stats = {"added": 0, "skipped": 0, "errors": 0}
