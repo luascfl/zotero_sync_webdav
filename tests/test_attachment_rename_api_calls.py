@@ -309,6 +309,62 @@ class AttachmentRenameApiCallTests(unittest.TestCase):
         self.assertEqual(zot.item_calls, ["LNK1"])
         self.assertEqual(len(zot.update_calls), 2)
 
+    def test_rename_local_attachment_same_name_updates_metadata_without_disk_or_cache_changes(self):
+        att_dir = os.path.join(self.tmpdir, "ATT1")
+        os.makedirs(att_dir)
+        file_path = os.path.join(att_dir, "Doc.pdf")
+        with open(file_path, "wb") as fh:
+            fh.write(b"%PDF-1.4 same-name local")
+        cache_entry = {"hash": "same-local", "mtime": 1.0, "size": 24}
+        zsync.HASH_CACHE[file_path] = dict(cache_entry)
+
+        item = make_attachment("ATT1", "Old Title.pdf", version=3)
+        zot = CountingZotero([item])
+
+        with patch.object(os, "rename", side_effect=AssertionError("os.rename must not be called")), \
+                patch.object(zsync, "rename_cache_entry", side_effect=AssertionError("rename_cache_entry must not be called")), \
+                patch.object(zsync, "update_zotero_attachment_filename", wraps=zsync.update_zotero_attachment_filename) as mock_update:
+            result = zsync.rename_local_attachment(zot, "ATT1", file_path, "Doc.pdf", item=item)
+
+        self.assertEqual(result, file_path)
+        self.assertEqual(zsync.HASH_CACHE, {file_path: cache_entry})
+        mock_update.assert_called_once_with(zot, "ATT1", "Doc.pdf", item)
+        self.assertEqual(len(zot.item_calls), 0)
+        self.assertEqual(len(zot.update_calls), 1)
+        self.assertEqual(item["data"]["filename"], "Doc.pdf")
+        self.assertEqual(item["data"]["title"], "Doc.pdf")
+        self.assertEqual(item["data"]["path"], "storage:Doc.pdf")
+
+    def test_rename_linked_attachment_file_same_name_updates_metadata_with_linked_path(self):
+        file_path = os.path.join(self.tmpdir, "Linked.pdf")
+        with open(file_path, "wb") as fh:
+            fh.write(b"%PDF-1.4 same-name linked")
+        cache_entry = {"hash": "same-linked", "mtime": 1.0, "size": 25}
+        zsync.HASH_CACHE[file_path] = dict(cache_entry)
+
+        item = make_attachment(
+            "LNK1",
+            "Old Linked.pdf",
+            link_mode="linked_file",
+            path=os.path.join(self.tmpdir, "Old Linked.pdf"),
+            version=5,
+        )
+        zot = CountingZotero([item])
+
+        with patch.object(os, "rename", side_effect=AssertionError("os.rename must not be called")), \
+                patch.object(zsync, "rename_cache_entry", side_effect=AssertionError("rename_cache_entry must not be called")), \
+                patch.object(zsync, "update_zotero_attachment_filename", wraps=zsync.update_zotero_attachment_filename) as mock_update:
+            result = zsync.rename_linked_attachment_file(zot, "LNK1", file_path, "Linked.pdf", item=item)
+
+        self.assertEqual(result, file_path)
+        self.assertEqual(zsync.HASH_CACHE, {file_path: cache_entry})
+        mock_update.assert_called_once_with(zot, "LNK1", "Linked.pdf", item, linked_path=file_path)
+        self.assertEqual(len(zot.item_calls), 0)
+        self.assertEqual(len(zot.update_calls), 1)
+        self.assertEqual(item["data"]["title"], "Linked.pdf")
+        self.assertEqual(item["data"]["path"], os.path.abspath(file_path))
+        self.assertNotIn("filename", item["data"])
+
     def test_batch_50_normalize_standalone_attachment_names_uses_50_patch_and_0_get(self):
         local_dir = os.path.join(self.tmpdir, "storage")
         attachments = []

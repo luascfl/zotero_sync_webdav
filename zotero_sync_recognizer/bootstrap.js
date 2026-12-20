@@ -13,6 +13,15 @@ var STATUS_TODAY_LOG_REL_PATH = "/.cache/zotero_sync_webdav/logs/zotero_sync_tod
 var STATUS_STYLE_ID = "zotero-sync-status-style";
 var STATUS_TITLE_ID = "zotero-sync-status-title";
 var STATUS_PROGRESS_LABEL_ID = "zotero-sync-progress-label";
+var REVIEW_DUPLICATE_TAG = "zotero-sync: revisar duplicata";
+var ATTENTION_METRIC_KEYS = [
+	"pending",
+	"pendingImports",
+	"errors",
+	"duplicateBlocks",
+	"duplicateReview",
+	"duplicateGroups",
+];
 var VISUALLY_HIDDEN_STYLE = "position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); white-space: nowrap; border: 0;";
 var PLUGIN_AUTH_HEADER = "x-zotero-sync-token";
 var PLUGIN_AUTH_TOKEN_REL_PATH = "/.config/zotero_sync_webdav/plugin_auth_token";
@@ -1226,7 +1235,81 @@ function isSnapshotStale(snapshot, nowMs = Date.now()) {
 	return (nowMs - updatedMs) > STATUS_STALE_THRESHOLD_MS;
 }
 
-function statusTitle(state, stale = false) {
+function hasAttentionCounts(counts) {
+	if (!counts || typeof counts != "object") {
+		return false;
+	}
+	return ATTENTION_METRIC_KEYS.some((key) => Number(counts[key] || 0) > 0);
+}
+
+function buildCompletedWarningGuidance(counts) {
+	if (!hasAttentionCounts(counts)) {
+		return null;
+	}
+	let duplicateReview = Number(counts.duplicateReview || 0);
+	let duplicateBlocks = Number(counts.duplicateBlocks || 0);
+	let duplicateGroups = Number(counts.duplicateGroups || 0);
+	let pendingImports = Number(counts.pendingImports || 0);
+	let pending = Number(counts.pending || 0);
+	let errors = Number(counts.errors || 0);
+	let parts = [];
+
+	if (duplicateReview > 0) {
+		let reviewText = duplicateReview == 1
+			? "1 item precisa de revisão de duplicata"
+			: duplicateReview + " itens precisam de revisão de duplicata";
+		if (duplicateBlocks > 0) {
+			reviewText += duplicateBlocks == 1
+				? " (1 bloqueio)"
+				: " (" + duplicateBlocks + " bloqueios)";
+		}
+		parts.push(reviewText + ". No Zotero, pesquise a tag '" + REVIEW_DUPLICATE_TAG + "'.");
+	}
+	else if (duplicateBlocks > 0) {
+		let blockText = duplicateBlocks == 1
+			? "1 bloqueio de duplicata exige atenção."
+			: duplicateBlocks + " bloqueios de duplicata exigem atenção.";
+		parts.push(blockText + " No Zotero, pesquise a tag '" + REVIEW_DUPLICATE_TAG + "'.");
+	}
+	else if (duplicateGroups > 0) {
+		parts.push(
+			duplicateGroups == 1
+				? "1 grupo bibliográfico duplicado detectado. Abra o log diário ou revise duplicatas no Zotero."
+				: duplicateGroups + " grupos bibliográficos duplicados detectados. Abra o log diário ou revise duplicatas no Zotero."
+		);
+	}
+
+	if (pendingImports > 0) {
+		parts.push(
+			pendingImports == 1
+				? "1 PDF segue na fila e será importado automaticamente com o Zotero aberto."
+				: pendingImports + " PDFs seguem na fila e serão importados automaticamente com o Zotero aberto."
+		);
+	}
+
+	if (pending > 0) {
+		parts.push(
+			pending == 1
+				? "1 item continua pendente para o próximo ciclo ou consulta no log diário."
+				: pending + " itens continuam pendentes para o próximo ciclo ou consulta no log diário."
+		);
+	}
+
+	if (errors > 0) {
+		parts.push(
+			errors == 1
+				? "1 erro registrado durante a execução. Abra o log diário para ver os detalhes."
+				: errors + " erros registrados durante a execução. Abra o log diário para ver os detalhes."
+		);
+	}
+
+	return {
+		title: "Atenção após a sincronização",
+		helper: parts.join("\n"),
+	};
+}
+
+function statusTitle(state, stale = false, hasAttention = false) {
 	if (state == "running" && stale) {
 		return "Sincronização possivelmente interrompida";
 	}
@@ -1234,7 +1317,9 @@ function statusTitle(state, stale = false) {
 		case "running":
 			return "Sincronização em andamento";
 		case "completed":
-			return "Última sincronização concluída";
+			return hasAttention
+				? "Sincronização concluída com avisos"
+				: "Última sincronização concluída";
 		case "failed":
 			return "Sincronização interrompida";
 		default:
@@ -1315,10 +1400,10 @@ function getStatusWindowStyles() {
 		"  overflow-y: auto;",
 		"  display: flex;",
 		"  flex-direction: column;",
-		"  gap: 14px;",
+		"  gap: 10px;",
 		"  min-width: 0;",
 		"  width: 100%;",
-		"  padding: 20px 22px 18px 22px;",
+		"  padding: 14px 22px 12px 22px;",
 		"}",
 		".status-main:focus-visible {",
 		"  outline: 2px solid AccentColor;",
@@ -1362,10 +1447,10 @@ function getStatusWindowStyles() {
 		".status-summary {",
 		"  border-top: 1px solid color-mix(in srgb, CanvasText 14%, Canvas);",
 		"  border-bottom: 1px solid color-mix(in srgb, CanvasText 14%, Canvas);",
-		"  padding: 10px 0;",
+		"  padding: 8px 0;",
 		"  display: flex;",
 		"  flex-direction: column;",
-		"  gap: 8px;",
+		"  gap: 6px;",
 		"  min-width: 0;",
 		"}",
 		".status-summary-row {",
@@ -1373,19 +1458,50 @@ function getStatusWindowStyles() {
 		"  flex-wrap: wrap;",
 		"  align-items: center;",
 		"  justify-content: space-between;",
-		"  gap: 6px 14px;",
+		"  gap: 6px 10px;",
 		"  font-size: 0.92rem;",
 		"  font-variant-numeric: tabular-nums;",
 		"  min-width: 0;",
 		"}",
 		".status-summary-row + .status-summary-row {",
 		"  border-top: 1px solid color-mix(in srgb, CanvasText 8%, Canvas);",
-		"  padding-top: 8px;",
+		"  padding-top: 6px;",
 		"}",
 		".status-metric {",
+		"  display: inline-block;",
 		"  white-space: nowrap;",
 		"  min-width: 0;",
 		"  max-width: 100%;",
+		"}",
+		".status-metric.is-warning,",
+		".status-metric.is-error {",
+		"  padding: 1px 7px;",
+		"  border-radius: 999px;",
+		"  border: 1px solid transparent;",
+		"}",
+		".status-metric.is-warning {",
+		"  background-color: #fef3c7;",
+		"  border-color: #fde68a;",
+		"  color: #92400e;",
+		"}",
+		".status-metric.is-warning .status-metric-label {",
+		"  color: #92400e;",
+		"}",
+		".status-metric.is-warning .status-metric-value {",
+		"  font-weight: 700;",
+		"  color: #78350f;",
+		"}",
+		".status-metric.is-error {",
+		"  background-color: #fee2e2;",
+		"  border-color: #fecaca;",
+		"  color: #991b1b;",
+		"}",
+		".status-metric.is-error .status-metric-label {",
+		"  color: #991b1b;",
+		"}",
+		".status-metric.is-error .status-metric-value {",
+		"  font-weight: 700;",
+		"  color: #7f1d1d;",
 		"}",
 		".status-metric-label {",
 		"  color: var(--status-muted-text);",
@@ -1396,7 +1512,7 @@ function getStatusWindowStyles() {
 		"}",
 		".status-alert {",
 		"  border-radius: 4px;",
-		"  padding: 11px 13px;",
+		"  padding: 9px 12px;",
 		"  display: flex;",
 		"  align-items: flex-start;",
 		"  justify-content: space-between;",
@@ -1460,6 +1576,7 @@ function getStatusWindowStyles() {
 		".status-alert-helper {",
 		"  font-size: 0.88rem;",
 		"  opacity: 0.92;",
+		"  white-space: pre-line;",
 		"  min-width: 0;",
 		"  overflow-wrap: anywhere;",
 		"}",
@@ -1480,7 +1597,7 @@ function getStatusWindowStyles() {
 		"  flex-shrink: 0;",
 		"  border-top: 1px solid color-mix(in srgb, CanvasText 14%, Canvas);",
 		"  background-color: color-mix(in srgb, CanvasText 3%, Canvas);",
-		"  padding: 12px 22px;",
+		"  padding: 10px 22px;",
 		"  display: flex;",
 		"  flex-wrap: wrap;",
 		"  align-items: center;",
@@ -1530,6 +1647,28 @@ function getStatusWindowStyles() {
 		"  display: none !important;",
 		"}",
 		"@media (prefers-color-scheme: dark) {",
+		"  .status-metric.is-warning {",
+		"    background-color: #3a2a10;",
+		"    border-color: #92400e;",
+		"    color: #fde68a;",
+		"  }",
+		"  .status-metric.is-warning .status-metric-label {",
+		"    color: #fde68a;",
+		"  }",
+		"  .status-metric.is-warning .status-metric-value {",
+		"    color: #fef3c7;",
+		"  }",
+		"  .status-metric.is-error {",
+		"    background-color: #3b1518;",
+		"    border-color: #7f1d1d;",
+		"    color: #fecaca;",
+		"  }",
+		"  .status-metric.is-error .status-metric-label {",
+		"    color: #fecaca;",
+		"  }",
+		"  .status-metric.is-error .status-metric-value {",
+		"    color: #fee2e2;",
+		"  }",
 		"  .status-alert.is-error {",
 		"    background-color: #3b1518;",
 		"    border-color: #7f1d1d;",
@@ -1556,8 +1695,39 @@ function getStatusWindowStyles() {
 		"    --status-muted-text: CanvasText;",
 		"    --status-btn-border: ButtonBorder;",
 		"  }",
+		"  .status-metric.is-warning,",
+		"  .status-metric.is-error {",
+		"    background-color: Canvas;",
+		"    border-color: CanvasText;",
+		"    color: CanvasText;",
+		"    forced-color-adjust: auto;",
+		"  }",
+		"  .status-metric.is-warning .status-metric-label,",
+		"  .status-metric.is-warning .status-metric-value,",
+		"  .status-metric.is-error .status-metric-label,",
+		"  .status-metric.is-error .status-metric-value {",
+		"    color: CanvasText;",
+		"  }",
 		"}",
 	].join("\n");
+}
+
+function setMetricTone(valueEl, tone) {
+	let container = valueEl && valueEl.parentNode;
+	if (!container) {
+		return;
+	}
+	let isWarning = tone == "warning";
+	let isError = tone == "error";
+	if (container.classList && typeof container.classList.toggle == "function") {
+		container.classList.toggle("is-warning", isWarning);
+		container.classList.toggle("is-error", isError);
+	}
+	else {
+		container.className = "status-metric"
+			+ (isWarning ? " is-warning" : "")
+			+ (isError ? " is-error" : "");
+	}
 }
 
 function setButtonHighlighted(button, highlighted) {
@@ -1721,7 +1891,9 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	let percent = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 0;
 	let isRunning = snapshot.state == "running";
 	let isPreparing = isRunning && total <= 0;
-	let titleText = statusTitle(snapshot.state, stale);
+	let hasAttention = !unavailable && hasAttentionCounts(counts);
+	let completedWarning = snapshot.state == "completed" ? buildCompletedWarningGuidance(counts) : null;
+	let titleText = statusTitle(snapshot.state, stale, hasAttention);
 	let stageText = unavailable
 		? "O sincronizador ainda não publicou um status local."
 		: (snapshot.stage || "Aguardando próxima atualização.");
@@ -1757,14 +1929,31 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 
 	statusState.summarySection.hidden = unavailable;
 	if (!unavailable) {
-		statusState.metrics.added.textContent = String(Number(counts.added || 0));
-		statusState.metrics.existing.textContent = String(Number(counts.existing || 0));
-		statusState.metrics.pending.textContent = String(Number(counts.pending || 0));
-		statusState.metrics.pendingImports.textContent = String(Number(counts.pendingImports || 0));
-		statusState.metrics.errors.textContent = String(Number(counts.errors || 0));
-		statusState.metrics.duplicateBlocks.textContent = String(Number(counts.duplicateBlocks || 0));
-		statusState.metrics.duplicateReview.textContent = String(Number(counts.duplicateReview || 0));
-		statusState.metrics.duplicateGroups.textContent = String(Number(counts.duplicateGroups || 0));
+		let addedCount = Number(counts.added || 0);
+		let existingCount = Number(counts.existing || 0);
+		let pendingCount = Number(counts.pending || 0);
+		let pendingImportsCount = Number(counts.pendingImports || 0);
+		let errorsCount = Number(counts.errors || 0);
+		let duplicateBlocksCount = Number(counts.duplicateBlocks || 0);
+		let duplicateReviewCount = Number(counts.duplicateReview || 0);
+		let duplicateGroupsCount = Number(counts.duplicateGroups || 0);
+
+		statusState.metrics.added.textContent = String(addedCount);
+		setMetricTone(statusState.metrics.added, null);
+		statusState.metrics.existing.textContent = String(existingCount);
+		setMetricTone(statusState.metrics.existing, null);
+		statusState.metrics.pending.textContent = String(pendingCount);
+		setMetricTone(statusState.metrics.pending, pendingCount > 0 ? "warning" : null);
+		statusState.metrics.pendingImports.textContent = String(pendingImportsCount);
+		setMetricTone(statusState.metrics.pendingImports, pendingImportsCount > 0 ? "warning" : null);
+		statusState.metrics.errors.textContent = String(errorsCount);
+		setMetricTone(statusState.metrics.errors, errorsCount > 0 ? "error" : null);
+		statusState.metrics.duplicateBlocks.textContent = String(duplicateBlocksCount);
+		setMetricTone(statusState.metrics.duplicateBlocks, duplicateBlocksCount > 0 ? "warning" : null);
+		statusState.metrics.duplicateReview.textContent = String(duplicateReviewCount);
+		setMetricTone(statusState.metrics.duplicateReview, duplicateReviewCount > 0 ? "warning" : null);
+		statusState.metrics.duplicateGroups.textContent = String(duplicateGroupsCount);
+		setMetricTone(statusState.metrics.duplicateGroups, duplicateGroupsCount > 0 ? "warning" : null);
 	}
 
 	if (activeNotice) {
@@ -1809,6 +1998,15 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 			statusState.alertDismissButton.hidden = true;
 		}
 	}
+	else if (completedWarning) {
+		statusState.alertBox.hidden = false;
+		statusState.alertBox.className = "status-alert is-warning";
+		statusState.alertTitle.textContent = completedWarning.title;
+		statusState.alertHelper.textContent = completedWarning.helper;
+		if (statusState.alertDismissButton) {
+			statusState.alertDismissButton.hidden = true;
+		}
+	}
 	else {
 		statusState.alertBox.hidden = true;
 		statusState.alertTitle.textContent = "";
@@ -1833,9 +2031,15 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 			: titleText + ". " + stageText;
 	}
 	else {
+		let politeParts = [titleText, stageText, progressText];
+		if (completedWarning && !snapshot.lastError && !stale) {
+			politeParts.push(
+				completedWarning.title + ": " + completedWarning.helper.replace(/\n+/g, " ")
+			);
+		}
 		politeMessage = unavailable
 			? titleText + ". " + stageText
-			: [titleText, stageText, progressText].filter(Boolean).join(". ");
+			: politeParts.filter(Boolean).join(". ");
 		if (!unavailable && snapshot.lastError) {
 			alertMessage = "Último erro: " + snapshot.lastError;
 		}

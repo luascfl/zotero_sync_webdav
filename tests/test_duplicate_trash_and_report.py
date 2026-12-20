@@ -190,6 +190,9 @@ class ManualDuplicateRemovalTests(IsolatedAuditTestCase):
 
         self.assertEqual((ok, err), (2, 0))
         self.assertEqual([call.args[1] for call in trash.call_args_list], ["K1", "K2"])
+        self.assertTrue(
+            all(call.kwargs.get("reason") == "remove-duplicatas --apply" for call in trash.call_args_list)
+        )
         self.assertEqual((dry_ok, dry_err), (1, 0))
 
 
@@ -299,6 +302,7 @@ class AutomaticBibliographicCleanupTests(IsolatedAuditTestCase):
             library_id="42",
             last_modified_version=lambda: 10,
             items=lambda **kwargs: snapshot_items,
+            collections=lambda **kwargs: [],
             everything=lambda results: results,
             children=MagicMock(side_effect=AssertionError("zot.children should not be called with warm cache")),
             item=MagicMock(side_effect=AssertionError("zot.item should not be called with warm cache")),

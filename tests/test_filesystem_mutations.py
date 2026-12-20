@@ -3,6 +3,7 @@ import os
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 import zotero_sync_webdav as zsync
 
@@ -137,7 +138,8 @@ class RelocateDriveFileTests(unittest.TestCase):
                 f.write("data")
             desired = os.path.join(td, "sub", "dir", "file.pdf")
             stats = {'renamed_webdav': 0}
-            result = zsync.relocate_drive_file(src, desired, None, stats)
+            with unittest.mock.patch.object(zsync, "TARGET_FOLDER", td):
+                result = zsync.relocate_drive_file(src, desired, None, stats)
             self.assertEqual(result, desired)
             self.assertTrue(os.path.exists(desired))
             self.assertFalse(os.path.exists(src))
@@ -151,7 +153,8 @@ class RelocateDriveFileTests(unittest.TestCase):
             with open(dst, "w") as f:
                 f.write("dst data")
             stats = {'renamed_webdav': 0}
-            result = zsync.relocate_drive_file(src, dst, None, stats)
+            with unittest.mock.patch.object(zsync, "TARGET_FOLDER", td):
+                result = zsync.relocate_drive_file(src, dst, None, stats)
             # Collision: should return original path
             self.assertEqual(result, src)
 
