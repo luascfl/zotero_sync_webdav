@@ -69,68 +69,28 @@ class DriveScanTests(unittest.TestCase):
         name, *_ = zsync.build_drive_name_path_indexes(self.root)
         self.assertEqual(name[zsync.normalize_filename("Doc.pdf")], path)
 
-    def test_build_drive_pdf_index_matches_name_path_indexes_and_walks_once(self):
-        first = self.write("ColA/Paper (2024).pdf", b"content-a")
-        second = self.write("ColB/Other-Doc.pdf", b"content-b")
-
-        with patch.object(zsync, "collect_all_pdfs", wraps=zsync.collect_all_pdfs) as walk:
-            name, aggressive, rel, rel_aggressive, hashes = zsync.build_drive_pdf_index(self.root)
-
-        self.assertEqual(walk.call_count, 1)
-        expected = zsync.build_drive_name_path_indexes(self.root)
-        self.assertEqual((name, aggressive, rel, rel_aggressive), expected)
-
-        hash_first = zsync.compute_sha256(first)
-        hash_second = zsync.compute_sha256(second)
-        self.assertEqual(len(hashes[hash_first]), 1)
-        self.assertEqual(hashes[hash_first][0]["path"], first)
-        self.assertEqual(hashes[hash_first][0]["filename"], "Paper (2024).pdf")
-        self.assertEqual(hashes[hash_first][0]["relative_path"], "ColA/Paper (2024).pdf")
-        self.assertEqual(hashes[hash_second][0]["path"], second)
-
-    def test_build_drive_pdf_index_walks_once_for_empty_directory(self):
-        with patch.object(zsync, "collect_all_pdfs", wraps=zsync.collect_all_pdfs) as walk:
-            result = zsync.build_drive_pdf_index(self.root)
-
-        self.assertEqual(walk.call_count, 1)
-        self.assertEqual(result, ({}, {}, {}, {}, {}))
-
-    def test_build_drive_pdf_index_preserves_first_seen_key_collisions(self):
+    def test_build_drive_name_path_indexes_preserves_first_seen_key_collisions(self):
         first = self.write("ColA/Same_Name.pdf", b"first")
         second = self.write("ColB/Same Name.pdf", b"second")
-        ordered_paths = [first, second]
+        third = self.write("ColB/Same_Name.pdf", b"third")
+        ordered_paths = [first, second, third]
 
-        with patch.object(zsync, "collect_all_pdfs", return_value=ordered_paths) as walk:
-            name, aggressive, rel, rel_aggressive, hashes = zsync.build_drive_pdf_index(self.root)
+        with patch.object(zsync, "collect_all_pdfs", side_effect=AssertionError("não deve varrer")):
+            name, aggressive, rel, rel_aggressive = zsync.build_drive_name_path_indexes(
+                self.root,
+                ordered_paths,
+            )
 
-        self.assertEqual(walk.call_count, 1)
-        expected = zsync.build_drive_name_path_indexes(self.root, ordered_paths)
-        self.assertEqual((name, aggressive, rel, rel_aggressive), expected)
+        self.assertEqual(name[zsync.normalize_filename("Same_Name.pdf")], first)
         self.assertEqual(aggressive[zsync.normalize_aggressive("Same_Name.pdf")], first)
-        self.assertEqual(len(hashes), 2)
+        self.assertEqual(rel[zsync.normalize_relative_path_key("ColA/Same_Name.pdf")], first)
+        self.assertEqual(rel[zsync.normalize_relative_path_key("ColB/Same Name.pdf")], second)
+        self.assertEqual(
+            rel_aggressive[zsync.normalize_relative_path_aggressive_key("ColB/Same Name.pdf")],
+            second,
+        )
 
-    def test_build_drive_pdf_index_keeps_name_path_entries_on_recoverable_hash_skip(self):
-        skipped = self.write("Col/Unreadable.pdf", b"bad")
-        kept = self.write("Col/Readable.pdf", b"good")
-        stats = {"recoverable_hash_skips": 0}
-        real_compute_sha256 = zsync.compute_sha256
-
-        def fake_hash(path):
-            return "" if path == skipped else real_compute_sha256(path)
-
-        with patch.object(zsync, "compute_sha256", side_effect=fake_hash):
-            name, aggressive, rel, rel_aggressive, hashes = zsync.build_drive_pdf_index(self.root, stats)
-
-        self.assertEqual(stats["recoverable_hash_skips"], 1)
-        self.assertEqual(name[zsync.normalize_filename("Unreadable.pdf")], skipped)
-        self.assertEqual(aggressive[zsync.normalize_aggressive("Unreadable.pdf")], skipped)
-        self.assertEqual(rel[zsync.normalize_relative_path_key("Col/Unreadable.pdf")], skipped)
-        self.assertEqual(rel_aggressive[zsync.normalize_relative_path_aggressive_key("Col/Unreadable.pdf")], skipped)
-        self.assertEqual(len(hashes), 1)
-        kept_entries = next(iter(hashes.values()))
-        self.assertEqual([entry["path"] for entry in kept_entries], [kept])
-
-    def test_build_drive_pdf_index_handles_none_stats_and_getmtime_oserror(self):
+    def test_build_drive_hash_index_handles_none_stats_and_getmtime_oserror(self):
         skipped = self.write("Col/Skipped.pdf", b"bad")
         kept = self.write("Col/Kept.pdf", b"good")
         real_compute_sha256 = zsync.compute_sha256
@@ -139,18 +99,16 @@ class DriveScanTests(unittest.TestCase):
             return "" if path == skipped else real_compute_sha256(path)
 
         with (
-            patch.object(zsync, "collect_all_pdfs", return_value=[skipped, kept]),
             patch.object(zsync, "compute_sha256", side_effect=fake_hash),
             patch.object(os.path, "getmtime", side_effect=OSError("stat failed")),
         ):
-            name, aggressive, rel, rel_aggressive, hashes = zsync.build_drive_pdf_index(self.root, stats=None)
+            hashes = zsync.build_drive_hash_index(self.root, [skipped, kept], stats=None)
 
-        self.assertIn(zsync.normalize_filename("Skipped.pdf"), name)
-        self.assertIn(zsync.normalize_aggressive("Skipped.pdf"), aggressive)
-        self.assertIn(zsync.normalize_relative_path_key("Col/Skipped.pdf"), rel)
-        self.assertIn(zsync.normalize_relative_path_aggressive_key("Col/Skipped.pdf"), rel_aggressive)
         kept_hash = real_compute_sha256(kept)
+        self.assertEqual(list(hashes.keys()), [kept_hash])
         self.assertEqual(hashes[kept_hash][0]["path"], kept)
+        self.assertEqual(hashes[kept_hash][0]["filename"], "Kept.pdf")
+        self.assertEqual(hashes[kept_hash][0]["relative_path"], "Col/Kept.pdf")
         self.assertEqual(hashes[kept_hash][0]["mtime"], 0.0)
 
     def test_build_drive_hash_index_reuses_paths_and_tracks_recoverable_skips(self):

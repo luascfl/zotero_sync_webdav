@@ -9,7 +9,7 @@ status: filled
 
 # Testing strategy
 
-The repository maintains an automated `unittest` suite under `tests/` alongside Python bytecode compilation and generated autostart shell syntax checks. All checks run offline in CI (`.github/workflows/tests.yml`) and locally via `.githooks/pre-commit`.
+The repository maintains an automated `unittest` suite under `tests/` alongside Ruff linting, Python bytecode compilation, and shell/JS syntax checks. All checks run offline via the shared `./scripts/verify.sh` entrypoint in CI (`.github/workflows/tests.yml`) and locally via `.githooks/pre-commit`.
 
 ## Test types
 - Unit tests: cover path resolution, filename normalization, hash cache behavior, response coercion, snapshot/folder sync, desktop assets, and filesystem decision helpers under `tests/` using temporary directories and isolation (`tests/test_000_isolation.py`).
@@ -17,30 +17,31 @@ The repository maintains an automated `unittest` suite under `tests/` alongside 
 - End-to-end tests: not defined yet. They should not be introduced until the script has a safe fixture or fake Zotero boundary.
 
 ## Running tests
+- Install dev/lint dependencies (Ruff, required by `./scripts/verify.sh` and `.githooks/pre-commit`):
+  ```bash
+  python3 -m pip install -r requirements-dev.txt
+  ```
 - Enable the tracked pre-commit hook once per clone:
   ```bash
   git config core.hooksPath .githooks
   ```
-- Full local verification (matches `.github/workflows/tests.yml` and `.githooks/pre-commit`):
+- Full local verification (shared script executed by `.github/workflows/tests.yml` and `.githooks/pre-commit`):
   ```bash
-  python3 -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py bench_web_cache_selection.py
-  bash -n <(python3 -c "from pathlib import Path; import zotero_sync_webdav as z; print(z.render_launcher_script(Path(z.__file__).resolve(), 'python3'))")
-  bash -n run_sync_until_done.sh autoresearch.sh
-  node --check zotero_sync_recognizer/bootstrap.js
-  sha256sum -c zotero-sync-recognizer.xpi.sha256
-  python3 -m unittest discover -s tests
+  ./scripts/verify.sh
   ```
 
 ## Quality gates
-Both `.github/workflows/tests.yml` and `.githooks/pre-commit` enforce these offline gates:
+Both `.github/workflows/tests.yml` and `.githooks/pre-commit` invoke `./scripts/verify.sh`, which requires `ruff` on `PATH` and enforces these offline gates:
+- `ruff check --select E4,E7,E9,F .`
+- `bash -n .githooks/pre-commit`
+- `bash -n scripts/verify.sh`
+- `python3 -c "import inspect, zotero_sync_webdav as z; assert 'upload_timeout' in inspect.signature(z.zotero.Zotero.__init__).parameters; z.resolve_pyzotero_upload_timeout()"`
 - `python3 -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py bench_web_cache_selection.py`
 - `bash -n <(python3 -c "from pathlib import Path; import zotero_sync_webdav as z; print(z.render_launcher_script(Path(z.__file__).resolve(), 'python3'))")`
 - `bash -n run_sync_until_done.sh autoresearch.sh`
 - `node --check zotero_sync_recognizer/bootstrap.js`
 - `sha256sum -c zotero-sync-recognizer.xpi.sha256`
 - `python3 -m unittest discover -s tests`
-
-CI also validates hook script syntax via `bash -n .githooks/pre-commit`.
 
 ## Test boundaries
 - Unit tests must not require `ZOTERO_API_KEY`, a live Zotero account, or a mounted WebDAV folder.
