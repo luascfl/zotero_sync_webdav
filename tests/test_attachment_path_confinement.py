@@ -216,7 +216,49 @@ class AttachmentPathConfinementTests(unittest.TestCase):
         for item in (item_rel, item_abs, item_outside_linked, item_bad_key):
             self.assertIsNone(zsync.get_web_cache_source_path(item))
             self.assertEqual(zsync.build_web_cache_candidates([item], {}), [])
+            self.assertEqual(
+                zsync.build_web_cache_candidates([item], {}, budget_bytes=zsync.WEB_CACHE_BUDGET_BYTES),
+                [],
+            )
             self.assertIsNone(zaudit.resolve_attachment_local_path(item))
+
+        # Symlinked key directory or symlinked PDF escaping local_storage must also be rejected
+        sym_key_dir = self.local_storage / "SYMLINK1"
+        sym_key_dir.symlink_to(self.outside_dir)
+        item_sym_dir = {
+            "key": "SYMLINK1",
+            "data": {
+                "itemType": "attachment",
+                "contentType": "application/pdf",
+                "linkMode": "imported_file",
+            },
+        }
+        escaped_pdf_dir = self.local_storage / "SYMPDF01"
+        escaped_pdf_dir.mkdir()
+        (escaped_pdf_dir / "leak.pdf").symlink_to(canary)
+        item_sym_pdf = {
+            "key": "SYMPDF01",
+            "data": {
+                "itemType": "attachment",
+                "contentType": "application/pdf",
+                "linkMode": "imported_file",
+            },
+        }
+        item_sym_storage = {
+            "key": "SYMPDF01",
+            "data": {
+                "itemType": "attachment",
+                "contentType": "application/pdf",
+                "linkMode": "imported_file",
+                "path": "storage:leak.pdf",
+            },
+        }
+        for item in (item_sym_dir, item_sym_pdf, item_sym_storage):
+            self.assertIsNone(zsync.get_web_cache_source_path(item))
+            self.assertEqual(
+                zsync.build_web_cache_candidates([item], {}, budget_bytes=zsync.WEB_CACHE_BUDGET_BYTES),
+                [],
+            )
 
     def test_rename_and_metadata_update_refuse_paths_outside_target_folder(self):
         canary_rename = self.outside_dir / "Cópia de canary.pdf"

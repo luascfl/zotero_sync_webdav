@@ -57,6 +57,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from operator import itemgetter
 import io
 import json
 import logging
@@ -157,6 +158,10 @@ API_KEY = ""
 TARGET_FOLDER_RAW = ""
 WEB_CACHE_GROUP_ID = ""
 WEB_CACHE_BUDGET_BYTES = 270 * 1024 * 1024
+# Intentional tail-fill slack: stop lazy candidate scanning once at most 1 MiB
+# (~0.37% of the 270 MiB budget) remains, avoiding O(N) scans of older PDFs for
+# a tiny tail file. Pass budget_slack_bytes=0 for exact tail-fill.
+WEB_CACHE_BUDGET_SLACK_BYTES = 1 * 1024 * 1024
 WEB_CACHE_BATCH_SIZE = 50
 WEB_CACHE_CREATE_ITEMS_TIMEOUT_SECONDS = 60
 WEB_CACHE_UPLOAD_WORKERS_DEFAULT = 4
@@ -6413,52 +6418,316 @@ def web_cache_enabled() -> bool:
     return bool(WEB_CACHE_GROUP_ID and WEB_CACHE_BUDGET_BYTES > 0)
 
 
-def get_web_cache_source_path(item: dict) -> str | None:
-    """Resolve somente uma cópia local já existente dentro dos diretórios permitidos."""
+def _resolve_confined_root(base_dir: str | os.PathLike[str] | None) -> Path | None:
+    """Resolve um diretório-raiz uma única vez para reutilização em checagens confinadas."""
+    if not base_dir:
+        return None
+    try:
+        base_str = str(base_dir).strip()
+        if not base_str or "\x00" in base_str:
+            return None
+        return Path(base_str).expanduser().resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _resolve_confined_from_root(
+    base_root: Path | None,
+    *parts: str | os.PathLike[str],
+    allow_base: bool = False,
+) -> str | None:
+    """Resolve um caminho relativo a uma raiz já resolvida e garante confinamento."""
+    if base_root is None:
+        return None
+    try:
+        candidate = base_root
+        for part in parts:
+            if part is None:
+                return None
+            part_str = str(part)
+            if not part_str or "\x00" in part_str:
+                return None
+            candidate = candidate.joinpath(part_str)
+        resolved = candidate.expanduser().resolve()
+        if not resolved.is_relative_to(base_root):
+            return None
+        if parts and not allow_base and resolved == base_root:
+            return None
+        return str(resolved)
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _resolve_local_storage_key_dir_from_root(
+    local_copy_root: Path | None,
+    key: str | None,
+) -> str | None:
+    """Resolve LOCAL_COPY_DIR/<key> reutilizando local_copy_root pré-resolvido."""
+    if local_copy_root is None or not is_safe_zotero_key(key):
+        return None
+    key_dir_path = os.path.join(str(local_copy_root), key)
+    try:
+        dir_stat = os.lstat(key_dir_path)
+    except OSError:
+        return None
+    if stat.S_ISDIR(dir_stat.st_mode):
+        return key_dir_path
+    if stat.S_ISLNK(dir_stat.st_mode):
+        confined = _resolve_confined_from_root(local_copy_root, key)
+        if confined and os.path.isdir(confined):
+            return confined
+    return None
+
+
+def _get_latest_pdf_with_size(key_dir_path: str) -> tuple[str | None, int | None]:
+    """Retorna (caminho, size_bytes) do PDF mais recente dentro de um key_dir já confinado."""
+    candidates: list[tuple[str, os.DirEntry[str] | None, int | None, float | None]] = []
+    key_dir_root: Path | None = None
+    try:
+        with os.scandir(key_dir_path) as it:
+            for entry in it:
+                name = entry.name
+                if not name.lower().endswith(".pdf"):
+                    continue
+                if entry.is_symlink():
+                    if key_dir_root is None:
+                        key_dir_root = Path(key_dir_path)
+                    confined = _resolve_confined_from_root(key_dir_root, name)
+                    if confined:
+                        try:
+                            st = os.stat(confined)
+                        except OSError:
+                            continue
+                        if stat.S_ISREG(st.st_mode):
+                            candidates.append((confined, None, st.st_size, st.st_mtime))
+                elif entry.is_file(follow_symlinks=False):
+                    candidates.append((entry.path, entry, None, None))
+    except (OSError, ValueError, RuntimeError) as exc:
+        logging.warning("[HASH] Falha ao listar '%s': %s", key_dir_path, exc)
+        return None, None
+
+    if not candidates:
+        return None, None
+    if len(candidates) == 1:
+        path, entry, size_bytes, _ = candidates[0]
+        if size_bytes is not None:
+            return path, size_bytes
+        try:
+            st = entry.stat(follow_symlinks=False) if entry is not None else os.stat(path)
+        except OSError:
+            return None, None
+        return path, st.st_size
+
+    scored: list[tuple[float, int, str, int]] = []
+    for idx, (path, entry, size_bytes, mtime) in enumerate(candidates):
+        if size_bytes is None or mtime is None:
+            try:
+                st = entry.stat(follow_symlinks=False) if entry is not None else os.stat(path)
+                size_bytes = st.st_size
+                mtime = st.st_mtime
+            except OSError:
+                continue
+        scored.append((mtime, -idx, path, size_bytes))
+
+    if not scored:
+        return None, None
+    scored.sort(key=itemgetter(0, 1), reverse=True)
+    _, _, best_path, best_size = scored[0]
+    return best_path, best_size
+
+
+def _resolve_web_cache_source_with_size(
+    item: dict,
+    local_copy_root: Path | None,
+    target_folder_root: Path | None,
+) -> tuple[str | None, int | None]:
+    """Resolve (caminho_local, size_bytes) de um anexo dentro das raízes pré-resolvidas."""
     data = item.get("data", {})
     raw_path = str(data.get("path") or "").strip()
-    path = get_attachment_file_path(item)
-    if path and os.path.isfile(path):
-        return path
-    if raw_path and not path:
-        return None
-    if data.get("linkMode") == "linked_file":
-        return None
     key = item.get("key") or data.get("key")
-    key_dir = resolve_local_storage_key_dir(key)
+
+    if raw_path:
+        if "\x00" in raw_path:
+            return None, None
+        if raw_path.startswith("storage:"):
+            filename = raw_path.split(":", 1)[-1]
+            if not is_safe_zotero_key(key):
+                logging.warning("[PATH] Chave Zotero inválida rejeitada para anexo storage: key=%r", key)
+                return None, None
+            if not is_safe_storage_filename(filename):
+                logging.warning("[PATH] Nome de arquivo storage inválido rejeitado: key=%s path=%r", key, raw_path)
+                return None, None
+            key_dir = _resolve_local_storage_key_dir_from_root(local_copy_root, key)
+            if not key_dir:
+                return None, None
+            candidate = os.path.join(key_dir, filename)
+            try:
+                file_stat = os.lstat(candidate)
+            except OSError:
+                file_stat = None
+            if file_stat is not None:
+                if stat.S_ISREG(file_stat.st_mode):
+                    return candidate, file_stat.st_size
+                if stat.S_ISLNK(file_stat.st_mode):
+                    confined = _resolve_confined_from_root(Path(key_dir), filename)
+                    if not confined:
+                        logging.warning(
+                            "[PATH] Caminho de anexo storage escapa de LOCAL_COPY_DIR/%s: path=%r",
+                            key,
+                            raw_path,
+                        )
+                        return None, None
+                    try:
+                        target_stat = os.stat(confined)
+                    except OSError:
+                        target_stat = None
+                    if target_stat is not None and stat.S_ISREG(target_stat.st_mode):
+                        return confined, target_stat.st_size
+            if data.get("linkMode") == "linked_file":
+                return None, None
+            return _get_latest_pdf_with_size(key_dir)
+
+        if raw_path.lower().startswith("file:"):
+            candidate_path = _parse_file_uri_path(raw_path)
+            if not candidate_path:
+                logging.warning("[PATH] URI file: inválida rejeitada: path=%r", raw_path)
+                return None, None
+        else:
+            candidate_path = raw_path
+
+        resolved = _resolve_confined_from_root(target_folder_root, candidate_path)
+        if not resolved:
+            logging.warning("[PATH] Caminho de anexo vinculado fora de TARGET_FOLDER rejeitado: path=%r", raw_path)
+            return None, None
+        try:
+            target_stat = os.stat(resolved)
+        except OSError:
+            target_stat = None
+        if target_stat is not None and stat.S_ISREG(target_stat.st_mode):
+            return resolved, target_stat.st_size
+        if data.get("linkMode") == "linked_file":
+            return None, None
+        key_dir = _resolve_local_storage_key_dir_from_root(local_copy_root, key)
+        if not key_dir:
+            return None, None
+        return _get_latest_pdf_with_size(key_dir)
+
+    if data.get("linkMode") == "linked_file":
+        return None, None
+    key_dir = _resolve_local_storage_key_dir_from_root(local_copy_root, key)
     if not key_dir:
-        return None
-    fallback = get_latest_pdf_path(key_dir)
-    if not fallback:
-        return None
-    confined_fallback = resolve_confined_path(key_dir, fallback)
-    return confined_fallback if confined_fallback and os.path.isfile(confined_fallback) else None
+        return None, None
+    return _get_latest_pdf_with_size(key_dir)
+
+
+def get_web_cache_source_path(item: dict) -> str | None:
+    """Resolve somente uma cópia local já existente dentro dos diretórios permitidos."""
+    local_copy_root = _resolve_confined_root(LOCAL_COPY_DIR)
+    target_folder_root = _resolve_confined_root(TARGET_FOLDER)
+    local_path, _ = _resolve_web_cache_source_with_size(
+        item,
+        local_copy_root=local_copy_root,
+        target_folder_root=target_folder_root,
+    )
+    return local_path
 
 
 def build_web_cache_candidates(
     attachments: list[dict],
     parent_items_by_key: dict[str, dict],
+    budget_bytes: int | None = None,
+    budget_slack_bytes: int = WEB_CACHE_BUDGET_SLACK_BYTES,
+    stats: dict | None = None,
 ) -> list[dict]:
-    """Lista PDFs locais da biblioteca principal elegíveis ao cache do Zotero Web."""
+    """Lista PDFs locais da biblioteca principal elegíveis ao cache do Zotero Web.
+
+    Quando ``budget_bytes`` é ``None``, faz varredura completa preservando a ordem de
+    entrada. Quando ``budget_bytes`` é positivo, ordena os metadados em memória por
+    ``(date_added, source_attachment_key, -index)`` decrescente e resolve arquivos locais
+    de forma preguiçosa até preencher o orçamento (parando quando ``remaining_bytes == 0``
+    ou ``remaining_bytes <= budget_slack_bytes``). Por padrão ``budget_slack_bytes`` é
+    1 MiB (0,37% de 270 MiB) para evitar varrer milhares de PDFs antigos em busca de um
+    arquivo mínimo; passe ``budget_slack_bytes=0`` para preenchimento exato da cauda.
+    """
     candidates: list[dict] = []
-    for attachment in attachments:
+    skipped_unavailable = 0
+
+    if budget_bytes is None:
+        local_copy_root = _resolve_confined_root(LOCAL_COPY_DIR)
+        target_folder_root = _resolve_confined_root(TARGET_FOLDER)
+        for attachment in attachments:
+            data = attachment.get("data", {})
+            key = attachment.get("key") or data.get("key")
+            if not key or not attachment_is_pdf(attachment):
+                continue
+            local_path, size_bytes = _resolve_web_cache_source_with_size(
+                attachment,
+                local_copy_root=local_copy_root,
+                target_folder_root=target_folder_root,
+            )
+            if not local_path or size_bytes is None:
+                skipped_unavailable += 1
+                continue
+            parent_key = str(data.get("parentItem") or "")
+            parent = parent_items_by_key.get(parent_key)
+            date_added = str(data.get("dateAdded") or (parent or {}).get("data", {}).get("dateAdded") or "")
+            candidates.append(
+                {
+                    "source_attachment_key": str(key),
+                    "source_parent_key": parent_key,
+                    "source_attachment": attachment,
+                    "source_parent": parent,
+                    "source_md5": str(data.get("md5") or ""),
+                    "local_path": local_path,
+                    "size_bytes": size_bytes,
+                    "date_added": date_added,
+                }
+            )
+        if stats is not None:
+            stats["web_cache_skipped_unavailable"] = (
+                stats.get("web_cache_skipped_unavailable", 0) + skipped_unavailable
+            )
+        return candidates
+
+    if budget_bytes <= 0:
+        return candidates
+
+    ordered_pdfs: list[tuple[str, str, int, str, dict, dict | None]] = []
+    for index, attachment in enumerate(attachments):
         data = attachment.get("data", {})
         key = attachment.get("key") or data.get("key")
         if not key or not attachment_is_pdf(attachment):
             continue
-        local_path = get_web_cache_source_path(attachment)
-        if not local_path:
-            continue
-        try:
-            size_bytes = os.path.getsize(local_path)
-        except OSError:
-            continue
         parent_key = str(data.get("parentItem") or "")
         parent = parent_items_by_key.get(parent_key)
         date_added = str(data.get("dateAdded") or (parent or {}).get("data", {}).get("dateAdded") or "")
+        ordered_pdfs.append((date_added, str(key), -index, parent_key, attachment, parent))
+
+    if not ordered_pdfs:
+        return candidates
+
+    ordered_pdfs.sort(key=itemgetter(0, 1, 2), reverse=True)
+
+    local_copy_root = _resolve_confined_root(LOCAL_COPY_DIR)
+    target_folder_root = _resolve_confined_root(TARGET_FOLDER)
+    remaining_bytes = budget_bytes
+    effective_slack = max(0, budget_slack_bytes)
+
+    for date_added, source_key, _neg_index, parent_key, attachment, parent in ordered_pdfs:
+        local_path, size_bytes = _resolve_web_cache_source_with_size(
+            attachment,
+            local_copy_root=local_copy_root,
+            target_folder_root=target_folder_root,
+        )
+        if not local_path or size_bytes is None:
+            skipped_unavailable += 1
+            continue
+        if size_bytes <= 0 or size_bytes > remaining_bytes:
+            continue
+        data = attachment.get("data", {})
         candidates.append(
             {
-                "source_attachment_key": str(key),
+                "source_attachment_key": source_key,
                 "source_parent_key": parent_key,
                 "source_attachment": attachment,
                 "source_parent": parent,
@@ -6467,6 +6736,14 @@ def build_web_cache_candidates(
                 "size_bytes": size_bytes,
                 "date_added": date_added,
             }
+        )
+        remaining_bytes -= size_bytes
+        if remaining_bytes == 0 or remaining_bytes <= effective_slack:
+            break
+
+    if stats is not None:
+        stats["web_cache_skipped_unavailable"] = (
+            stats.get("web_cache_skipped_unavailable", 0) + skipped_unavailable
         )
     return candidates
 
@@ -7105,10 +7382,12 @@ def reconcile_zotero_web_cache(
     if not web_cache_enabled():
         return
 
-    candidates = build_web_cache_candidates(attachments, parent_items_by_key)
-    stats["web_cache_skipped_unavailable"] += sum(
-        1 for item in attachments if attachment_is_pdf(item)
-    ) - len(candidates)
+    candidates = build_web_cache_candidates(
+        attachments,
+        parent_items_by_key,
+        budget_bytes=WEB_CACHE_BUDGET_BYTES,
+        stats=stats,
+    )
     selected, selected_bytes = select_recent_web_cache_candidates(
         candidates,
         WEB_CACHE_BUDGET_BYTES,
