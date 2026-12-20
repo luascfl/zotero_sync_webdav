@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if ! command -v ruff >/dev/null 2>&1; then
-  echo "Error: ruff is required for verification. Install it with: python3 -m pip install ruff==0.17.6" >&2
+  echo "Error: ruff is required for verification. Install it with: python3 -m pip install -r requirements-dev.txt" >&2
   exit 1
 fi
 

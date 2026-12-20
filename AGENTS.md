@@ -19,10 +19,10 @@ This repository contains automation scripts for a personal Linux Zotero/WebDAV w
   ```bash
   git config core.hooksPath .githooks
   ```
-- Install pinned runtime dependencies and Ruff linter (required for local verification and pre-commit):
+- Install pinned runtime and dev/lint dependencies (required for local verification and pre-commit):
   ```bash
   python3 -m pip install -r requirements.txt
-  python3 -m pip install ruff==0.17.6
+  python3 -m pip install -r requirements-dev.txt
   ```
 - Verify Pyzotero upload timeout support:
   ```bash

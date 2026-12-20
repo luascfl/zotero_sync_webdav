@@ -17,9 +17,9 @@ The repository maintains an automated `unittest` suite under `tests/` alongside 
 - End-to-end tests: not defined yet. They should not be introduced until the script has a safe fixture or fake Zotero boundary.
 
 ## Running tests
-- Install Ruff locally (required by `./scripts/verify.sh` and `.githooks/pre-commit`):
+- Install dev/lint dependencies (Ruff, required by `./scripts/verify.sh` and `.githooks/pre-commit`):
   ```bash
-  python3 -m pip install ruff==0.17.6
+  python3 -m pip install -r requirements-dev.txt
   ```
 - Enable the tracked pre-commit hook once per clone:
   ```bash

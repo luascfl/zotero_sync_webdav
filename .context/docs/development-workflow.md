@@ -22,9 +22,9 @@ Use the GSD plus Ralph workflow for changes. GSD defines milestones and dependen
   ```bash
   git config core.hooksPath .githooks
   ```
-- Install Ruff locally (required by `./scripts/verify.sh` and `.githooks/pre-commit`):
+- Install dev/lint dependencies (Ruff, required by `./scripts/verify.sh` and `.githooks/pre-commit`):
   ```bash
-  python3 -m pip install ruff==0.17.6
+  python3 -m pip install -r requirements-dev.txt
   ```
 - Full local verification (shared script executed by `.github/workflows/tests.yml` and `.githooks/pre-commit`):
   ```bash

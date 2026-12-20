@@ -23,10 +23,10 @@ Enable the repository pre-commit hook once per clone:
 git config core.hooksPath .githooks
 ```
 
-Install Ruff once per environment if it is not already available:
+Install dev/lint dependencies (Ruff) once per environment if not already available:
 
 ```bash
-python3 -m pip install ruff==0.17.6
+python3 -m pip install -r requirements-dev.txt
 ```
 
 Run the story-specific commands first. At minimum, keep the full CI verification gate passing via the shared script used by `.github/workflows/tests.yml` and `.githooks/pre-commit`:
