@@ -1991,7 +1991,7 @@ def repair_institutional_parent_titles(
     if not planned or not apply or zot is None:
         return planned
 
-    applied: list[dict] = []
+    pending: list[dict] = []
     for entry in planned:
         parent_key = entry["parent_key"]
         parent_item = parent_items_by_key.get(parent_key)
@@ -1999,24 +1999,61 @@ def repair_institutional_parent_titles(
             continue
         parent_data = dict(parent_item.get('data', parent_item))
         parent_data['title'] = entry["new_title"]
-        try:
-            zot.update_item(sanitize_zotero_update_payload(parent_data))
-        except Exception as exc:
+        pending.append(
+            {
+                "key": parent_key,
+                "payload": parent_data,
+                "plan_entry": entry,
+                "parent_item": parent_item,
+            }
+        )
+
+    if not pending:
+        return []
+
+    def _rebuild_title_on_conflict(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
+        fresh_data = dict(fresh_item.get("data") or fresh_item)
+        if fresh_data.get("deleted"):
+            return False
+        if fresh_data.get("title") == batch_entry["plan_entry"]["new_title"]:
+            return None
+        fresh_data["title"] = batch_entry["plan_entry"]["new_title"]
+        return fresh_data
+
+    batch_result = update_zotero_items_batch(
+        zot,
+        pending,
+        rebuild_on_conflict=_rebuild_title_on_conflict,
+    )
+
+    applied: list[dict] = []
+    for item_entry in pending:
+        parent_key = item_entry["key"]
+        plan_entry = item_entry["plan_entry"]
+        parent_item = item_entry["parent_item"]
+        confirmed_info = batch_result["confirmed"].get(parent_key)
+        if confirmed_info is None:
+            exc = batch_result["failed"].get(parent_key)
             logging.warning(
                 "[TITULO-REPARO] Falha ao atualizar título de %s: %s",
                 parent_key,
                 exc,
             )
             continue
-        parent_item['data'] = parent_data
+        updated_data = dict(confirmed_info["data"])
+        if confirmed_info["version"] is not None:
+            updated_data["version"] = confirmed_info["version"]
+            if "version" in parent_item:
+                parent_item["version"] = confirmed_info["version"]
+        parent_item['data'] = updated_data
         stats['repaired_institutional_titles'] += 1
-        applied.append(entry)
+        applied.append(plan_entry)
         logging.info(
             "[TITULO-REPARO] Título restaurado em %s (%s): '%s' -> '%s'.",
             parent_key,
-            entry["source"],
-            entry["old_title"],
-            entry["new_title"],
+            plan_entry["source"],
+            plan_entry["old_title"],
+            plan_entry["new_title"],
         )
     return applied
 
@@ -2566,6 +2603,241 @@ def sanitize_zotero_update_payload(item_data: dict) -> dict:
         if key not in ZOTERO_READONLY_UPDATE_FIELDS
     }
 
+
+def _is_zotero_batch_item_conflict(detail: object) -> bool:
+    """Identifica conflito de versão HTTP 412 em uma entrada `failed` de resposta em lote."""
+    if isinstance(detail, dict):
+        code = detail.get("code")
+        if code == 412 or str(code) == "412":
+            return True
+        msg = str(detail.get("message") or "").lower()
+        return "412" in msg or (
+            "modified" in msg and ("version" in msg or "since" in msg)
+        )
+    if isinstance(detail, BaseException):
+        return _is_zotero_precondition_failed(detail)
+    msg = str(detail or "").lower()
+    return bool(re.search(r"\b412\b", msg)) and any(
+        token in msg for token in ("precondition", "http 412", "code: 412", "version", "modified")
+    )
+
+
+def _extract_zotero_batch_response_json(zot: object, result: object, prev_request: object) -> dict | None:
+    """Extrai o dicionário JSON da resposta de `zot.update_items`, quando disponível."""
+    if isinstance(result, dict):
+        return result
+    request = getattr(zot, "request", None)
+    if request is None or request is prev_request:
+        return None
+    json_fn = getattr(request, "json", None)
+    if not callable(json_fn):
+        return None
+    try:
+        parsed = json_fn()
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _retry_single_item_update_after_conflict(
+    zot: zotero.Zotero,
+    entry: dict,
+    rebuild_on_conflict: Callable[[dict, dict], dict | None | bool] | None,
+) -> tuple[bool, dict | None, object]:
+    """Recarrega um item específico após HTTP 412 e tenta atualizar novamente via `zot.update_item`."""
+    key = entry["key"]
+    try:
+        fresh_item = zot.item(key)
+        if not _has_item_data(fresh_item):
+            return False, None, f"Recarga do item {key} após HTTP 412 não retornou dados válidos."
+
+        if rebuild_on_conflict is not None:
+            retry_payload = rebuild_on_conflict(entry, fresh_item)
+        else:
+            fresh_data = dict(fresh_item.get("data") or fresh_item)
+            retry_payload = dict(entry["payload"])
+            if "version" in fresh_data:
+                retry_payload["version"] = fresh_data["version"]
+
+        if retry_payload is False:
+            return False, None, f"Atualização do item {key} cancelada após recarga de conflito."
+        if retry_payload is None:
+            fresh_data = dict(fresh_item.get("data") or fresh_item)
+            fresh_version = fresh_item.get("version", fresh_data.get("version"))
+            return True, {"data": fresh_data, "version": fresh_version, "unchanged": True}, None
+
+        res = zot.update_item(sanitize_zotero_update_payload(retry_payload))
+        if res is False:
+            return False, None, f"Zotero não confirmou atualização do item {key} após HTTP 412."
+        new_version = _extract_last_modified_version(zot)
+        return True, {"data": dict(retry_payload), "version": new_version, "unchanged": False}, None
+    except Exception as exc:
+        return False, None, exc
+
+
+def _update_single_zotero_item_with_retry(
+    zot: zotero.Zotero,
+    entry: dict,
+    rebuild_on_conflict: Callable[[dict, dict], dict | None | bool] | None,
+) -> tuple[bool, dict | None, object]:
+    """Atualiza um único item via `zot.update_item`, com recarga otimista em caso de HTTP 412."""
+    key = entry["key"]
+    payload = entry["payload"]
+    try:
+        res = zot.update_item(sanitize_zotero_update_payload(payload))
+        if res is False:
+            return False, None, f"Zotero não confirmou atualização do item {key}."
+        new_version = _extract_last_modified_version(zot)
+        return True, {"data": dict(payload), "version": new_version, "unchanged": False}, None
+    except Exception as exc:
+        if _is_zotero_precondition_failed(exc):
+            return _retry_single_item_update_after_conflict(zot, entry, rebuild_on_conflict)
+        return False, None, exc
+
+
+def update_zotero_items_batch(
+    zot: zotero.Zotero,
+    entries: list[dict],
+    *,
+    batch_size: int = WEB_CACHE_BATCH_SIZE,
+    rebuild_on_conflict: Callable[[dict, dict], dict | None | bool] | None = None,
+) -> dict[str, dict]:
+    """Atualiza itens Zotero em lotes de até 50 objetos via `zot.update_items` (`POST /items/`).
+
+    Cada item em `entries` deve conter ao menos `key` e `payload` (dict de dados do item).
+    Inspeciona `successful`, `unchanged` e `failed` por índice na resposta de `zot.request`
+    e trata conflitos HTTP 412 por chave via `zot.item` + `zot.update_item` sem falhar o lote.
+    """
+    confirmed: dict[str, dict] = {}
+    failed: dict[str, object] = {}
+    if not entries:
+        return {"confirmed": confirmed, "failed": failed}
+
+    effective_batch = min(WEB_CACHE_BATCH_SIZE, max(1, int(batch_size)))
+    supports_batch = callable(getattr(zot, "update_items", None))
+
+    if not supports_batch:
+        for entry in entries:
+            key = entry["key"]
+            ok, info, err = _update_single_zotero_item_with_retry(zot, entry, rebuild_on_conflict)
+            if ok and info is not None:
+                confirmed[key] = info
+            else:
+                failed[key] = err
+        return {"confirmed": confirmed, "failed": failed}
+
+    for chunk in _chunked(entries, effective_batch):
+        sanitized_payloads = [sanitize_zotero_update_payload(entry["payload"]) for entry in chunk]
+        prev_request = getattr(zot, "request", None)
+        try:
+            result = zot.update_items(sanitized_payloads)
+        except Exception as batch_exc:
+            if _is_zotero_precondition_failed(batch_exc):
+                for entry in chunk:
+                    key = entry["key"]
+                    ok, info, err = _retry_single_item_update_after_conflict(
+                        zot, entry, rebuild_on_conflict
+                    )
+                    if ok and info is not None:
+                        confirmed[key] = info
+                    else:
+                        failed[key] = err
+            else:
+                for entry in chunk:
+                    key = entry["key"]
+                    ok, info, err = _update_single_zotero_item_with_retry(
+                        zot, entry, rebuild_on_conflict
+                    )
+                    if ok and info is not None:
+                        confirmed[key] = info
+                    else:
+                        failed[key] = err
+            continue
+
+        chunk_version = _extract_last_modified_version(zot)
+        resp_json = _extract_zotero_batch_response_json(zot, result, prev_request)
+        if resp_json is None:
+            if result is False:
+                for entry in chunk:
+                    failed[entry["key"]] = "Zotero não confirmou atualização em lote."
+            else:
+                for entry in chunk:
+                    confirmed[entry["key"]] = {
+                        "data": dict(entry["payload"]),
+                        "version": chunk_version,
+                        "unchanged": False,
+                    }
+            continue
+
+        successful_map = resp_json.get("successful")
+        if not isinstance(successful_map, dict):
+            successful_map = {}
+        success_map = resp_json.get("success")
+        if not isinstance(success_map, dict):
+            success_map = {}
+        unchanged_map = resp_json.get("unchanged")
+        if not isinstance(unchanged_map, dict):
+            unchanged_map = {}
+        failed_map = resp_json.get("failed")
+        if not isinstance(failed_map, dict):
+            failed_map = {}
+
+        conflict_entries: list[dict] = []
+        for idx, entry in enumerate(chunk):
+            key = entry["key"]
+            idx_str = str(idx)
+            succ_obj = successful_map.get(idx_str)
+            if succ_obj is None:
+                succ_obj = successful_map.get(idx)
+            succ_key = success_map.get(idx_str)
+            if succ_key is None:
+                succ_key = success_map.get(idx)
+
+            if succ_obj is not None or succ_key is not None:
+                item_version = chunk_version
+                applied_data = dict(entry["payload"])
+                if isinstance(succ_obj, dict):
+                    if isinstance(succ_obj.get("data"), dict):
+                        applied_data = dict(succ_obj["data"])
+                    if succ_obj.get("version") is not None:
+                        item_version = succ_obj.get("version")
+                    elif isinstance(succ_obj.get("data"), dict) and succ_obj["data"].get("version") is not None:
+                        item_version = succ_obj["data"].get("version")
+                confirmed[key] = {
+                    "data": applied_data,
+                    "version": item_version,
+                    "unchanged": False,
+                }
+                continue
+
+            if idx_str in unchanged_map or idx in unchanged_map:
+                confirmed[key] = {
+                    "data": dict(entry["payload"]),
+                    "version": chunk_version,
+                    "unchanged": True,
+                }
+                continue
+
+            fail_detail = failed_map.get(idx_str)
+            if fail_detail is None:
+                fail_detail = failed_map.get(idx)
+            if fail_detail is not None and _is_zotero_batch_item_conflict(fail_detail):
+                conflict_entries.append(entry)
+            else:
+                failed[key] = fail_detail or "Zotero não confirmou atualização do item no lote."
+
+        for entry in conflict_entries:
+            key = entry["key"]
+            ok, info, err = _retry_single_item_update_after_conflict(
+                zot, entry, rebuild_on_conflict
+            )
+            if ok and info is not None:
+                confirmed[key] = info
+            else:
+                failed[key] = err
+
+    return {"confirmed": confirmed, "failed": failed}
+
 def record_current_review_duplicate(stats: dict, item_key: str) -> None:
     """Registra item que ainda precisa manter tag de revisão nesta execução."""
     if item_key:
@@ -2612,16 +2884,72 @@ def clear_stale_review_duplicate_tags(
     """Remove tags antigas dos itens que não foram marcados como risco nesta execução."""
     current_keys = stats.setdefault('current_review_duplicate_keys', set())
     stats.setdefault('review_tags_removed', 0)
+    pending: list[dict] = []
+    seen_keys: set[str] = set()
     for entry in parent_index:
         item_key = entry.get('key')
-        if not item_key or item_key in current_keys:
+        if not item_key or item_key in current_keys or item_key in seen_keys:
             continue
-        tags = ((entry.get('item') or {}).get('data') or {}).get('tags') or []
-        if not any(isinstance(tag, dict) and tag.get("tag") == tag_name for tag in tags):
+        item_obj = entry.get('item')
+        item_data = dict((item_obj or {}).get('data') or item_obj or {})
+        tags = list(item_data.get('tags') or [])
+        kept_tags = [
+            tag for tag in tags
+            if not (isinstance(tag, dict) and tag.get("tag") == tag_name)
+        ]
+        if len(kept_tags) == len(tags):
             continue
-        item_arg = entry.get('item') if mutate_items else copy.deepcopy(entry.get('item'))
-        if remove_review_tag_from_item(zot, item_key, item=item_arg, tag_name=tag_name):
-            stats['review_tags_removed'] += 1
+        item_data['tags'] = kept_tags
+        seen_keys.add(item_key)
+        pending.append(
+            {
+                "key": item_key,
+                "payload": item_data,
+                "item": item_obj,
+                "kept_tags": kept_tags,
+            }
+        )
+
+    if not pending:
+        return
+
+    def _rebuild_tags_on_conflict(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
+        fresh_data = dict(fresh_item.get("data") or fresh_item)
+        if fresh_data.get("deleted"):
+            return False
+        fresh_tags = list(fresh_data.get("tags") or [])
+        kept = [
+            tag for tag in fresh_tags
+            if not (isinstance(tag, dict) and tag.get("tag") == tag_name)
+        ]
+        if len(kept) == len(fresh_tags):
+            return None
+        fresh_data["tags"] = kept
+        return fresh_data
+
+    batch_result = update_zotero_items_batch(
+        zot,
+        pending,
+        rebuild_on_conflict=_rebuild_tags_on_conflict,
+    )
+
+    for item_entry in pending:
+        item_key = item_entry["key"]
+        confirmed_info = batch_result["confirmed"].get(item_key)
+        if confirmed_info is None:
+            exc = batch_result["failed"].get(item_key)
+            logging.warning("[TAG] Falha ao remover tag de revisão do item %s: %s", item_key, exc)
+            continue
+        item_obj = item_entry["item"]
+        if item_obj is not None and mutate_items:
+            target_data = item_obj.setdefault("data", {})
+            target_data["tags"] = list(confirmed_info["data"].get("tags", item_entry["kept_tags"]))
+            if confirmed_info["version"] is not None:
+                target_data["version"] = confirmed_info["version"]
+                if "version" in item_obj:
+                    item_obj["version"] = confirmed_info["version"]
+        stats['review_tags_removed'] += 1
+        logging.info("[TAG] Item %s deixou de bater como duplicado; tag '%s' removida.", item_key, tag_name)
 
 
 
@@ -6422,6 +6750,247 @@ def import_attachment_via_desktop(
     return payload
 
 
+def _rollback_staged_attachment_rename(
+    key: str,
+    desired_name: str,
+    staged_rename: tuple[str, str, str] | None,
+) -> None:
+    """Reverte um rename de arquivo local ou linked_file e sua entrada no HASH_CACHE."""
+    if staged_rename is None:
+        return
+    confined_current, dest_path, kind = staged_rename
+    try:
+        os.rename(dest_path, confined_current)
+    except OSError as exc:
+        logging.warning(
+            "[RENOMEIO] Falha ao reverter rename de %s ('%s' -> '%s'): %s",
+            key,
+            dest_path,
+            confined_current,
+            exc,
+        )
+    rename_cache_entry(HASH_CACHE, dest_path, confined_current)
+    if kind == "linked_file":
+        logging.warning(
+            "[RENOMEIO] Revertido rename do linked_file %s porque o Zotero não confirmou '%s'.",
+            key,
+            desired_name,
+        )
+    else:
+        logging.warning(
+            "[RENOMEIO] Revertido rename local do anexo %s porque o Zotero não confirmou '%s'.",
+            key,
+            desired_name,
+        )
+
+
+def _flush_attachment_filename_renames_batch(
+    zot: zotero.Zotero,
+    candidates: list[dict],
+) -> list[tuple[dict, dict, tuple[str, str, str] | None]]:
+    """Encena renames em disco em blocos de até 50 anexos, envia em lote e reverte falhas por chave."""
+    confirmed_results: list[tuple[dict, dict, tuple[str, str, str] | None]] = []
+
+    def _rebuild_attachment_on_conflict(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
+        return _prepare_attachment_filename_update(
+            fresh_item,
+            batch_entry["key"],
+            batch_entry["desired_name"],
+            linked_path=batch_entry["linked_path_for_api"],
+        )
+
+    for chunk in _chunked(candidates, WEB_CACHE_BATCH_SIZE):
+        staged_entries: list[dict] = []
+        for candidate in chunk:
+            item = candidate["item"]
+            data = item.get("data", {})
+            key = candidate["key"]
+            desired_name = candidate["desired_name"]
+            if not key or not is_safe_storage_filename(desired_name):
+                continue
+
+            staged_rename: tuple[str, str, str] | None = None
+            linked_path_for_api: str | None = None
+            zotero_item = item
+
+            if data.get("linkMode") == "linked_file":
+                raw_path = str(data.get("path") or "").strip()
+                linked_path = get_attachment_file_path(item)
+                if raw_path and not linked_path:
+                    continue
+                if linked_path and os.path.exists(linked_path):
+                    confined_current = resolve_confined_path(TARGET_FOLDER, linked_path)
+                    if not confined_current:
+                        logging.warning(
+                            "[RENOMEIO] Recusado rename de linked_file %s fora de TARGET_FOLDER: '%s'.",
+                            key,
+                            linked_path,
+                        )
+                        continue
+                    if not _has_item_data(zotero_item):
+                        try:
+                            zotero_item = zot.item(key)
+                        except Exception as exc:
+                            logging.warning("[RENOMEIO] Falha ao obter linked_file %s: %s", key, exc)
+                            continue
+                    current_disk_name = os.path.basename(confined_current)
+                    if current_disk_name == desired_name:
+                        linked_path_for_api = confined_current
+                    else:
+                        dest_path = resolve_confined_path(
+                            TARGET_FOLDER,
+                            os.path.dirname(confined_current),
+                            desired_name,
+                        )
+                        if not dest_path:
+                            logging.warning(
+                                "[RENOMEIO] Destino de linked_file %s fora de TARGET_FOLDER rejeitado: '%s'.",
+                                key,
+                                desired_name,
+                            )
+                            continue
+                        if os.path.exists(dest_path):
+                            logging.warning(
+                                "[RENOMEIO] Já existe '%s' ao renomear linked_file %s. Mantido nome '%s'.",
+                                dest_path,
+                                key,
+                                current_disk_name,
+                            )
+                            continue
+                        try:
+                            os.rename(confined_current, dest_path)
+                        except OSError as exc:
+                            logging.warning(
+                                "[RENOMEIO] Não foi possível renomear linked_file '%s' para '%s': %s",
+                                current_disk_name,
+                                desired_name,
+                                exc,
+                            )
+                            continue
+                        rename_cache_entry(HASH_CACHE, confined_current, dest_path)
+                        staged_rename = (confined_current, dest_path, "linked_file")
+                        linked_path_for_api = dest_path
+                elif not _has_item_data(zotero_item):
+                    try:
+                        zotero_item = zot.item(key)
+                    except Exception as exc:
+                        logging.warning("[RENOMEIO] Falha ao obter anexo %s: %s", key, exc)
+                        continue
+            else:
+                key_dir = resolve_local_storage_key_dir(key)
+                local_path = get_latest_pdf_path(key_dir) if key_dir else None
+                if local_path and os.path.exists(local_path):
+                    if not is_safe_zotero_key(key):
+                        continue
+                    confined_current = resolve_confined_path(key_dir, local_path) if key_dir else None
+                    if not confined_current or not os.path.exists(confined_current):
+                        if key_dir and not confined_current:
+                            logging.warning(
+                                "[RENOMEIO] Recusado rename local fora de LOCAL_COPY_DIR/%s: '%s'.",
+                                key,
+                                local_path,
+                            )
+                        continue
+                    if not _has_item_data(zotero_item):
+                        try:
+                            zotero_item = zot.item(key)
+                        except Exception as exc:
+                            logging.warning("[RENOMEIO] Falha ao obter anexo %s: %s", key, exc)
+                            continue
+                    local_name = os.path.basename(confined_current)
+                    if local_name != desired_name:
+                        dest_path = resolve_confined_path(
+                            key_dir,
+                            os.path.dirname(confined_current),
+                            desired_name,
+                        )
+                        if not dest_path:
+                            logging.warning(
+                                "[RENOMEIO] Destino fora de LOCAL_COPY_DIR/%s rejeitado: '%s'.",
+                                key,
+                                desired_name,
+                            )
+                            continue
+                        if os.path.exists(dest_path):
+                            logging.warning(
+                                "[RENOMEIO] Já existe '%s' ao renomear anexo %s. Mantido nome '%s'.",
+                                dest_path,
+                                key,
+                                local_name,
+                            )
+                            continue
+                        try:
+                            os.rename(confined_current, dest_path)
+                        except OSError as exc:
+                            logging.warning(
+                                "[RENOMEIO] Não foi possível renomear arquivo local '%s' para '%s': %s",
+                                local_name,
+                                desired_name,
+                                exc,
+                            )
+                            continue
+                        rename_cache_entry(HASH_CACHE, confined_current, dest_path)
+                        staged_rename = (confined_current, dest_path, "local")
+                elif not _has_item_data(zotero_item):
+                    try:
+                        zotero_item = zot.item(key)
+                    except Exception as exc:
+                        logging.warning("[RENOMEIO] Falha ao obter anexo %s: %s", key, exc)
+                        continue
+
+            item_data = _prepare_attachment_filename_update(
+                zotero_item,
+                key,
+                desired_name,
+                linked_path=linked_path_for_api,
+            )
+            if not isinstance(item_data, dict):
+                _rollback_staged_attachment_rename(key, desired_name, staged_rename)
+                continue
+
+            staged_entries.append(
+                {
+                    "key": key,
+                    "payload": item_data,
+                    "desired_name": desired_name,
+                    "linked_path_for_api": linked_path_for_api,
+                    "staged_rename": staged_rename,
+                    "candidate": candidate,
+                }
+            )
+
+        if not staged_entries:
+            continue
+
+        batch_result = update_zotero_items_batch(
+            zot,
+            staged_entries,
+            rebuild_on_conflict=_rebuild_attachment_on_conflict,
+        )
+
+        for entry in staged_entries:
+            key = entry["key"]
+            desired_name = entry["desired_name"]
+            staged_rename = entry["staged_rename"]
+            candidate = entry["candidate"]
+            confirmed_info = batch_result["confirmed"].get(key)
+            if confirmed_info is None:
+                _rollback_staged_attachment_rename(key, desired_name, staged_rename)
+                exc = batch_result["failed"].get(key)
+                logging.warning("[RENOMEIO] Falha ao atualizar metadados do anexo %s: %s", key, exc)
+                continue
+
+            _sync_in_memory_attachment_item(
+                candidate["item"],
+                confirmed_info["data"],
+                new_version=confirmed_info["version"],
+            )
+            logging.info("[RENOMEIO] Anexo %s atualizado para '%s'.", key, desired_name)
+            confirmed_results.append((candidate, confirmed_info, staged_rename))
+
+    return confirmed_results
+
+
 def normalize_standalone_attachment_names(
     zot: zotero.Zotero,
     attachments: list[dict],
@@ -6429,7 +6998,7 @@ def normalize_standalone_attachment_names(
 ) -> bool:
     """Remove marcadores de cópia de anexos PDF standalone."""
     stats.setdefault('normalized_standalone_attachments', 0)
-    changed = False
+    candidates: list[dict] = []
 
     for item in attachments:
         data = item.get('data', {})
@@ -6442,36 +7011,29 @@ def normalize_standalone_attachment_names(
             continue
 
         current_name = os.path.basename(get_filename_from_item(item) or data.get('title') or '')
-        working_item = _shallow_copy_attachment_item(item)
-        changed_this_item = False
-        if data.get('linkMode') == 'linked_file':
-            raw_path = str(data.get('path') or '').strip()
-            linked_path = get_attachment_file_path(item)
-            if raw_path and not linked_path:
-                continue
-            if linked_path and os.path.exists(linked_path):
-                updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name, item=working_item)
-                changed_this_item = updated_path != linked_path
-            else:
-                changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, working_item)
-        else:
-            key_dir = resolve_local_storage_key_dir(key)
-            local_path = get_latest_pdf_path(key_dir) if key_dir else None
-            if local_path and os.path.exists(local_path):
-                updated_path = rename_local_attachment(zot, key, local_path, desired_name, item=working_item)
-                changed_this_item = updated_path != local_path
-            else:
-                changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, working_item)
+        candidates.append(
+            {
+                "key": key,
+                "item": item,
+                "current_name": current_name,
+                "desired_name": desired_name,
+            }
+        )
 
-        if changed_this_item:
-            stats['normalized_standalone_attachments'] += 1
-            changed = True
-            logging.info(
-                "[NOME-STANDALONE] Anexo standalone %s normalizado: '%s' -> '%s'.",
-                key,
-                current_name,
-                desired_name,
-            )
+    if not candidates:
+        return False
+
+    confirmed = _flush_attachment_filename_renames_batch(zot, candidates)
+    changed = False
+    for candidate, _confirmed_info, _staged_rename in confirmed:
+        stats['normalized_standalone_attachments'] += 1
+        changed = True
+        logging.info(
+            "[NOME-STANDALONE] Anexo standalone %s normalizado: '%s' -> '%s'.",
+            candidate["key"],
+            candidate["current_name"],
+            candidate["desired_name"],
+        )
     return changed
 
 
@@ -6690,7 +7252,7 @@ def enforce_attachment_metadata_filenames(
 ) -> bool:
     """Força anexos PDF com pai a usarem 'título - sobrenome ano.pdf'."""
     stats.setdefault('canonical_attachment_names', 0)
-    changed = False
+    candidates: list[dict] = []
 
     for item in attachments:
         data = item.get('data', {})
@@ -6715,49 +7277,33 @@ def enforce_attachment_metadata_filenames(
             )
             continue
 
-        working_item = _shallow_copy_attachment_item(item)
-        working_data = working_item.setdefault('data', {}) if working_item is not None else dict(data)
-        changed_this_item = False
-        if data.get('linkMode') == 'linked_file':
-            raw_path = str(data.get('path') or '').strip()
-            linked_path = get_attachment_file_path(item)
-            if raw_path and not linked_path:
-                continue
-            if linked_path and os.path.exists(linked_path):
-                updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name, item=working_item)
-                if updated_path != linked_path:
-                    changed_this_item = True
-            else:
-                changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, working_item)
-        else:
-            key_dir = resolve_local_storage_key_dir(key)
-            local_path = get_latest_pdf_path(key_dir) if key_dir else None
-            if local_path and os.path.exists(local_path):
-                local_name = os.path.basename(local_path)
-                if local_name != desired_name:
-                    updated_path = rename_local_attachment(zot, key, local_path, desired_name, item=working_item)
-                    if updated_path != local_path:
-                        stats['renamed_local'] += 1
-                        changed_this_item = True
-                else:
-                    changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, working_item)
-            else:
-                changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, working_item)
+        candidates.append(
+            {
+                "key": key,
+                "parent_key": parent_key,
+                "item": item,
+                "current_name": current_name,
+                "desired_name": desired_name,
+            }
+        )
 
-        if changed_this_item:
-            working_data['filename'] = desired_name
-            working_data['title'] = desired_name
-            if working_item is not None:
-                working_item['data'] = working_data
-            stats['canonical_attachment_names'] += 1
-            changed = True
-            logging.info(
-                "[NOME-CANONICO] Anexo %s normalizado por metadados do pai %s: '%s' -> '%s'.",
-                key,
-                parent_key,
-                current_name,
-                desired_name,
-            )
+    if not candidates:
+        return False
+
+    confirmed = _flush_attachment_filename_renames_batch(zot, candidates)
+    changed = False
+    for candidate, _confirmed_info, staged_rename in confirmed:
+        if staged_rename is not None and staged_rename[2] == "local":
+            stats['renamed_local'] = stats.get('renamed_local', 0) + 1
+        stats['canonical_attachment_names'] += 1
+        changed = True
+        logging.info(
+            "[NOME-CANONICO] Anexo %s normalizado por metadados do pai %s: '%s' -> '%s'.",
+            candidate["key"],
+            candidate["parent_key"],
+            candidate["current_name"],
+            candidate["desired_name"],
+        )
 
     return changed
 
@@ -8071,6 +8617,8 @@ def reconcile_drive_collection_paths(
 ) -> None:
     """Alinha a coleção do Zotero ao caminho real já existente no drive quando houver conteúdo."""
     stats.setdefault('drive_authoritative_collection_updates', 0)
+    pending: list[dict] = []
+    pending_keys: set[str] = set()
     for item in attachments:
         data = item.get('data', {})
         key = item.get('key') or data.get('key')
@@ -8113,24 +8661,114 @@ def reconcile_drive_collection_paths(
             continue
 
         target_item_key = data.get('parentItem') or key
+        if not target_item_key or target_item_key in pending_keys or drive_collection_key not in collection_by_key:
+            continue
         target_item = parent_items_by_key.get(data.get('parentItem')) if data.get('parentItem') else item
         previous_collection_keys = [
             collection_key
             for collection_key in item_collection_keys_from_context(item, parent_items_by_key)
             if collection_key in collection_by_key and collection_key != drive_collection_key
         ]
-        if sync_item_collections_to_drive_collection(
-            zot,
-            target_item_key,
-            drive_collection_key,
+
+        try:
+            zotero_item = target_item if _has_item_data(target_item) else zot.item(target_item_key)
+        except Exception as exc:
+            log_event(
+                "ZSW-COLL-001",
+                "Falha ao alinhar item %s à coleção do drive %s: %s",
+                target_item_key,
+                drive_collection_key,
+                exc,
+                subject=target_item_key,
+            )
+            continue
+
+        prepared = _prepare_item_collection_update(zotero_item, drive_collection_key, collection_by_key)
+        if prepared is False:
+            logging.debug("[COLLECTION] Item %s está na lixeira; coleção não alinhada.", target_item_key)
+            continue
+        if prepared is None:
+            continue
+
+        item_data, current_collections, new_collections = prepared
+        pending_keys.add(target_item_key)
+        pending.append(
+            {
+                "key": target_item_key,
+                "payload": item_data,
+                "item": target_item,
+                "drive_collection_key": drive_collection_key,
+                "previous_collection_keys": previous_collection_keys,
+                "current_collections": current_collections,
+                "new_collections": new_collections,
+            }
+        )
+
+    if not pending:
+        return
+
+    def _rebuild_collection_on_conflict(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
+        retry_prepared = _prepare_item_collection_update(
+            fresh_item,
+            batch_entry["drive_collection_key"],
             collection_by_key,
-            item=target_item,
-            mutate_item=mutate_items,
-        ):
+        )
+        if retry_prepared is False:
+            logging.debug(
+                "[COLLECTION] Item %s está na lixeira; coleção não alinhada.",
+                batch_entry["key"],
+            )
+            return False
+        if retry_prepared is None:
+            return None
+        retry_data, cur_cols, new_cols = retry_prepared
+        batch_entry["current_collections"] = cur_cols
+        batch_entry["new_collections"] = new_cols
+        return retry_data
+
+    batch_result = update_zotero_items_batch(
+        zot,
+        pending,
+        rebuild_on_conflict=_rebuild_collection_on_conflict,
+    )
+
+    for entry in pending:
+        target_item_key = entry["key"]
+        drive_collection_key = entry["drive_collection_key"]
+        confirmed_info = batch_result["confirmed"].get(target_item_key)
+        if confirmed_info is None:
+            exc = batch_result["failed"].get(target_item_key)
+            log_event(
+                "ZSW-COLL-001",
+                "Falha ao alinhar item %s à coleção do drive %s: %s",
+                target_item_key,
+                drive_collection_key,
+                exc,
+                subject=target_item_key,
+            )
+            continue
+
+        target_item = entry["item"]
+        if target_item is not None and mutate_items:
+            updated_data = dict(confirmed_info["data"])
+            if confirmed_info["version"] is not None:
+                updated_data["version"] = confirmed_info["version"]
+                if "version" in target_item:
+                    target_item["version"] = confirmed_info["version"]
+            target_item["data"] = updated_data
+
+        if not confirmed_info.get("unchanged"):
             stats['drive_authoritative_collection_updates'] += 1
             if move_evidence is not None:
-                for old_key in previous_collection_keys:
+                for old_key in entry["previous_collection_keys"]:
                     move_evidence.setdefault((old_key, drive_collection_key), set()).add(target_item_key)
+            logging.info(
+                "[COLLECTION] Item %s agora segue a coleção do drive %s (antes=%s, depois=%s).",
+                target_item_key,
+                drive_collection_key,
+                entry["current_collections"],
+                entry["new_collections"],
+            )
 
 
 DEFAULT_OBSIDIAN_SNAP_APP_DIR = Path.home() / "snap/obsidian/current/.config/obsidian"
@@ -8655,6 +9293,27 @@ def ensure_unified_vault_collection_directories(
             stats["created_unified_vault_collection_dirs"] += 1
 
 
+def _prepare_item_collection_update(
+    zotero_item: dict,
+    drive_collection_key: str,
+    collection_by_key: dict[str, dict],
+) -> tuple[dict, list[str], list[str]] | None | bool:
+    """Prepara payload de alinhamento de coleções; retorna False para lixeira ou None se já alinhado."""
+    item_data = dict(zotero_item.get("data") or zotero_item)
+    if item_data.get("deleted"):
+        return False
+    current_collections = list(item_data.get("collections") or [])
+    unmanaged = [key for key in current_collections if key not in collection_by_key]
+    managed = [key for key in current_collections if key in collection_by_key]
+    if managed == [drive_collection_key]:
+        return None
+    new_collections = [*unmanaged, drive_collection_key]
+    if new_collections == current_collections:
+        return None
+    item_data["collections"] = new_collections
+    return item_data, current_collections, new_collections
+
+
 def sync_item_collections_to_drive_collection(
     zot: zotero.Zotero,
     item_key: str,
@@ -8667,35 +9326,61 @@ def sync_item_collections_to_drive_collection(
     if not item_key or not drive_collection_key or drive_collection_key not in collection_by_key:
         return False
     try:
-        cached_data = item.get("data") if isinstance(item, dict) else None
-        if isinstance(cached_data, dict):
-            if cached_data.get("deleted"):
-                # Item na lixeira: a coleção dele não é gerenciada e o PUT rejeitaria a chave `deleted`.
-                logging.debug("[COLLECTION] Item %s está na lixeira; coleção não alinhada.", item_key)
-                return False
-            cached_collections = list(cached_data.get("collections") or [])
-            cached_managed = [key for key in cached_collections if key in collection_by_key]
-            if cached_managed == [drive_collection_key]:
-                return False
-        # A lista de anexos pertence ao início do ciclo e pode ficar defasada
-        # enquanto o Zotero Desktop sincroniza. O PATCH precisa da versão atual.
-        current_item = zot.item(item_key)
-        item_data = dict(current_item.get("data") or current_item)
-        if item_data.get("deleted"):
+        used_passed_item = _has_item_data(item)
+        zotero_item = item if used_passed_item else zot.item(item_key)
+        prepared = _prepare_item_collection_update(
+            zotero_item,
+            drive_collection_key,
+            collection_by_key,
+        )
+        if prepared is False:
             # Item na lixeira: a coleção dele não é gerenciada e o PUT rejeitaria a chave `deleted`.
             logging.debug("[COLLECTION] Item %s está na lixeira; coleção não alinhada.", item_key)
             return False
-        current_collections = list(item_data.get("collections") or [])
-        unmanaged = [key for key in current_collections if key not in collection_by_key]
-        managed = [key for key in current_collections if key in collection_by_key]
-        if managed == [drive_collection_key]:
+        if prepared is None:
             return False
-        new_collections = [*unmanaged, drive_collection_key]
-        if new_collections == current_collections:
-            return False
-        item_data["collections"] = new_collections
-        zot.update_item(sanitize_zotero_update_payload(item_data))
+
+        item_data, current_collections, new_collections = prepared
+        try:
+            result = zot.update_item(sanitize_zotero_update_payload(item_data))
+        except Exception as exc:
+            if not (used_passed_item and _is_zotero_precondition_failed(exc)):
+                raise
+            logging.info(
+                "[COLLECTION] Conflito de versão (HTTP 412) ao alinhar item %s; recarregando item e tentando novamente.",
+                item_key,
+            )
+            fresh_item = zot.item(item_key)
+            if not _has_item_data(fresh_item):
+                raise RuntimeError(f"Recarga do item {item_key} após HTTP 412 não retornou dados válidos.")
+            retry_prepared = _prepare_item_collection_update(
+                fresh_item,
+                drive_collection_key,
+                collection_by_key,
+            )
+            if retry_prepared is False:
+                logging.debug("[COLLECTION] Item %s está na lixeira; coleção não alinhada.", item_key)
+                return False
+            if retry_prepared is None:
+                if item is not None and mutate_item:
+                    fresh_data = dict(fresh_item.get("data") or fresh_item)
+                    item["data"] = fresh_data
+                    fresh_ver = fresh_item.get("version", fresh_data.get("version"))
+                    if fresh_ver is not None and "version" in item:
+                        item["version"] = fresh_ver
+                return False
+            item_data, current_collections, new_collections = retry_prepared
+            result = zot.update_item(sanitize_zotero_update_payload(item_data))
+
+        if result is False:
+            raise RuntimeError(f"Zotero não confirmou alinhamento do item {item_key}.")
+
         if item is not None and mutate_item:
+            new_version = _extract_last_modified_version(zot)
+            if new_version is not None:
+                item_data["version"] = new_version
+                if "version" in item:
+                    item["version"] = new_version
             item["data"] = item_data
         logging.info(
             "[COLLECTION] Item %s agora segue a coleção do drive %s (antes=%s, depois=%s).",
@@ -9475,66 +10160,105 @@ def ensure_drive_content_collections(
         if drive_scan is not None
         else collect_nonempty_directory_paths(drive_root)
     )
+
+    missing_by_depth: dict[int, list[dict]] = {}
+    seen_normalized: set[str] = set()
     for relative_path in relative_dirs:
         normalized = normalize_relative_path_key(relative_path)
         if not normalized or normalized in collection_path_to_key:
             continue
 
-        parent_collection_key = None
         built_parts: list[str] = []
         for part in [part for part in relative_path.split('/') if part]:
             built_parts.append(part)
             partial_path = '/'.join(built_parts)
             normalized_partial = normalize_relative_path_key(partial_path)
-            existing_key = collection_path_to_key.get(normalized_partial)
-            if existing_key:
-                parent_collection_key = existing_key
+            if normalized_partial in collection_path_to_key or normalized_partial in seen_normalized:
+                continue
+            seen_normalized.add(normalized_partial)
+            depth = len(built_parts) - 1
+            parent_partial = '/'.join(built_parts[:-1]) if depth > 0 else None
+            parent_normalized = normalize_relative_path_key(parent_partial) if parent_partial else None
+            missing_by_depth.setdefault(depth, []).append(
+                {
+                    'name': part,
+                    'partial_path': partial_path,
+                    'normalized_partial': normalized_partial,
+                    'relative_parts': list(built_parts),
+                    'parent_normalized': parent_normalized,
+                }
+            )
+
+    for depth in sorted(missing_by_depth):
+        ready_entries: list[dict] = []
+        for entry in missing_by_depth[depth]:
+            parent_collection_key = None
+            if entry['parent_normalized'] is not None:
+                parent_collection_key = collection_path_to_key.get(entry['parent_normalized'])
+                if not parent_collection_key:
+                    continue
+            ready_entries.append({**entry, 'parent_collection_key': parent_collection_key})
+
+        for chunk in _chunked(ready_entries, WEB_CACHE_BATCH_SIZE):
+            payloads = [
+                {
+                    'name': entry['name'],
+                    'parentCollection': entry['parent_collection_key'] or '',
+                }
+                for entry in chunk
+            ]
+            try:
+                created = zot.create_collection(payloads)
+            except Exception as exc:
+                logging.warning(
+                    "[COLLECTION] Falha ao criar lote de %d coleções (profundidade %d): %s",
+                    len(chunk),
+                    depth,
+                    exc,
+                )
                 continue
 
-            try:
-                created = zot.create_collection([
-                    {
-                        'name': part,
-                        'parentCollection': parent_collection_key or '',
-                    }
-                ])
-                created_key = None
-                if isinstance(created, dict):
-                    created_key = (
-                        created.get('successful', {})
-                        .get('0', {})
-                        .get('key')
-                    )
+            created_dict = created if isinstance(created, dict) else {}
+            successful_map = created_dict.get('successful')
+            if not isinstance(successful_map, dict):
+                successful_map = {}
+            success_map = created_dict.get('success')
+            if not isinstance(success_map, dict):
+                success_map = {}
+
+            for idx, entry in enumerate(chunk):
+                idx_str = str(idx)
+                created_obj = successful_map.get(idx_str)
+                if created_obj is None:
+                    created_obj = successful_map.get(idx)
+                created_key = created_obj.get('key') if isinstance(created_obj, dict) else None
+                if not created_key:
+                    created_key = success_map.get(idx_str)
+                if not created_key:
+                    created_key = success_map.get(idx)
                 if not created_key:
                     logging.warning(
                         "[COLLECTION] Coleção '%s' criada sem chave retornada clara para o caminho '%s'.",
-                        part,
-                        partial_path,
+                        entry['name'],
+                        entry['partial_path'],
                     )
                     continue
+                created_key = str(created_key)
                 collection_by_key[created_key] = {
                     'key': created_key,
-                    'name': part,
-                    'parent': parent_collection_key,
-                    'relative_parts': list(built_parts),
-                    'relative_path': partial_path,
+                    'name': entry['name'],
+                    'parent': entry['parent_collection_key'],
+                    'relative_parts': list(entry['relative_parts']),
+                    'relative_path': entry['partial_path'],
                 }
-                collection_path_to_key[normalized_partial] = created_key
-                parent_collection_key = created_key
+                collection_path_to_key[entry['normalized_partial']] = created_key
                 stats['created_zotero_collections_from_drive'] += 1
                 changed = True
                 logging.info(
                     "[COLLECTION] Coleção criada a partir do conteúdo do drive: '%s' (key=%s).",
-                    partial_path,
+                    entry['partial_path'],
                     created_key,
                 )
-            except Exception as exc:
-                logging.warning(
-                    "[COLLECTION] Falha ao criar coleção a partir da pasta '%s': %s",
-                    partial_path,
-                    exc,
-                )
-                break
     return changed
 
 def build_expected_attachment_path_indexes(

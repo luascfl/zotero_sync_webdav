@@ -164,11 +164,13 @@ class DriveScanTests(unittest.TestCase):
                 self.next_id = 0
 
             def create_collection(self, payload):
-                self.next_id += 1
-                key = f"COL{self.next_id}"
-                entry = payload[0]
-                self.calls.append((entry["name"], entry.get("parentCollection") or None))
-                return {"successful": {"0": {"key": key}}}
+                successful = {}
+                for idx, entry in enumerate(payload):
+                    self.next_id += 1
+                    key = f"COL{self.next_id}"
+                    self.calls.append((entry["name"], entry.get("parentCollection") or None))
+                    successful[str(idx)] = {"key": key}
+                return {"successful": successful}
 
         root_pdf = self.write("root_level.pdf")
         hidden_pdf = self.write(".obsidian/secret.pdf")
