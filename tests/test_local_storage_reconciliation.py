@@ -79,7 +79,6 @@ def _patched_run_sync_env(
         patch.object(zsync, "clear_stale_review_duplicate_tags", return_value=None),
         patch.object(zsync, "prune_superseded_collections", return_value=False),
         patch.object(zsync, "write_folder_ledger_if_clean", return_value=None),
-        patch.object(zsync, "build_drive_pdf_index", return_value=({}, {}, {}, {}, {})),
         patch.object(zsync, "materialize_zotero_attachments_to_drive", return_value=None),
         patch.object(zsync, "tqdm", side_effect=lambda it, **kw: it),
     ]

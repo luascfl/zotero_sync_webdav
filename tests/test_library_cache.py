@@ -11,29 +11,54 @@ from unittest.mock import patch
 import zotero_sync_webdav as zsync
 
 
-def make_item(key, *, item_type="book", title="", parent=None, date_added="2025-01-01T00:00:00Z", version=1, deleted=None):
+def make_item(
+    key,
+    *,
+    item_type="book",
+    title="",
+    parent=None,
+    date_added="2025-01-01T00:00:00Z",
+    version=1,
+    deleted=None,
+    collections=None,
+):
     data = {"key": key, "version": version, "itemType": item_type, "title": title, "dateAdded": date_added}
     if parent:
         data["parentItem"] = parent
     if deleted:
         data["deleted"] = 1
+    if collections is not None:
+        data["collections"] = list(collections)
     return {"key": key, "version": version, "data": data}
+
+
+def make_collection(key, name="Colecao", *, parent=False, version=1, num_items=None):
+    data = {"key": key, "version": version, "name": name, "parentCollection": parent}
+    col = {"key": key, "version": version, "data": data}
+    if num_items is not None:
+        col["meta"] = {"numItems": num_items}
+    return col
 
 
 class FakeLibrary:
     """Server-side library with versions; records which requests the cache makes."""
 
-    def __init__(self, items=()):
+    def __init__(self, items=(), collections=()):
         self.version = 10
         self.library_type = "users"
         self.library_id = "42"
         self.items_by_key = {}
+        self.collections_by_key = {}
         self.trash_keys = set()
         self.deleted_keys = []
+        self.deleted_collection_keys = []
         self.calls = []
         for item in items:
             self.items_by_key[item["key"]] = copy.deepcopy(item)
+        for col in collections:
+            self.collections_by_key[col["key"]] = copy.deepcopy(col)
         self.fail_incremental = False
+        self.fail_incremental_collections = False
 
     # server-side mutations used by the tests
     def upsert(self, item, trashed=False):
@@ -48,6 +73,17 @@ class FakeLibrary:
         self.version += 1
         self.items_by_key.pop(key, None)
         self.deleted_keys.append((self.version, key))
+
+    def upsert_collection(self, collection):
+        self.version += 1
+        col = copy.deepcopy(collection)
+        col["version"] = col["data"]["version"] = self.version
+        self.collections_by_key[col["key"]] = col
+
+    def remove_collection_permanently(self, key):
+        self.version += 1
+        self.collections_by_key.pop(key, None)
+        self.deleted_collection_keys.append((self.version, key))
 
     # pyzotero surface
     def last_modified_version(self, **kwargs):
@@ -69,12 +105,47 @@ class FakeLibrary:
             found.append(copy.deepcopy(item))
         return found
 
+    def collections(self, since=None, **kwargs):
+        self.calls.append(("collections", since))
+        if since is not None and (self.fail_incremental or self.fail_incremental_collections):
+            raise RuntimeError("collections boom")
+        found = []
+        for col in self.collections_by_key.values():
+            if since is not None and col["version"] <= since:
+                continue
+            found.append(copy.deepcopy(col))
+        return found
+
+    def collection_items(self, key, limit=1, **kwargs):
+        self.calls.append(("collection_items", key, limit))
+        matches = [
+            copy.deepcopy(item)
+            for item in self.items_by_key.values()
+            if not item["data"].get("deleted") and key in (item["data"].get("collections") or [])
+        ]
+        return matches[:limit] if limit else matches
+
+    def delete_collection(self, payload):
+        from types import SimpleNamespace
+        key = payload.get("key")
+        self.calls.append(("delete_collection", key, payload.get("version")))
+        col = self.collections_by_key.get(key)
+        if col is None:
+            return SimpleNamespace(status_code=404)
+        if payload.get("version") != col.get("version"):
+            return SimpleNamespace(status_code=412)
+        self.remove_collection_permanently(key)
+        return SimpleNamespace(status_code=204)
+
     def everything(self, results):
         return results
 
     def deleted(self, since=None, **kwargs):
         self.calls.append(("deleted", since))
-        return {"items": [key for version, key in self.deleted_keys if version > since]}
+        return {
+            "items": [key for version, key in self.deleted_keys if version > since],
+            "collections": [key for version, key in self.deleted_collection_keys if version > since],
+        }
 
 
 class LibraryCacheTestCase(unittest.TestCase):
@@ -88,6 +159,9 @@ class LibraryCacheTestCase(unittest.TestCase):
 
     def item_fetches(self, library):
         return [call for call in library.calls if isinstance(call, tuple) and call[0] == "items"]
+
+    def collection_fetches(self, library):
+        return [call for call in library.calls if isinstance(call, tuple) and call[0] == "collections"]
 
 
 class RefreshTests(LibraryCacheTestCase):
@@ -510,6 +584,307 @@ class ViewMemoizationAndFlagsTests(LibraryCacheTestCase):
         self.assertEqual(run_once(write_on_rename=False), 1)
         # Write during sync marks snapshot dirty -> next read refreshes -> 2 calls
         self.assertEqual(run_once(write_on_rename=True), 2)
+
+
+class CollectionCacheTests(LibraryCacheTestCase):
+    def test_full_reload_persists_schema_2_and_unchanged_makes_zero_collection_fetches(self):
+        library = FakeLibrary(
+            [make_item("A", title="article title " * 2, collections=["C1"])],
+            [make_collection("C1", "Pesquisa", version=10, num_items=1)],
+        )
+        cache = self.cache(library)
+
+        self.assertEqual(cache.refresh(), "full")
+        self.assertEqual(self.collection_fetches(library), [("collections", None)])
+        self.assertEqual([c["key"] for c in cache.collections()], ["C1"])
+
+        with open(self.path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+        self.assertEqual(payload["schema"], 2)
+        self.assertEqual(set(payload["collections"]), {"C1"})
+
+        library.calls.clear()
+        reloaded = self.cache(library)
+        self.assertEqual(reloaded.refresh(), "unchanged")
+        self.assertEqual(library.calls, ["version"])
+        self.assertEqual(self.collection_fetches(library), [])
+        self.assertEqual([c["key"] for c in reloaded.collections(read_only=True)], ["C1"])
+
+    def test_schema_1_snapshot_triggers_one_full_reload_and_writes_schema_2(self):
+        schema_1_payload = {
+            "schema": 1,
+            "library": "users/42",
+            "version": 10,
+            "full_at": datetime(2026, 10, 1, tzinfo=UTC).isoformat(),
+            "items": {"A": make_item("A", title="legacy item " * 2, version=10)},
+        }
+        with open(self.path, "w", encoding="utf-8") as handle:
+            json.dump(schema_1_payload, handle)
+
+        library = FakeLibrary(
+            [make_item("A", title="legacy item " * 2, version=10)],
+            [make_collection("C1", "Historia", version=10, num_items=0)],
+        )
+        cache = self.cache(library)
+
+        self.assertEqual(cache.refresh(), "full")
+        self.assertEqual(self.collection_fetches(library), [("collections", None)])
+        self.assertEqual([c["key"] for c in cache.collections()], ["C1"])
+        with open(self.path, encoding="utf-8") as handle:
+            migrated = json.load(handle)
+        self.assertEqual(migrated["schema"], 2)
+        self.assertIn("C1", migrated["collections"])
+
+    def test_incremental_upserts_and_deletes_collections_without_full_pagination(self):
+        library = FakeLibrary(
+            [make_item("A", title="item a " * 3, version=10)],
+            [
+                make_collection("C_KEEP", "Manter", version=10, num_items=1),
+                make_collection("C_EDIT", "Antigo", version=10, num_items=2),
+                make_collection("C_GONE", "Apagar", version=10, num_items=0),
+            ],
+        )
+        cache = self.cache(library)
+        cache.refresh()
+        library.calls.clear()
+
+        library.upsert_collection(make_collection("C_EDIT", "Renomeado", num_items=2))
+        library.upsert_collection(make_collection("C_NEW", "Nova", num_items=0))
+        library.remove_collection_permanently("C_GONE")
+
+        self.assertEqual(cache.refresh(), "incremental")
+        self.assertEqual(self.collection_fetches(library), [("collections", 10)])
+        by_key = {col["key"]: col for col in cache.collections()}
+        self.assertEqual(set(by_key), {"C_KEEP", "C_EDIT", "C_NEW"})
+        self.assertEqual(by_key["C_EDIT"]["data"]["name"], "Renomeado")
+        self.assertEqual(by_key["C_EDIT"]["version"], 11)
+        self.assertEqual(by_key["C_NEW"]["data"]["name"], "Nova")
+
+    def test_failed_incremental_collections_falls_back_to_full_reload(self):
+        library = FakeLibrary(
+            [make_item("A", title="item a " * 3, version=10)],
+            [make_collection("C1", "Original", version=10)],
+        )
+        cache = self.cache(library)
+        cache.refresh()
+        library.upsert_collection(make_collection("C2", "Nova"))
+        library.fail_incremental_collections = True
+
+        self.assertEqual(cache.refresh(), "full")
+        self.assertEqual({col["key"] for col in cache.collections()}, {"C1", "C2"})
+
+    def test_collections_view_copies_by_default_and_memoizes_read_only_views(self):
+        library = FakeLibrary(
+            [],
+            [
+                make_collection("C2", "Beta", version=10),
+                make_collection("C1", "Alpha", version=10),
+            ],
+        )
+        cache = self.cache(library)
+        cache.refresh()
+
+        copied = cache.collections()
+        self.assertEqual([c["key"] for c in copied], ["C1", "C2"])
+        copied[0]["data"]["name"] = "mutated by caller"
+        self.assertEqual(cache.collections()[0]["data"]["name"], "Alpha")
+
+        with patch.object(zsync.copy, "deepcopy", side_effect=AssertionError("deepcopy must not run for read_only=True")):
+            ro1 = cache.collections(read_only=True)
+            ro2 = cache.collections(read_only=True)
+        self.assertIs(ro1, ro2)
+        self.assertEqual([c["key"] for c in ro1], ["C1", "C2"])
+
+        library.upsert_collection(make_collection("C3", "Gamma"))
+        self.assertEqual(cache.refresh(), "incremental")
+        ro3 = cache.collections(read_only=True)
+        self.assertIsNot(ro3, ro1)
+        self.assertEqual([c["key"] for c in ro3], ["C1", "C2", "C3"])
+
+    def test_moving_item_out_invalidates_meta_num_items_for_merge_and_duplicate_cleanup(self):
+        library = FakeLibrary(
+            [
+                make_item("P1", title="article one " * 3, version=10, collections=["COLD0001"]),
+                make_item("P2", title="article two " * 3, version=10, collections=["CDUPEMPT"]),
+                make_item("P3", title="article three " * 3, version=10, collections=["CDUPKEEP"]),
+            ],
+            [
+                make_collection("COLD0001", "Pasta Antiga", version=10, num_items=1),
+                make_collection("CNEW0001", "Pasta Nova", version=10, num_items=0),
+                make_collection("CDUPKEEP", "Tema", version=10, num_items=1),
+                make_collection("CDUPEMPT", "Tema [Autor]", version=10, num_items=1),
+            ],
+        )
+        cache = self.cache(library)
+        cache.refresh()
+
+        # Move P1 from COLD0001 -> CNEW0001 and move P2 out of CDUPEMPT -> CDUPKEEP.
+        # Note: collection versions on the server do NOT bump when only items change.
+        library.upsert(make_item("P1", title="article one " * 3, collections=["CNEW0001"]))
+        library.upsert(make_item("P2", title="article two " * 3, collections=["CDUPKEEP"]))
+        library.calls.clear()
+
+        self.assertEqual(cache.refresh(), "incremental")
+        by_key = {col["key"]: col for col in cache.collections()}
+        self.assertNotIn("numItems", by_key["COLD0001"].get("meta", {}))
+        self.assertNotIn("numItems", by_key["CNEW0001"].get("meta", {}))
+        self.assertNotIn("numItems", by_key["CDUPEMPT"].get("meta", {}))
+        self.assertNotIn("numItems", by_key["CDUPKEEP"].get("meta", {}))
+
+        # _collection_has_items must confirm via collection_items(limit=1) rather than trusting stale numItems=1
+        self.assertFalse(zsync._collection_has_items(library, by_key["COLD0001"]))
+        self.assertTrue(zsync._collection_has_items(library, by_key["CNEW0001"]))
+        self.assertIn(("collection_items", "COLD0001", 1), library.calls)
+        self.assertIn(("collection_items", "CNEW0001", 1), library.calls)
+
+        # Verify merge_drive_renamed_collections and cleanup_empty_duplicate_zotero_collections both prune cleanly
+        drive_root = os.path.join(self.dir, "drive_prune")
+        os.makedirs(os.path.join(drive_root, "Pasta Antiga"), exist_ok=True)
+        os.makedirs(os.path.join(drive_root, "Pasta Nova"), exist_ok=True)
+        with open(os.path.join(drive_root, "Pasta Nova", "doc.pdf"), "wb") as handle:
+            handle.write(b"%PDF-1.4")
+
+        stats = {}
+        with patch.object(zsync, "DUPLICATE_ACTIONS_LOG", os.path.join(self.dir, "actions.jsonl")), \
+                patch.object(zsync, "get_library_cache", return_value=cache):
+            merged = zsync.merge_drive_renamed_collections(
+                library, cache.collections(), drive_root, {("COLD0001", "CNEW0001"): {"P1"}}, stats,
+            )
+            self.assertTrue(merged)
+            self.assertEqual(stats["merged_drive_renamed_collections"], 1)
+
+            cleaned = zsync.cleanup_empty_duplicate_zotero_collections(
+                library, zsync.fetch_zotero_collections(library, refresh=True), stats,
+            )
+            self.assertTrue(cleaned)
+            self.assertEqual(stats["deleted_empty_duplicate_collections"], 1)
+
+        self.assertNotIn("COLD0001", library.collections_by_key)
+        self.assertNotIn("CDUPEMPT", library.collections_by_key)
+        self.assertIn("CNEW0001", library.collections_by_key)
+        self.assertIn("CDUPKEEP", library.collections_by_key)
+
+    def test_fetch_zotero_collections_uses_cache_and_falls_back_on_error(self):
+        library = FakeLibrary([], [make_collection("C1", "Pesquisa", version=10)])
+        cold_cache = self.cache(library)
+        with patch.object(zsync, "get_library_cache", return_value=cold_cache):
+            first = zsync.fetch_zotero_collections(library, refresh=False)
+            self.assertEqual([c["key"] for c in first], ["C1"])
+            self.assertEqual(library.calls.count("version"), 1)
+            self.assertEqual(self.collection_fetches(library), [("collections", None)])
+
+            library.calls.clear()
+            second = zsync.fetch_zotero_collections(library, refresh=False, read_only=True)
+            self.assertEqual([c["key"] for c in second], ["C1"])
+            self.assertEqual(library.calls, [])
+
+            third = zsync.fetch_zotero_collections(library, refresh=True, read_only=True)
+            self.assertEqual([c["key"] for c in third], ["C1"])
+            self.assertEqual(library.calls, ["version"])
+
+        fallback_cols = [make_collection("FALLBACK", "Legacy")]
+        library.calls.clear()
+        with patch.object(zsync, "get_library_cache", side_effect=RuntimeError("broken cache")):
+            library.collections_by_key = {"FALLBACK": fallback_cols[0]}
+            result = zsync.fetch_zotero_collections(library)
+        self.assertEqual([c["key"] for c in result], ["FALLBACK"])
+        self.assertEqual(self.collection_fetches(library), [("collections", None)])
+
+    def test_library_health_mode_on_unchanged_cache_makes_zero_collection_fetches(self):
+        library = FakeLibrary(
+            [make_item("A", title="article title " * 2, version=10, collections=["C1"])],
+            [make_collection("C1", "Pesquisa", version=10, num_items=1)],
+        )
+        cache = self.cache(library)
+        cache.refresh()
+        library.calls.clear()
+
+        with patch.object(zsync, "connect_zotero_client", return_value=library), \
+                patch.object(zsync, "get_library_cache", return_value=cache), \
+                patch("builtins.print"):
+            zsync.run_library_health_mode()
+
+        self.assertEqual(library.calls, ["version"])
+        self.assertEqual(self.collection_fetches(library), [])
+
+    def test_sync_steady_state_makes_zero_collection_fetches_and_mutations_use_incremental(self):
+        import io
+        from contextlib import ExitStack, redirect_stdout
+
+        pdf_dir = os.path.join(self.dir, "drive_sync")
+        local_dir = os.path.join(self.dir, "storage_sync")
+        os.makedirs(os.path.join(pdf_dir, "Pesquisa"), exist_ok=True)
+        os.makedirs(os.path.join(local_dir, "ATT_NEW"), exist_ok=True)
+        for path in (
+            os.path.join(pdf_dir, "Pesquisa", "b.pdf"),
+            os.path.join(local_dir, "ATT_NEW", "b.pdf"),
+        ):
+            with open(path, "wb") as handle:
+                handle.write(b"%PDF-1.4 steady-state test content")
+
+        library = FakeLibrary(
+            [
+                make_item("NEW", title="newer article title " * 2, date_added="2026-01-01T00:00:00Z", version=10, collections=["C1"]),
+                make_item("ATT_NEW", item_type="attachment", title="b.pdf", parent="NEW", date_added="2026-01-02T00:00:00Z", version=10),
+            ],
+            [
+                make_collection("C1", "Pesquisa", version=10, num_items=1),
+                make_collection("C_DEL", "Remover", version=10, num_items=0),
+            ],
+        )
+        cache = self.cache(library)
+        cache.refresh()
+
+        def run_sync(*, mutate_on_rename=False):
+            library.calls.clear()
+
+            def fake_rename(zot, collections, *args, **kwargs):
+                if not mutate_on_rename:
+                    return False
+                library.upsert_collection(make_collection("C1", "Pesquisa Renomeada", num_items=1))
+                library.remove_collection_permanently("C_DEL")
+                return True
+
+            with ExitStack() as stack:
+                for ctx in (
+                    patch.object(zsync, "TARGET_FOLDER", pdf_dir),
+                    patch.object(zsync, "LOCAL_COPY_DIR", local_dir),
+                    patch.object(zsync, "ensure_single_instance"),
+                    patch.object(zsync, "check_environment_requirements"),
+                    patch.object(zsync, "connect_zotero_client", return_value=library),
+                    patch.object(zsync, "get_library_cache", return_value=cache),
+                    patch.object(zsync, "publish_sync_status"),
+                    patch.object(zsync, "finalize_execution"),
+                    patch.object(zsync, "preprocess_drive_duplicate_folders"),
+                    patch.object(zsync, "normalize_standalone_attachment_names", return_value=False),
+                    patch.object(zsync, "recognize_standalone_pdf_attachments", return_value=False),
+                    patch.object(zsync, "enforce_attachment_metadata_filenames", return_value=False),
+                    patch.object(zsync, "reconcile_collection_folder_renames", side_effect=fake_rename),
+                    patch.object(zsync, "ensure_drive_content_collections", return_value=False),
+                    patch.object(zsync, "ensure_unified_vault_collection_directories"),
+                    patch.object(zsync, "ensure_desktop_recognizer_available", return_value=False),
+                    patch.object(zsync, "probe_pdf_content_read", return_value=True),
+                    patch.object(zsync, "materialize_zotero_attachments_to_drive"),
+                    patch.object(zsync, "reconcile_drive_collection_paths"),
+                    patch.object(zsync, "prune_superseded_collections", return_value=False),
+                    patch.object(zsync, "web_cache_enabled", return_value=True),
+                    patch.object(zsync, "reconcile_zotero_web_cache"),
+                    patch.object(zsync, "write_folder_ledger_if_clean"),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    stack.enter_context(ctx)
+                zsync.run_sync_mode()
+
+        # Steady-state: 0 zot.collections() calls, 1 last_modified_version() check
+        run_sync(mutate_on_rename=False)
+        self.assertEqual(self.collection_fetches(library), [])
+        self.assertEqual(library.calls.count("version"), 1)
+
+        # Mutation run: incremental collections(since=10) only, no full pagination, C_DEL removed
+        run_sync(mutate_on_rename=True)
+        self.assertEqual(self.collection_fetches(library), [("collections", 10)])
+        self.assertEqual([c["key"] for c in cache.collections()], ["C1"])
+        self.assertEqual(cache.collections()[0]["data"]["name"], "Pesquisa Renomeada")
 
 
 if __name__ == "__main__":
