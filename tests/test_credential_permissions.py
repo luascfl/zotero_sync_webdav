@@ -1,8 +1,6 @@
 import io
 import os
 import stat
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -101,49 +99,72 @@ class CredentialPermissionsTests(unittest.TestCase):
             mock_input.assert_called_once_with("KEY: ")
 
     def test_run_bootstrap_cli_creates_owner_only_env_files_under_umask_0022(self):
-        script_path = Path(zsync.__file__).resolve()
-        with tempfile.TemporaryDirectory() as tmpdir:
-            run_dir = Path(tmpdir)
-            home_dir = run_dir / "home_bootstrap"
-            work_dir = run_dir / "work_bootstrap"
-            drive_dir = work_dir / "drive"
-            home_dir.mkdir()
-            drive_dir.mkdir(parents=True)
+        old_umask = os.umask(0o022)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                run_dir = Path(tmpdir)
+                home_dir = run_dir / "home_bootstrap"
+                work_dir = run_dir / "work_bootstrap"
+                drive_dir = work_dir / "drive"
+                home_dir.mkdir()
+                drive_dir.mkdir(parents=True)
 
-            env = os.environ.copy()
-            env["HOME"] = str(home_dir)
-            for key in [k for k in env if k.startswith(("ZOTERO_", "ZSW_"))]:
-                env.pop(key)
+                fake_tty = io.StringIO()
+                fake_tty.isatty = lambda: True  # type: ignore[method-assign]
+                fake_zot = type("_FakeZot", (), {"key_info": lambda self: {"key": "ok"}})()
 
-            stdin_payload = f"123456\nDUMMY_CANARY_KEY_BOOTSTRAP\n{drive_dir}\n"
-            proc = subprocess.run(
-                [sys.executable, str(script_path), "bootstrap"],
-                cwd=str(work_dir),
-                env=env,
-                input=stdin_payload,
-                text=True,
-                capture_output=True,
-                preexec_fn=lambda: os.umask(0o022),
-            )
-            self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+                clean_env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if not k.startswith(("ZOTERO_", "ZSW_"))
+                }
+                clean_env["HOME"] = str(home_dir)
 
-            config_dir = home_dir / ".config" / "zotero_sync_webdav"
-            cfg_env = config_dir / "zotero_sync.env"
-            loc_env = work_dir / ".env"
+                old_cwd = os.getcwd()
+                buf = io.StringIO()
+                try:
+                    os.chdir(work_dir)
+                    with (
+                        patch.dict(os.environ, clean_env, clear=True),
+                        patch.object(Path, "home", return_value=home_dir),
+                        patch.object(zsync, "PROJECT_ENV_FILE", work_dir / ".env"),
+                        patch.object(zsync.sys, "stdin", fake_tty),
+                        patch("builtins.input", side_effect=["123456", str(drive_dir)]),
+                        patch.object(
+                            zsync.getpass,
+                            "getpass",
+                            return_value="DUMMY_CANARY_KEY_BOOTSTRAP",
+                        ),
+                        patch("pyzotero.zotero.Zotero", return_value=fake_zot),
+                        patch.object(zsync, "run_setup_autostart_mode", return_value=0),
+                        patch("sys.stdout", buf),
+                    ):
+                        zsync.run_bootstrap()
+                finally:
+                    os.chdir(old_cwd)
 
-            self.assertTrue(config_dir.is_dir())
-            self.assertTrue(cfg_env.is_file())
-            self.assertFalse(loc_env.exists())
+                config_dir = home_dir / ".config" / "zotero_sync_webdav"
+                cfg_env = config_dir / "zotero_sync.env"
+                loc_env = work_dir / ".env"
 
-            cfg_dir_mode = stat.S_IMODE(os.stat(config_dir).st_mode)
-            cfg_file_mode = stat.S_IMODE(os.stat(cfg_env).st_mode)
+                self.assertTrue(config_dir.is_dir())
+                self.assertTrue(cfg_env.is_file())
+                self.assertFalse(loc_env.exists())
 
-            self.assertEqual(cfg_dir_mode & 0o077, 0)
-            self.assertEqual(cfg_dir_mode, 0o700)
-            self.assertEqual(cfg_file_mode & 0o077, 0)
-            self.assertEqual(cfg_file_mode, 0o600)
+                cfg_dir_mode = stat.S_IMODE(os.stat(config_dir).st_mode)
+                cfg_file_mode = stat.S_IMODE(os.stat(cfg_env).st_mode)
 
-            self.assertIn("ZOTERO_API_KEY=DUMMY_CANARY_KEY_BOOTSTRAP", cfg_env.read_text(encoding="utf-8"))
+                self.assertEqual(cfg_dir_mode & 0o077, 0)
+                self.assertEqual(cfg_dir_mode, 0o700)
+                self.assertEqual(cfg_file_mode & 0o077, 0)
+                self.assertEqual(cfg_file_mode, 0o600)
+
+                self.assertIn(
+                    "ZOTERO_API_KEY=DUMMY_CANARY_KEY_BOOTSTRAP",
+                    cfg_env.read_text(encoding="utf-8"),
+                )
+        finally:
+            os.umask(old_umask)
 
     def test_setup_autostart_write_env_file_enforces_0700_and_0600_under_umask_0022(self):
         old_umask = os.umask(0o022)
