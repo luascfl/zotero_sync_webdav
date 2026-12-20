@@ -54,6 +54,8 @@ class SetupAutostartLauncherTests(unittest.TestCase):
             self.assertIn(str(source_script), launcher_text)
             self.assertIn("/usr/bin/python3", launcher_text)
             self.assertIn('exec "$PYTHON_BIN" "$SOURCE_SCRIPT" "$@"', launcher_text)
+            self.assertNotIn('source "$ENV_FILE"', launcher_text)
+            self.assertNotIn('. "$ENV_FILE"', launcher_text)
 
             # Generated launcher must be valid bash syntax
             syntax_check = subprocess.run(
@@ -167,6 +169,127 @@ class SetupAutostartLauncherTests(unittest.TestCase):
             self.assertFalse(
                 (fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env").exists()
             )
+
+    def test_launcher_does_not_execute_command_substitution_in_env_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            canary_file = fake_home / "canary_created"
+            backtick_canary = fake_home / "backtick_canary_created"
+            target_folder = f"{fake_home}/drive/$(touch {canary_file})/`touch {backtick_canary}`"
+
+            zsync.write_zotero_env_file(
+                env_file=env_file,
+                library_id="123456",
+                api_key="inert-test-key",
+                target_folder=target_folder,
+            )
+
+            stub_python = fake_home / "stub_python.sh"
+            stub_python.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            os.chmod(stub_python, 0o755)
+
+            generated = zsync.generate_autostart_units(
+                home_dir=fake_home,
+                source_script=Path(zsync.__file__).resolve(),
+                python_bin=str(stub_python),
+            )
+
+            subprocess.run(
+                [str(generated["launcher"])],
+                env={"HOME": str(fake_home), "PATH": os.environ["PATH"]},
+                check=True,
+            )
+
+            self.assertFalse(canary_file.exists())
+            self.assertFalse(backtick_canary.exists())
+
+            # Both Python env readers must preserve the exact literal target_folder
+            parsed = zsync._parse_env_file_values(env_file)
+            self.assertEqual(parsed["ZOTERO_SYNC_TARGET_FOLDER"], target_folder)
+
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ZOTERO_SYNC_TARGET_FOLDER", None)
+                zsync.load_env_file(env_file, override=True)
+                self.assertEqual(os.environ.get("ZOTERO_SYNC_TARGET_FOLDER"), target_folder)
+
+    def test_env_serialization_round_trips_special_characters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "zotero_sync.env"
+            target_folder = '/tmp/Google Drive/O\'Brien "docs" $HOME `id` \\path\\sub'
+
+            zsync.write_zotero_env_file(
+                env_file=env_file,
+                library_id="123456",
+                api_key="inert_test-key.1",
+                target_folder=target_folder,
+                library_type="group",
+            )
+
+            raw_content = env_file.read_text(encoding="utf-8")
+            self.assertIn(r"\$HOME", raw_content)
+            self.assertIn(r"\`id\`", raw_content)
+
+            parsed = zsync._parse_env_file_values(env_file)
+            self.assertEqual(parsed["ZOTERO_LIBRARY_ID"], "123456")
+            self.assertEqual(parsed["ZOTERO_LIBRARY_TYPE"], "group")
+            self.assertEqual(parsed["ZOTERO_API_KEY"], "inert_test-key.1")
+            self.assertEqual(parsed["ZOTERO_SYNC_TARGET_FOLDER"], target_folder)
+
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ZOTERO_SYNC_TARGET_FOLDER", None)
+                zsync.load_env_file(env_file, override=True)
+                self.assertEqual(os.environ.get("ZOTERO_SYNC_TARGET_FOLDER"), target_folder)
+
+    def test_write_zotero_env_file_validates_credential_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "zotero_sync.env"
+            valid_target = str(Path(tmp) / "drive")
+
+            for bad_lib_id in ("", "abc", "123; touch /tmp/x", "123 456", "123\n456", "²"):
+                with self.subTest(bad_lib_id=bad_lib_id):
+                    with self.assertRaises(ValueError):
+                        zsync.write_zotero_env_file(
+                            env_file=env_file,
+                            library_id=bad_lib_id,
+                            api_key="valid-key",
+                            target_folder=valid_target,
+                        )
+
+            for bad_lib_type in ("admin", "user;id", "user\ngroup", "users"):
+                with self.subTest(bad_lib_type=bad_lib_type):
+                    with self.assertRaises(ValueError):
+                        zsync.write_zotero_env_file(
+                            env_file=env_file,
+                            library_id="123456",
+                            api_key="valid-key",
+                            target_folder=valid_target,
+                            library_type=bad_lib_type,
+                        )
+
+            for bad_api_key in (
+                "",
+                "   ",
+                "key with spaces",
+                "key\nFOO=bar",
+                "key$(touch /tmp/x)",
+                "key`touch /tmp/x`",
+                "key;id",
+                "key|id",
+                'key"quote',
+                "key'quote",
+                "key\\slash",
+            ):
+                with self.subTest(bad_api_key=bad_api_key):
+                    with self.assertRaises(ValueError):
+                        zsync.write_zotero_env_file(
+                            env_file=env_file,
+                            library_id="123456",
+                            api_key=bad_api_key,
+                            target_folder=valid_target,
+                        )
+
+            self.assertFalse(env_file.exists())
 
 
 if __name__ == "__main__":

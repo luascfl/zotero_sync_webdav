@@ -89,6 +89,28 @@ PROJECT_ENV_FILE = SCRIPT_DIR / ".env"
 env_file_from_env = os.environ.get("ZOTERO_ENV_FILE")
 
 
+def _unescape_env_value(raw_value: str) -> str:
+    """Remove aspas externas e desescapa valores de um arquivo .env."""
+    value = raw_value.strip()
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        inner = value[1:-1]
+        out: list[str] = []
+        i = 0
+        n = len(inner)
+        while i < n:
+            ch = inner[i]
+            if ch == "\\" and i + 1 < n and inner[i + 1] in ("\\", '"', "$", "`"):
+                out.append(inner[i + 1])
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out)
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1]
+    return value
+
+
 def load_env_file(env_path: os.PathLike[str] | str, override: bool = False) -> None:
     """Carrega variáveis de ambiente a partir de um arquivo .env simples."""
     if not env_path:
@@ -103,7 +125,7 @@ def load_env_file(env_path: os.PathLike[str] | str, override: bool = False) -> N
                 continue
             key, _, value = line.partition("=")
             key = key.strip()
-            value = value.strip().strip('"').strip("'")
+            value = _unescape_env_value(value)
             if key and (override or key not in os.environ):
                 os.environ[key] = value
     except OSError as exc:
@@ -291,12 +313,6 @@ HASH_CACHE: dict[str, dict] = {}
 # Precisa existir também quando o Desktop já estava aberto: a importação decide
 # se pede reconhecimento automático com base neste sentinela.
 _HEADLESS_ZOTERO_PROC: subprocess.Popen | None = None
-
-
-# FIX: Limites aumentados para cobrir bibliotecas grandes.
-# 0 = sem limite (processa tudo).
-MAX_FILES_TO_CHECK = 0        # 0 = todos os PDFs da pasta
-MAX_ATTACHMENTS_TO_CHECK = 0  # 0 = todos os anexos do Zotero
 
 # Ativar logs detalhados no console
 DEBUG_DETAILED = True
@@ -4312,6 +4328,9 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
     print(f"\n{'═'*60}\n")
 
 
+_ENV_API_KEY_DISALLOWED_RE = re.compile(r'[\s\x00-\x1f\x7f$`"\'\\;&|<>(){}\[\]*?~!#]')
+
+
 def _sanitize_env_value(value: str) -> str:
     return value.replace("\r", "").replace("\n", "").strip()
 
@@ -4324,10 +4343,35 @@ def write_zotero_env_file(
     library_type: str = "user",
 ) -> Path:
     """Escreve o arquivo zotero_sync.env com permissões restritas (0o700 dir / 0o600 arquivo)."""
+    if "\r" in library_id or "\n" in library_id:
+        raise ValueError("ZOTERO_LIBRARY_ID inválido: deve conter apenas dígitos.")
     clean_lib_id = _sanitize_env_value(library_id)
+    if not re.fullmatch(r"[0-9]+", clean_lib_id):
+        raise ValueError("ZOTERO_LIBRARY_ID inválido: deve conter apenas dígitos.")
+
+    if "\r" in library_type or "\n" in library_type:
+        raise ValueError("ZOTERO_LIBRARY_TYPE inválido: deve ser 'user' ou 'group'.")
     clean_lib_type = _sanitize_env_value(library_type) or "user"
+    if clean_lib_type not in {"user", "group"}:
+        raise ValueError("ZOTERO_LIBRARY_TYPE inválido: deve ser 'user' ou 'group'.")
+
+    if "\r" in api_key or "\n" in api_key:
+        raise ValueError(
+            "ZOTERO_API_KEY inválida: não pode conter quebras de linha, espaços ou metacaracteres de shell."
+        )
     clean_api_key = _sanitize_env_value(api_key)
-    clean_target = _sanitize_env_value(target_folder).replace("\\", "\\\\").replace('"', '\\"')
+    if not clean_api_key or _ENV_API_KEY_DISALLOWED_RE.search(clean_api_key):
+        raise ValueError(
+            "ZOTERO_API_KEY inválida: não pode conter espaços ou metacaracteres de shell."
+        )
+
+    clean_target = (
+        _sanitize_env_value(target_folder)
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+    )
 
     env_content = (
         f"ZOTERO_LIBRARY_ID={clean_lib_id}\n"
@@ -4495,13 +4539,20 @@ def _prompt_and_validate_bootstrap_credentials(
 
             ok, err_msg = _validate_zotero_credentials(lib_id, clean_lib_type, api_key)
             if ok:
-                write_zotero_env_file(
-                    env_file=env_file,
-                    library_id=lib_id,
-                    api_key=api_key,
-                    target_folder=target,
-                    library_type=clean_lib_type,
-                )
+                try:
+                    write_zotero_env_file(
+                        env_file=env_file,
+                        library_id=lib_id,
+                        api_key=api_key,
+                        target_folder=target,
+                        library_type=clean_lib_type,
+                    )
+                except ValueError as exc:
+                    print(f"  ✗ {_redact_secret(str(exc), api_key)}")
+                    print("    Nenhum arquivo de configuração foi gravado ou alterado.")
+                    if not _prompt_yes_no("  Tentar novamente? [s/N]: ", default=False):
+                        return False, False, {}
+                    continue
                 print(f"  ✔ Credenciais validadas e salvas em {env_file}")
                 return (
                     True,
@@ -4537,7 +4588,7 @@ def _parse_env_file_values(env_file: Path) -> dict[str, str]:
                 continue
             key, _, value = line.partition("=")
             key = key.strip()
-            value = value.strip().strip('"').strip("'")
+            value = _unescape_env_value(value)
             if key:
                 values[key] = value
     except OSError as exc:
@@ -4556,9 +4607,6 @@ def render_launcher_script(source_script: Path, python_bin: str) -> str:
         "\n"
         'ENV_FILE="$HOME/.config/zotero_sync_webdav/zotero_sync.env"\n'
         '[[ -f "$ENV_FILE" ]] || { echo "Arquivo de configuração não encontrado: $ENV_FILE" >&2; exit 1; }\n'
-        "\n"
-        "# shellcheck disable=SC1090\n"
-        'source "$ENV_FILE"\n'
         "\n"
         f"PYTHON_BIN={quoted_python}\n"
         f"SOURCE_SCRIPT={quoted_script}\n"
@@ -4772,13 +4820,17 @@ def run_setup_autostart_mode(
             return 1
 
         if not dry_run:
-            write_zotero_env_file(
-                env_file=env_file,
-                library_id=lib_id,
-                api_key=api_key,
-                target_folder=target_folder,
-                library_type=lib_type,
-            )
+            try:
+                write_zotero_env_file(
+                    env_file=env_file,
+                    library_id=lib_id,
+                    api_key=api_key,
+                    target_folder=target_folder,
+                    library_type=lib_type,
+                )
+            except ValueError as exc:
+                print(f"Erro: {exc}", file=sys.stderr)
+                return 1
 
     if dry_run:
         print("Simulação (--dry-run): nenhum arquivo ou serviço systemd foi alterado.")
@@ -5663,6 +5715,98 @@ def update_zotero_attachment_filename(
         return False
 
 
+def _rename_confined_attachment_file(
+    zot: zotero.Zotero,
+    key: str,
+    current_path: str,
+    new_filename: str,
+    item: dict | None = None,
+    *,
+    root_dir: str,
+    pass_linked_path: bool,
+    root_label: str,
+    attachment_label: str,
+) -> str:
+    """Executa o fluxo confinado de renomeio, atualização no Zotero e rollback."""
+    confined_current = resolve_confined_path(root_dir, current_path)
+    if not confined_current:
+        logging.warning(
+            "[RENOMEIO] Recusado rename de %s %s fora de %s: '%s'.",
+            attachment_label,
+            key,
+            root_label,
+            current_path,
+        )
+        return current_path
+    if not os.path.exists(confined_current):
+        return current_path
+
+    current_name = os.path.basename(confined_current)
+    if not _has_item_data(item):
+        try:
+            item = zot.item(key)
+        except Exception as exc:
+            logging.warning("[RENOMEIO] Falha ao obter %s %s: %s", attachment_label, key, exc)
+            return current_path
+
+    if current_name == new_filename:
+        if pass_linked_path:
+            update_zotero_attachment_filename(zot, key, new_filename, item, linked_path=confined_current)
+        else:
+            update_zotero_attachment_filename(zot, key, new_filename, item)
+        return confined_current
+
+    dest_path = resolve_confined_path(root_dir, os.path.dirname(confined_current), new_filename)
+    if not dest_path:
+        logging.warning(
+            "[RENOMEIO] Destino de %s %s fora de %s rejeitado: '%s'.",
+            attachment_label,
+            key,
+            root_label,
+            new_filename,
+        )
+        return current_path
+    if os.path.exists(dest_path):
+        logging.warning(
+            "[RENOMEIO] Já existe '%s' ao renomear %s %s. Mantido nome '%s'.",
+            dest_path,
+            attachment_label,
+            key,
+            current_name,
+        )
+        return current_path
+
+    try:
+        os.rename(confined_current, dest_path)
+    except OSError as exc:
+        logging.warning(
+            "[RENOMEIO] Não foi possível renomear %s '%s' para '%s': %s",
+            attachment_label,
+            current_name,
+            new_filename,
+            exc,
+        )
+        return current_path
+
+    rename_cache_entry(HASH_CACHE, confined_current, dest_path)
+    updated = (
+        update_zotero_attachment_filename(zot, key, new_filename, item, linked_path=dest_path)
+        if pass_linked_path
+        else update_zotero_attachment_filename(zot, key, new_filename, item)
+    )
+    if not updated:
+        os.rename(dest_path, confined_current)
+        rename_cache_entry(HASH_CACHE, dest_path, confined_current)
+        logging.warning(
+            "[RENOMEIO] Revertido rename de %s %s porque o Zotero não confirmou '%s'.",
+            attachment_label,
+            key,
+            new_filename,
+        )
+        return current_path
+    return dest_path
+
+
 def rename_local_attachment(
     zot: zotero.Zotero,
     key: str,
@@ -5675,68 +5819,20 @@ def rename_local_attachment(
         return current_path
 
     key_dir = resolve_local_storage_key_dir(key)
-    confined_current = resolve_confined_path(key_dir, current_path) if key_dir else None
-    if not confined_current or not os.path.exists(confined_current):
-        if key_dir and not confined_current:
-            logging.warning(
-                "[RENOMEIO] Recusado rename local fora de LOCAL_COPY_DIR/%s: '%s'.",
-                key,
-                current_path,
-            )
+    if not key_dir:
         return current_path
 
-    current_name = os.path.basename(confined_current)
-    if not _has_item_data(item):
-        try:
-            item = zot.item(key)
-        except Exception as exc:
-            logging.warning("[RENOMEIO] Falha ao obter anexo %s: %s", key, exc)
-            return current_path
-
-    if current_name == new_filename:
-        update_zotero_attachment_filename(zot, key, new_filename, item)
-        return confined_current
-
-    dest_path = resolve_confined_path(key_dir, os.path.dirname(confined_current), new_filename)
-    if not dest_path:
-        logging.warning(
-            "[RENOMEIO] Destino fora de LOCAL_COPY_DIR/%s rejeitado: '%s'.",
-            key,
-            new_filename,
-        )
-        return current_path
-    if os.path.exists(dest_path):
-        logging.warning(
-            "[RENOMEIO] Já existe '%s' ao renomear anexo %s. Mantido nome '%s'.",
-            dest_path,
-            key,
-            current_name,
-        )
-        return current_path
-
-
-    try:
-        os.rename(confined_current, dest_path)
-    except OSError as exc:
-        logging.warning(
-            "[RENOMEIO] Não foi possível renomear arquivo local '%s' para '%s': %s",
-            current_name,
-            new_filename,
-            exc,
-        )
-        return current_path
-
-    rename_cache_entry(HASH_CACHE, confined_current, dest_path)
-    if not update_zotero_attachment_filename(zot, key, new_filename, item):
-        os.rename(dest_path, confined_current)
-        rename_cache_entry(HASH_CACHE, dest_path, confined_current)
-        logging.warning(
-            "[RENOMEIO] Revertido rename local do anexo %s porque o Zotero não confirmou '%s'.",
-            key,
-            new_filename,
-        )
-        return current_path
-    return dest_path
+    return _rename_confined_attachment_file(
+        zot,
+        key,
+        current_path,
+        new_filename,
+        item=item,
+        root_dir=key_dir,
+        pass_linked_path=False,
+        root_label=f"LOCAL_COPY_DIR/{key}",
+        attachment_label="anexo local",
+    )
 
 
 def _rename_caso3_local_attachment(
@@ -5785,68 +5881,17 @@ def rename_linked_attachment_file(
     if not key or not current_path or not is_safe_storage_filename(new_filename):
         return current_path
 
-    confined_current = resolve_confined_path(TARGET_FOLDER, current_path)
-    if not confined_current:
-        logging.warning(
-            "[RENOMEIO] Recusado rename de linked_file %s fora de TARGET_FOLDER: '%s'.",
-            key,
-            current_path,
-        )
-        return current_path
-    if not os.path.exists(confined_current):
-        return current_path
-
-    current_name = os.path.basename(confined_current)
-    if not _has_item_data(item):
-        try:
-            item = zot.item(key)
-        except Exception as exc:
-            logging.warning("[RENOMEIO] Falha ao obter linked_file %s: %s", key, exc)
-            return current_path
-
-    if current_name == new_filename:
-        update_zotero_attachment_filename(zot, key, new_filename, item, linked_path=confined_current)
-        return confined_current
-
-    dest_path = resolve_confined_path(TARGET_FOLDER, os.path.dirname(confined_current), new_filename)
-    if not dest_path:
-        logging.warning(
-            "[RENOMEIO] Destino de linked_file %s fora de TARGET_FOLDER rejeitado: '%s'.",
-            key,
-            new_filename,
-        )
-        return current_path
-    if os.path.exists(dest_path):
-        logging.warning(
-            "[RENOMEIO] Já existe '%s' ao renomear linked_file %s. Mantido nome '%s'.",
-            dest_path,
-            key,
-            current_name,
-        )
-        return current_path
-
-    try:
-        os.rename(confined_current, dest_path)
-    except OSError as exc:
-        logging.warning(
-            "[RENOMEIO] Não foi possível renomear linked_file '%s' para '%s': %s",
-            current_name,
-            new_filename,
-            exc,
-        )
-        return current_path
-
-    rename_cache_entry(HASH_CACHE, confined_current, dest_path)
-    if not update_zotero_attachment_filename(zot, key, new_filename, item, linked_path=dest_path):
-        os.rename(dest_path, confined_current)
-        rename_cache_entry(HASH_CACHE, dest_path, confined_current)
-        logging.warning(
-            "[RENOMEIO] Revertido rename do linked_file %s porque o Zotero não confirmou '%s'.",
-            key,
-            new_filename,
-        )
-        return current_path
-    return dest_path
+    return _rename_confined_attachment_file(
+        zot,
+        key,
+        current_path,
+        new_filename,
+        item=item,
+        root_dir=TARGET_FOLDER,
+        pass_linked_path=True,
+        root_label="TARGET_FOLDER",
+        attachment_label="linked_file",
+    )
 
 
 def resolve_zotero_profile_dir() -> Path | None:
@@ -6946,14 +6991,6 @@ def build_web_cache_parent_payload(candidate: dict) -> dict:
     return payload
 
 
-def created_item_key(result: dict) -> str | None:
-    """Extrai a chave do primeiro item criado pelas respostas do Pyzotero."""
-    success = (result or {}).get("success") or {}
-    if isinstance(success, dict):
-        key = success.get("0") or next(iter(success.values()), None)
-        return str(key) if key else None
-    return None
-
 def web_cache_upload_succeeded(result: dict | None) -> bool:
     """Aceita upload efetivo ou arquivo já presente no armazenamento do grupo."""
     return bool((result or {}).get("success") or (result or {}).get("unchanged"))
@@ -7487,27 +7524,6 @@ def build_drive_hash_index(
             'mtime': mtime,
         })
     return hash_index
-
-
-def build_drive_pdf_index(directory: str, stats: dict | None = None) -> tuple[dict, dict, dict, dict, dict]:
-    """Indexa PDFs atuais do drive por nome, caminho relativo e hash."""
-    temp_stats = {'folder_total_pdfs': 0, 'folder_checked_pdfs': 0}
-    pdf_paths = collect_all_pdfs(directory, temp_stats)
-    (
-        name_index,
-        aggressive_index,
-        path_index,
-        path_aggressive_index,
-    ) = build_drive_name_path_indexes(directory, pdf_paths)
-    hash_index = build_drive_hash_index(directory, pdf_paths, stats)
-
-    logging.info(
-        "[ZOT->DRIVE] Índice final do drive: %d nomes | %d caminhos | %d hashes únicos.",
-        len(name_index),
-        len(path_index),
-        len(hash_index),
-    )
-    return name_index, aggressive_index, path_index, path_aggressive_index, hash_index
 
 
 def build_drive_name_path_indexes(
@@ -9327,7 +9343,12 @@ def build_expected_attachment_path_indexes(
 
 def resolve_unified_vault_root() -> Path:
     """Retorna a raiz física única compartilhada pelo Drive e pelo Obsidian."""
-    return Path(TARGET_FOLDER).expanduser().resolve()
+    raw_target = (TARGET_FOLDER or "").strip()
+    if not raw_target:
+        raise ValueError(
+            "Pasta alvo (ZOTERO_SYNC_TARGET_FOLDER) não configurada para resolver a raiz do vault unificado."
+        )
+    return Path(raw_target).expanduser().resolve()
 
 
 def mirror_zotero_collections_to_obsidian(
@@ -9570,7 +9591,12 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
     if not isinstance(source_vaults, dict):
         obsidian_fail("campo 'vaults' não é objeto no obsidian.json do bundle")
 
-    unified_root = resolve_unified_vault_root().resolve()
+    if not (TARGET_FOLDER or "").strip():
+        load_config()
+    try:
+        unified_root: Path | None = resolve_unified_vault_root()
+    except ValueError:
+        unified_root = None
     mapped_roots: list[Path] = []
     for _, new_prefix in map_pairs:
         if path_has_parent_traversal(new_prefix):
@@ -9624,7 +9650,7 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
                 )
         else:
             is_allowed_unmapped = (
-                resolved_target.is_relative_to(unified_root)
+                (unified_root is not None and resolved_target.is_relative_to(unified_root))
                 or any(resolved_target.is_relative_to(r) for r in mapped_roots)
                 or resolved_target in existing_vault_roots
             )
@@ -9691,12 +9717,13 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
             **vault_info,
             "path": mapped_path,
         }
-    target_vaults, unified_vault_added = ensure_unified_vault_registry_entry(
-        target_vaults,
-        resolve_unified_vault_root(),
-    )
-    if unified_vault_added:
-        obsidian_log(f"Vault unificado registrado: {resolve_unified_vault_root()}")
+    if unified_root is not None:
+        target_vaults, unified_vault_added = ensure_unified_vault_registry_entry(
+            target_vaults,
+            unified_root,
+        )
+        if unified_vault_added:
+            obsidian_log(f"Vault unificado registrado: {unified_root}")
 
 
     rewritten = {
@@ -9721,7 +9748,10 @@ def run_obsidian_mirror_mode(args: argparse.Namespace) -> None:
     apply_changes = not dry_run
     obsidian_log("Conectando ao Zotero para espelhar coleções no vault unificado...")
     zot = connect_zotero_client()
-    target_root = resolve_unified_vault_root()
+    try:
+        target_root = resolve_unified_vault_root()
+    except ValueError as exc:
+        obsidian_fail(str(exc))
     mirror_zotero_collections_to_obsidian(zot, target_root, apply_changes)
     if dry_run and not getattr(args, "_suppress_dry_run_reminder", False):
         obsidian_log(
