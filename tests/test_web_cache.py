@@ -769,6 +769,284 @@ class WebCacheBatchAndConcurrencyTests(unittest.TestCase):
         self.assertEqual(sleeps, [3.0])
 
 
+class LazyWebCacheCandidateResolutionTests(unittest.TestCase):
+    @staticmethod
+    def _make_imported_pdf(
+        storage_dir: Path,
+        key: str,
+        *,
+        date_added: str,
+        size_bytes: int | None,
+        filename: str = "paper.pdf",
+        parent_key: str = "",
+        raw_path: str | None = None,
+    ) -> dict:
+        if size_bytes is not None:
+            key_dir = storage_dir / key
+            key_dir.mkdir(exist_ok=True)
+            pdf_path = key_dir / filename
+            with open(pdf_path, "wb") as fh:
+                fh.truncate(size_bytes)
+        data = {
+            "key": key,
+            "itemType": "attachment",
+            "contentType": "application/pdf",
+            "linkMode": "imported_file",
+            "filename": filename,
+            "dateAdded": date_added,
+        }
+        if parent_key:
+            data["parentItem"] = parent_key
+        if raw_path is not None:
+            data["path"] = raw_path
+        return {"key": key, "data": data}
+
+    def test_budget_none_preserves_full_scan_order_and_zero_byte_items(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage_dir = Path(temp_dir) / "storage"
+            target_dir = Path(temp_dir) / "target"
+            storage_dir.mkdir()
+            target_dir.mkdir()
+
+            attachments = [
+                self._make_imported_pdf(
+                    storage_dir, "OLD00001", date_added="2026-01-01T00:00:00Z", size_bytes=100
+                ),
+                self._make_imported_pdf(
+                    storage_dir, "ZERO0002", date_added="2026-01-03T00:00:00Z", size_bytes=0
+                ),
+                self._make_imported_pdf(
+                    storage_dir, "MISS0003", date_added="2026-01-04T00:00:00Z", size_bytes=None
+                ),
+                self._make_imported_pdf(
+                    storage_dir, "NEW00004", date_added="2026-01-02T00:00:00Z", size_bytes=200
+                ),
+            ]
+            stats = {}
+            with (
+                patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+                patch.object(zsync, "TARGET_FOLDER", str(target_dir)),
+            ):
+                candidates = zsync.build_web_cache_candidates(
+                    attachments, {}, budget_bytes=None, stats=stats
+                )
+
+        self.assertEqual(
+            [c["source_attachment_key"] for c in candidates],
+            ["OLD00001", "ZERO0002", "NEW00004"],
+        )
+        self.assertEqual([c["size_bytes"] for c in candidates], [100, 0, 200])
+        self.assertEqual(stats["web_cache_skipped_unavailable"], 1)
+
+    def test_non_positive_budget_returns_empty_with_zero_disk_calls(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage_dir = Path(temp_dir) / "storage"
+            storage_dir.mkdir()
+            attachments = [
+                self._make_imported_pdf(
+                    storage_dir, "PDF00001", date_added="2026-01-01T00:00:00Z", size_bytes=100
+                )
+            ]
+            with (
+                patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+                patch.object(os, "scandir", side_effect=AssertionError("should not touch disk")),
+            ):
+                self.assertEqual(
+                    zsync.build_web_cache_candidates(attachments, {}, budget_bytes=0),
+                    [],
+                )
+                self.assertEqual(
+                    zsync.build_web_cache_candidates(attachments, {}, budget_bytes=-10),
+                    [],
+                )
+
+    def test_zero_slack_matches_select_recent_on_ties_duplicates_zero_and_oversized(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage_dir = Path(temp_dir) / "storage"
+            target_dir = Path(temp_dir) / "target"
+            storage_dir.mkdir()
+            target_dir.mkdir()
+
+            parents = {
+                "PAR0001": {"key": "PAR0001", "data": {"dateAdded": "2026-05-05T00:00:00Z"}},
+            }
+            # Includes duplicate key with identical date_added (Timsort stability check),
+            # date_added tie broken by key, zero-byte file, oversized file, unavailable file,
+            # and parent dateAdded fallback.
+            attachments = [
+                self._make_imported_pdf(
+                    storage_dir, "DUPKEY01", date_added="2026-05-10T00:00:00Z", size_bytes=40, filename="a.pdf", raw_path="storage:a.pdf"
+                ),
+                self._make_imported_pdf(
+                    storage_dir, "DUPKEY01", date_added="2026-05-10T00:00:00Z", size_bytes=30, filename="b.pdf", raw_path="storage:b.pdf"
+                ),
+                self._make_imported_pdf(
+                    storage_dir, "ZERO0001", date_added="2026-05-12T00:00:00Z", size_bytes=0
+                ),
+                self._make_imported_pdf(
+                    storage_dir, "OVER0001", date_added="2026-05-11T00:00:00Z", size_bytes=500
+                ),
+                self._make_imported_pdf(
+                    storage_dir, "MISS0001", date_added="2026-05-11T00:00:00Z", size_bytes=None
+                ),
+                self._make_imported_pdf(
+                    storage_dir, "TIEB0001", date_added="2026-05-08T00:00:00Z", size_bytes=20
+                ),
+                self._make_imported_pdf(
+                    storage_dir, "TIEA0001", date_added="2026-05-08T00:00:00Z", size_bytes=25
+                ),
+                self._make_imported_pdf(
+                    storage_dir, "PARFALL1", date_added="", size_bytes=10, parent_key="PAR0001"
+                ),
+                self._make_imported_pdf(
+                    storage_dir, "OLDER001", date_added="2026-05-01T00:00:00Z", size_bytes=5
+                ),
+            ]
+            # Budget = 40 + 30 + 20 + 10 = 100 (TIEA0001=25 doesn't fit in remaining 10, PARFALL1=10 fills exact 100)
+            budget = 100
+            with (
+                patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+                patch.object(zsync, "TARGET_FOLDER", str(target_dir)),
+            ):
+                full_candidates = zsync.build_web_cache_candidates(
+                    attachments, parents, budget_bytes=None
+                )
+                expected, expected_bytes = zsync.select_recent_web_cache_candidates(
+                    full_candidates, budget
+                )
+                lazy_candidates = zsync.build_web_cache_candidates(
+                    attachments, parents, budget_bytes=budget, budget_slack_bytes=0
+                )
+
+        self.assertEqual(
+            [(c["source_attachment_key"], c["size_bytes"], c["local_path"]) for c in lazy_candidates],
+            [(c["source_attachment_key"], c["size_bytes"], c["local_path"]) for c in expected],
+        )
+        self.assertEqual(sum(c["size_bytes"] for c in lazy_candidates), expected_bytes)
+        self.assertEqual(expected_bytes, budget)
+
+    def test_budget_slack_stops_early_and_tracks_only_inspected_unavailable(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage_dir = Path(temp_dir) / "storage"
+            target_dir = Path(temp_dir) / "target"
+            storage_dir.mkdir()
+            target_dir.mkdir()
+
+            mib = 1024 * 1024
+            attachments = [
+                # Inspected unavailable (newest)
+                self._make_imported_pdf(
+                    storage_dir, "MISSNEW1", date_added="2026-06-10T00:00:00Z", size_bytes=None
+                ),
+                # Fills 9.5 MiB of 10 MiB budget -> remaining 0.5 MiB <= 1 MiB slack -> stop!
+                self._make_imported_pdf(
+                    storage_dir, "BIGPDF01", date_added="2026-06-09T00:00:00Z", size_bytes=9 * mib + mib // 2
+                ),
+                # Older tiny PDF that would fit if slack were 0, plus older unavailable PDF
+                self._make_imported_pdf(
+                    storage_dir, "TINYOLD1", date_added="2026-06-02T00:00:00Z", size_bytes=128 * 1024
+                ),
+                self._make_imported_pdf(
+                    storage_dir, "MISSOLD1", date_added="2026-06-01T00:00:00Z", size_bytes=None
+                ),
+            ]
+            stats = {}
+            with (
+                patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+                patch.object(zsync, "TARGET_FOLDER", str(target_dir)),
+            ):
+                candidates = zsync.build_web_cache_candidates(
+                    attachments,
+                    {},
+                    budget_bytes=10 * mib,
+                    budget_slack_bytes=zsync.WEB_CACHE_BUDGET_SLACK_BYTES,
+                    stats=stats,
+                )
+
+        self.assertEqual([c["source_attachment_key"] for c in candidates], ["BIGPDF01"])
+        # Only MISSNEW1 was inspected; MISSOLD1 was never touched.
+        self.assertEqual(stats["web_cache_skipped_unavailable"], 1)
+
+    def test_lazy_resolution_uses_ok_filesystem_calls_on_large_library(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage_dir = Path(temp_dir) / "storage"
+            target_dir = Path(temp_dir) / "target"
+            storage_dir.mkdir()
+            target_dir.mkdir()
+
+            rng = random.Random(20261220)
+            total_pdfs = 1_200
+            attachments = []
+            for index in range(total_pdfs):
+                key = f"LIB{index:05d}"
+                size_bytes = rng.randint(512 * 1024, 10 * 1024 * 1024)
+                day = (index % 28) + 1
+                month = ((index // 28) % 12) + 1
+                year = 2021 + (index // (28 * 12))
+                attachments.append(
+                    self._make_imported_pdf(
+                        storage_dir,
+                        key,
+                        date_added=f"{year:04d}-{month:02d}-{day:02d}T{index % 24:02d}:00:00Z",
+                        size_bytes=size_bytes,
+                        filename=f"doc-{index:05d}.pdf",
+                    )
+                )
+            rng.shuffle(attachments)
+
+            scandir_calls = 0
+            lstat_calls = 0
+            resolve_calls = 0
+            real_scandir = os.scandir
+            real_lstat = os.lstat
+            real_resolve = Path.resolve
+
+            def counting_scandir(path="."):
+                nonlocal scandir_calls
+                scandir_calls += 1
+                return real_scandir(path)
+
+            def counting_lstat(path, *args, **kwargs):
+                nonlocal lstat_calls
+                lstat_calls += 1
+                return real_lstat(path, *args, **kwargs)
+
+            def counting_resolve(self, strict=False):
+                nonlocal resolve_calls
+                resolve_calls += 1
+                return real_resolve(self, strict=strict)
+
+            with (
+                patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+                patch.object(zsync, "TARGET_FOLDER", str(target_dir)),
+                patch.object(os, "scandir", side_effect=counting_scandir),
+                patch.object(os, "lstat", side_effect=counting_lstat),
+                patch.object(Path, "resolve", autospec=True, side_effect=counting_resolve),
+            ):
+                candidates = zsync.build_web_cache_candidates(
+                    attachments,
+                    {},
+                    budget_bytes=zsync.WEB_CACHE_BUDGET_BYTES,
+                )
+
+            selected, selected_bytes = zsync.select_recent_web_cache_candidates(
+                candidates,
+                zsync.WEB_CACHE_BUDGET_BYTES,
+            )
+
+        self.assertGreater(len(candidates), 30)
+        self.assertEqual(len(selected), len(candidates))
+        self.assertLessEqual(selected_bytes, zsync.WEB_CACHE_BUDGET_BYTES)
+        self.assertGreaterEqual(
+            selected_bytes,
+            zsync.WEB_CACHE_BUDGET_BYTES - zsync.WEB_CACHE_BUDGET_SLACK_BYTES,
+        )
+        # O(K) guardrails: must not revert to O(N=1,200) scanning or per-item Path.resolve()
+        self.assertLess(scandir_calls, 150)
+        self.assertLess(lstat_calls, 150)
+        self.assertLessEqual(resolve_calls, 2)
+
+
 class LastModifiedVersionHeaderParsingTests(unittest.TestCase):
     @staticmethod
     def _make_client(headers):
