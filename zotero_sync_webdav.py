@@ -292,12 +292,6 @@ HASH_CACHE: dict[str, dict] = {}
 # se pede reconhecimento automático com base neste sentinela.
 _HEADLESS_ZOTERO_PROC: subprocess.Popen | None = None
 
-
-# FIX: Limites aumentados para cobrir bibliotecas grandes.
-# 0 = sem limite (processa tudo).
-MAX_FILES_TO_CHECK = 0        # 0 = todos os PDFs da pasta
-MAX_ATTACHMENTS_TO_CHECK = 0  # 0 = todos os anexos do Zotero
-
 # Ativar logs detalhados no console
 DEBUG_DETAILED = True
 HASH_READ_TIMEOUT_SECONDS_DEFAULT = 30
@@ -6747,14 +6741,6 @@ def build_web_cache_parent_payload(candidate: dict) -> dict:
     return payload
 
 
-def created_item_key(result: dict) -> str | None:
-    """Extrai a chave do primeiro item criado pelas respostas do Pyzotero."""
-    success = (result or {}).get("success") or {}
-    if isinstance(success, dict):
-        key = success.get("0") or next(iter(success.values()), None)
-        return str(key) if key else None
-    return None
-
 def web_cache_upload_succeeded(result: dict | None) -> bool:
     """Aceita upload efetivo ou arquivo já presente no armazenamento do grupo."""
     return bool((result or {}).get("success") or (result or {}).get("unchanged"))
@@ -7288,27 +7274,6 @@ def build_drive_hash_index(
             'mtime': mtime,
         })
     return hash_index
-
-
-def build_drive_pdf_index(directory: str, stats: dict | None = None) -> tuple[dict, dict, dict, dict, dict]:
-    """Indexa PDFs atuais do drive por nome, caminho relativo e hash."""
-    temp_stats = {'folder_total_pdfs': 0, 'folder_checked_pdfs': 0}
-    pdf_paths = collect_all_pdfs(directory, temp_stats)
-    (
-        name_index,
-        aggressive_index,
-        path_index,
-        path_aggressive_index,
-    ) = build_drive_name_path_indexes(directory, pdf_paths)
-    hash_index = build_drive_hash_index(directory, pdf_paths, stats)
-
-    logging.info(
-        "[ZOT->DRIVE] Índice final do drive: %d nomes | %d caminhos | %d hashes únicos.",
-        len(name_index),
-        len(path_index),
-        len(hash_index),
-    )
-    return name_index, aggressive_index, path_index, path_aggressive_index, hash_index
 
 
 def build_drive_name_path_indexes(
