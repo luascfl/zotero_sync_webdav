@@ -1090,7 +1090,10 @@ class BibliographicMatchingTests(unittest.TestCase):
                 }
 
             def update_item(self, item):
-                self.updated.append(item)
+                self.updated.append(dict(item))
+                if item.get("version") != 42:
+                    raise zsync.zotero_errors.PreConditionFailedError("Code: 412 Precondition Failed")
+                return True
 
         zot = FakeZotero()
         stale_item = {"data": {"key": "ITEM1", "version": 41, "collections": ["OLDCOL", "FREEFORM"]}}
@@ -1104,11 +1107,18 @@ class BibliographicMatchingTests(unittest.TestCase):
         self.assertTrue(changed)
         self.assertEqual(zot.item_calls, ["ITEM1"])
         self.assertEqual(stale_item["data"]["collections"], ["FREEFORM", "NEWCOL"])
-        self.assertEqual(zot.updated, [{
-            "key": "ITEM1",
-            "version": 42,
-            "collections": ["FREEFORM", "NEWCOL"],
-        }])
+        self.assertEqual(zot.updated, [
+            {
+                "key": "ITEM1",
+                "version": 41,
+                "collections": ["FREEFORM", "NEWCOL"],
+            },
+            {
+                "key": "ITEM1",
+                "version": 42,
+                "collections": ["FREEFORM", "NEWCOL"],
+            },
+        ])
 
     def test_sync_item_collections_to_drive_collection_skips_fetch_when_cached_collections_match(self):
         class FakeZotero:
