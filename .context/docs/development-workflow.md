@@ -22,14 +22,13 @@ Use the GSD plus Ralph workflow for changes. GSD defines milestones and dependen
   ```bash
   git config core.hooksPath .githooks
   ```
-- Full local verification (matches `.github/workflows/tests.yml`):
+- Install dev/lint dependencies (Ruff, required by `./scripts/verify.sh` and `.githooks/pre-commit`):
   ```bash
-  python3 -m py_compile zotero_sync_webdav.py zotero_storage_quota_audit.py bench_web_cache_selection.py
-  bash -n <(python3 -c "from pathlib import Path; import zotero_sync_webdav as z; print(z.render_launcher_script(Path(z.__file__).resolve(), 'python3'))")
-  bash -n run_sync_until_done.sh autoresearch.sh
-  node --check zotero_sync_recognizer/bootstrap.js
-  sha256sum -c zotero-sync-recognizer.xpi.sha256
-  python3 -m unittest discover -s tests
+  python3 -m pip install -r requirements-dev.txt
+  ```
+- Full local verification (shared script executed by `.github/workflows/tests.yml` and `.githooks/pre-commit`):
+  ```bash
+  ./scripts/verify.sh
   ```
 - Main sync:
   ```bash

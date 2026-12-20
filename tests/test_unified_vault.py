@@ -32,6 +32,34 @@ class UnifiedVaultTopologyTests(unittest.TestCase):
             finally:
                 zsync.TARGET_FOLDER = original_target
 
+    def test_unified_vault_root_rejects_empty_or_whitespace_target(self):
+        original_target = zsync.TARGET_FOLDER
+        try:
+            for empty_value in ("", "   ", "\t\n"):
+                zsync.TARGET_FOLDER = empty_value
+                with self.assertRaises(ValueError):
+                    zsync.resolve_unified_vault_root()
+        finally:
+            zsync.TARGET_FOLDER = original_target
+
+    def test_obsidian_mirror_fails_clearly_when_target_folder_is_unset(self):
+        import argparse
+        from unittest import mock
+
+        args = argparse.Namespace(dry_run=True, apply=False)
+        original_target = zsync.TARGET_FOLDER
+        try:
+            for empty_value in ("", "   "):
+                zsync.TARGET_FOLDER = empty_value
+                with mock.patch.object(zsync, "connect_zotero_client", return_value=object()), \
+                        mock.patch.object(zsync, "mirror_zotero_collections_to_obsidian") as mirror:
+                    with self.assertRaises(SystemExit) as cm:
+                        zsync.run_obsidian_mirror_mode(args)
+                self.assertNotEqual(cm.exception.code, 0)
+                mirror.assert_not_called()
+        finally:
+            zsync.TARGET_FOLDER = original_target
+
     def test_deb_obsidian_resolver_keeps_its_app_path_default(self):
         kind, app_dir = zsync.resolve_obsidian_app_dir("deb", None)
         self.assertEqual(kind, "deb")
@@ -804,6 +832,196 @@ class ObsidianBundleSecurityTests(unittest.TestCase):
                 written["vaults"]["a1b2c3d4e5f60789"]["path"],
                 str(target_vault),
             )
+
+    def test_obsidian_apply_rejects_unmapped_cwd_target_when_target_folder_empty(self):
+        import argparse
+        import json
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            work_root = Path(temp_dir) / "work_root"
+            app_dir = work_root / "app"
+            allowed_root = work_root / "allowed"
+            unmapped_target = work_root / "unmapped_target"
+            bundle = work_root / "bundle"
+            for d in (
+                app_dir,
+                allowed_root,
+                unmapped_target,
+                bundle / "app",
+                bundle / "vaults" / "a1b2c3d4e5f60789" / ".obsidian",
+            ):
+                d.mkdir(parents=True)
+            (bundle / "vaults" / "a1b2c3d4e5f60789" / ".obsidian" / "marker.txt").write_text(
+                "INERT_CANARY_MARKER", encoding="utf-8"
+            )
+            (bundle / "app" / "obsidian.json").write_text(
+                json.dumps(
+                    {
+                        "vaults": {
+                            "a1b2c3d4e5f60789": {
+                                "path": str(unmapped_target),
+                                "ts": 1700000000000,
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            args = argparse.Namespace(
+                target="deb",
+                app_dir=str(app_dir),
+                bundle=str(bundle),
+                map=[f"/expected_old={allowed_root}"],
+                create_missing_vaults=False,
+                dry_run=False,
+                apply=True,
+            )
+            original_cwd = os.getcwd()
+            original_target = zsync.TARGET_FOLDER
+            try:
+                os.chdir(work_root)
+                for empty_value in ("", "   "):
+                    zsync.TARGET_FOLDER = empty_value
+                    with mock.patch.object(zsync, "load_config"):
+                        with self.assertRaises(SystemExit) as cm:
+                            zsync.run_obsidian_apply_mode(args)
+                    self.assertNotEqual(cm.exception.code, 0)
+                    self.assertFalse((unmapped_target / ".obsidian" / "marker.txt").exists())
+                    self.assertFalse((app_dir / "obsidian.json").exists())
+            finally:
+                os.chdir(original_cwd)
+                zsync.TARGET_FOLDER = original_target
+
+    def test_obsidian_apply_with_map_only_and_empty_target_does_not_register_cwd(self):
+        import argparse
+        import json
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            work_root = Path(temp_dir) / "work_root"
+            app_dir = work_root / "app"
+            allowed_root = work_root / "allowed"
+            target_vault = allowed_root / "myvault"
+            bundle = work_root / "bundle"
+            for d in (
+                app_dir,
+                target_vault,
+                bundle / "app",
+                bundle / "vaults" / "a1b2c3d4e5f60789" / ".obsidian",
+            ):
+                d.mkdir(parents=True)
+            (bundle / "vaults" / "a1b2c3d4e5f60789" / ".obsidian" / "app.json").write_text(
+                '{"theme":"dark"}', encoding="utf-8"
+            )
+            (bundle / "app" / "obsidian.json").write_text(
+                json.dumps(
+                    {
+                        "vaults": {
+                            "a1b2c3d4e5f60789": {
+                                "path": "/expected_old/myvault",
+                                "ts": 1700000000000,
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            args = argparse.Namespace(
+                target="deb",
+                app_dir=str(app_dir),
+                bundle=str(bundle),
+                map=[f"/expected_old={allowed_root}"],
+                create_missing_vaults=False,
+                dry_run=False,
+                apply=True,
+            )
+            original_cwd = os.getcwd()
+            original_target = zsync.TARGET_FOLDER
+            try:
+                os.chdir(work_root)
+                zsync.TARGET_FOLDER = ""
+                with mock.patch.object(zsync, "load_config"):
+                    zsync.run_obsidian_apply_mode(args)
+            finally:
+                os.chdir(original_cwd)
+                zsync.TARGET_FOLDER = original_target
+
+            self.assertTrue((target_vault / ".obsidian" / "app.json").is_file())
+            written = json.loads((app_dir / "obsidian.json").read_text(encoding="utf-8"))
+            registered_paths = {entry["path"] for entry in written["vaults"].values()}
+            self.assertEqual(registered_paths, {str(target_vault)})
+            self.assertNotIn(str(work_root.resolve()), registered_paths)
+
+    def test_cli_obsidian_apply_rejects_unmapped_cwd_target_without_target_folder_env(self):
+        import json
+        import subprocess
+        import sys
+
+        script_path = Path(zsync.__file__).resolve()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir)
+            fake_home = base / "home"
+            work_root = base / "work_root"
+            app_dir = work_root / "app"
+            allowed_root = work_root / "allowed"
+            unmapped_target = work_root / "unmapped_target"
+            bundle = work_root / "bundle"
+            for d in (
+                fake_home,
+                app_dir,
+                allowed_root,
+                unmapped_target,
+                bundle / "app",
+                bundle / "vaults" / "a1b2c3d4e5f60789" / ".obsidian",
+            ):
+                d.mkdir(parents=True)
+            (bundle / "vaults" / "a1b2c3d4e5f60789" / ".obsidian" / "marker.txt").write_text(
+                "INERT_CANARY_MARKER", encoding="utf-8"
+            )
+            (bundle / "app" / "obsidian.json").write_text(
+                json.dumps(
+                    {
+                        "vaults": {
+                            "a1b2c3d4e5f60789": {
+                                "path": str(unmapped_target),
+                                "ts": 1700000000000,
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env.pop("ZOTERO_SYNC_TARGET_FOLDER", None)
+            env.pop("ZOTERO_ENV_FILE", None)
+            env["HOME"] = str(fake_home)
+
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(script_path),
+                    "obsidian-apply",
+                    "--target",
+                    "deb",
+                    "--app-dir",
+                    str(app_dir),
+                    "--bundle",
+                    str(bundle),
+                    "--map",
+                    f"/expected_old={allowed_root}",
+                    "--apply",
+                ],
+                cwd=str(work_root),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("fora das raízes permitidas", result.stderr)
+            self.assertFalse((unmapped_target / ".obsidian" / "marker.txt").exists())
+            self.assertFalse((app_dir / "obsidian.json").exists())
 
 
 if __name__ == "__main__":
