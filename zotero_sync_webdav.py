@@ -3081,15 +3081,11 @@ def get_library_cache(zot: zotero.Zotero) -> ZoteroLibraryCache:
 
 
 def index_attachment_items(items: list[dict], stats: dict) -> tuple[list[dict], dict, dict]:
-    """Anota datas e indexa nomes de arquivo; o primeiro nome encontrado (mais recente) vence."""
+    """Indexa nomes de arquivo sem mutar os itens recebidos; o primeiro nome encontrado (mais recente) vence."""
     existing_filenames: dict = {}
     existing_filenames_aggressive: dict = {}
     for item in items:
         data = item.get('data', {})
-        date_added = parse_zotero_date(data.get('dateAdded'))
-        if date_added:
-            item['_parsed_date_added'] = date_added
-            item['_timestamp'] = date_added.timestamp()
 
         filename = get_filename_from_item(item)
         if filename:
@@ -3166,8 +3162,6 @@ def collect_all_attachments(
     de "recentes" deixava anexos antigos fora da comparação e gerava duplicatas. Se o
     snapshot falhar de qualquer forma, volta à listagem completa pela API.
     """
-    if read_only and include_indexes:
-        raise ValueError("collect_all_attachments requer read_only=False quando include_indexes=True.")
     try:
         cache = get_library_cache(zot)
         has_snapshot = (
@@ -5817,6 +5811,17 @@ def _extract_last_modified_version(zot: object) -> int | None:
         return None
 
 
+def _shallow_copy_attachment_item(item: dict | None) -> dict | None:
+    """Devolve uma cópia rasa do anexo e de seu dicionário `data` para isolar mutações do snapshot."""
+    if item is None:
+        return None
+    copied = dict(item)
+    data = item.get('data')
+    if isinstance(data, dict):
+        copied['data'] = dict(data)
+    return copied
+
+
 def _sync_in_memory_attachment_item(
     item: dict | None,
     applied_data: dict,
@@ -5824,6 +5829,8 @@ def _sync_in_memory_attachment_item(
 ) -> None:
     """Sincroniza campos atualizados no dicionário em memória do chamador."""
     if item is None:
+        return
+    if _LIBRARY_CACHE is not None and _LIBRARY_CACHE.items.get(item.get('key')) is item:
         return
     target_data = item.setdefault('data', {})
     if 'filename' in applied_data:
@@ -6435,6 +6442,7 @@ def normalize_standalone_attachment_names(
             continue
 
         current_name = os.path.basename(get_filename_from_item(item) or data.get('title') or '')
+        working_item = _shallow_copy_attachment_item(item)
         changed_this_item = False
         if data.get('linkMode') == 'linked_file':
             raw_path = str(data.get('path') or '').strip()
@@ -6442,18 +6450,18 @@ def normalize_standalone_attachment_names(
             if raw_path and not linked_path:
                 continue
             if linked_path and os.path.exists(linked_path):
-                updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name, item=item)
+                updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name, item=working_item)
                 changed_this_item = updated_path != linked_path
             else:
-                changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
+                changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, working_item)
         else:
             key_dir = resolve_local_storage_key_dir(key)
             local_path = get_latest_pdf_path(key_dir) if key_dir else None
             if local_path and os.path.exists(local_path):
-                updated_path = rename_local_attachment(zot, key, local_path, desired_name, item=item)
+                updated_path = rename_local_attachment(zot, key, local_path, desired_name, item=working_item)
                 changed_this_item = updated_path != local_path
             else:
-                changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
+                changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, working_item)
 
         if changed_this_item:
             stats['normalized_standalone_attachments'] += 1
@@ -6707,6 +6715,8 @@ def enforce_attachment_metadata_filenames(
             )
             continue
 
+        working_item = _shallow_copy_attachment_item(item)
+        working_data = working_item.setdefault('data', {}) if working_item is not None else dict(data)
         changed_this_item = False
         if data.get('linkMode') == 'linked_file':
             raw_path = str(data.get('path') or '').strip()
@@ -6714,30 +6724,31 @@ def enforce_attachment_metadata_filenames(
             if raw_path and not linked_path:
                 continue
             if linked_path and os.path.exists(linked_path):
-                updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name, item=item)
+                updated_path = rename_linked_attachment_file(zot, key, linked_path, desired_name, item=working_item)
                 if updated_path != linked_path:
                     changed_this_item = True
             else:
-                changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
+                changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, working_item)
         else:
             key_dir = resolve_local_storage_key_dir(key)
             local_path = get_latest_pdf_path(key_dir) if key_dir else None
             if local_path and os.path.exists(local_path):
                 local_name = os.path.basename(local_path)
                 if local_name != desired_name:
-                    updated_path = rename_local_attachment(zot, key, local_path, desired_name, item=item)
+                    updated_path = rename_local_attachment(zot, key, local_path, desired_name, item=working_item)
                     if updated_path != local_path:
                         stats['renamed_local'] += 1
                         changed_this_item = True
                 else:
-                    changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
+                    changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, working_item)
             else:
-                changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, item)
+                changed_this_item = update_zotero_attachment_filename(zot, key, desired_name, working_item)
 
         if changed_this_item:
-            data['filename'] = desired_name
-            data['title'] = desired_name
-            item['data'] = data
+            working_data['filename'] = desired_name
+            working_data['title'] = desired_name
+            if working_item is not None:
+                working_item['data'] = working_data
             stats['canonical_attachment_names'] += 1
             changed = True
             logging.info(
@@ -7899,13 +7910,18 @@ def materialize_zotero_attachments_to_drive(
 
             if metadata_filename:
                 current_zotero_name = os.path.basename(get_filename_from_item(item))
+                working_item = None
+                if current_zotero_name != metadata_filename or os.path.basename(local_path) != metadata_filename:
+                    working_item = _shallow_copy_attachment_item(item)
                 if current_zotero_name != metadata_filename:
-                    if update_zotero_attachment_filename(zot, key, metadata_filename, item):
+                    if update_zotero_attachment_filename(zot, key, metadata_filename, working_item):
                         stats['canonical_attachment_names'] += 1
-                    data['filename'] = metadata_filename
-                    data['title'] = metadata_filename
+                    if working_item is not None:
+                        working_data = working_item.setdefault('data', {})
+                        working_data['filename'] = metadata_filename
+                        working_data['title'] = metadata_filename
                 if os.path.basename(local_path) != metadata_filename:
-                    updated_path = rename_local_attachment(zot, key, local_path, metadata_filename, item=item)
+                    updated_path = rename_local_attachment(zot, key, local_path, metadata_filename, item=working_item)
                     if updated_path != local_path:
                         key_to_path[key] = updated_path
                         local_path = updated_path
@@ -7921,13 +7937,18 @@ def materialize_zotero_attachments_to_drive(
                 continue
             if not metadata_filename and normalize_filename(drive_name) in protected_canonical_names:
                 current_zotero_name = os.path.basename(get_filename_from_item(item))
+                working_item = None
+                if current_zotero_name != drive_name or os.path.basename(local_path) != drive_name:
+                    working_item = _shallow_copy_attachment_item(item)
                 if current_zotero_name != drive_name:
-                    if update_zotero_attachment_filename(zot, key, drive_name, item):
+                    if update_zotero_attachment_filename(zot, key, drive_name, working_item):
                         stats['canonical_attachment_names'] += 1
-                    data['filename'] = drive_name
-                    data['title'] = drive_name
+                    if working_item is not None:
+                        working_data = working_item.setdefault('data', {})
+                        working_data['filename'] = drive_name
+                        working_data['title'] = drive_name
                 if os.path.basename(local_path) != drive_name:
-                    updated_path = rename_local_attachment(zot, key, local_path, drive_name, item=item)
+                    updated_path = rename_local_attachment(zot, key, local_path, drive_name, item=working_item)
                     if updated_path != local_path:
                         key_to_path[key] = updated_path
                         local_path = updated_path
@@ -7948,7 +7969,9 @@ def materialize_zotero_attachments_to_drive(
                     drive_aggressive_index[norm_aggressive] = new_path
                     logging.info("[ZOT->DRIVE] Nome de cópia no drive consolidado pelo canônico Zotero: '%s'.", filename)
             elif copy_preferred_name == drive_name:
-                updated_path = rename_local_attachment(zot, key, local_path, drive_name, item=item)
+                updated_path = rename_local_attachment(
+                    zot, key, local_path, drive_name, item=_shallow_copy_attachment_item(item)
+                )
                 if updated_path != local_path:
                     key_to_path[key] = updated_path
                     stats['renamed_local'] += 1
@@ -7963,7 +7986,9 @@ def materialize_zotero_attachments_to_drive(
                     drive_aggressive_index[norm_aggressive] = new_path
                     logging.info("[ZOT->DRIVE] Drive renomeado pelo Zotero mais recente: '%s'.", filename)
             elif drive_mtime > zotero_mtime:
-                updated_path = rename_local_attachment(zot, key, local_path, drive_name, item=item)
+                updated_path = rename_local_attachment(
+                    zot, key, local_path, drive_name, item=_shallow_copy_attachment_item(item)
+                )
                 if updated_path != local_path:
                     key_to_path[key] = updated_path
                     stats['renamed_local'] += 1
@@ -10949,7 +10974,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             all_attachments,
             existing_filenames,
             existing_filenames_aggressive,
-        ) = collect_all_attachments(zot, stats)
+        ) = collect_all_attachments(zot, stats, read_only=True)
 
         stats['zotero_unique_filenames'] = len(existing_filenames)
 
@@ -10977,7 +11002,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             all_attachments,
             existing_filenames,
             existing_filenames_aggressive,
-        ) = collect_all_attachments(zot, stats, refresh=True)
+        ) = collect_all_attachments(zot, stats, refresh=True, read_only=True)
         stats['zotero_unique_filenames'] = len(existing_filenames)
         snapshot_dirty = False
 
@@ -10992,7 +11017,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             all_attachments,
             existing_filenames,
             existing_filenames_aggressive,
-        ) = collect_all_attachments(zot, stats, refresh=True)
+        ) = collect_all_attachments(zot, stats, refresh=True, read_only=True)
         stats['zotero_unique_filenames'] = len(existing_filenames)
         snapshot_dirty = False
 
@@ -11046,7 +11071,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             all_attachments,
             existing_filenames,
             existing_filenames_aggressive,
-        ) = collect_all_attachments(zot, stats, refresh=True)
+        ) = collect_all_attachments(zot, stats, refresh=True, read_only=True)
         stats['zotero_unique_filenames'] = len(existing_filenames)
         snapshot_dirty = False
 
@@ -11420,7 +11445,9 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                     )
 
                     metadata_canonical_applied = False
-                    attachment_item = attachment_items_by_key.get(canonical_key)
+                    attachment_item = _shallow_copy_attachment_item(
+                        attachment_items_by_key.get(canonical_key)
+                    )
                     attachment_parent_key = (
                         (attachment_item or {}).get('data', {}).get('parentItem')
                     )
@@ -11452,6 +11479,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                             if attachment_item:
                                 attachment_item.setdefault('data', {})['filename'] = metadata_name
                                 attachment_item.setdefault('data', {})['title'] = metadata_name
+                                attachment_items_by_key[canonical_key] = attachment_item
                         file_path, file_name = _canonicalize_caso3_drive_file(
                             file_path,
                             file_name,
@@ -11782,7 +11810,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                 all_attachments,
                 existing_filenames,
                 existing_filenames_aggressive,
-            ) = collect_all_attachments(zot, stats, refresh=True)
+            ) = collect_all_attachments(zot, stats, refresh=True, read_only=True)
             stats['zotero_unique_filenames'] = len(existing_filenames)
             snapshot_dirty = False
             expected_path_index, expected_path_aggressive_index = build_expected_attachment_path_indexes(
@@ -12130,7 +12158,7 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
 
     zot = connect_zotero_client(require_target=False)
     stats: dict = {}
-    all_attachments, _, _ = collect_all_attachments(zot, stats)
+    all_attachments, _, _ = collect_all_attachments(zot, stats, read_only=True, include_indexes=False)
     bibliographic_items = collect_all_bibliographic_items(zot, stats, read_only=True)
     parent_items_by_key = build_item_by_key(bibliographic_items)
 
