@@ -190,6 +190,9 @@ class ManualDuplicateRemovalTests(IsolatedAuditTestCase):
 
         self.assertEqual((ok, err), (2, 0))
         self.assertEqual([call.args[1] for call in trash.call_args_list], ["K1", "K2"])
+        self.assertTrue(
+            all(call.kwargs.get("reason") == "remove-duplicatas --apply" for call in trash.call_args_list)
+        )
         self.assertEqual((dry_ok, dry_err), (1, 0))
 
 

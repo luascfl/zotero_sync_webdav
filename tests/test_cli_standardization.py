@@ -141,7 +141,6 @@ class MutatingSubcommandContractTests(unittest.TestCase):
                 mock.patch.object(zsync, "build_collection_path_model", return_value=({}, {}, {})), \
                 mock.patch.object(zsync, "collect_all_bibliographic_items", return_value=[]), \
                 mock.patch.object(zsync, "build_item_by_key", return_value={}), \
-                mock.patch.object(zsync, "build_drive_pdf_index", return_value=({}, {}, {}, {}, {})), \
                 mock.patch.object(zsync, "materialize_zotero_attachments_to_drive") as materialize, \
                 contextlib.redirect_stdout(out):
             zsync.run_recover_orphans_mode(dry_run=True)
