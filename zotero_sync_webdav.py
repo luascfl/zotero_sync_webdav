@@ -3465,7 +3465,7 @@ def delete_attachment_keys(zot: zotero.Zotero, keys: list[str], dry_run: bool) -
                 zot,
                 key,
                 action="manual_duplicate_attachment",
-                reason="remove-duplicatas --executar",
+                reason="remove-duplicatas --apply",
             )
             print(f'    Movido para a lixeira do Zotero: key={key}')
             deleted_ok += 1
@@ -4123,15 +4123,11 @@ def find_empty_and_duplicate_drive_folders(
     return duplicate_groups, orphan_empties
 
 
-def cleanup_empty_drive_folders(
+def plan_empty_drive_folders_cleanup(
     zot: zotero.Zotero,
     target_folder: str,
-    dry_run: bool,
-) -> tuple[int, int]:
-    """Remove pastas duplicadas vazias e pastas órfãs vazias do drive.
-
-    Retorna (removed_ok, skipped).
-    """
+) -> dict:
+    """Planeja, em modo somente leitura, pastas duplicadas vazias e órfãs vazias no drive."""
     collections = fetch_zotero_collections(zot)
     raw_by_key = {col['key']: col for col in collections if isinstance(col, dict) and col.get('key')}
     collection_by_key, _children, path_to_key = build_collection_path_model(collections)
@@ -4140,31 +4136,7 @@ def cleanup_empty_drive_folders(
         target_folder, collection_by_key, path_to_key,
     )
 
-    removed = 0
     skipped = 0
-
-    if duplicate_groups:
-        print(f"\n{'─'*60}")
-        print(f"  PASTAS DUPLICADAS NO DRIVE  ({len(duplicate_groups)} grupo(s))")
-        print(f"{'─'*60}\n")
-        for group in duplicate_groups:
-            keeper = group['keeper']
-            print(f"  Nome normalizado: '{group['norm_key']}'")
-            print(f"  ✔ Mantendo: '{keeper['name']}/' ({'vazia' if keeper['empty'] else 'com conteúdo'})")
-            for folder in group['to_delete']:
-                print(f"  ✗ Removendo: '{folder['name']}/' (vazia)")
-                if not dry_run:
-                    try:
-                        shutil.rmtree(folder['path'])
-                        removed += 1
-                        logging.info("[PASTA-DUP] Removida pasta duplicada vazia: '%s'", folder['path'])
-                    except OSError as exc:
-                        logging.error("[PASTA-DUP] Falha ao remover '%s': %s", folder['path'], exc)
-                        skipped += 1
-                else:
-                    removed += 1
-            print()
-
     # For orphan empties, check Zotero collection item count before deleting
     deletable_orphans: list[dict] = []
     for entry in orphan_empties:
@@ -4182,6 +4154,39 @@ def cleanup_empty_drive_folders(
                 continue
         deletable_orphans.append(entry)
 
+    candidate_paths: list[str] = [
+        folder['path']
+        for group in duplicate_groups
+        for folder in group['to_delete']
+    ]
+    candidate_paths.extend(entry['path'] for entry in deletable_orphans)
+
+    return {
+        'duplicate_groups': duplicate_groups,
+        'deletable_orphans': deletable_orphans,
+        'skipped': skipped,
+        'candidate_paths': candidate_paths,
+    }
+
+
+def print_empty_drive_folders_plan(plan: dict, dry_run: bool) -> None:
+    """Exibe a prévia das pastas duplicadas e órfãs vazias candidatas à remoção."""
+    duplicate_groups = plan['duplicate_groups']
+    deletable_orphans = plan['deletable_orphans']
+    action_label = 'Seria removida' if dry_run else 'Candidata à remoção'
+
+    if duplicate_groups:
+        print(f"\n{'─'*60}")
+        print(f"  PASTAS DUPLICADAS NO DRIVE  ({len(duplicate_groups)} grupo(s))")
+        print(f"{'─'*60}\n")
+        for group in duplicate_groups:
+            keeper = group['keeper']
+            print(f"  Nome normalizado: '{group['norm_key']}'")
+            print(f"  ✔ Mantendo: '{keeper['name']}/' ({'vazia' if keeper['empty'] else 'com conteúdo'})")
+            for folder in group['to_delete']:
+                print(f"  ✗ {action_label}: '{folder['name']}/' (vazia) — {folder['path']}")
+            print()
+
     if deletable_orphans:
         print(f"\n{'─'*60}")
         print(f"  PASTAS VAZIAS SEM CONTEÚDO NO ZOTERO  ({len(deletable_orphans)})")
@@ -4192,37 +4197,74 @@ def cleanup_empty_drive_folders(
                 if entry['reason'] == 'empty_folder_no_collection'
                 else 'coleção Zotero também vazia'
             )
-            print(f"  ✗ Removendo: '{entry['name']}/' ({reason_label})")
+            print(f"  ✗ {action_label}: '{entry['name']}/' ({reason_label}) — {entry['path']}")
+
+
+def execute_empty_drive_folders_cleanup(
+    plan: dict,
+    dry_run: bool,
+) -> tuple[int, int]:
+    """Executa a remoção planejada de pastas vazias no drive.
+
+    Retorna (removed_ok, skipped).
+    """
+    removed = 0
+    skipped = int(plan.get('skipped', 0))
+
+    for group in plan['duplicate_groups']:
+        for folder in group['to_delete']:
             if not dry_run:
                 try:
-                    shutil.rmtree(entry['path'])
+                    shutil.rmtree(folder['path'])
                     removed += 1
-                    logging.info("[PASTA-VAZIA] Removida pasta vazia: '%s' (%s)", entry['path'], reason_label)
+                    logging.info("[PASTA-DUP] Removida pasta duplicada vazia: '%s'", folder['path'])
                 except OSError as exc:
-                    logging.error("[PASTA-VAZIA] Falha ao remover '%s': %s", entry['path'], exc)
+                    logging.error("[PASTA-DUP] Falha ao remover '%s': %s", folder['path'], exc)
                     skipped += 1
             else:
                 removed += 1
 
+    for entry in plan['deletable_orphans']:
+        reason_label = (
+            'sem coleção no Zotero'
+            if entry['reason'] == 'empty_folder_no_collection'
+            else 'coleção Zotero também vazia'
+        )
+        if not dry_run:
+            try:
+                shutil.rmtree(entry['path'])
+                removed += 1
+                logging.info("[PASTA-VAZIA] Removida pasta vazia: '%s' (%s)", entry['path'], reason_label)
+            except OSError as exc:
+                logging.error("[PASTA-VAZIA] Falha ao remover '%s': %s", entry['path'], exc)
+                skipped += 1
+        else:
+            removed += 1
+
     return removed, skipped
+
+
+def cleanup_empty_drive_folders(
+    zot: zotero.Zotero,
+    target_folder: str,
+    dry_run: bool,
+) -> tuple[int, int]:
+    """Remove pastas duplicadas vazias e pastas órfãs vazias do drive.
+
+    Retorna (removed_ok, skipped).
+    """
+    plan = plan_empty_drive_folders_cleanup(zot, target_folder)
+    print_empty_drive_folders_plan(plan, dry_run=dry_run)
+    return execute_empty_drive_folders_cleanup(plan, dry_run=dry_run)
 
 
 def run_duplicate_cleanup_mode(execute: bool) -> None:
     dry_run = not execute
-    mode_label = '🔍 DRY-RUN (simulação)' if dry_run else '⚠️  MODO REAL (vai deletar)'
+    mode_label = '🔍 DRY-RUN (simulação)' if dry_run else '⚠️  MODO REAL (aplicar alterações)'
     print(f"\n{'═'*60}")
     print(f'  REMOÇÃO DE DUPLICATAS ZOTERO  —  {mode_label}')
     print(f'  library_id={LIBRARY_ID}, type={LIBRARY_TYPE}')
     print(f"{'═'*60}\n")
-
-    if not dry_run:
-        print("⚠️  ATENÇÃO: você está prestes a deletar anexos da sua biblioteca Zotero.")
-        print('   Esta operação é IRREVERSÍVEL pela API.')
-        confirm = input("   Digite 'sim' para continuar: ").strip().lower()
-        if confirm not in ('sim', 's', 'yes', 'y'):
-            print('Operação cancelada.')
-            return
-        print()
 
     print('🔗 Conectando ao Zotero...')
     try:
@@ -4241,20 +4283,13 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
     print('\n🔍 Detectando duplicatas de PDFs...')
     groups = build_duplicate_groups(attachments)
 
-    total_to_delete = sum(len(group['to_delete']) for group in groups) if groups else 0
+    analyzed_groups: list[dict] = []
+    all_true_duplicates: list[dict] = []
+    total_protected = 0
 
-    if groups:
-        print(f"\nEncontrados {len(groups)} grupo(s) de duplicatas → {total_to_delete} anexo(s) a remover.\n")
-    else:
-        print('\n✅ Nenhuma duplicata de PDF encontrada.')
-
-    deleted_ok = 0
-    deleted_err = 0
-    for index, group in enumerate(groups, start=1):
+    for group in groups:
         keeper = group['keeper']
         all_items = [keeper] + group['to_delete']
-        print(f"  Grupo #{index}  [{group['method']}]")
-        print(f"  Arquivo: '{keeper['filename']}'")
         # Build content preview for each item
         item_previews: dict[str, str] = {}
         for item in all_items:
@@ -4268,8 +4303,37 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
                 true_duplicates.append(item)
             else:
                 different_content.append(item)
+        all_true_duplicates.extend(true_duplicates)
+        total_protected += len(different_content)
+        analyzed_groups.append({
+            'group': group,
+            'keeper': keeper,
+            'all_items': all_items,
+            'item_previews': item_previews,
+            'true_duplicates': true_duplicates,
+            'different_content': different_content,
+        })
+
+    if analyzed_groups:
+        print(
+            f"\nEncontrados {len(analyzed_groups)} grupo(s) de duplicatas → "
+            f"{len(all_true_duplicates)} anexo(s) duplicado(s) confirmado(s) para a lixeira do Zotero "
+            f"| {total_protected} protegido(s) por conteúdo diferente.\n"
+        )
+    else:
+        print('\n✅ Nenhuma duplicata de PDF encontrada.')
+
+    for index, analyzed in enumerate(analyzed_groups, start=1):
+        group = analyzed['group']
+        keeper = analyzed['keeper']
+        all_items = analyzed['all_items']
+        item_previews = analyzed['item_previews']
+        different_content = analyzed['different_content']
+        true_duplicates = analyzed['true_duplicates']
         has_different_content = len(different_content) > 0
-        # Display all items
+
+        print(f"  Grupo #{index}  [{group['method']}]")
+        print(f"  Arquivo: '{keeper['filename']}'")
         for item in all_items:
             is_keeper = item['key'] == keeper['key']
             is_protected = item in different_content
@@ -4289,35 +4353,101 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
                 f"  ⚠️  {len(different_content)} anexo(s) protegido(s): "
                 f"mesmo nome mas conteúdo diferente do keeper."
             )
-        # Only delete true duplicates
-        keys_to_delete = [item['key'] for item in true_duplicates]
-        if keys_to_delete:
-            ok, err = delete_attachment_keys(client, keys_to_delete, dry_run=dry_run)
-            deleted_ok += ok
-            deleted_err += err
-        elif not has_different_content:
+        if not true_duplicates and not has_different_content:
             print("  (nada a remover)")
         print()
+
+    deleted_ok = 0
+    deleted_err = 0
+    attachments_cancelled = False
+    keys_to_delete = [item['key'] for item in all_true_duplicates]
+
+    if keys_to_delete:
+        if dry_run:
+            deleted_ok, deleted_err = delete_attachment_keys(client, keys_to_delete, dry_run=True)
+        else:
+            print(f"\n{'─'*60}")
+            print('  CONFIRMAÇÃO — LIXEIRA DO ZOTERO')
+            print(f"{'─'*60}")
+            print(f'  Duplicatas confirmadas a mover para a lixeira do Zotero: {len(all_true_duplicates)}')
+            print(f'  Anexos protegidos (conteúdo diferente): {total_protected}')
+            print('  Arquivos alvo:')
+            for item in all_true_duplicates:
+                print(f"    - {item['filename']} (key={item['key']})")
+            print(
+                '  ℹ️  Os anexos confirmados serão movidos para a lixeira do Zotero '
+                '(recuperável pela interface do Zotero).'
+            )
+            confirm = input(
+                "  Digite 'sim' para mover estes anexos para a lixeira do Zotero: "
+            ).strip().lower()
+            if confirm in ('sim', 's', 'yes', 'y'):
+                print()
+                deleted_ok, deleted_err = delete_attachment_keys(client, keys_to_delete, dry_run=False)
+            else:
+                attachments_cancelled = True
+                print('  Remoção de anexos cancelada pelo usuário; nenhum anexo foi movido.')
 
     print(f"\n{'═'*60}")
     if dry_run:
         print('  DRY-RUN — anexos:')
-        print(f'  {deleted_ok} anexo(s) seriam deletados.')
+        print(f'  {deleted_ok} anexo(s) seriam movidos para a lixeira do Zotero.')
+    elif attachments_cancelled:
+        print('  Anexos: operação cancelada pelo usuário (0 movidos para a lixeira do Zotero).')
     else:
-        print(f'  Anexos: {deleted_ok} deletado(s) | {deleted_err} erro(s).')
+        print(f'  Anexos: {deleted_ok} movido(s) para a lixeira do Zotero | {deleted_err} erro(s).')
     print(f"{'═'*60}")
 
     # --- Limpeza de pastas duplicadas/vazias no drive ---
     print(f"\n{'═'*60}")
     print(f'  LIMPEZA DE PASTAS DO DRIVE  —  {mode_label}')
     print(f"{'═'*60}")
-    folders_removed, folders_skipped = cleanup_empty_drive_folders(client, TARGET_FOLDER, dry_run)
+    folder_plan = plan_empty_drive_folders_cleanup(client, TARGET_FOLDER)
+    print_empty_drive_folders_plan(folder_plan, dry_run=dry_run)
+
+    candidate_paths = folder_plan['candidate_paths']
+    folders_cancelled = False
+    if candidate_paths:
+        if dry_run:
+            folders_removed, folders_skipped = execute_empty_drive_folders_cleanup(
+                folder_plan, dry_run=True,
+            )
+        else:
+            print(f"\n{'─'*60}")
+            print('  ⚠️  CONFIRMAÇÃO — REMOÇÃO PERMANENTE DE PASTAS NO DRIVE')
+            print(f"{'─'*60}")
+            print(f'  Pastas candidatas à remoção permanente ({len(candidate_paths)}):')
+            for path in candidate_paths:
+                print(f'    - {path}')
+            print(
+                '  ⚠️  ATENÇÃO: esta ação remove as pastas do Drive de forma PERMANENTE '
+                '(shutil.rmtree) e NÃO é recuperável pela lixeira do Zotero.'
+            )
+            confirm_folders = input(
+                "  Digite 'sim' para remover permanentemente estas pastas do Drive: "
+            ).strip().lower()
+            if confirm_folders in ('sim', 's', 'yes', 'y'):
+                print()
+                folders_removed, folders_skipped = execute_empty_drive_folders_cleanup(
+                    folder_plan, dry_run=False,
+                )
+            else:
+                folders_cancelled = True
+                folders_removed = 0
+                folders_skipped = int(folder_plan['skipped']) + len(candidate_paths)
+                print('  Remoção de pastas do Drive cancelada pelo usuário; nenhuma pasta foi removida.')
+    else:
+        folders_removed = 0
+        folders_skipped = int(folder_plan['skipped'])
+
     if folders_removed == 0 and folders_skipped == 0:
         print('\n✅ Nenhuma pasta duplicada ou vazia encontrada no drive.')
     else:
         print(f"\n{'─'*60}")
         if dry_run:
             print(f'  Pastas: {folders_removed} seria(m) removida(s) | {folders_skipped} preservada(s).')
+        elif folders_cancelled:
+            print(f'  Pastas: remoção cancelada pelo usuário | {folders_skipped} preservada(s).')
         else:
             print(f'  Pastas: {folders_removed} removida(s) | {folders_skipped} preservada(s).')
         print(f"{'─'*60}")
