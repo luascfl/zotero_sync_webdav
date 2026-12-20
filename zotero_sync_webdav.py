@@ -2461,7 +2461,8 @@ def summarize_duplicate_children(
         summary['pdf_filenames'].append(filename)
         local_path = key_to_path.get(child_key) if child_key else None
         if not local_path:
-            local_path = get_latest_pdf_path(os.path.join(LOCAL_COPY_DIR, child_key)) if child_key else None
+            local_key_dir = resolve_local_storage_key_dir(child_key) if child_key else None
+            local_path = get_latest_pdf_path(local_key_dir) if local_key_dir else None
         if not local_path or not os.path.exists(local_path):
             summary['missing_hash_attachments'].append(child_key or filename or '?')
             continue
@@ -5669,8 +5670,20 @@ def relocate_drive_file(
     """Move ou renomeia arquivo no drive criando subpastas quando necessário."""
     if not current_path or not desired_path:
         return current_path
-    current_abs = os.path.abspath(current_path)
-    desired_abs = os.path.abspath(desired_path)
+    current_abs = resolve_confined_path(TARGET_FOLDER, current_path)
+    if not current_abs:
+        logging.warning(
+            "[PATH] Origem fora de TARGET_FOLDER rejeitada em relocate_drive_file: '%s'",
+            current_path,
+        )
+        return current_path
+    desired_abs = resolve_confined_path(TARGET_FOLDER, desired_path)
+    if not desired_abs:
+        logging.warning(
+            "[PATH] Destino fora de TARGET_FOLDER rejeitado em relocate_drive_file: '%s'",
+            desired_path,
+        )
+        return current_path
     if current_abs == desired_abs:
         return current_path
 
@@ -5934,8 +5947,8 @@ def build_local_storage_index(existing_filenames: dict[str, dict]) -> tuple[dict
             continue
         seen_keys.add(key)
 
-        local_dir = os.path.join(LOCAL_COPY_DIR, key)
-        if not os.path.isdir(local_dir):
+        local_dir = resolve_local_storage_key_dir(key)
+        if not local_dir or not os.path.isdir(local_dir):
             continue
         local_file = get_latest_pdf_path(local_dir)
         if not local_file:
@@ -7313,14 +7326,34 @@ def copy_to_local_storage(src_path: str, attachment_key: str, known_hash: str | 
     if not LOCAL_COPY_DIR:
         return None
 
+    dest_dir = resolve_local_storage_key_dir(attachment_key)
+    if not dest_dir:
+        logging.warning("[PATH] Chave Zotero inválida rejeitada em copy_to_local_storage: key=%r", attachment_key)
+        return None
+
+    filename = os.path.basename(src_path or "")
+    if not is_safe_storage_filename(filename):
+        logging.warning(
+            "[PATH] Nome de arquivo inválido rejeitado em copy_to_local_storage: key=%s src=%r",
+            attachment_key,
+            src_path,
+        )
+        return None
+
+    dest_file = resolve_confined_path(dest_dir, filename)
+    if not dest_file:
+        logging.warning(
+            "[PATH] Destino fora do limite permitido em copy_to_local_storage: key=%s src=%r",
+            attachment_key,
+            src_path,
+        )
+        return None
+
     try:
         os.makedirs(LOCAL_COPY_DIR, exist_ok=True)
     except Exception as exc:
         logging.error("[COPIA-LOCAL] Falha ao preparar diretório local '%s': %s", LOCAL_COPY_DIR, exc)
         return None
-
-    dest_dir = os.path.join(LOCAL_COPY_DIR, attachment_key)
-    dest_file = os.path.join(dest_dir, os.path.basename(src_path))
 
     if os.path.exists(dest_file):
         logging.info("[COPIA-LOCAL] '%s' já existe. Nenhuma nova cópia criada.", dest_file)
@@ -7364,14 +7397,34 @@ def download_zotero_attachment_to_local(
     if not key or not filename:
         return None
 
-    dest_dir = os.path.join(LOCAL_COPY_DIR, key)
-    dest_file = os.path.join(dest_dir, os.path.basename(filename))
+    dest_dir = resolve_local_storage_key_dir(key)
+    if not dest_dir:
+        logging.warning("[PATH] Chave Zotero inválida rejeitada em download_zotero_attachment_to_local: key=%r", key)
+        return None
+
+    if not is_safe_storage_filename(filename):
+        logging.warning(
+            "[PATH] Nome de arquivo inválido rejeitado em download_zotero_attachment_to_local: key=%s filename=%r",
+            key,
+            filename,
+        )
+        return None
+
+    dest_file = resolve_confined_path(dest_dir, filename)
+    if not dest_file:
+        logging.warning(
+            "[PATH] Destino fora do limite permitido em download_zotero_attachment_to_local: key=%s filename=%r",
+            key,
+            filename,
+        )
+        return None
+
     if os.path.exists(dest_file):
         return dest_file
 
     try:
         os.makedirs(dest_dir, exist_ok=True)
-        zot.dump(key, filename=os.path.basename(filename), path=dest_dir)
+        zot.dump(key, filename=filename, path=dest_dir)
     except Exception as exc:
         logging.warning("[ZOT->DRIVE] Falha ao baixar anexo %s do Zotero: %s", key, exc)
         return None
@@ -8345,6 +8398,12 @@ def materialize_zotero_attachments_to_drive(
         if not key or key in seen_keys:
             continue
         seen_keys.add(key)
+        if not is_safe_zotero_key(key):
+            logging.warning(
+                "[PATH] Chave Zotero inválida rejeitada em materialize_zotero_attachments_to_drive: key=%r",
+                key,
+            )
+            continue
 
         filename = get_filename_from_item(item)
         if not filename or not filename.lower().endswith('.pdf'):
@@ -8363,7 +8422,14 @@ def materialize_zotero_attachments_to_drive(
             collection_by_key,
         )
         desired_relpath = location["relative_path"]
-        desired_drive_path = os.path.join(TARGET_FOLDER, *desired_relpath.split("/"))
+        desired_drive_path = resolve_confined_path(TARGET_FOLDER, desired_relpath)
+        if not desired_drive_path:
+            logging.warning(
+                "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=%s relpath=%r",
+                key,
+                desired_relpath,
+            )
+            continue
         rel_norm = normalize_relative_path_key(desired_relpath)
         rel_aggressive = normalize_relative_path_aggressive_key(desired_relpath)
         if (rel_norm and rel_norm in drive_path_index) or (rel_aggressive and rel_aggressive in drive_path_aggressive_index):
@@ -8371,7 +8437,8 @@ def materialize_zotero_attachments_to_drive(
 
         norm = normalize_filename(filename)
         norm_aggressive = normalize_aggressive(filename)
-        local_path = key_to_path.get(key) or get_latest_pdf_path(os.path.join(LOCAL_COPY_DIR, key))
+        local_key_dir = resolve_local_storage_key_dir(key)
+        local_path = key_to_path.get(key) or (get_latest_pdf_path(local_key_dir) if local_key_dir else None)
         if not local_path or not os.path.exists(local_path):
             local_path = download_zotero_attachment_to_local(zot, item, filename)
             if local_path:
@@ -8650,7 +8717,8 @@ def reconcile_drive_collection_paths(
         if not drive_collection_key or drive_collection_key == current_location['collection_key']:
             continue
 
-        local_path = key_to_path.get(key) or get_latest_pdf_path(os.path.join(LOCAL_COPY_DIR, key))
+        local_key_dir = resolve_local_storage_key_dir(key)
+        local_path = key_to_path.get(key) or (get_latest_pdf_path(local_key_dir) if local_key_dir else None)
         if not local_path or not os.path.exists(local_path) or not os.path.exists(candidate_path):
             continue
         local_hash = compute_sha256(local_path)
@@ -9115,9 +9183,18 @@ def print_obsidian_report(title: str, report: dict) -> None:
 
 
 def sanitize_obsidian_folder_name(name: str, fallback: str) -> str:
-    clean = INVALID_OBSIDIAN_FS_CHARS.sub("_", name or "")
-    clean = re.sub(r"\\s+", " ", clean).lstrip(" ").rstrip(" .")
-    return clean or fallback
+    def _clean(value: str) -> str:
+        cleaned = INVALID_OBSIDIAN_FS_CHARS.sub("_", value or "")
+        cleaned = re.sub(r"\\s+", " ", cleaned).lstrip(" ").rstrip(" .")
+        if cleaned in ("", ".", ".."):
+            return ""
+        return cleaned
+
+    clean = _clean(name)
+    if clean:
+        return clean
+    clean_fallback = _clean(fallback)
+    return clean_fallback or "collection"
 
 
 def normalize_relative_path_key(relative_path: str) -> str:
@@ -9167,6 +9244,9 @@ def build_collection_path_model(collections: list[dict]) -> tuple[dict[str, dict
         data = col.get("data", {})
         if not key:
             continue
+        if not is_safe_zotero_key(key):
+            logging.warning("[PATH] Chave de coleção Zotero inválida rejeitada: key=%r", key)
+            continue
         by_key[key] = {
             "key": key,
             "name": data.get("name", ""),
@@ -9190,6 +9270,13 @@ def build_collection_path_model(collections: list[dict]) -> tuple[dict[str, dict
             original_name = by_key[key]["name"]
             fallback = f"collection-{key.lower()}"
             safe_name = sanitize_obsidian_folder_name(original_name, fallback)
+            if not safe_name or safe_name in (".", "..") or "/" in safe_name or "\\" in safe_name or "\x00" in safe_name:
+                logging.warning(
+                    "[PATH] Segmento de pasta de coleção inválido rejeitado: key=%s name=%r",
+                    key,
+                    original_name,
+                )
+                continue
             if safe_name in used_names:
                 used_names[safe_name] += 1
                 safe_name = f"{safe_name} ({used_names[safe_name]})"
@@ -9287,7 +9374,14 @@ def ensure_unified_vault_collection_directories(
         relative_path = payload.get("relative_path")
         if not relative_path:
             continue
-        vault_dir = Path(vault_root) / Path(relative_path)
+        confined_dir = resolve_confined_path(vault_root, relative_path)
+        if not confined_dir:
+            logging.warning(
+                "[PATH] Diretório de coleção fora do vault permitido rejeitado: relative_path=%r",
+                relative_path,
+            )
+            continue
+        vault_dir = Path(confined_dir)
         if not vault_dir.is_dir():
             vault_dir.mkdir(parents=True, exist_ok=True)
             stats["created_unified_vault_collection_dirs"] += 1
@@ -9553,13 +9647,18 @@ def merge_drive_renamed_collections(
         if (
             old is None
             or new is None
+            or old_key not in path_by_key
+            or new['key'] not in path_by_key
             or old_key in parents_with_children
             or (old.get('data') or {}).get('parentCollection') != (new.get('data') or {}).get('parentCollection')
         ):
             stats['skipped_drive_renamed_collections'] += 1
             continue
-        old_dir = os.path.join(drive_root, *path_by_key[old_key]['relative_parts'])
-        new_dir = os.path.join(drive_root, *path_by_key[new['key']]['relative_parts'])
+        old_dir = resolve_confined_path(drive_root, *path_by_key[old_key]['relative_parts'])
+        new_dir = resolve_confined_path(drive_root, *path_by_key[new['key']]['relative_parts'])
+        if not old_dir or not new_dir:
+            stats['skipped_drive_renamed_collections'] += 1
+            continue
         old_dir_empty = not os.path.isdir(old_dir) or not os.listdir(old_dir)
         new_dir_has_content = os.path.isdir(new_dir) and bool(os.listdir(new_dir))
         if not old_dir_empty or not new_dir_has_content or _collection_has_items(zot, old, key=old_key):
@@ -10313,6 +10412,7 @@ def mirror_zotero_collections_to_obsidian(
     target_root: Path,
     apply_changes: bool,
 ) -> dict:
+    target_root = Path(target_root)
     collections = fetch_zotero_collections(zot, refresh=True, read_only=True)
     obsidian_log(f"Coleções encontradas: {len(collections)}")
     obsidian_log(f"Destino Obsidian: {target_root}")
@@ -10329,8 +10429,18 @@ def mirror_zotero_collections_to_obsidian(
         sibling_keys = children.get(parent_key, [])
         sibling_keys.sort(key=lambda k: (by_key[k]["relative_path"], k))
         for key in sibling_keys:
-            safe_name = by_key[key]["relative_parts"][-1]
-            next_path = base_path / safe_name
+            relative_parts = by_key[key].get("relative_parts") or []
+            if not relative_parts:
+                continue
+            confined_next = resolve_confined_path(target_root, *relative_parts)
+            if not confined_next:
+                logging.warning(
+                    "[PATH] Diretório de coleção Obsidian fora da raiz permitida rejeitado: key=%s parts=%r",
+                    key,
+                    relative_parts,
+                )
+                continue
+            next_path = Path(confined_next)
             if next_path.exists():
                 existed += 1
                 print(f"= {next_path}")
@@ -11965,7 +12075,6 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
 
             if nome_encontrado:
                 zotero_key = nome_info['key']
-                local_dir = os.path.join(LOCAL_COPY_DIR, zotero_key)
                 attachment_item = attachment_items_by_key.get(zotero_key)
                 attachment_parent_key = (attachment_item or {}).get('data', {}).get('parentItem')
                 if drive_collection_key and normalize_aggressive(file_name) not in ambiguous_drive_names:
@@ -11992,7 +12101,6 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                     preferred_collection_key=drive_collection_key,
                 )
                 desired_relpath = nome_info.get('relative_path') or desired_location['relative_path']
-                desired_drive_path = os.path.join(TARGET_FOLDER, *desired_relpath.split('/'))
                 local_file = key_to_path.get(zotero_key)
                 local_stat: os.stat_result | None = None
                 if local_file:
@@ -12050,10 +12158,18 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                     if local_hash and webdav_hash and local_hash == webdav_hash:
                         # CASO 1: nome ok, conteúdo igual → já sincronizado
                         if relative_drive_path != desired_relpath:
-                            relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
-                            if relocated_path != file_path:
-                                file_path = relocated_path
-                                drive_scan.invalidate()
+                            desired_drive_path = resolve_confined_path(TARGET_FOLDER, desired_relpath)
+                            if desired_drive_path:
+                                relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
+                                if relocated_path != file_path:
+                                    file_path = relocated_path
+                                    drive_scan.invalidate()
+                            else:
+                                logging.warning(
+                                    "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=%s relpath=%r",
+                                    zotero_key,
+                                    desired_relpath,
+                                )
                         logging.info("[CASO 1] '%s' já sincronizado (key=%s).", relative_drive_path, zotero_key)
                         stats['skipped'] += 1
                         stats['hash_matches'] += 1
@@ -12076,10 +12192,18 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                             logging.warning("[CASO 2] Falha ao atualizar storage local de '%s': %s", file_name, exc)
                             stats['errors'] += 1
                         if relative_drive_path != desired_relpath:
-                            relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
-                            if relocated_path != file_path:
-                                file_path = relocated_path
-                                drive_scan.invalidate()
+                            desired_drive_path = resolve_confined_path(TARGET_FOLDER, desired_relpath)
+                            if desired_drive_path:
+                                relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
+                                if relocated_path != file_path:
+                                    file_path = relocated_path
+                                    drive_scan.invalidate()
+                            else:
+                                logging.warning(
+                                    "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=%s relpath=%r",
+                                    zotero_key,
+                                    desired_relpath,
+                                )
                         stats['skipped'] += 1
                         continue
 
@@ -12097,17 +12221,26 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                     copy_outcome = copy_to_local_storage(file_path, zotero_key, webdav_hash)
                     if copy_outcome == "copied":
                         stats['local_copies'] += 1
-                        new_local = get_latest_pdf_path(local_dir)
+                        local_dir = resolve_local_storage_key_dir(zotero_key)
+                        new_local = get_latest_pdf_path(local_dir) if local_dir else None
                         if new_local:
                             if hash_index is not None:
                                 register_local_hash(hash_index, key_to_path, zotero_key, new_local, nome_info)
                             else:
                                 key_to_path[zotero_key] = new_local
                     if relative_drive_path != desired_relpath:
-                        relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
-                        if relocated_path != file_path:
-                            file_path = relocated_path
-                            drive_scan.invalidate()
+                        desired_drive_path = resolve_confined_path(TARGET_FOLDER, desired_relpath)
+                        if desired_drive_path:
+                            relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
+                            if relocated_path != file_path:
+                                file_path = relocated_path
+                                drive_scan.invalidate()
+                        else:
+                            logging.warning(
+                                "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=%s relpath=%r",
+                                zotero_key,
+                                desired_relpath,
+                            )
                     stats['skipped'] += 1
                     continue
 
@@ -12474,7 +12607,8 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
 
                 existing_filenames[norm_local] = info
                 existing_filenames_aggressive[norm_local_aggressive] = info
-                local_path = get_latest_pdf_path(os.path.join(LOCAL_COPY_DIR, new_key))
+                new_key_dir = resolve_local_storage_key_dir(new_key)
+                local_path = get_latest_pdf_path(new_key_dir) if new_key_dir else None
                 if local_path and os.path.exists(local_path):
                     register_local_hash(hash_index, key_to_path, new_key, local_path, info)
 

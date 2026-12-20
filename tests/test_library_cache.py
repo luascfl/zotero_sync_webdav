@@ -920,38 +920,38 @@ class CollectionCacheTests(LibraryCacheTestCase):
     def test_moving_item_out_invalidates_meta_num_items_for_merge_and_duplicate_cleanup(self):
         library = FakeLibrary(
             [
-                make_item("P1", title="article one " * 3, version=10, collections=["C_OLD"]),
-                make_item("P2", title="article two " * 3, version=10, collections=["C_DUP_EMPTY"]),
-                make_item("P3", title="article three " * 3, version=10, collections=["C_DUP_KEEP"]),
+                make_item("P1", title="article one " * 3, version=10, collections=["COLD0001"]),
+                make_item("P2", title="article two " * 3, version=10, collections=["CDUPEMPT"]),
+                make_item("P3", title="article three " * 3, version=10, collections=["CDUPKEEP"]),
             ],
             [
-                make_collection("C_OLD", "Pasta Antiga", version=10, num_items=1),
-                make_collection("C_NEW", "Pasta Nova", version=10, num_items=0),
-                make_collection("C_DUP_KEEP", "Tema", version=10, num_items=1),
-                make_collection("C_DUP_EMPTY", "Tema [Autor]", version=10, num_items=1),
+                make_collection("COLD0001", "Pasta Antiga", version=10, num_items=1),
+                make_collection("CNEW0001", "Pasta Nova", version=10, num_items=0),
+                make_collection("CDUPKEEP", "Tema", version=10, num_items=1),
+                make_collection("CDUPEMPT", "Tema [Autor]", version=10, num_items=1),
             ],
         )
         cache = self.cache(library)
         cache.refresh()
 
-        # Move P1 from C_OLD -> C_NEW and move P2 out of C_DUP_EMPTY -> C_DUP_KEEP.
+        # Move P1 from COLD0001 -> CNEW0001 and move P2 out of CDUPEMPT -> CDUPKEEP.
         # Note: collection versions on the server do NOT bump when only items change.
-        library.upsert(make_item("P1", title="article one " * 3, collections=["C_NEW"]))
-        library.upsert(make_item("P2", title="article two " * 3, collections=["C_DUP_KEEP"]))
+        library.upsert(make_item("P1", title="article one " * 3, collections=["CNEW0001"]))
+        library.upsert(make_item("P2", title="article two " * 3, collections=["CDUPKEEP"]))
         library.calls.clear()
 
         self.assertEqual(cache.refresh(), "incremental")
         by_key = {col["key"]: col for col in cache.collections()}
-        self.assertNotIn("numItems", by_key["C_OLD"].get("meta", {}))
-        self.assertNotIn("numItems", by_key["C_NEW"].get("meta", {}))
-        self.assertNotIn("numItems", by_key["C_DUP_EMPTY"].get("meta", {}))
-        self.assertNotIn("numItems", by_key["C_DUP_KEEP"].get("meta", {}))
+        self.assertNotIn("numItems", by_key["COLD0001"].get("meta", {}))
+        self.assertNotIn("numItems", by_key["CNEW0001"].get("meta", {}))
+        self.assertNotIn("numItems", by_key["CDUPEMPT"].get("meta", {}))
+        self.assertNotIn("numItems", by_key["CDUPKEEP"].get("meta", {}))
 
         # _collection_has_items must confirm via collection_items(limit=1) rather than trusting stale numItems=1
-        self.assertFalse(zsync._collection_has_items(library, by_key["C_OLD"]))
-        self.assertTrue(zsync._collection_has_items(library, by_key["C_NEW"]))
-        self.assertIn(("collection_items", "C_OLD", 1), library.calls)
-        self.assertIn(("collection_items", "C_NEW", 1), library.calls)
+        self.assertFalse(zsync._collection_has_items(library, by_key["COLD0001"]))
+        self.assertTrue(zsync._collection_has_items(library, by_key["CNEW0001"]))
+        self.assertIn(("collection_items", "COLD0001", 1), library.calls)
+        self.assertIn(("collection_items", "CNEW0001", 1), library.calls)
 
         # Verify merge_drive_renamed_collections and cleanup_empty_duplicate_zotero_collections both prune cleanly
         drive_root = os.path.join(self.dir, "drive_prune")
@@ -964,7 +964,7 @@ class CollectionCacheTests(LibraryCacheTestCase):
         with patch.object(zsync, "DUPLICATE_ACTIONS_LOG", os.path.join(self.dir, "actions.jsonl")), \
                 patch.object(zsync, "get_library_cache", return_value=cache):
             merged = zsync.merge_drive_renamed_collections(
-                library, cache.collections(), drive_root, {("C_OLD", "C_NEW"): {"P1"}}, stats,
+                library, cache.collections(), drive_root, {("COLD0001", "CNEW0001"): {"P1"}}, stats,
             )
             self.assertTrue(merged)
             self.assertEqual(stats["merged_drive_renamed_collections"], 1)
@@ -975,10 +975,10 @@ class CollectionCacheTests(LibraryCacheTestCase):
             self.assertTrue(cleaned)
             self.assertEqual(stats["deleted_empty_duplicate_collections"], 1)
 
-        self.assertNotIn("C_OLD", library.collections_by_key)
-        self.assertNotIn("C_DUP_EMPTY", library.collections_by_key)
-        self.assertIn("C_NEW", library.collections_by_key)
-        self.assertIn("C_DUP_KEEP", library.collections_by_key)
+        self.assertNotIn("COLD0001", library.collections_by_key)
+        self.assertNotIn("CDUPEMPT", library.collections_by_key)
+        self.assertIn("CNEW0001", library.collections_by_key)
+        self.assertIn("CDUPKEEP", library.collections_by_key)
 
     def test_fetch_zotero_collections_uses_cache_and_falls_back_on_error(self):
         library = FakeLibrary([], [make_collection("C1", "Pesquisa", version=10)])
