@@ -2796,7 +2796,7 @@ def preprocess_drive_copy_variants(
 # Snapshot local da biblioteca Zotero. Listar a biblioteca inteira custa dezenas de
 # segundos por chamada; com o snapshot, uma execução sem mudanças custa uma requisição.
 LIBRARY_SNAPSHOT_FILE = os.path.join(CACHE_DIR, "library_snapshot.json")
-LIBRARY_SNAPSHOT_SCHEMA = 1
+LIBRARY_SNAPSHOT_SCHEMA = 2
 LIBRARY_SNAPSHOT_FULL_REFRESH_DAYS = get_env_int("ZOTERO_SNAPSHOT_FULL_REFRESH_DAYS", 7)
 # Anotações de leitor são numerosas e nenhum fluxo do sync as usa.
 LIBRARY_SNAPSHOT_ITEM_FILTER = "-annotation"
@@ -2828,6 +2828,7 @@ class ZoteroLibraryCache:
         self.version = 0
         self.full_at: datetime | None = None
         self.items: dict[str, dict] = {}
+        self.collections_by_key: dict[str, dict] = {}
         self.last_mode = "none"
         self._loaded = False
         self._revision = 0
@@ -2851,16 +2852,17 @@ class ZoteroLibraryCache:
             if payload.get("library") != self.library:
                 raise ValueError("snapshot de outra biblioteca")
             items = payload["items"]
+            collections = payload["collections"]
             version = int(payload["version"])
             full_at = datetime.fromisoformat(payload["full_at"])
-            if not isinstance(items, dict) or version <= 0:
+            if not isinstance(items, dict) or not isinstance(collections, dict) or version <= 0:
                 raise ValueError("conteúdo inválido")
         except FileNotFoundError:
             return
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logging.warning("[SNAPSHOT] Snapshot ignorado (%s); será feita recarga completa.", exc)
             return
-        self.items, self.version, self.full_at = items, version, full_at
+        self.items, self.collections_by_key, self.version, self.full_at = items, collections, version, full_at
         self._bump_revision()
 
     def _save(self) -> None:
@@ -2870,6 +2872,7 @@ class ZoteroLibraryCache:
             "version": self.version,
             "full_at": self.full_at.isoformat() if self.full_at else None,
             "items": self.items,
+            "collections": self.collections_by_key,
         }
         temp_path = f"{self.path}.tmp"
         try:
@@ -2887,13 +2890,20 @@ class ZoteroLibraryCache:
 
     def _fetch_full(self, version: int) -> None:
         fetched = self.zot.everything(self.zot.items(itemType=LIBRARY_SNAPSHOT_ITEM_FILTER))
+        fetched_collections = self.zot.everything(self.zot.collections())
         self.items = {item["key"]: item for item in fetched if item.get("key")}
+        self.collections_by_key = {
+            col["key"]: col for col in fetched_collections if isinstance(col, dict) and col.get("key")
+        }
         self.version = version
         self.full_at = self._now()
         self.last_mode = "full"
         self._bump_revision()
         self._save()
-        logging.info("[SNAPSHOT] Recarga completa: %d itens na versão %d.", len(self.items), version)
+        logging.info(
+            "[SNAPSHOT] Recarga completa: %d itens, %d coleções na versão %d.",
+            len(self.items), len(self.collections_by_key), version,
+        )
 
     def _fetch_incremental(self, version: int) -> None:
         changed = self.zot.everything(self.zot.items(
@@ -2901,25 +2911,62 @@ class ZoteroLibraryCache:
             includeTrashed=1,
             itemType=LIBRARY_SNAPSHOT_ITEM_FILTER,
         ))
+        changed_collections = self.zot.everything(self.zot.collections(since=self.version))
         deleted_feed = self.zot.deleted(since=self.version) or {}
         removed = 0
+        affected_collections: set[str] = set()
         for item in changed:
             key = item.get("key")
             if not key:
                 continue
-            if (item.get("data") or {}).get("deleted"):
+            old_item = self.items.get(key)
+            old_cols = set((old_item.get("data") or {}).get("collections") or []) if isinstance(old_item, dict) else set()
+            data = item.get("data") or {}
+            new_cols = set(data.get("collections") or [])
+            if data.get("deleted"):
+                affected_collections.update(old_cols | new_cols)
                 removed += self.items.pop(key, None) is not None
             else:
+                if old_cols != new_cols:
+                    affected_collections.update(old_cols ^ new_cols)
                 self.items[key] = item
         for key in deleted_feed.get("items", []):
-            removed += self.items.pop(key, None) is not None
+            old_item = self.items.pop(key, None)
+            if old_item is not None:
+                removed += 1
+                affected_collections.update((old_item.get("data") or {}).get("collections") or [])
+        removed_collections = 0
+        for col in changed_collections:
+            if not isinstance(col, dict):
+                continue
+            key = col.get("key")
+            if not key:
+                continue
+            if (col.get("data") or {}).get("deleted"):
+                removed_collections += self.collections_by_key.pop(key, None) is not None
+            else:
+                self.collections_by_key[key] = col
+        for key in deleted_feed.get("collections", []):
+            removed_collections += self.collections_by_key.pop(key, None) is not None
+        for col_key in affected_collections:
+            col = self.collections_by_key.get(col_key)
+            if isinstance(col, dict):
+                meta = col.get("meta")
+                if isinstance(meta, dict) and "numItems" in meta:
+                    updated_col = dict(col)
+                    updated_meta = dict(meta)
+                    updated_meta.pop("numItems", None)
+                    updated_col["meta"] = updated_meta
+                    self.collections_by_key[col_key] = updated_col
         self.version = version
         self.last_mode = "incremental"
         self._bump_revision()
         self._save()
         logging.info(
-            "[SNAPSHOT] Incremental: %d alterados, %d removidos, %d itens na versão %d.",
-            len(changed), removed, len(self.items), version,
+            "[SNAPSHOT] Incremental: %d itens alterados, %d itens removidos, %d coleções alteradas, "
+            "%d coleções removidas, %d itens e %d coleções na versão %d.",
+            len(changed), removed, len(changed_collections), removed_collections,
+            len(self.items), len(self.collections_by_key), version,
         )
 
     def refresh(self) -> str:
@@ -2971,6 +3018,16 @@ class ZoteroLibraryCache:
     def all_items(self, read_only: bool = False) -> list[dict]:
         """Todos os itens do snapshot, sem anotações; por padrão devolve cópias independentes."""
         view = self._get_view("all_items", lambda: list(self.items.values()))
+        return view if read_only else copy.deepcopy(view)
+
+    def collections(self, read_only: bool = False) -> list[dict]:
+        """Todas as coleções do snapshot; por padrão devolve cópias independentes."""
+        cached = self._views.get("collections")
+        if cached is not None and cached[0] == self._revision:
+            view = cached[1]
+        else:
+            view = sorted(self.collections_by_key.values(), key=lambda col: col.get("key") or "")
+            self._views["collections"] = (self._revision, view)
         return view if read_only else copy.deepcopy(view)
 
     def _get_view(self, view_name: str, builder) -> list[dict]:
@@ -3465,7 +3522,7 @@ def delete_attachment_keys(zot: zotero.Zotero, keys: list[str], dry_run: bool) -
                 zot,
                 key,
                 action="manual_duplicate_attachment",
-                reason="remove-duplicatas --executar",
+                reason="remove-duplicatas --apply",
             )
             print(f'    Movido para a lixeira do Zotero: key={key}')
             deleted_ok += 1
@@ -3839,7 +3896,9 @@ def run_duplicates_report_mode() -> None:
     attachments, _, _ = collect_all_attachments(zot, stats, read_only=True, include_indexes=False)
     bibliographic_items = collect_all_bibliographic_items(zot, stats, refresh=False, read_only=True)
     parent_items_by_key = build_item_by_key(bibliographic_items)
-    collection_by_key, _, _ = build_collection_path_model(fetch_zotero_collections(zot))
+    collection_by_key, _, _ = build_collection_path_model(
+        fetch_zotero_collections(zot, refresh=False, read_only=True)
+    )
     pdf_paths = collect_all_pdfs(TARGET_FOLDER, stats)
     groups = build_duplicates_report(
         pdf_paths, TARGET_FOLDER, attachments, parent_items_by_key, collection_by_key,
@@ -3987,7 +4046,10 @@ def run_library_health_mode() -> None:
             health_items = cache.all_items(read_only=True)
         except TypeError:
             health_items = cache.all_items()
-        report = build_library_health_report(health_items, fetch_zotero_collections(zot))
+        report = build_library_health_report(
+            health_items,
+            fetch_zotero_collections(zot, refresh=False, read_only=True),
+        )
     except Exception as exc:
         # Só o tipo do erro: a mensagem pode ecoar detalhes da requisição num log público.
         print(f"## Saúde da biblioteca Zotero\n\nFalha ao consultar a API do Zotero: {type(exc).__name__}.")
@@ -4123,16 +4185,12 @@ def find_empty_and_duplicate_drive_folders(
     return duplicate_groups, orphan_empties
 
 
-def cleanup_empty_drive_folders(
+def plan_empty_drive_folders_cleanup(
     zot: zotero.Zotero,
     target_folder: str,
-    dry_run: bool,
-) -> tuple[int, int]:
-    """Remove pastas duplicadas vazias e pastas órfãs vazias do drive.
-
-    Retorna (removed_ok, skipped).
-    """
-    collections = fetch_zotero_collections(zot)
+) -> dict:
+    """Planeja, em modo somente leitura, pastas duplicadas vazias e órfãs vazias no drive."""
+    collections = fetch_zotero_collections(zot, refresh=True, read_only=True)
     raw_by_key = {col['key']: col for col in collections if isinstance(col, dict) and col.get('key')}
     collection_by_key, _children, path_to_key = build_collection_path_model(collections)
 
@@ -4140,31 +4198,7 @@ def cleanup_empty_drive_folders(
         target_folder, collection_by_key, path_to_key,
     )
 
-    removed = 0
     skipped = 0
-
-    if duplicate_groups:
-        print(f"\n{'─'*60}")
-        print(f"  PASTAS DUPLICADAS NO DRIVE  ({len(duplicate_groups)} grupo(s))")
-        print(f"{'─'*60}\n")
-        for group in duplicate_groups:
-            keeper = group['keeper']
-            print(f"  Nome normalizado: '{group['norm_key']}'")
-            print(f"  ✔ Mantendo: '{keeper['name']}/' ({'vazia' if keeper['empty'] else 'com conteúdo'})")
-            for folder in group['to_delete']:
-                print(f"  ✗ Removendo: '{folder['name']}/' (vazia)")
-                if not dry_run:
-                    try:
-                        shutil.rmtree(folder['path'])
-                        removed += 1
-                        logging.info("[PASTA-DUP] Removida pasta duplicada vazia: '%s'", folder['path'])
-                    except OSError as exc:
-                        logging.error("[PASTA-DUP] Falha ao remover '%s': %s", folder['path'], exc)
-                        skipped += 1
-                else:
-                    removed += 1
-            print()
-
     # For orphan empties, check Zotero collection item count before deleting
     deletable_orphans: list[dict] = []
     for entry in orphan_empties:
@@ -4182,6 +4216,39 @@ def cleanup_empty_drive_folders(
                 continue
         deletable_orphans.append(entry)
 
+    candidate_paths: list[str] = [
+        folder['path']
+        for group in duplicate_groups
+        for folder in group['to_delete']
+    ]
+    candidate_paths.extend(entry['path'] for entry in deletable_orphans)
+
+    return {
+        'duplicate_groups': duplicate_groups,
+        'deletable_orphans': deletable_orphans,
+        'skipped': skipped,
+        'candidate_paths': candidate_paths,
+    }
+
+
+def print_empty_drive_folders_plan(plan: dict, dry_run: bool) -> None:
+    """Exibe a prévia das pastas duplicadas e órfãs vazias candidatas à remoção."""
+    duplicate_groups = plan['duplicate_groups']
+    deletable_orphans = plan['deletable_orphans']
+    action_label = 'Seria removida' if dry_run else 'Candidata à remoção'
+
+    if duplicate_groups:
+        print(f"\n{'─'*60}")
+        print(f"  PASTAS DUPLICADAS NO DRIVE  ({len(duplicate_groups)} grupo(s))")
+        print(f"{'─'*60}\n")
+        for group in duplicate_groups:
+            keeper = group['keeper']
+            print(f"  Nome normalizado: '{group['norm_key']}'")
+            print(f"  ✔ Mantendo: '{keeper['name']}/' ({'vazia' if keeper['empty'] else 'com conteúdo'})")
+            for folder in group['to_delete']:
+                print(f"  ✗ {action_label}: '{folder['name']}/' (vazia) — {folder['path']}")
+            print()
+
     if deletable_orphans:
         print(f"\n{'─'*60}")
         print(f"  PASTAS VAZIAS SEM CONTEÚDO NO ZOTERO  ({len(deletable_orphans)})")
@@ -4192,37 +4259,74 @@ def cleanup_empty_drive_folders(
                 if entry['reason'] == 'empty_folder_no_collection'
                 else 'coleção Zotero também vazia'
             )
-            print(f"  ✗ Removendo: '{entry['name']}/' ({reason_label})")
+            print(f"  ✗ {action_label}: '{entry['name']}/' ({reason_label}) — {entry['path']}")
+
+
+def execute_empty_drive_folders_cleanup(
+    plan: dict,
+    dry_run: bool,
+) -> tuple[int, int]:
+    """Executa a remoção planejada de pastas vazias no drive.
+
+    Retorna (removed_ok, skipped).
+    """
+    removed = 0
+    skipped = int(plan.get('skipped', 0))
+
+    for group in plan['duplicate_groups']:
+        for folder in group['to_delete']:
             if not dry_run:
                 try:
-                    shutil.rmtree(entry['path'])
+                    shutil.rmtree(folder['path'])
                     removed += 1
-                    logging.info("[PASTA-VAZIA] Removida pasta vazia: '%s' (%s)", entry['path'], reason_label)
+                    logging.info("[PASTA-DUP] Removida pasta duplicada vazia: '%s'", folder['path'])
                 except OSError as exc:
-                    logging.error("[PASTA-VAZIA] Falha ao remover '%s': %s", entry['path'], exc)
+                    logging.error("[PASTA-DUP] Falha ao remover '%s': %s", folder['path'], exc)
                     skipped += 1
             else:
                 removed += 1
 
+    for entry in plan['deletable_orphans']:
+        reason_label = (
+            'sem coleção no Zotero'
+            if entry['reason'] == 'empty_folder_no_collection'
+            else 'coleção Zotero também vazia'
+        )
+        if not dry_run:
+            try:
+                shutil.rmtree(entry['path'])
+                removed += 1
+                logging.info("[PASTA-VAZIA] Removida pasta vazia: '%s' (%s)", entry['path'], reason_label)
+            except OSError as exc:
+                logging.error("[PASTA-VAZIA] Falha ao remover '%s': %s", entry['path'], exc)
+                skipped += 1
+        else:
+            removed += 1
+
     return removed, skipped
+
+
+def cleanup_empty_drive_folders(
+    zot: zotero.Zotero,
+    target_folder: str,
+    dry_run: bool,
+) -> tuple[int, int]:
+    """Remove pastas duplicadas vazias e pastas órfãs vazias do drive.
+
+    Retorna (removed_ok, skipped).
+    """
+    plan = plan_empty_drive_folders_cleanup(zot, target_folder)
+    print_empty_drive_folders_plan(plan, dry_run=dry_run)
+    return execute_empty_drive_folders_cleanup(plan, dry_run=dry_run)
 
 
 def run_duplicate_cleanup_mode(execute: bool) -> None:
     dry_run = not execute
-    mode_label = '🔍 DRY-RUN (simulação)' if dry_run else '⚠️  MODO REAL (vai deletar)'
+    mode_label = '🔍 DRY-RUN (simulação)' if dry_run else '⚠️  MODO REAL (aplicar alterações)'
     print(f"\n{'═'*60}")
     print(f'  REMOÇÃO DE DUPLICATAS ZOTERO  —  {mode_label}')
     print(f'  library_id={LIBRARY_ID}, type={LIBRARY_TYPE}')
     print(f"{'═'*60}\n")
-
-    if not dry_run:
-        print("⚠️  ATENÇÃO: você está prestes a deletar anexos da sua biblioteca Zotero.")
-        print('   Esta operação é IRREVERSÍVEL pela API.')
-        confirm = input("   Digite 'sim' para continuar: ").strip().lower()
-        if confirm not in ('sim', 's', 'yes', 'y'):
-            print('Operação cancelada.')
-            return
-        print()
 
     print('🔗 Conectando ao Zotero...')
     try:
@@ -4241,20 +4345,13 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
     print('\n🔍 Detectando duplicatas de PDFs...')
     groups = build_duplicate_groups(attachments)
 
-    total_to_delete = sum(len(group['to_delete']) for group in groups) if groups else 0
+    analyzed_groups: list[dict] = []
+    all_true_duplicates: list[dict] = []
+    total_protected = 0
 
-    if groups:
-        print(f"\nEncontrados {len(groups)} grupo(s) de duplicatas → {total_to_delete} anexo(s) a remover.\n")
-    else:
-        print('\n✅ Nenhuma duplicata de PDF encontrada.')
-
-    deleted_ok = 0
-    deleted_err = 0
-    for index, group in enumerate(groups, start=1):
+    for group in groups:
         keeper = group['keeper']
         all_items = [keeper] + group['to_delete']
-        print(f"  Grupo #{index}  [{group['method']}]")
-        print(f"  Arquivo: '{keeper['filename']}'")
         # Build content preview for each item
         item_previews: dict[str, str] = {}
         for item in all_items:
@@ -4268,8 +4365,37 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
                 true_duplicates.append(item)
             else:
                 different_content.append(item)
+        all_true_duplicates.extend(true_duplicates)
+        total_protected += len(different_content)
+        analyzed_groups.append({
+            'group': group,
+            'keeper': keeper,
+            'all_items': all_items,
+            'item_previews': item_previews,
+            'true_duplicates': true_duplicates,
+            'different_content': different_content,
+        })
+
+    if analyzed_groups:
+        print(
+            f"\nEncontrados {len(analyzed_groups)} grupo(s) de duplicatas → "
+            f"{len(all_true_duplicates)} anexo(s) duplicado(s) confirmado(s) para a lixeira do Zotero "
+            f"| {total_protected} protegido(s) por conteúdo diferente.\n"
+        )
+    else:
+        print('\n✅ Nenhuma duplicata de PDF encontrada.')
+
+    for index, analyzed in enumerate(analyzed_groups, start=1):
+        group = analyzed['group']
+        keeper = analyzed['keeper']
+        all_items = analyzed['all_items']
+        item_previews = analyzed['item_previews']
+        different_content = analyzed['different_content']
+        true_duplicates = analyzed['true_duplicates']
         has_different_content = len(different_content) > 0
-        # Display all items
+
+        print(f"  Grupo #{index}  [{group['method']}]")
+        print(f"  Arquivo: '{keeper['filename']}'")
         for item in all_items:
             is_keeper = item['key'] == keeper['key']
             is_protected = item in different_content
@@ -4289,35 +4415,101 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
                 f"  ⚠️  {len(different_content)} anexo(s) protegido(s): "
                 f"mesmo nome mas conteúdo diferente do keeper."
             )
-        # Only delete true duplicates
-        keys_to_delete = [item['key'] for item in true_duplicates]
-        if keys_to_delete:
-            ok, err = delete_attachment_keys(client, keys_to_delete, dry_run=dry_run)
-            deleted_ok += ok
-            deleted_err += err
-        elif not has_different_content:
+        if not true_duplicates and not has_different_content:
             print("  (nada a remover)")
         print()
+
+    deleted_ok = 0
+    deleted_err = 0
+    attachments_cancelled = False
+    keys_to_delete = [item['key'] for item in all_true_duplicates]
+
+    if keys_to_delete:
+        if dry_run:
+            deleted_ok, deleted_err = delete_attachment_keys(client, keys_to_delete, dry_run=True)
+        else:
+            print(f"\n{'─'*60}")
+            print('  CONFIRMAÇÃO — LIXEIRA DO ZOTERO')
+            print(f"{'─'*60}")
+            print(f'  Duplicatas confirmadas a mover para a lixeira do Zotero: {len(all_true_duplicates)}')
+            print(f'  Anexos protegidos (conteúdo diferente): {total_protected}')
+            print('  Arquivos alvo:')
+            for item in all_true_duplicates:
+                print(f"    - {item['filename']} (key={item['key']})")
+            print(
+                '  ℹ️  Os anexos confirmados serão movidos para a lixeira do Zotero '
+                '(recuperável pela interface do Zotero).'
+            )
+            confirm = input(
+                "  Digite 'sim' para mover estes anexos para a lixeira do Zotero: "
+            ).strip().lower()
+            if confirm in ('sim', 's', 'yes', 'y'):
+                print()
+                deleted_ok, deleted_err = delete_attachment_keys(client, keys_to_delete, dry_run=False)
+            else:
+                attachments_cancelled = True
+                print('  Remoção de anexos cancelada pelo usuário; nenhum anexo foi movido.')
 
     print(f"\n{'═'*60}")
     if dry_run:
         print('  DRY-RUN — anexos:')
-        print(f'  {deleted_ok} anexo(s) seriam deletados.')
+        print(f'  {deleted_ok} anexo(s) seriam movidos para a lixeira do Zotero.')
+    elif attachments_cancelled:
+        print('  Anexos: operação cancelada pelo usuário (0 movidos para a lixeira do Zotero).')
     else:
-        print(f'  Anexos: {deleted_ok} deletado(s) | {deleted_err} erro(s).')
+        print(f'  Anexos: {deleted_ok} movido(s) para a lixeira do Zotero | {deleted_err} erro(s).')
     print(f"{'═'*60}")
 
     # --- Limpeza de pastas duplicadas/vazias no drive ---
     print(f"\n{'═'*60}")
     print(f'  LIMPEZA DE PASTAS DO DRIVE  —  {mode_label}')
     print(f"{'═'*60}")
-    folders_removed, folders_skipped = cleanup_empty_drive_folders(client, TARGET_FOLDER, dry_run)
+    folder_plan = plan_empty_drive_folders_cleanup(client, TARGET_FOLDER)
+    print_empty_drive_folders_plan(folder_plan, dry_run=dry_run)
+
+    candidate_paths = folder_plan['candidate_paths']
+    folders_cancelled = False
+    if candidate_paths:
+        if dry_run:
+            folders_removed, folders_skipped = execute_empty_drive_folders_cleanup(
+                folder_plan, dry_run=True,
+            )
+        else:
+            print(f"\n{'─'*60}")
+            print('  ⚠️  CONFIRMAÇÃO — REMOÇÃO PERMANENTE DE PASTAS NO DRIVE')
+            print(f"{'─'*60}")
+            print(f'  Pastas candidatas à remoção permanente ({len(candidate_paths)}):')
+            for path in candidate_paths:
+                print(f'    - {path}')
+            print(
+                '  ⚠️  ATENÇÃO: esta ação remove as pastas do Drive de forma PERMANENTE '
+                '(shutil.rmtree) e NÃO é recuperável pela lixeira do Zotero.'
+            )
+            confirm_folders = input(
+                "  Digite 'sim' para remover permanentemente estas pastas do Drive: "
+            ).strip().lower()
+            if confirm_folders in ('sim', 's', 'yes', 'y'):
+                print()
+                folders_removed, folders_skipped = execute_empty_drive_folders_cleanup(
+                    folder_plan, dry_run=False,
+                )
+            else:
+                folders_cancelled = True
+                folders_removed = 0
+                folders_skipped = int(folder_plan['skipped']) + len(candidate_paths)
+                print('  Remoção de pastas do Drive cancelada pelo usuário; nenhuma pasta foi removida.')
+    else:
+        folders_removed = 0
+        folders_skipped = int(folder_plan['skipped'])
+
     if folders_removed == 0 and folders_skipped == 0:
         print('\n✅ Nenhuma pasta duplicada ou vazia encontrada no drive.')
     else:
         print(f"\n{'─'*60}")
         if dry_run:
             print(f'  Pastas: {folders_removed} seria(m) removida(s) | {folders_skipped} preservada(s).')
+        elif folders_cancelled:
+            print(f'  Pastas: remoção cancelada pelo usuário | {folders_skipped} preservada(s).')
         else:
             print(f'  Pastas: {folders_removed} removida(s) | {folders_skipped} preservada(s).')
         print(f"{'─'*60}")
@@ -8282,9 +8474,25 @@ def relpath_from_root(root: str | Path, path: str | Path) -> str:
     return os.path.relpath(os.path.abspath(path), os.path.abspath(root)).replace(os.sep, "/")
 
 
-def fetch_zotero_collections(zot: zotero.Zotero) -> list[dict]:
-    """Busca todas as coleções visíveis da biblioteca."""
-    return zot.everything(zot.collections())
+def fetch_zotero_collections(
+    zot: zotero.Zotero,
+    refresh: bool = True,
+    read_only: bool = False,
+) -> list[dict]:
+    """Busca todas as coleções visíveis da biblioteca, a partir do snapshot incremental."""
+    try:
+        cache = get_library_cache(zot)
+        has_snapshot = (
+            cache.has_snapshot()
+            if hasattr(cache, "has_snapshot")
+            else bool(getattr(cache, "_loaded", False))
+        )
+        if refresh or not has_snapshot:
+            cache.refresh()
+        return cache.collections(read_only=read_only)
+    except Exception as exc:
+        logging.warning("[SNAPSHOT] Snapshot indisponível (%s); usando listagem completa de coleções.", exc)
+        return zot.everything(zot.collections())
 
 
 def build_collection_path_model(collections: list[dict]) -> tuple[dict[str, dict], dict[str | None, list[str]], dict[str, str]]:
@@ -9173,7 +9381,7 @@ def prune_superseded_collections(
         return False
     merged = merge_drive_renamed_collections(zot, collections, str(drive_root), move_evidence, stats)
     if merged:  # versões das coleções mudaram; a limpeza precisa da lista nova
-        collections = fetch_zotero_collections(zot)
+        collections = fetch_zotero_collections(zot, refresh=True, read_only=True)
     cleaned = cleanup_empty_duplicate_zotero_collections(zot, collections, stats)
     return merged or cleaned
 
@@ -9356,7 +9564,7 @@ def mirror_zotero_collections_to_obsidian(
     target_root: Path,
     apply_changes: bool,
 ) -> dict:
-    collections = fetch_zotero_collections(zot)
+    collections = fetch_zotero_collections(zot, refresh=True, read_only=True)
     obsidian_log(f"Coleções encontradas: {len(collections)}")
     obsidian_log(f"Destino Obsidian: {target_root}")
     obsidian_log(f"Modo: {'APPLY' if apply_changes else 'DRY-RUN'}")
@@ -10269,7 +10477,7 @@ def run_recover_orphans_mode(dry_run: bool = True) -> None:
         include_indexes=False,
     )
     
-    collections = fetch_zotero_collections(zot)
+    collections = fetch_zotero_collections(zot, refresh=False, read_only=True)
     collection_by_key, children_map, collection_path_to_key = build_collection_path_model(collections)
     
     parent_items = collect_all_bibliographic_items(zot, stats, refresh=False, read_only=True)
@@ -10842,12 +11050,12 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         stats['zotero_unique_filenames'] = len(existing_filenames)
         snapshot_dirty = False
 
-    collections = fetch_zotero_collections(zot)
+    collections = fetch_zotero_collections(zot, refresh=snapshot_dirty, read_only=True)
     if reconcile_collection_folder_renames(
         zot, collections, all_attachments, parent_items_by_key, TARGET_FOLDER, stats, drive_scan,
     ):
         snapshot_dirty = True
-        collections = fetch_zotero_collections(zot)
+        collections = fetch_zotero_collections(zot, refresh=True, read_only=True)
     collection_by_key, collection_children, collection_path_to_key = build_collection_path_model(collections)
     if ensure_drive_content_collections(
         zot,
@@ -10858,7 +11066,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         drive_scan=drive_scan,
     ):
         snapshot_dirty = True
-        collections = fetch_zotero_collections(zot)
+        collections = fetch_zotero_collections(zot, refresh=True, read_only=True)
         collection_by_key, collection_children, collection_path_to_key = build_collection_path_model(collections)
     ensure_unified_vault_collection_directories(collection_by_key, TARGET_FOLDER, stats)
 
@@ -11650,11 +11858,12 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         )
         if stats['drive_authoritative_collection_updates'] != before_post_collection_updates:
             snapshot_dirty = True
+        collections = fetch_zotero_collections(zot, refresh=snapshot_dirty, read_only=True)
         if prune_superseded_collections(
-            zot, fetch_zotero_collections(zot), TARGET_FOLDER, collection_move_evidence, stats,
+            zot, collections, TARGET_FOLDER, collection_move_evidence, stats,
         ):
             snapshot_dirty = True
-            collections = fetch_zotero_collections(zot)
+            collections = fetch_zotero_collections(zot, refresh=True, read_only=True)
             collection_by_key, collection_children, collection_path_to_key = build_collection_path_model(collections)
     except SyncAbortError:
         raise
