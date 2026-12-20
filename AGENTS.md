@@ -19,9 +19,10 @@ This repository contains automation scripts for a personal Linux Zotero/WebDAV w
   ```bash
   git config core.hooksPath .githooks
   ```
-- Install pinned dependencies:
+- Install pinned runtime and dev/lint dependencies:
   ```bash
   python3 -m pip install -r requirements.txt
+  python3 -m pip install -r requirements-dev.txt
   ```
 - Verify Pyzotero upload timeout support:
   ```bash
