@@ -9093,7 +9093,12 @@ def build_expected_attachment_path_indexes(
 
 def resolve_unified_vault_root() -> Path:
     """Retorna a raiz física única compartilhada pelo Drive e pelo Obsidian."""
-    return Path(TARGET_FOLDER).expanduser().resolve()
+    raw_target = (TARGET_FOLDER or "").strip()
+    if not raw_target:
+        raise ValueError(
+            "Pasta alvo (ZOTERO_SYNC_TARGET_FOLDER) não configurada para resolver a raiz do vault unificado."
+        )
+    return Path(raw_target).expanduser().resolve()
 
 
 def mirror_zotero_collections_to_obsidian(
@@ -9336,7 +9341,12 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
     if not isinstance(source_vaults, dict):
         obsidian_fail("campo 'vaults' não é objeto no obsidian.json do bundle")
 
-    unified_root = resolve_unified_vault_root().resolve()
+    if not (TARGET_FOLDER or "").strip():
+        load_config()
+    try:
+        unified_root: Path | None = resolve_unified_vault_root()
+    except ValueError:
+        unified_root = None
     mapped_roots: list[Path] = []
     for _, new_prefix in map_pairs:
         if path_has_parent_traversal(new_prefix):
@@ -9390,7 +9400,7 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
                 )
         else:
             is_allowed_unmapped = (
-                resolved_target.is_relative_to(unified_root)
+                (unified_root is not None and resolved_target.is_relative_to(unified_root))
                 or any(resolved_target.is_relative_to(r) for r in mapped_roots)
                 or resolved_target in existing_vault_roots
             )
@@ -9457,12 +9467,13 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
             **vault_info,
             "path": mapped_path,
         }
-    target_vaults, unified_vault_added = ensure_unified_vault_registry_entry(
-        target_vaults,
-        resolve_unified_vault_root(),
-    )
-    if unified_vault_added:
-        obsidian_log(f"Vault unificado registrado: {resolve_unified_vault_root()}")
+    if unified_root is not None:
+        target_vaults, unified_vault_added = ensure_unified_vault_registry_entry(
+            target_vaults,
+            unified_root,
+        )
+        if unified_vault_added:
+            obsidian_log(f"Vault unificado registrado: {unified_root}")
 
 
     rewritten = {
@@ -9487,7 +9498,10 @@ def run_obsidian_mirror_mode(args: argparse.Namespace) -> None:
     apply_changes = not dry_run
     obsidian_log("Conectando ao Zotero para espelhar coleções no vault unificado...")
     zot = connect_zotero_client()
-    target_root = resolve_unified_vault_root()
+    try:
+        target_root = resolve_unified_vault_root()
+    except ValueError as exc:
+        obsidian_fail(str(exc))
     mirror_zotero_collections_to_obsidian(zot, target_root, apply_changes)
     if dry_run and not getattr(args, "_suppress_dry_run_reminder", False):
         obsidian_log(
