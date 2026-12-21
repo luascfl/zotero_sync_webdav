@@ -3153,6 +3153,7 @@ class DriveScan:
         self.root = root
         self.stats = stats
         self.scans = 0
+        self.revision = 0
         self._paths: list[str] | None = None
         self._stats: dict[str, os.stat_result] = {}
 
@@ -3162,6 +3163,7 @@ class DriveScan:
             self._paths = collect_all_pdfs(self.root, self.stats, stat_map=stat_map)
             self._stats = stat_map
             self.scans += 1
+            self.revision += 1
         return self._paths
 
     def stat_for(self, path: str) -> os.stat_result | None:
@@ -3174,10 +3176,12 @@ class DriveScan:
     ) -> None:
         self._paths = list(paths)
         self._stats = dict(stat_map) if stat_map is not None else {}
+        self.revision += 1
 
     def invalidate(self) -> None:
         self._paths = None
         self._stats.clear()
+        self.revision += 1
 
 
 def _is_skipped_drive_dir(name: str) -> bool:
@@ -12846,6 +12850,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             unindexed_local_hashes = build_unindexed_local_storage_hashes(key_to_path)
         return hash_index, unindexed_local_hashes
     drive_name_index_fast, drive_aggressive_index_fast, drive_path_index_fast, drive_path_aggressive_index_fast = build_drive_name_path_indexes(TARGET_FOLDER, drive_scan.paths())
+    pass1_drive_scan_revision = drive_scan.revision
     ambiguous_drive_names = find_ambiguous_drive_names(drive_scan.paths(), TARGET_FOLDER)
     stats['ambiguous_drive_names'] = len(ambiguous_drive_names)
     for ambiguous_name in sorted(ambiguous_drive_names):
@@ -12871,6 +12876,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
     )
     if stats['drive_authoritative_collection_updates'] != before_collection_updates:
         snapshot_dirty = True
+    post_pass1_mutated = False
     desktop_import_available = ensure_desktop_recognizer_available(stats)
 
 
@@ -12988,6 +12994,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                         mutate_item=False,
                     ):
                         snapshot_dirty = True
+                        post_pass1_mutated = True
                 expected_filename = os.path.basename(get_filename_from_item(attachment_item)) if attachment_item else file_name
                 desired_location = attachment_target_location(
                     attachment_item or {'data': {'key': zotero_key}},
@@ -13079,6 +13086,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                                 key_to_path[zotero_key] = local_file
                             stats['local_copies'] += 1
                             stats['updated_content'] += 1
+                            post_pass1_mutated = True
                             logging.info("[CASO 2] Storage local atualizado: '%s'.", local_file)
                         except Exception as exc:
                             logging.warning("[CASO 2] Falha ao atualizar storage local de '%s': %s", file_name, exc)
@@ -13109,6 +13117,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                     copy_outcome = copy_to_local_storage(file_path, zotero_key, webdav_hash)
                     if copy_outcome == "copied":
                         stats['local_copies'] += 1
+                        post_pass1_mutated = True
                         local_dir = resolve_local_storage_key_dir(zotero_key)
                         new_local = get_latest_pdf_path(local_dir) if local_dir else None
                         if new_local:
@@ -13212,10 +13221,12 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                                 canonical_path = updated_path
                                 local_copy_name = metadata_name
                                 snapshot_dirty = True
+                                post_pass1_mutated = True
                         if zotero_name != metadata_name:
                             if update_zotero_attachment_filename(zot, canonical_key, metadata_name, attachment_item):
                                 stats['canonical_attachment_names'] += 1
                                 snapshot_dirty = True
+                                post_pass1_mutated = True
                             zotero_name = metadata_name
                             if attachment_item:
                                 attachment_item.setdefault('data', {})['filename'] = metadata_name
@@ -13237,7 +13248,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                     if metadata_canonical_applied:
                         pass
                     elif copy_preferred_name == zotero_name:
-                        file_path, file_name, snapshot_dirty = _apply_caso3_zotero_preferred_name(
+                        file_path, file_name, local_renamed = _apply_caso3_zotero_preferred_name(
                             zot,
                             canonical_key,
                             canonical_path,
@@ -13252,8 +13263,11 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                             "[CASO 3] Nome de cópia no drive consolidado para canônico do Zotero: '%s'.",
                             item=attachment_item,
                             drive_scan=drive_scan,
-                            snapshot_dirty=snapshot_dirty,
+                            snapshot_dirty=False,
                         )
+                        if local_renamed:
+                            snapshot_dirty = True
+                            post_pass1_mutated = True
                         canonical_name = zotero_name
                     elif copy_preferred_name == webdav_name:
                         updated_path = _rename_caso3_local_attachment(
@@ -13271,6 +13285,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                         )
                         if updated_path != canonical_path:
                             snapshot_dirty = True
+                            post_pass1_mutated = True
                         canonical_name = webdav_name
                     elif webdav_mtime > zotero_mtime:
                         updated_path = _rename_caso3_local_attachment(
@@ -13288,6 +13303,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                         )
                         if updated_path != canonical_path:
                             snapshot_dirty = True
+                            post_pass1_mutated = True
 
                         canonical_drive_path = os.path.join(os.path.dirname(file_path), zotero_name)
                         if canonical_drive_path != file_path and os.path.exists(canonical_drive_path):
@@ -13295,7 +13311,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                                 stats['pruned_drive_duplicates'] += 1
                                 drive_scan.invalidate()
                     elif zotero_mtime > webdav_mtime:
-                        file_path, file_name, snapshot_dirty = _apply_caso3_zotero_preferred_name(
+                        file_path, file_name, local_renamed = _apply_caso3_zotero_preferred_name(
                             zot,
                             canonical_key,
                             canonical_path,
@@ -13310,8 +13326,11 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                             "[CASO 3] Drive atualizado para o nome mais recente do Zotero: '%s'.",
                             item=attachment_item,
                             drive_scan=drive_scan,
-                            snapshot_dirty=snapshot_dirty,
+                            snapshot_dirty=False,
                         )
+                        if local_renamed:
+                            snapshot_dirty = True
+                            post_pass1_mutated = True
                     else:
                         stats['mtime_ties'] += 1
                         tie_conflicts.append({
@@ -13442,6 +13461,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
 
                 stats['added'] += 1
                 snapshot_dirty = True
+                post_pass1_mutated = True
                 if parent_key:
                     stats['attached_to_existing_parent'] += 1
 
@@ -13535,6 +13555,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             or stats['merged_duplicate_metadata'] != before_cleanup_merges
         )
         if cleanup_changed:
+            post_pass1_mutated = True
             logging.info("[DUP-BIB] Biblioteca alterada por limpeza automática. Recarregando anexos antes de Zotero -> drive.")
             (
                 all_attachments,
@@ -13571,14 +13592,30 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
 
         logging.info("[ZOT->DRIVE] Iniciando reconciliação Zotero -> drive para anexos ausentes.")
         drive_paths = drive_scan.paths()
-        (
-            drive_name_index,
-            drive_aggressive_index,
-            drive_path_index,
-            drive_path_aggressive_index,
-        ) = build_drive_name_path_indexes(TARGET_FOLDER, drive_paths)
-        before_materialize_canonical = stats['canonical_attachment_names']
-        before_materialize_renamed = stats['renamed_local']
+        if drive_scan.revision == pass1_drive_scan_revision:
+            drive_name_index = drive_name_index_fast
+            drive_aggressive_index = drive_aggressive_index_fast
+            drive_path_index = drive_path_index_fast
+            drive_path_aggressive_index = drive_path_aggressive_index_fast
+        else:
+            post_pass1_mutated = True
+            (
+                drive_name_index,
+                drive_aggressive_index,
+                drive_path_index,
+                drive_path_aggressive_index,
+            ) = build_drive_name_path_indexes(TARGET_FOLDER, drive_paths)
+            ambiguous_drive_names = find_ambiguous_drive_names(drive_paths, TARGET_FOLDER)
+            stats['ambiguous_drive_names'] = len(ambiguous_drive_names)
+        before_materialize_stats = (
+            stats.get('downloaded_zotero', 0),
+            stats.get('local_copies', 0),
+            stats.get('materialized_drive', 0),
+            stats.get('canonical_attachment_names', 0),
+            stats.get('renamed_local', 0),
+            stats.get('renamed_webdav', 0),
+            stats.get('pruned_drive_duplicates', 0),
+        )
         materialize_zotero_attachments_to_drive(
             zot,
             all_attachments,
@@ -13593,28 +13630,40 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             stats,
             tie_conflicts,
         )
+        after_materialize_stats = (
+            stats.get('downloaded_zotero', 0),
+            stats.get('local_copies', 0),
+            stats.get('materialized_drive', 0),
+            stats.get('canonical_attachment_names', 0),
+            stats.get('renamed_local', 0),
+            stats.get('renamed_webdav', 0),
+            stats.get('pruned_drive_duplicates', 0),
+        )
         if (
-            stats['canonical_attachment_names'] != before_materialize_canonical
-            or stats['renamed_local'] != before_materialize_renamed
+            after_materialize_stats[3] != before_materialize_stats[3]
+            or after_materialize_stats[4] != before_materialize_stats[4]
         ):
             snapshot_dirty = True
-        before_post_collection_updates = stats['drive_authoritative_collection_updates']
-        reconcile_drive_collection_paths(
-            zot,
-            all_attachments,
-            parent_items_by_key,
-            collection_by_key,
-            collection_path_to_key,
-            drive_name_index,
-            drive_aggressive_index,
-            key_to_path,
-            stats,
-            ambiguous_drive_names,
-            collection_move_evidence,
-            mutate_items=False,
-        )
-        if stats['drive_authoritative_collection_updates'] != before_post_collection_updates:
-            snapshot_dirty = True
+        if after_materialize_stats != before_materialize_stats:
+            post_pass1_mutated = True
+        if post_pass1_mutated:
+            before_post_collection_updates = stats['drive_authoritative_collection_updates']
+            reconcile_drive_collection_paths(
+                zot,
+                all_attachments,
+                parent_items_by_key,
+                collection_by_key,
+                collection_path_to_key,
+                drive_name_index,
+                drive_aggressive_index,
+                key_to_path,
+                stats,
+                ambiguous_drive_names,
+                collection_move_evidence,
+                mutate_items=False,
+            )
+            if stats['drive_authoritative_collection_updates'] != before_post_collection_updates:
+                snapshot_dirty = True
         collections = fetch_zotero_collections(zot, refresh=snapshot_dirty, read_only=True)
         if prune_superseded_collections(
             zot, collections, TARGET_FOLDER, collection_move_evidence, stats,

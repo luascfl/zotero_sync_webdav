@@ -57,6 +57,29 @@ class DriveScanTests(unittest.TestCase):
         self.assertEqual(scan.paths(), [renamed])
         self.assertEqual(scan.scans, 1)
 
+    def test_revision_increments_monotonically_on_fresh_scan_replace_and_invalidate(self):
+        a = self.write("A/a.pdf")
+        scan = zsync.DriveScan(self.root, {})
+        self.assertEqual(scan.revision, 0)
+
+        # Fresh scan increments revision; cached reads do not.
+        self.assertEqual(scan.paths(), [a])
+        self.assertEqual(scan.revision, 1)
+        self.assertEqual(scan.paths(), [a])
+        self.assertEqual(scan.revision, 1)
+
+        # replace() increments revision.
+        scan.replace([a])
+        self.assertEqual(scan.revision, 2)
+        self.assertEqual(scan.paths(), [a])
+        self.assertEqual(scan.revision, 2)
+
+        # invalidate() increments revision, and subsequent fresh scan increments again.
+        scan.invalidate()
+        self.assertEqual(scan.revision, 3)
+        self.assertEqual(scan.paths(), [a])
+        self.assertEqual(scan.revision, 4)
+
     def test_name_path_indexes_use_the_given_scan_instead_of_walking(self):
         path = self.write("Col/Doc.pdf")
         with patch.object(zsync, "collect_all_pdfs", side_effect=AssertionError("não deve varrer")):
@@ -713,6 +736,12 @@ class RunSyncModeDriveScanInvalidationTests(unittest.TestCase):
             captured["drive_name_index"] = dict(drive_name_index)
             captured["drive_path_index"] = dict(drive_path_index)
             captured["drive_hash_index_callable"] = callable(drive_hash_index)
+            captured["materialize_index_objs"] = (
+                drive_name_index,
+                drive_aggressive_index,
+                drive_path_index,
+                drive_path_aggressive_index,
+            )
 
         fake_zot = unittest.mock.MagicMock()
 
@@ -743,7 +772,6 @@ class RunSyncModeDriveScanInvalidationTests(unittest.TestCase):
                 patch.object(zsync, "reconcile_collection_folder_renames", return_value=False),
                 patch.object(zsync, "ensure_drive_content_collections", return_value=False),
                 patch.object(zsync, "ensure_unified_vault_collection_directories"),
-                patch.object(zsync, "reconcile_drive_collection_paths"),
                 patch.object(zsync, "ensure_desktop_recognizer_available", return_value=False),
                 patch.object(zsync, "probe_pdf_content_read", return_value=True),
                 patch.object(zsync, "run_safe_bibliographic_duplicate_cleanup", return_value=False),
@@ -758,8 +786,32 @@ class RunSyncModeDriveScanInvalidationTests(unittest.TestCase):
             walk_spy = stack.enter_context(
                 patch.object(zsync, "collect_all_pdfs", wraps=zsync.collect_all_pdfs)
             )
+            build_index_results = []
+            real_build_indexes = zsync.build_drive_name_path_indexes
+
+            def tracking_build_indexes(*args, **kwargs):
+                res = real_build_indexes(*args, **kwargs)
+                build_index_results.append(res)
+                return res
+
+            build_index_spy = stack.enter_context(
+                patch.object(zsync, "build_drive_name_path_indexes", side_effect=tracking_build_indexes)
+            )
+            ambiguous_spy = stack.enter_context(
+                patch.object(zsync, "find_ambiguous_drive_names", wraps=zsync.find_ambiguous_drive_names)
+            )
+            reconcile_spy = stack.enter_context(
+                patch.object(zsync, "reconcile_drive_collection_paths")
+            )
             zsync.run_sync_mode()
             captured["walk_calls"] = walk_spy.call_count
+            captured["build_index_calls"] = build_index_spy.call_count
+            captured["build_index_results"] = build_index_results
+            captured["ambiguous_calls"] = ambiguous_spy.call_count
+            captured["reconcile_calls"] = reconcile_spy.call_count
+            captured["reconcile_ambiguous_args"] = [
+                call.args[9] for call in reconcile_spy.call_args_list
+            ]
 
         return captured
 
@@ -793,6 +845,9 @@ class RunSyncModeDriveScanInvalidationTests(unittest.TestCase):
         self.assertFalse(os.path.exists(old_drive))
         self.assertTrue(os.path.exists(expected_new))
         self.assertEqual(captured["walk_calls"], 2)
+        self.assertEqual(captured["build_index_calls"], 2)
+        self.assertEqual(captured["ambiguous_calls"], 2)
+        self.assertEqual(captured["reconcile_calls"], 2)
         self.assertTrue(captured["drive_hash_index_callable"])
         self.assertEqual(
             captured["drive_path_index"].get(zsync.normalize_relative_path_key("TargetCol/Paper.pdf")),
@@ -828,6 +883,9 @@ class RunSyncModeDriveScanInvalidationTests(unittest.TestCase):
         self.assertFalse(os.path.exists(old_drive))
         self.assertTrue(os.path.exists(expected_new))
         self.assertEqual(captured["walk_calls"], 2)
+        self.assertEqual(captured["build_index_calls"], 2)
+        self.assertEqual(captured["ambiguous_calls"], 2)
+        self.assertEqual(captured["reconcile_calls"], 2)
         self.assertEqual(
             captured["drive_path_index"].get(zsync.normalize_relative_path_key("CanonicalName.pdf")),
             expected_new,
@@ -862,6 +920,9 @@ class RunSyncModeDriveScanInvalidationTests(unittest.TestCase):
         self.assertTrue(os.path.exists(newer_drive))
         self.assertFalse(os.path.exists(redundant_old))
         self.assertEqual(captured["walk_calls"], 2)
+        self.assertEqual(captured["build_index_calls"], 2)
+        self.assertEqual(captured["ambiguous_calls"], 2)
+        self.assertEqual(captured["reconcile_calls"], 2)
         self.assertEqual(
             captured["drive_path_index"].get(zsync.normalize_relative_path_key("NewerDriveName.pdf")),
             newer_drive,
@@ -893,11 +954,133 @@ class RunSyncModeDriveScanInvalidationTests(unittest.TestCase):
 
         captured = self._run_sync_with_mocks(attachments, existing)
         self.assertEqual(captured["walk_calls"], 1)
+        self.assertEqual(captured["build_index_calls"], 1)
+        self.assertEqual(captured["ambiguous_calls"], 1)
+        self.assertEqual(captured["reconcile_calls"], 1)
         self.assertTrue(captured["drive_hash_index_callable"])
+        for pass1_dict, mat_dict in zip(
+            captured["build_index_results"][0],
+            captured["materialize_index_objs"],
+        ):
+            self.assertIs(pass1_dict, mat_dict)
         self.assertEqual(
             captured["drive_path_index"].get(zsync.normalize_relative_path_key("Synced.pdf")),
             drive_pdf,
         )
+
+    def test_pass1_collection_update_without_subsequent_mutations_skips_pass2(self):
+        content = b"%PDF-1.4 pass1 update only"
+        self.write(self.drive_root, "Synced.pdf", content)
+        self.write(self.local_root, "ATT1/Synced.pdf", content)
+        attachments = [{
+            "key": "ATT1",
+            "data": {
+                "key": "ATT1",
+                "itemType": "attachment",
+                "contentType": "application/pdf",
+                "filename": "Synced.pdf",
+                "title": "Synced.pdf",
+                "dateModified": "2026-01-01T00:00:00Z",
+            },
+        }]
+        existing = {
+            zsync.normalize_filename("Synced.pdf"): {
+                "original": "Synced.pdf",
+                "key": "ATT1",
+                "dateModified": "2026-01-01T00:00:00Z",
+            }
+        }
+        existing_agg = {
+            zsync.normalize_aggressive("Synced.pdf"): existing[zsync.normalize_filename("Synced.pdf")]
+        }
+        reconcile_calls = 0
+
+        def fake_reconcile(*args, **kwargs):
+            nonlocal reconcile_calls
+            reconcile_calls += 1
+            stats = args[8]
+            stats["drive_authoritative_collection_updates"] += 1
+
+        fake_zot = unittest.mock.MagicMock()
+        with ExitStack() as stack:
+            for cm in [
+                patch.object(zsync, "TARGET_FOLDER", self.drive_root),
+                patch.object(zsync, "LOCAL_COPY_DIR", self.local_root),
+                patch.object(zsync, "QUARANTINE_DIR", self.quarantine_root),
+                patch.object(zsync, "HASH_CACHE", {}),
+                patch.object(zsync, "ensure_single_instance"),
+                patch.object(zsync, "purge_quarantine"),
+                patch.object(zsync, "purge_old_logs"),
+                patch.object(zsync, "preflight_checks", return_value=[]),
+                patch.object(zsync, "publish_sync_status"),
+                patch.object(zsync, "preprocess_drive_duplicate_folders"),
+                patch.object(zsync, "check_environment_requirements"),
+                patch.object(zsync, "connect_zotero_client", return_value=fake_zot),
+                patch.object(
+                    zsync,
+                    "collect_all_attachments",
+                    return_value=(attachments, dict(existing), dict(existing_agg)),
+                ),
+                patch.object(zsync, "normalize_standalone_attachment_names", return_value=False),
+                patch.object(zsync, "recognize_standalone_pdf_attachments", return_value=False),
+                patch.object(zsync, "collect_all_bibliographic_items", return_value=[]),
+                patch.object(zsync, "enforce_attachment_metadata_filenames", return_value=False),
+                patch.object(zsync, "fetch_zotero_collections", return_value=[]),
+                patch.object(zsync, "reconcile_collection_folder_renames", return_value=False),
+                patch.object(zsync, "ensure_drive_content_collections", return_value=False),
+                patch.object(zsync, "ensure_unified_vault_collection_directories"),
+                patch.object(zsync, "reconcile_drive_collection_paths", side_effect=fake_reconcile),
+                patch.object(zsync, "ensure_desktop_recognizer_available", return_value=False),
+                patch.object(zsync, "probe_pdf_content_read", return_value=True),
+                patch.object(zsync, "run_safe_bibliographic_duplicate_cleanup", return_value=False),
+                patch.object(zsync, "clear_stale_review_duplicate_tags"),
+                patch.object(zsync, "prune_superseded_collections", return_value=False),
+                patch.object(zsync, "web_cache_enabled", return_value=False),
+                patch.object(zsync, "finalize_execution"),
+                patch.object(zsync, "materialize_zotero_attachments_to_drive"),
+            ]:
+                stack.enter_context(cm)
+            build_spy = stack.enter_context(
+                patch.object(zsync, "build_drive_name_path_indexes", wraps=zsync.build_drive_name_path_indexes)
+            )
+            zsync.run_sync_mode()
+
+        self.assertEqual(build_spy.call_count, 1)
+        self.assertEqual(reconcile_calls, 1)
+
+    def test_drive_invalidation_rebuilds_indexes_and_refreshes_ambiguous_names_for_pass2(self):
+        content = b"%PDF-1.4 resolve ambiguity"
+        self.write(self.drive_root, "Paper.pdf", content)
+        self.write(self.drive_root, "TargetCol/Paper.pdf", content)
+        self.write(self.local_root, "ATT1/Paper.pdf", content)
+        collections = [{"key": "COL1", "data": {"key": "COL1", "name": "TargetCol", "parentCollection": False}}]
+        parents = [{"key": "PAR1", "data": {"key": "PAR1", "itemType": "journalArticle", "title": "Paper", "collections": ["COL1"]}}]
+        attachments = [{
+            "key": "ATT1",
+            "data": {
+                "key": "ATT1",
+                "parentItem": "PAR1",
+                "itemType": "attachment",
+                "contentType": "application/pdf",
+                "filename": "Paper.pdf",
+                "title": "Paper.pdf",
+            },
+        }]
+        existing = {
+            zsync.normalize_filename("Paper.pdf"): {
+                "original": "Paper.pdf",
+                "key": "ATT1",
+                "dateModified": "2026-01-01T00:00:00Z",
+            }
+        }
+
+        captured = self._run_sync_with_mocks(attachments, existing, parents=parents, collections=collections)
+        self.assertEqual(captured["walk_calls"], 2)
+        self.assertEqual(captured["build_index_calls"], 2)
+        self.assertEqual(captured["ambiguous_calls"], 2)
+        self.assertEqual(captured["reconcile_calls"], 2)
+        self.assertIn(zsync.normalize_aggressive("Paper.pdf"), captured["reconcile_ambiguous_args"][0])
+        self.assertEqual(captured["reconcile_ambiguous_args"][1], set())
 
     def test_drive_scan_stat_for_populates_and_clears_on_invalidate_and_replace(self):
         pdf_a = self.write(self.drive_root, "A/doc_a.pdf", b"%PDF-1.4 a")
