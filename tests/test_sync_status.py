@@ -25,6 +25,7 @@ const homeDir = process.argv[2];
 const scenarioJson = process.argv[3];
 const scenario = JSON.parse(scenarioJson);
 
+let focusedElement = null;
 function makeElement(tagName) {
 	const attrs = new Map();
 	const listeners = new Map();
@@ -70,6 +71,9 @@ function makeElement(tagName) {
 				this.value = undefined;
 			}
 		},
+		focus() {
+			focusedElement = el;
+		},
 		classList: {
 			toggle(cls, force) {
 				const parts = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
@@ -93,9 +97,11 @@ function makeElement(tagName) {
 			listeners.get(type).push(fn);
 		},
 		click() {
+			const results = [];
 			for (const fn of listeners.get("click") || []) {
-				fn();
+				results.push(fn());
 			}
+			return Promise.all(results);
 		},
 	};
 	return el;
@@ -160,6 +166,48 @@ const win = {
 };
 
 const readOverride = scenario.readOverride || null;
+let mainWindowFocusCount = 0;
+const selectedItemsCalls = [];
+const selectedItemCalls = [];
+const searchCalls = [];
+const userLibraryID = scenario.userLibraryID !== undefined ? scenario.userLibraryID : 1;
+const mainWindowAvailable = scenario.mainWindowAvailable !== false;
+const useSelectItemFallback = Boolean(scenario.useSelectItemFallback);
+const mockMainWindow = {
+	focus() {
+		mainWindowFocusCount += 1;
+	},
+	ZoteroPane: useSelectItemFallback
+		? {
+			async selectItem(id) {
+				selectedItemCalls.push(id);
+			},
+		}
+		: {
+			async selectItems(ids) {
+				selectedItemsCalls.push(ids);
+			},
+		},
+};
+class MockZoteroSearch {
+	constructor() {
+		this.libraryID = null;
+		this.conditions = [];
+	}
+	addCondition(field, operator, value) {
+		this.conditions.push({ field, operator, value });
+	}
+	async search() {
+		searchCalls.push({
+			libraryID: this.libraryID,
+			conditions: this.conditions.slice(),
+		});
+		if (scenario.searchThrows) {
+			throw new Error("Simulated search error");
+		}
+		return Array.isArray(scenario.searchItemIDs) ? scenario.searchItemIDs.slice() : [];
+	}
+}
 const sandbox = {
 	console,
 	Map,
@@ -191,6 +239,11 @@ const sandbox = {
 	Zotero: {
 		debug() {},
 		logError() {},
+		Libraries: { userLibraryID },
+		Search: MockZoteroSearch,
+		getMainWindow() {
+			return mainWindowAvailable ? mockMainWindow : null;
+		},
 		File: {
 			pathToFile(filePath) {
 				return makeNsIFile(filePath);
@@ -230,16 +283,23 @@ vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: boo
 	if (mode === "render") {
 		const statusState = { window: win, timer: null, refreshing: false };
 		sandbox.buildStatusWindow(statusState);
+		await new Promise(resolve => setImmediate(resolve));
 		sandbox.renderStatusWindow(
 			statusState,
 			scenario.snapshot,
 			scenario.nowMs !== undefined ? scenario.nowMs : Date.now()
 		);
 		if (scenario.clickOpenLog) {
-			statusState.openLogButton.click();
+			await statusState.openLogButton.click();
+		}
+		if (scenario.clickReviewDuplicates) {
+			await statusState.reviewDuplicatesButton.click();
+		}
+		if (scenario.clickDismiss) {
+			await statusState.alertDismissButton.click();
 		}
 		if (scenario.clickClose) {
-			statusState.closeButton.click();
+			await statusState.closeButton.click();
 		}
 		const styleEl = doc.getElementById("zotero-sync-status-style");
 		process.stdout.write(JSON.stringify({
@@ -272,8 +332,17 @@ vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: boo
 			openLogDisabled: statusState.openLogButton.disabled,
 			openLogHighlighted: statusState.openLogButton.classList.contains("is-highlighted"),
 			openLogDataHighlighted: statusState.openLogButton.getAttribute("data-highlighted"),
+			reviewDuplicatesHidden: statusState.reviewDuplicatesButton ? statusState.reviewDuplicatesButton.hidden : true,
+			reviewDuplicatesLabel: statusState.reviewDuplicatesButton ? statusState.reviewDuplicatesButton.textContent : "",
+			reviewDuplicatesHighlighted: statusState.reviewDuplicatesButton ? statusState.reviewDuplicatesButton.classList.contains("is-highlighted") : false,
+			reviewDuplicatesDataHighlighted: statusState.reviewDuplicatesButton ? statusState.reviewDuplicatesButton.getAttribute("data-highlighted") : null,
 			hasRefreshButton: Boolean(statusState.refreshButton && statusState.refreshButton.textContent === "Atualizar"),
 			hasCloseButton: Boolean(statusState.closeButton && statusState.closeButton.textContent === "Fechar"),
+			focusedButton: focusedElement ? focusedElement.textContent : null,
+			mainWindowFocusCount,
+			selectedItemsCalls,
+			selectedItemCalls,
+			searchCalls,
 			styleText: styleEl ? styleEl.textContent : "",
 			fileActions,
 			closedCount,
@@ -1203,7 +1272,14 @@ class SyncStatusTests(unittest.TestCase):
         self.assertTrue(rendered["alertDismissHidden"])
         self.assertEqual(rendered["alertTitle"], "Atenção após a sincronização")
         self.assertIn("3 itens precisam de revisão de duplicata (1 bloqueio)", rendered["alertHelper"])
-        self.assertIn(zsync.REVIEW_DUPLICATE_TAG, rendered["alertHelper"])
+        self.assertIn("Revisar duplicatas", rendered["alertHelper"])
+        self.assertNotIn("pesquise a tag", rendered["alertHelper"])
+        self.assertFalse(rendered["reviewDuplicatesHidden"])
+        self.assertEqual(rendered["reviewDuplicatesLabel"], "Revisar duplicatas")
+        self.assertTrue(rendered["reviewDuplicatesHighlighted"])
+        self.assertEqual(rendered["reviewDuplicatesDataHighlighted"], "true")
+        self.assertFalse(rendered["openLogHighlighted"])
+        self.assertIsNone(rendered["openLogDataHighlighted"])
         self.assertIn("is-warning", rendered["metricClasses"]["duplicateReview"])
         self.assertIn("is-warning", rendered["metricClasses"]["duplicateBlocks"])
         self.assertIn("is-warning", rendered["metricClasses"]["duplicateGroups"])
@@ -1211,7 +1287,7 @@ class SyncStatusTests(unittest.TestCase):
             self.assertNotIn("is-warning", rendered["metricClasses"][neutral_key])
             self.assertNotIn("is-error", rendered["metricClasses"][neutral_key])
         self.assertIn("Sincronização concluída com avisos", rendered["politeAnnouncement"])
-        self.assertIn(zsync.REVIEW_DUPLICATE_TAG, rendered["politeAnnouncement"])
+        self.assertIn("Revisar duplicatas", rendered["politeAnnouncement"])
         self.assertEqual(rendered["alertAnnouncement"], "")
 
     def test_completed_sync_with_queued_and_pending_items_shows_queue_guidance(self):
@@ -1272,8 +1348,12 @@ class SyncStatusTests(unittest.TestCase):
             self.assertFalse(rendered["alertHidden"])
             self.assertEqual(rendered["alertClass"], "status-alert is-warning")
             self.assertTrue(rendered["alertDismissHidden"])
-            self.assertIn(zsync.REVIEW_DUPLICATE_TAG, rendered["alertHelper"])
+            self.assertIn("Revisar duplicatas", rendered["alertHelper"])
+            self.assertNotIn("pesquise a tag", rendered["alertHelper"])
             self.assertIn("2 PDFs seguem na fila", rendered["alertHelper"])
+            self.assertFalse(rendered["reviewDuplicatesHidden"])
+            self.assertTrue(rendered["reviewDuplicatesHighlighted"])
+            self.assertFalse(rendered["openLogHighlighted"])
             self.assertIn("is-warning", rendered["metricClasses"]["pendingImports"])
             self.assertIn("is-warning", rendered["metricClasses"]["duplicateBlocks"])
             self.assertIn("is-warning", rendered["metricClasses"]["duplicateReview"])
@@ -1408,6 +1488,308 @@ class SyncStatusTests(unittest.TestCase):
         self.assertIn(".status-metric.is-error", css[dark_idx:forced_idx])
         self.assertIn(".status-metric.is-warning", css[forced_idx:])
         self.assertIn(".status-metric.is-error", css[forced_idx:])
+
+    def test_review_duplicates_button_visibility_and_highlight_priority(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            now_ms = 1797420660000  # 2026-12-16T11:31:00Z
+
+            # 1. Hidden when duplicateReview and duplicateBlocks are both zero
+            calm = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "nowMs": now_ms,
+                    "snapshot": {
+                        "state": "completed",
+                        "stage": "Sincronização finalizada",
+                        "updatedAt": "2026-12-16T11:30:00Z",
+                        "progress": {"processed": 5, "total": 5},
+                        "counts": {"added": 5, "duplicateReview": 0, "duplicateBlocks": 0},
+                    },
+                },
+            )
+            self.assertTrue(calm["reviewDuplicatesHidden"])
+            self.assertFalse(calm["reviewDuplicatesHighlighted"])
+            self.assertFalse(calm["openLogHighlighted"])
+
+            # 2. Hidden when status is unavailable even if counts contain duplicates
+            unavail = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "nowMs": now_ms,
+                    "snapshot": {
+                        "state": "unavailable",
+                        "reason": "missing",
+                        "counts": {"duplicateReview": 2, "duplicateBlocks": 1},
+                    },
+                },
+            )
+            self.assertTrue(unavail["reviewDuplicatesHidden"])
+            self.assertFalse(unavail["reviewDuplicatesHighlighted"])
+            self.assertFalse(unavail["openLogHighlighted"])
+
+            # 3. Shown and highlighted when duplicateBlocks > 0 (with duplicateReview == 0)
+            blocks_only = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "nowMs": now_ms,
+                    "snapshot": {
+                        "state": "completed",
+                        "stage": "Sincronização finalizada",
+                        "updatedAt": "2026-12-16T11:30:00Z",
+                        "progress": {"processed": 5, "total": 5},
+                        "counts": {"duplicateBlocks": 2, "duplicateReview": 0, "errors": 1},
+                    },
+                },
+            )
+            self.assertFalse(blocks_only["reviewDuplicatesHidden"])
+            self.assertTrue(blocks_only["reviewDuplicatesHighlighted"])
+            self.assertEqual(blocks_only["reviewDuplicatesDataHighlighted"], "true")
+            self.assertFalse(blocks_only["openLogHighlighted"])
+            self.assertIsNone(blocks_only["openLogDataHighlighted"])
+            self.assertIn("Revisar duplicatas", blocks_only["alertHelper"])
+            self.assertNotIn("pesquise a tag", blocks_only["alertHelper"])
+
+            # 4. Shown and highlighted during active running sync with duplicateReview > 0
+            running_dup = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "nowMs": now_ms,
+                    "snapshot": {
+                        "state": "running",
+                        "stage": "Processando PDFs",
+                        "updatedAt": "2026-12-16T11:30:00Z",
+                        "progress": {"processed": 5, "total": 10},
+                        "counts": {"duplicateReview": 1},
+                    },
+                },
+            )
+            self.assertFalse(running_dup["reviewDuplicatesHidden"])
+            self.assertTrue(running_dup["reviewDuplicatesHighlighted"])
+            self.assertFalse(running_dup["openLogHighlighted"])
+
+            # 5. Urgent states (stale, failed, lastError) keep Abrir log priority without duplicate highlight
+            for label, snap, snap_now in (
+                (
+                    "stale",
+                    {
+                        "state": "running",
+                        "stage": "Processando PDFs",
+                        "updatedAt": "2026-12-16T11:00:00Z",
+                        "progress": {"processed": 5, "total": 10},
+                        "counts": {"duplicateReview": 2},
+                    },
+                    1797420000000,
+                ),
+                (
+                    "failed",
+                    {
+                        "state": "failed",
+                        "stage": "Erro fatal",
+                        "updatedAt": "2026-12-16T11:30:00Z",
+                        "progress": {"processed": 2, "total": 10},
+                        "counts": {"duplicateReview": 2},
+                    },
+                    now_ms,
+                ),
+                (
+                    "lastError",
+                    {
+                        "state": "completed",
+                        "stage": "Sincronização finalizada",
+                        "updatedAt": "2026-12-16T11:30:00Z",
+                        "progress": {"processed": 10, "total": 10},
+                        "counts": {"duplicateReview": 2},
+                        "lastError": "Falha temporária no WebDAV",
+                    },
+                    now_ms,
+                ),
+            ):
+                with self.subTest(urgent=label):
+                    res = self._run_status_harness(
+                        home, {"mode": "render", "snapshot": snap, "nowMs": snap_now}
+                    )
+                    self.assertFalse(res["reviewDuplicatesHidden"])
+                    self.assertFalse(res["reviewDuplicatesHighlighted"])
+                    self.assertIsNone(res["reviewDuplicatesDataHighlighted"])
+                    self.assertTrue(res["openLogHighlighted"])
+                    self.assertEqual(res["openLogDataHighlighted"], "true")
+
+    def test_completed_log_directed_warnings_highlight_open_log_button(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            now_ms = 1797420660000
+
+            for label, counts in (
+                ("errors", {"errors": 2}),
+                ("pending", {"pending": 1}),
+                ("duplicateGroups", {"duplicateGroups": 3}),
+            ):
+                with self.subTest(warning=label):
+                    rendered = self._run_status_harness(
+                        home,
+                        {
+                            "mode": "render",
+                            "nowMs": now_ms,
+                            "snapshot": {
+                                "state": "completed",
+                                "stage": "Sincronização finalizada",
+                                "updatedAt": "2026-12-16T11:30:00Z",
+                                "progress": {"processed": 5, "total": 5},
+                                "counts": counts,
+                            },
+                        },
+                    )
+                    self.assertTrue(rendered["reviewDuplicatesHidden"])
+                    self.assertFalse(rendered["reviewDuplicatesHighlighted"])
+                    self.assertTrue(rendered["openLogHighlighted"])
+                    self.assertEqual(rendered["openLogDataHighlighted"], "true")
+
+            # pendingImports alone does not direct users to the daily log
+            queue_only = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "nowMs": now_ms,
+                    "snapshot": {
+                        "state": "completed",
+                        "stage": "Sincronização finalizada",
+                        "updatedAt": "2026-12-16T11:30:00Z",
+                        "progress": {"processed": 5, "total": 5},
+                        "counts": {"pendingImports": 2},
+                    },
+                },
+            )
+            self.assertTrue(queue_only["reviewDuplicatesHidden"])
+            self.assertFalse(queue_only["openLogHighlighted"])
+            self.assertIsNone(queue_only["openLogDataHighlighted"])
+
+    def test_review_duplicates_click_searches_tag_focuses_main_window_and_selects_items(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            snapshot = {
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-16T11:30:00Z",
+                "progress": {"processed": 10, "total": 10},
+                "counts": {"duplicateReview": 2},
+            }
+
+            # Standard ZoteroPane.selectItems path
+            rendered = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "snapshot": snapshot,
+                    "userLibraryID": 42,
+                    "searchItemIDs": [101, 202],
+                    "clickReviewDuplicates": True,
+                },
+            )
+            self.assertEqual(
+                rendered["searchCalls"],
+                [
+                    {
+                        "libraryID": 42,
+                        "conditions": [
+                            {
+                                "field": "tag",
+                                "operator": "is",
+                                "value": zsync.REVIEW_DUPLICATE_TAG,
+                            }
+                        ],
+                    }
+                ],
+            )
+            self.assertEqual(rendered["mainWindowFocusCount"], 1)
+            self.assertEqual(rendered["selectedItemsCalls"], [[101, 202]])
+            self.assertEqual(rendered["selectedItemCalls"], [])
+            self.assertTrue(rendered["alertDismissHidden"])
+            self.assertIn("2 itens selecionados no Zotero", rendered["politeAnnouncement"])
+            self.assertEqual(rendered["alertAnnouncement"], "")
+
+            # ZoteroPane.selectItem fallback path
+            fallback = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "snapshot": snapshot,
+                    "userLibraryID": 7,
+                    "searchItemIDs": [303],
+                    "useSelectItemFallback": True,
+                    "clickReviewDuplicates": True,
+                },
+            )
+            self.assertEqual(fallback["mainWindowFocusCount"], 1)
+            self.assertEqual(fallback["selectedItemsCalls"], [])
+            self.assertEqual(fallback["selectedItemCalls"], [303])
+            self.assertIn("1 item selecionado no Zotero", fallback["politeAnnouncement"])
+
+    def test_review_duplicates_click_empty_search_and_unavailable_pane_show_dismissible_notices(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            snapshot = {
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-16T11:30:00Z",
+                "progress": {"processed": 10, "total": 10},
+                "counts": {"duplicateReview": 2},
+            }
+
+            # Empty search results -> dismissible warning notice mentioning REVIEW_DUPLICATE_TAG
+            empty_result = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "snapshot": snapshot,
+                    "searchItemIDs": [],
+                    "clickReviewDuplicates": True,
+                },
+            )
+            self.assertEqual(empty_result["mainWindowFocusCount"], 0)
+            self.assertEqual(empty_result["selectedItemsCalls"], [])
+            self.assertFalse(empty_result["alertHidden"])
+            self.assertEqual(empty_result["alertClass"], "status-alert is-warning")
+            self.assertFalse(empty_result["alertDismissHidden"])
+            self.assertIn(zsync.REVIEW_DUPLICATE_TAG, empty_result["alertHelper"])
+            self.assertIn(zsync.REVIEW_DUPLICATE_TAG, empty_result["alertAnnouncement"])
+
+            # Dismissing returns focus to Revisar duplicatas button and restores completed warning
+            dismissed = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "snapshot": snapshot,
+                    "searchItemIDs": [],
+                    "clickReviewDuplicates": True,
+                    "clickDismiss": True,
+                },
+            )
+            self.assertEqual(dismissed["focusedButton"], "Revisar duplicatas")
+            self.assertTrue(dismissed["alertDismissHidden"])
+            self.assertEqual(dismissed["alertTitle"], "Atenção após a sincronização")
+
+            # Unavailable main Zotero pane -> dismissible warning notice
+            unavailable_pane = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "snapshot": snapshot,
+                    "mainWindowAvailable": False,
+                    "searchItemIDs": [101],
+                    "clickReviewDuplicates": True,
+                },
+            )
+            self.assertEqual(unavailable_pane["searchCalls"], [])
+            self.assertFalse(unavailable_pane["alertHidden"])
+            self.assertEqual(unavailable_pane["alertClass"], "status-alert is-warning")
+            self.assertFalse(unavailable_pane["alertDismissHidden"])
+            self.assertIn("janela principal do Zotero", unavailable_pane["alertHelper"])
+            self.assertIn("janela principal do Zotero", unavailable_pane["alertAnnouncement"])
 
     def test_finalize_execution_publishes_failed_sync_outcome_to_status_file(self):
         stats = {"added": 0, "skipped": 0, "errors": 0}
@@ -2269,7 +2651,7 @@ window.addEventListener("load", () => {{
                 self.assertLessEqual(item["footerBottom"], height, f"{vid}: footer clipped below viewport ({item})")
                 self.assertGreaterEqual(item["footerTop"], 0)
                 self.assertEqual(item["alertRoleCount"], 1, f"{vid}: expected single role='alert' ({item})")
-                self.assertEqual(len(item["buttons"]), 3)
+                self.assertEqual(len(item["buttons"]), 4)
                 for btn in item["buttons"]:
                     self.assertGreater(btn["width"], 0)
                     self.assertGreater(btn["height"], 0)
@@ -2280,6 +2662,9 @@ window.addEventListener("load", () => {{
                 open_log_btn = next(b for b in item["buttons"] if b["text"] == "Abrir log")
                 self.assertTrue(open_log_btn["highlighted"])
                 self.assertEqual(open_log_btn["dataHighlighted"], "true")
+                review_btn = next(b for b in item["buttons"] if b["text"] == "Revisar duplicatas")
+                self.assertFalse(review_btn["highlighted"])
+                self.assertIsNone(review_btn["dataHighlighted"])
 
     def test_rendered_dismiss_button_meets_target_size_and_returns_focus(self):
         browser = _find_chromium_binary()
