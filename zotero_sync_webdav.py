@@ -8441,7 +8441,8 @@ def _create_materialize_download_client(
     upload_timeout = getattr(source_zot, "upload_timeout", None)
     if upload_timeout is None:
         upload_timeout = resolve_pyzotero_upload_timeout()
-    client = zotero.Zotero(
+    zotero_mod, _ = _require_pyzotero()
+    client = zotero_mod.Zotero(
         library_id,
         library_type,
         api_key,
@@ -8939,11 +8940,52 @@ def materialize_zotero_attachments_to_drive(
             resolved_drive_hash_index = drive_hash_index()
         return resolved_drive_hash_index
 
+    canonical_name_cache: dict[str, str | None] = {}
+    protected_canonical_names: set[str] | None = None
+    resolved_target_root: Path | None = None
+    target_root_resolved = False
+
+    def get_canonical_parent_pdf_filename(parent_key: object) -> str | None:
+        if not isinstance(parent_key, str) or not parent_key:
+            return None
+        if parent_key not in canonical_name_cache:
+            parent_item = parent_items_by_key.get(parent_key)
+            canonical_name_cache[parent_key] = (
+                canonical_parent_pdf_filename(parent_item) if parent_item else None
+            )
+        return canonical_name_cache[parent_key]
+
+    def get_protected_canonical_names() -> set[str]:
+        nonlocal protected_canonical_names
+        if protected_canonical_names is None:
+            names: set[str] = set()
+            for attachment in attachments:
+                attachment_data = attachment.get('data', {})
+                desired = get_canonical_parent_pdf_filename(attachment_data.get('parentItem'))
+                if desired:
+                    names.add(normalize_filename(desired))
+            protected_canonical_names = names
+        return protected_canonical_names
+
+    def get_resolved_target_root() -> Path | None:
+        nonlocal resolved_target_root, target_root_resolved
+        if not target_root_resolved:
+            target_root_resolved = True
+            if TARGET_FOLDER:
+                try:
+                    base_str = str(TARGET_FOLDER).strip()
+                    if base_str and "\x00" not in base_str:
+                        resolved_target_root = Path(base_str).expanduser().resolve()
+                except (OSError, ValueError, RuntimeError):
+                    resolved_target_root = None
+        return resolved_target_root
+
     # Fase 1: varredura em ordem original para coletar downloads ausentes (deduplicados por chave e caminho)
     phase1_seen_keys: set[str] = set()
     planned_rel_norms: set[str] = set()
     planned_rel_aggressives: set[str] = set()
     planned_downloads: list[tuple[str, dict, str]] = []
+    phase1_drive_paths: dict[str, str] = {}
 
     for item in attachments:
         data = item.get('data', {})
@@ -8958,9 +9000,7 @@ def materialize_zotero_attachments_to_drive(
         if not filename or not filename.lower().endswith('.pdf'):
             continue
         filename = os.path.basename(filename)
-        metadata_filename = canonical_parent_pdf_filename(
-            parent_items_by_key.get(data.get('parentItem'))
-        )
+        metadata_filename = get_canonical_parent_pdf_filename(data.get('parentItem'))
         if metadata_filename:
             filename = metadata_filename
 
@@ -8971,15 +9011,21 @@ def materialize_zotero_attachments_to_drive(
             collection_by_key,
         )
         desired_relpath = location["relative_path"]
-        desired_drive_path = resolve_confined_path(TARGET_FOLDER, desired_relpath)
-        if not desired_drive_path:
-            continue
         rel_norm = normalize_relative_path_key(desired_relpath)
         rel_aggressive = normalize_relative_path_aggressive_key(desired_relpath)
         if (rel_norm and rel_norm in drive_path_index) or (
             rel_aggressive and rel_aggressive in drive_path_aggressive_index
         ):
             continue
+
+        desired_drive_path = phase1_drive_paths.get(key) or resolve_confined_path(
+            TARGET_FOLDER,
+            desired_relpath,
+            resolved_base_root=get_resolved_target_root(),
+        )
+        if not desired_drive_path:
+            continue
+        phase1_drive_paths[key] = desired_drive_path
 
         if (rel_norm and rel_norm in planned_rel_norms) or (
             rel_aggressive and rel_aggressive in planned_rel_aggressives
@@ -8999,14 +9045,18 @@ def materialize_zotero_attachments_to_drive(
 
     prefetched_downloads: dict[str, str | None] = {}
     effective_workers = resolve_materialize_download_workers(download_workers)
-    effective_factory: Callable[[WebCacheBackoffGate], zotero.Zotero] | None
+    effective_factory: Callable[[WebCacheBackoffGate], Any] | None
     if worker_client_factory is not None:
         effective_factory = worker_client_factory
-    elif isinstance(zot, zotero.Zotero):
-        def _default_worker_client_factory(gate: WebCacheBackoffGate) -> zotero.Zotero:
-            return _create_materialize_download_client(zot, gate)
+    elif effective_workers > 1 and len(planned_downloads) > 1:
+        zotero_mod, _ = _require_pyzotero()
+        if isinstance(zot, zotero_mod.Zotero):
+            def _default_worker_client_factory(gate: WebCacheBackoffGate) -> Any:
+                return _create_materialize_download_client(zot, gate)
 
-        effective_factory = _default_worker_client_factory
+            effective_factory = _default_worker_client_factory
+        else:
+            effective_factory = None
     else:
         effective_factory = None
 
@@ -9059,45 +9109,6 @@ def materialize_zotero_attachments_to_drive(
 
     # Fase 2: commit determinístico na thread principal em ordem original
     seen_keys: set[str] = set()
-    canonical_name_cache: dict[str, str | None] = {}
-    protected_canonical_names: set[str] | None = None
-    resolved_target_root: Path | None = None
-    target_root_resolved = False
-
-    def get_canonical_parent_pdf_filename(parent_key: object) -> str | None:
-        if not isinstance(parent_key, str) or not parent_key:
-            return None
-        if parent_key not in canonical_name_cache:
-            parent_item = parent_items_by_key.get(parent_key)
-            canonical_name_cache[parent_key] = (
-                canonical_parent_pdf_filename(parent_item) if parent_item else None
-            )
-        return canonical_name_cache[parent_key]
-
-    def get_protected_canonical_names() -> set[str]:
-        nonlocal protected_canonical_names
-        if protected_canonical_names is None:
-            names: set[str] = set()
-            for attachment in attachments:
-                attachment_data = attachment.get('data', {})
-                desired = get_canonical_parent_pdf_filename(attachment_data.get('parentItem'))
-                if desired:
-                    names.add(normalize_filename(desired))
-            protected_canonical_names = names
-        return protected_canonical_names
-
-    def get_resolved_target_root() -> Path | None:
-        nonlocal resolved_target_root, target_root_resolved
-        if not target_root_resolved:
-            target_root_resolved = True
-            if TARGET_FOLDER:
-                try:
-                    base_str = str(TARGET_FOLDER).strip()
-                    if base_str and "\x00" not in base_str:
-                        resolved_target_root = Path(base_str).expanduser().resolve()
-                except (OSError, ValueError, RuntimeError):
-                    resolved_target_root = None
-        return resolved_target_root
 
     for item in attachments:
         data = item.get('data', {})
@@ -9132,7 +9143,7 @@ def materialize_zotero_attachments_to_drive(
         if (rel_norm and rel_norm in drive_path_index) or (rel_aggressive and rel_aggressive in drive_path_aggressive_index):
             continue
 
-        desired_drive_path = resolve_confined_path(
+        desired_drive_path = phase1_drive_paths.get(key) or resolve_confined_path(
             TARGET_FOLDER,
             desired_relpath,
             resolved_base_root=get_resolved_target_root(),
