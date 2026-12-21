@@ -2397,6 +2397,223 @@ class BibliographicMatchingTests(unittest.TestCase):
             "COMPONENTES CURRICULARES CURSADOS",
         )
 
+    def test_screen_share_ui_title_detection_and_pdf_guard(self):
+        self.assertTrue(
+            zsync.is_screen_share_ui_title(
+                "Você está visualizando a tela de Bianca - Instituto Cactus Visualizar Opções"
+            )
+        )
+        self.assertTrue(zsync.is_screen_share_ui_title("You are viewing Bianca's screen"))
+        self.assertTrue(zsync.is_screen_share_ui_title("Visualizar Opções"))
+        self.assertTrue(zsync.is_screen_share_ui_title("Maria está compartilhando a tela"))
+        self.assertTrue(zsync.is_screen_share_ui_title("You are presenting"))
+        self.assertFalse(zsync.is_screen_share_ui_title("Apresentação propósito e valores Instituto Cactus"))
+        self.assertFalse(zsync.is_screen_share_ui_title("Saúde mental de adolescentes e mulheres"))
+
+        screen_share_title = "Você está visualizando a tela de Bianca - Instituto Cactus Visualizar Opções"
+        self.assertFalse(zsync.is_meaningful_original_title(screen_share_title))
+        self.assertTrue(zsync._is_pdf_title_noise_line(screen_share_title))
+
+        bad_item = {
+            "key": "5JHU95IG",
+            "version": 1,
+            "data": {
+                "key": "5JHU95IG",
+                "itemType": "journalArticle",
+                "title": screen_share_title,
+                "libraryCatalog": "Zotero",
+            },
+        }
+        self.assertEqual(zsync.classify_bad_parent_title_reason(bad_item), "screen_share_ui")
+        self.assertTrue(zsync.is_unverified_bad_parent_title(bad_item))
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "slide.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4")
+
+            def fake_run(cmd, **_kwargs):
+                if cmd[0].endswith("pdftotext"):
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=(
+                            "Lucas Camilo Carvalho\n"
+                            "Você está visualizando a tela de Bianca - Instituto Cactus\n"
+                            "Visualizar Opções\n"
+                        ),
+                        stderr="",
+                    )
+                if cmd[0].endswith("pdfinfo"):
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout="Title: Comitê de Jovens - Instituto Cactus\n",
+                        stderr="",
+                    )
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            with (
+                unittest.mock.patch.object(zsync.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+                unittest.mock.patch.object(zsync.subprocess, "run", side_effect=fake_run),
+            ):
+                candidate, source = zsync.extract_title_candidate_from_pdf(str(pdf_path))
+        self.assertIsNone(candidate)
+        self.assertEqual(source, "screen_share_manual_review")
+
+    def test_sync_title_review_tags_applies_skips_and_clears_stale_tags(self):
+        screen_share_title = "Você está visualizando a tela de Bianca - Instituto Cactus Visualizar Opções"
+        parent_items = {
+            "5JHU95IG": {
+                "key": "5JHU95IG",
+                "version": 1,
+                "data": {
+                    "key": "5JHU95IG",
+                    "version": 1,
+                    "itemType": "journalArticle",
+                    "title": screen_share_title,
+                    "tags": [],
+                    "libraryCatalog": "Zotero",
+                },
+            },
+            "FIXED1": {
+                "key": "FIXED1",
+                "version": 2,
+                "data": {
+                    "key": "FIXED1",
+                    "version": 2,
+                    "itemType": "journalArticle",
+                    "title": "Adolescentes e mulheres na saúde mental",
+                    "tags": [{"tag": zsync.REVIEW_TITLE_TAG}],
+                    "libraryCatalog": "Zotero",
+                },
+            },
+        }
+        attachments = [
+            {
+                "key": "VFU5392S",
+                "data": {
+                    "key": "VFU5392S",
+                    "parentItem": "5JHU95IG",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "application/pdf",
+                    "filename": f"{screen_share_title}.pdf",
+                },
+            },
+            {
+                "key": "ATTFIX1",
+                "data": {
+                    "key": "ATTFIX1",
+                    "parentItem": "FIXED1",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "application/pdf",
+                    "filename": "Adolescentes e mulheres na saúde mental.pdf",
+                },
+            },
+        ]
+
+        fake_zot = unittest.mock.Mock()
+        captured_batches = []
+
+        def fake_batch(_zot, pending, rebuild_on_conflict=None):
+            captured_batches.append([entry["key"] for entry in pending])
+            confirmed = {}
+            for entry in pending:
+                payload = dict(entry["payload"])
+                payload["version"] = int(payload.get("version", 0)) + 1
+                confirmed[entry["key"]] = {"data": payload, "version": payload["version"]}
+            return {"confirmed": confirmed, "failed": {}}
+
+        stats = {}
+        with unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_batch):
+            reviews = zsync.sync_title_review_tags(fake_zot, attachments, parent_items, stats, apply=True)
+
+        self.assertEqual([r["parent_key"] for r in reviews], ["5JHU95IG"])
+        self.assertEqual(stats["title_review_needed"], 1)
+        self.assertEqual(stats["title_review_tags_applied"], 1)
+        self.assertEqual(stats["title_review_tags_removed"], 1)
+        self.assertEqual(captured_batches, [["5JHU95IG"], ["FIXED1"]])
+        self.assertTrue(zsync._item_has_tag(parent_items["5JHU95IG"], zsync.REVIEW_TITLE_TAG))
+        self.assertFalse(zsync._item_has_tag(parent_items["FIXED1"], zsync.REVIEW_TITLE_TAG))
+        self.assertTrue(zsync.has_noteworthy_sync_activity(stats))
+        body = zsync.build_completion_notification_body(stats, None)
+        self.assertIn(zsync.REVIEW_TITLE_TAG, body)
+        self.assertIn("Revisar títulos: 1", body)
+
+        # Second run is idempotent: no redundant batch writes.
+        stats2 = {}
+        captured_batches.clear()
+        with unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_batch):
+            zsync.sync_title_review_tags(fake_zot, attachments, parent_items, stats2, apply=True)
+        self.assertEqual(captured_batches, [])
+        self.assertEqual(stats2["title_review_tags_applied"], 0)
+        self.assertEqual(stats2["title_review_tags_removed"], 0)
+
+    def test_reconcile_post_recognition_tags_unrepairable_screen_share_item(self):
+        screen_share_title = "Você está visualizando a tela de Bianca - Instituto Cactus Visualizar Opções"
+        parent_item = {
+            "key": "PAR_SS",
+            "version": 1,
+            "data": {
+                "key": "PAR_SS",
+                "version": 1,
+                "itemType": "journalArticle",
+                "title": screen_share_title,
+                "tags": [],
+                "libraryCatalog": "Zotero",
+            },
+        }
+        fake_zot = unittest.mock.Mock()
+        restored, final_name = zsync.reconcile_post_recognition_institutional_title(
+            fake_zot,
+            "ATT_SS",
+            "PAR_SS",
+            "scan1.pdf",
+            screen_share_title,
+            parent_item=parent_item,
+            attachment_item={"key": "ATT_SS", "data": {"key": "ATT_SS", "linkMode": "imported_file"}},
+        )
+        self.assertFalse(restored)
+        self.assertEqual(final_name, "scan1.pdf")
+        fake_zot.update_item.assert_called_once()
+        self.assertTrue(zsync._item_has_tag(parent_item, zsync.REVIEW_TITLE_TAG))
+
+        # Meaningful original filename is restored instead of tagging for manual review.
+        parent_item_meaningful = {
+            "key": "PAR_SS2",
+            "version": 1,
+            "data": {
+                "key": "PAR_SS2",
+                "version": 1,
+                "itemType": "journalArticle",
+                "title": screen_share_title,
+                "tags": [],
+                "libraryCatalog": "Zotero",
+            },
+        }
+        fake_zot2 = unittest.mock.Mock()
+        with unittest.mock.patch.object(zsync, "update_zotero_attachment_filename"):
+            restored2, final_name2 = zsync.reconcile_post_recognition_institutional_title(
+                fake_zot2,
+                "ATT_SS2",
+                "PAR_SS2",
+                "Apresentação propósito e valores Instituto Cactus.pdf",
+                screen_share_title,
+                parent_item=parent_item_meaningful,
+                attachment_item={
+                    "key": "ATT_SS2",
+                    "data": {"key": "ATT_SS2", "linkMode": "imported_file", "filename": f"{screen_share_title}.pdf"},
+                },
+            )
+        self.assertTrue(restored2)
+        self.assertEqual(
+            parent_item_meaningful["data"]["title"],
+            "Apresentação propósito e valores Instituto Cactus",
+        )
+        self.assertFalse(zsync._item_has_tag(parent_item_meaningful, zsync.REVIEW_TITLE_TAG))
+        self.assertTrue(final_name2.endswith(".pdf"))
+
 
 
 if __name__ == "__main__":

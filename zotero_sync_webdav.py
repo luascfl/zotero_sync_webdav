@@ -359,6 +359,7 @@ DUPLICATE_ACTIONS_LOG = os.path.join(CACHE_DIR, "duplicate_actions.jsonl")
 QUARANTINE_RETENTION_DAYS = 30
 
 REVIEW_DUPLICATE_TAG = "zotero-sync: revisar duplicata"
+REVIEW_TITLE_TAG = "zotero-sync: revisar titulo"
 ZOTERO_READONLY_UPDATE_FIELDS = {"lastRead", "dateAdded", "dateModified", "library"}
 PENDING_QUEUE_NOTIFICATION_SUMMARY = "Zotero fechado"
 COMPLETION_NOTIFICATION_SUMMARY = "Sync concluído"
@@ -1289,6 +1290,8 @@ def has_noteworthy_sync_activity(
         "materialized_drive",
         "pending",
         "review_tags_applied",
+        "title_review_tags_applied",
+        "repaired_institutional_titles",
         "blocked_duplicate_risk",
         "auto_duplicate_cleanup_skipped",
     )
@@ -1329,6 +1332,15 @@ def build_completion_notification_body(
         body += (
             f"\nRevisar duplicatas: {review_count}. "
             f"Abra o Zotero e pesquise a tag '{REVIEW_DUPLICATE_TAG}'."
+        )
+    title_review_count = max(
+        int(stats.get('title_review_tags_applied', 0) or 0),
+        int(stats.get('title_review_needed', 0) or 0),
+    )
+    if title_review_count > 0:
+        body += (
+            f"\nRevisar títulos: {title_review_count}. "
+            f"Abra o Zotero e pesquise a tag '{REVIEW_TITLE_TAG}'."
         )
     if is_failed:
         error_detail = resolved_outcome.error_message or stats.get("last_error")
@@ -1843,6 +1855,20 @@ GENERIC_ORIGINAL_TITLE_RE = re.compile(
     r'^(?:pdf|untitled|sem\s+t[ií]tulo|documento?|document|arquivo|file|scan\d*|img\d*|image\d*|doc\d*|tmp\d*|download(?:\s*\(\d+\))?)$',
     re.IGNORECASE,
 )
+SCREEN_SHARE_UI_TITLE_RE = re.compile(
+    r'(?:'
+    r'\bvoce\s+esta\s+visualizando\s+a\s+tela\s+de\b'
+    r'|\byou\s+are\s+viewing\b.{0,80}\bscreen\b'
+    r'|\bvisualizar\s+opcoes\b'
+    r'|\bview\s+options\b'
+    r'|\besta\s+compartilhando\s+(?:a\s+)?tela\b'
+    r'|\bis\s+sharing\s+(?:their\s+|the\s+)?screen\b'
+    r'|\bparar\s+compartilhamento\b'
+    r'|\bstop\s+sharing\b'
+    r'|\b(?:voce\s+)?esta\s+apresentando\b'
+    r'|\b(?:you\s+are|is)\s+presenting\b'
+    r')'
+)
 
 
 def normalize_title_for_header_check(value: str) -> str:
@@ -1850,6 +1876,14 @@ def normalize_title_for_header_check(value: str) -> str:
     decomposed = unicodedata.normalize('NFD', str(value or ''))
     without_accents = ''.join(ch for ch in decomposed if unicodedata.category(ch) != 'Mn')
     return re.sub(r'\s+', ' ', without_accents.lower()).strip()
+
+
+def is_screen_share_ui_title(title: str) -> bool:
+    """Return True when title or opening PDF text contains video-call screen-share UI chrome."""
+    normalized = normalize_title_for_header_check(title)
+    if not normalized:
+        return False
+    return bool(SCREEN_SHARE_UI_TITLE_RE.search(normalized))
 
 
 def is_institutional_header_title(title: str) -> bool:
@@ -1870,6 +1904,8 @@ def is_meaningful_original_title(title: str) -> bool:
     if len(cleaned) < 4 or GENERIC_ORIGINAL_TITLE_RE.match(cleaned):
         return False
     if not re.search(r'[A-Za-z\u00C0-\u024F]{3,}', cleaned):
+        return False
+    if is_screen_share_ui_title(cleaned):
         return False
     return not is_institutional_header_title(cleaned)
 
@@ -1936,17 +1972,26 @@ def is_creator_name_title(title: str, parent_item: dict | None) -> bool:
     return any(normalize_title_for_header_check(name) == normalized for name in parent_creator_names(parent_item))
 
 
-def is_unverified_bad_parent_title(parent_item: dict | None) -> bool:
-    """Return True when an unverified parent has an empty, institutional, or creator-name title."""
+def classify_bad_parent_title_reason(parent_item: dict | None) -> str:
+    """Return the reason an unverified parent item title is invalid, or empty string if acceptable."""
     if not parent_item or has_strong_bibliographic_metadata(parent_item):
-        return False
+        return ""
     data = parent_item.get('data', parent_item)
     title = str(data.get('title') or '').strip()
     if not title:
-        return True
+        return "empty_title"
+    if is_screen_share_ui_title(title):
+        return "screen_share_ui"
     if is_institutional_header_title(title):
-        return True
-    return is_creator_name_title(title, parent_item)
+        return "institutional_header"
+    if is_creator_name_title(title, parent_item):
+        return "creator_name"
+    return ""
+
+
+def is_unverified_bad_parent_title(parent_item: dict | None) -> bool:
+    """Return True when an unverified parent has an empty, screen-share UI, institutional, or creator-name title."""
+    return bool(classify_bad_parent_title_reason(parent_item))
 
 
 def should_preserve_original_title_over_parent(parent_item: dict | None, original_title: str) -> bool:
@@ -1993,7 +2038,7 @@ def _is_pdf_title_noise_line(line: str) -> bool:
         return True
     if not re.search(r'[A-Za-z\u00C0-\u024F]{3,}', cleaned):
         return True
-    if is_institutional_header_title(cleaned):
+    if is_screen_share_ui_title(cleaned) or is_institutional_header_title(cleaned):
         return True
     normalized = normalize_title_for_header_check(cleaned)
     if PDF_NOISE_TITLE_LINE_RE.match(normalized):
@@ -2052,6 +2097,24 @@ def extract_title_candidate_from_pdf(pdf_path: str, *, rejected_titles: Iterable
         if normalize_title_for_header_check(value)
     }
 
+    pdf_text = ""
+    pdftotext_bin = shutil.which("pdftotext")
+    if pdftotext_bin:
+        try:
+            extracted = subprocess.run(
+                [pdftotext_bin, "-f", "1", "-l", "2", pdf_path, "-"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if extracted.returncode == 0:
+                pdf_text = extracted.stdout
+                if is_screen_share_ui_title(pdf_text):
+                    return None, "screen_share_manual_review"
+        except Exception as exc:
+            logging.debug("[TITULO-REPARO] pdftotext falhou em '%s': %s", pdf_path, exc)
+
     pdfinfo_bin = shutil.which("pdfinfo")
     if pdfinfo_bin:
         try:
@@ -2077,25 +2140,13 @@ def extract_title_candidate_from_pdf(pdf_path: str, *, rejected_titles: Iterable
         except Exception as exc:
             logging.debug("[TITULO-REPARO] pdfinfo falhou em '%s': %s", pdf_path, exc)
 
-    pdftotext_bin = shutil.which("pdftotext")
-    if pdftotext_bin:
-        try:
-            extracted = subprocess.run(
-                [pdftotext_bin, "-f", "1", "-l", "2", pdf_path, "-"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            if extracted.returncode == 0:
-                candidate = extract_title_candidate_from_pdf_text(
-                    extracted.stdout,
-                    rejected_titles=rejected_titles,
-                )
-                if candidate:
-                    return candidate, "pdf_first_page"
-        except Exception as exc:
-            logging.debug("[TITULO-REPARO] pdftotext falhou em '%s': %s", pdf_path, exc)
+    if pdf_text:
+        candidate = extract_title_candidate_from_pdf_text(
+            pdf_text,
+            rejected_titles=rejected_titles,
+        )
+        if candidate:
+            return candidate, "pdf_first_page"
 
     return None, ""
 
@@ -2258,6 +2309,216 @@ def repair_institutional_parent_titles(
             plan_entry["new_title"],
         )
     return applied
+
+
+def _item_has_tag(item: dict | None, tag_name: str) -> bool:
+    if not item or not tag_name:
+        return False
+    tags = item.get('data', item).get('tags') or []
+    return any(isinstance(tag, dict) and tag.get('tag') == tag_name for tag in tags)
+
+
+def _apply_single_item_tag(zot: zotero.Zotero | None, parent_item: dict, tag_name: str) -> bool:
+    """Attach tag_name to a single parent item when missing; returns True if newly applied."""
+    if not zot or not parent_item or _item_has_tag(parent_item, tag_name):
+        return False
+    parent_data = dict(parent_item.get('data', parent_item))
+    tags = list(parent_data.get('tags') or [])
+    tags.append({"tag": tag_name})
+    parent_data['tags'] = tags
+    try:
+        zot.update_item(sanitize_zotero_update_payload(parent_data))
+        parent_item['data'] = parent_data
+        return True
+    except Exception as exc:
+        logging.warning(
+            "[TITULO-REVISAO] Falha ao aplicar tag '%s' em %s: %s",
+            tag_name,
+            parent_item.get('key') or parent_data.get('key') or '',
+            exc,
+        )
+        return False
+
+
+def plan_manual_title_reviews(
+    attachments: list[dict],
+    parent_items_by_key: dict[str, dict],
+    *,
+    repaired_parent_keys: Iterable[str] = (),
+) -> list[dict]:
+    """Plan manual title review alerts for PDF-backed items with unrepairable bad titles."""
+    repaired_set = set(repaired_parent_keys or ())
+    attachments_by_parent: dict[str, list[dict]] = {}
+    for item in attachments:
+        data = item.get('data', {})
+        parent_key = data.get('parentItem')
+        if parent_key and attachment_is_pdf(item):
+            attachments_by_parent.setdefault(parent_key, []).append(item)
+
+    reviews: list[dict] = []
+    for parent_key, parent_item in parent_items_by_key.items():
+        if parent_key in repaired_set:
+            continue
+        parent_attachments = attachments_by_parent.get(parent_key)
+        if not parent_attachments:
+            continue
+        reason = classify_bad_parent_title_reason(parent_item)
+        if not reason:
+            continue
+        parent_data = parent_item.get('data', parent_item)
+        first_att = parent_attachments[0]
+        att_key = first_att.get('key') or first_att.get('data', {}).get('key') or ""
+        att_name = os.path.basename(
+            get_filename_from_item(first_att) or first_att.get('data', {}).get('title') or ''
+        )
+        reviews.append(
+            {
+                "parent_key": parent_key,
+                "title": str(parent_data.get('title') or '').strip(),
+                "reason": reason,
+                "attachment_key": att_key,
+                "attachment_name": att_name,
+            }
+        )
+    return reviews
+
+
+def sync_title_review_tags(
+    zot: zotero.Zotero | None,
+    attachments: list[dict],
+    parent_items_by_key: dict[str, dict],
+    stats: dict,
+    *,
+    repaired_parent_keys: Iterable[str] = (),
+    apply: bool = True,
+    tag_name: str = REVIEW_TITLE_TAG,
+) -> list[dict]:
+    """Tag items that need manual title review and clear stale tags once fixed."""
+    stats.setdefault('title_review_needed', 0)
+    stats.setdefault('title_review_tags_applied', 0)
+    stats.setdefault('title_review_tags_removed', 0)
+    stats.setdefault('title_review_items', [])
+
+    reviews = plan_manual_title_reviews(
+        attachments,
+        parent_items_by_key,
+        repaired_parent_keys=repaired_parent_keys,
+    )
+    flagged_keys = {entry["parent_key"] for entry in reviews}
+    stats['title_review_needed'] = len(reviews)
+    stats['title_review_items'] = reviews
+
+    for entry in reviews:
+        logging.warning(
+            "[TITULO-REVISAO] Item %s (%s) precisa de título manual pelo contexto: '%s' (anexo: '%s'). Tag '%s'.",
+            entry["parent_key"],
+            entry["reason"],
+            entry["title"],
+            entry["attachment_name"],
+            tag_name,
+        )
+
+    if not apply or zot is None:
+        return reviews
+
+    pending_add: list[dict] = []
+    for entry in reviews:
+        parent_key = entry["parent_key"]
+        parent_item = parent_items_by_key.get(parent_key)
+        if not parent_item or _item_has_tag(parent_item, tag_name):
+            continue
+        parent_data = dict(parent_item.get('data', parent_item))
+        tags = list(parent_data.get('tags') or [])
+        tags.append({"tag": tag_name})
+        parent_data['tags'] = tags
+        pending_add.append(
+            {
+                "key": parent_key,
+                "payload": parent_data,
+                "parent_item": parent_item,
+                "tags": tags,
+            }
+        )
+
+    if pending_add:
+        def _rebuild_add_tag(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
+            fresh_data = dict(fresh_item.get("data") or fresh_item)
+            if fresh_data.get("deleted"):
+                return False
+            fresh_tags = list(fresh_data.get("tags") or [])
+            if any(isinstance(t, dict) and t.get("tag") == tag_name for t in fresh_tags):
+                return None
+            fresh_tags.append({"tag": tag_name})
+            fresh_data["tags"] = fresh_tags
+            return fresh_data
+
+        add_result = update_zotero_items_batch(zot, pending_add, rebuild_on_conflict=_rebuild_add_tag)
+        for item_entry in pending_add:
+            parent_key = item_entry["key"]
+            confirmed_info = add_result["confirmed"].get(parent_key)
+            if confirmed_info is None:
+                exc = add_result["failed"].get(parent_key)
+                logging.warning("[TITULO-REVISAO] Falha ao aplicar tag em %s: %s", parent_key, exc)
+                continue
+            updated_data = dict(confirmed_info["data"])
+            if confirmed_info["version"] is not None:
+                updated_data["version"] = confirmed_info["version"]
+                if "version" in item_entry["parent_item"]:
+                    item_entry["parent_item"]["version"] = confirmed_info["version"]
+            item_entry["parent_item"]['data'] = updated_data
+            stats['title_review_tags_applied'] += 1
+
+    pending_remove: list[dict] = []
+    for parent_key, parent_item in parent_items_by_key.items():
+        if parent_key in flagged_keys or not _item_has_tag(parent_item, tag_name):
+            continue
+        parent_data = dict(parent_item.get('data', parent_item))
+        kept_tags = [
+            tag for tag in (parent_data.get('tags') or [])
+            if not (isinstance(tag, dict) and tag.get('tag') == tag_name)
+        ]
+        parent_data['tags'] = kept_tags
+        pending_remove.append(
+            {
+                "key": parent_key,
+                "payload": parent_data,
+                "parent_item": parent_item,
+                "kept_tags": kept_tags,
+            }
+        )
+
+    if pending_remove:
+        def _rebuild_remove_tag(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
+            fresh_data = dict(fresh_item.get("data") or fresh_item)
+            if fresh_data.get("deleted"):
+                return False
+            fresh_tags = list(fresh_data.get("tags") or [])
+            kept = [
+                tag for tag in fresh_tags
+                if not (isinstance(tag, dict) and tag.get("tag") == tag_name)
+            ]
+            if len(kept) == len(fresh_tags):
+                return None
+            fresh_data["tags"] = kept
+            return fresh_data
+
+        remove_result = update_zotero_items_batch(zot, pending_remove, rebuild_on_conflict=_rebuild_remove_tag)
+        for item_entry in pending_remove:
+            parent_key = item_entry["key"]
+            confirmed_info = remove_result["confirmed"].get(parent_key)
+            if confirmed_info is None:
+                exc = remove_result["failed"].get(parent_key)
+                logging.warning("[TITULO-REVISAO] Falha ao remover tag obsoleta em %s: %s", parent_key, exc)
+                continue
+            updated_data = dict(confirmed_info["data"])
+            if confirmed_info["version"] is not None:
+                updated_data["version"] = confirmed_info["version"]
+                if "version" in item_entry["parent_item"]:
+                    item_entry["parent_item"]["version"] = confirmed_info["version"]
+            item_entry["parent_item"]['data'] = updated_data
+            stats['title_review_tags_removed'] += 1
+
+    return reviews
 
 
 def canonical_standalone_attachment_filename(item: dict) -> str | None:
@@ -7453,6 +7714,16 @@ def reconcile_post_recognition_institutional_title(
                     replacement_title = candidate
 
     if not replacement_title:
+        reason = classify_bad_parent_title_reason(parent_item)
+        _apply_single_item_tag(zot, parent_item, REVIEW_TITLE_TAG)
+        logging.warning(
+            "[TITULO-REVISAO] Reconhecimento deixou título inválido em %s (%s): '%s'. "
+            "Defina o título real pelo contexto (tag '%s').",
+            parent_key,
+            reason,
+            previous_title,
+            REVIEW_TITLE_TAG,
+        )
         return False, original_filename
 
     parent_data['title'] = replacement_title
@@ -12559,6 +12830,10 @@ def run_sync_mode(notification_policy: dict | None = None):
         'merged_duplicate_metadata': 0,
         'canonical_attachment_names': 0,
         'repaired_institutional_titles': 0,
+        'title_review_needed': 0,
+        'title_review_tags_applied': 0,
+        'title_review_tags_removed': 0,
+        'title_review_items': [],
         'normalized_standalone_attachments': 0,
         'desktop_plugin_updates': 0,
         'desktop_recognition_requested': 0,
@@ -12770,6 +13045,17 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         include_pdf_fallback=True,
     )
     if repaired_titles:
+        snapshot_dirty = True
+
+    title_reviews = sync_title_review_tags(
+        zot,
+        all_attachments,
+        parent_items_by_key,
+        stats,
+        repaired_parent_keys={entry["parent_key"] for entry in repaired_titles},
+        apply=True,
+    )
+    if title_reviews and (stats.get('title_review_tags_applied', 0) or stats.get('title_review_tags_removed', 0)):
         snapshot_dirty = True
 
     canonical_names_changed = enforce_attachment_metadata_filenames(
@@ -13706,6 +13992,20 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             )
         tie_summary = "\n".join(tie_lines)
 
+    title_review_summary = ""
+    title_review_items = stats.get('title_review_items') or []
+    if title_review_items:
+        tr_lines = [
+            "",
+            f"Revisar títulos manualmente ({len(title_review_items)} — tag '{REVIEW_TITLE_TAG}'):",
+        ]
+        for entry in title_review_items:
+            tr_lines.append(
+                f"- key={entry['parent_key']} [{entry['reason']}] | "
+                f"título='{entry['title']}' | anexo='{entry['attachment_name']}'"
+            )
+        title_review_summary = "\n".join(tr_lines)
+
     events_summary = render_run_events_summary()
     summary = f"""
 ╔════════════════════════════════════════════════════════╗
@@ -13754,6 +14054,8 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
 │ ⬇️  Baixados do Zotero: {stats['downloaded_zotero']:<24} │
 │ 📤 Materializados no drive: {stats['materialized_drive']:<20} │
 │ Etiquetas de revisão: +{stats['review_tags_applied']:<9} -{stats['review_tags_removed']:<10} │
+│ Títulos p/ revisão manual: {stats['title_review_needed']:<21} │
+│ Tags revisão título: +{stats['title_review_tags_applied']:<8} -{stats['title_review_tags_removed']:<10} │
 │ 🛑 Bloqueios anti-duplicata: {stats['blocked_duplicate_risk']:<18} │
 │ 🧾 Grupos duplicados bib.: {stats['bibliographic_duplicate_groups']:<20} │
 │ 🧹 Duplicatas Zotero remov.: {stats['auto_removed_bibliographic_duplicates']:<17} │
@@ -13766,7 +14068,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
 │ Cache web indisponíveis: {stats['web_cache_skipped_unavailable']:<19} │
 │ Cache web falhas: {stats['web_cache_errors']:<28} │
 └──────────────────────────────────────────────────────┘
-{tie_summary}{events_summary}
+{tie_summary}{title_review_summary}{events_summary}
 
 ✨ Processamento concluído!
 """
@@ -13933,22 +14235,41 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
         apply=not dry_run,
         include_pdf_fallback=True,
     )
+    manual_reviews = sync_title_review_tags(
+        zot,
+        all_attachments,
+        parent_items_by_key,
+        stats,
+        repaired_parent_keys={entry["parent_key"] for entry in planned},
+        apply=not dry_run,
+    )
 
-    if not planned:
+    if not planned and not manual_reviews:
         print("✓ Nenhum item com título institucional reparável encontrado.")
         return 0
 
     mode_label = "SIMULAÇÃO (--dry-run)" if dry_run else "APLICADO (--apply)"
-    print(f"Reparo de títulos institucionais [{mode_label}]: {len(planned)} item(ns)")
-    for entry in planned:
+    if planned:
+        print(f"Reparo de títulos institucionais [{mode_label}]: {len(planned)} item(ns)")
+        for entry in planned:
+            print(
+                f"  - {entry['parent_key']} ({entry['source']}): "
+                f"'{entry['old_title']}' -> '{entry['new_title']}'"
+            )
+    if manual_reviews:
         print(
-            f"  - {entry['parent_key']} ({entry['source']}): "
-            f"'{entry['old_title']}' -> '{entry['new_title']}'"
+            f"Revisão manual de títulos [{mode_label}] (tag '{REVIEW_TITLE_TAG}'): "
+            f"{len(manual_reviews)} item(ns)"
         )
+        for entry in manual_reviews:
+            print(
+                f"  - {entry['parent_key']} [{entry['reason']}]: "
+                f"'{entry['title']}' (anexo: '{entry['attachment_name']}')"
+            )
     if dry_run:
         print("Nenhuma alteração foi aplicada. Rode novamente com --apply para gravar no Zotero.")
     else:
-        print("✓ Títulos atualizados no Zotero. Rode o sync para alinhar anexos e arquivos no Drive.")
+        print("✓ Títulos/tags atualizados no Zotero. Rode o sync para alinhar anexos e arquivos no Drive.")
     return 0
 
 
