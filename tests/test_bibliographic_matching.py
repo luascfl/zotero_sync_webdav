@@ -1801,7 +1801,7 @@ class BibliographicMatchingTests(unittest.TestCase):
                      "extract_title_candidate_from_pdf",
                      return_value=("A psicologia diante de demandas escolares", "pdf_first_page"),
                  ):
-                # Dry-run does not mutate
+                # Default (no include_pdf_fallback flag needed) repairs PAR_PDF when apply=False/True
                 dry_zot = FakeZotero()
                 dry_planned = zsync.repair_institutional_parent_titles(
                     dry_zot,
@@ -1809,13 +1809,12 @@ class BibliographicMatchingTests(unittest.TestCase):
                     parent_items_by_key,
                     {},
                     apply=False,
-                    include_pdf_fallback=True,
                 )
                 self.assertEqual(len(dry_planned), 1)
                 self.assertEqual(dry_planned[0]["parent_key"], "PAR_PDF")
                 self.assertEqual(dry_zot.updated, [])
 
-                # Apply mutates PAR_PDF
+                # Apply mutates PAR_PDF using the default include_pdf_fallback=True
                 apply_zot = FakeZotero()
                 apply_stats = {}
                 applied = zsync.repair_institutional_parent_titles(
@@ -1824,7 +1823,6 @@ class BibliographicMatchingTests(unittest.TestCase):
                     parent_items_by_key,
                     apply_stats,
                     apply=True,
-                    include_pdf_fallback=True,
                 )
                 self.assertEqual(len(applied), 1)
                 self.assertEqual(

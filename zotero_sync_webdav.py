@@ -1983,7 +1983,7 @@ def plan_institutional_title_repairs(
     attachments: list[dict],
     parent_items_by_key: dict[str, dict],
     *,
-    include_pdf_fallback: bool = False,
+    include_pdf_fallback: bool = True,
 ) -> list[dict]:
     """Plan retroactive title repairs for parent items with unverified institutional/header, empty, or creator-name titles."""
     attachments_by_parent: dict[str, list[dict]] = {}
@@ -2060,7 +2060,7 @@ def repair_institutional_parent_titles(
     stats: dict,
     *,
     apply: bool = True,
-    include_pdf_fallback: bool = False,
+    include_pdf_fallback: bool = True,
 ) -> list[dict]:
     """Repair existing parent items whose titles were scraped from institutional/header lines."""
     stats.setdefault('repaired_institutional_titles', 0)
@@ -11660,12 +11660,6 @@ def build_cli_parser() -> argparse.ArgumentParser:
         dry_run_help='Simula sem alterar itens no Zotero (padrão)',
         apply_help='Aplica de fato a restauração de títulos na API do Zotero',
     )
-    repair_titles_parser.add_argument(
-        '--parent-key',
-        action='append',
-        default=None,
-        help='Restringe o reparo à chave de item pai informada (pode ser repetido)',
-    )
 
     subparsers.add_parser(
         'bootstrap',
@@ -12315,7 +12309,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         parent_items_by_key,
         stats,
         apply=True,
-        include_pdf_fallback=False,
+        include_pdf_fallback=True,
     )
     if repaired_titles:
         snapshot_dirty = True
@@ -13422,10 +13416,7 @@ def main(argv: list[str] | None = None) -> int:
         run_recover_orphans_mode(dry_run=resolve_cli_dry_run(args))
         return
     if args.command == 'reparar-titulos':
-        dry_run = resolve_cli_dry_run(args)
-        if args.parent_key:
-            return run_repair_titles_mode(dry_run=dry_run, parent_keys=args.parent_key)
-        return run_repair_titles_mode(dry_run=dry_run)
+        return run_repair_titles_mode(dry_run=resolve_cli_dry_run(args))
     if args.command == 'bootstrap':
         return run_bootstrap()
     if args.command == 'watch-zotero':
@@ -13436,7 +13427,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.error(f'Comando não suportado: {args.command}')
 
 
-def run_repair_titles_mode(dry_run: bool = True, parent_keys: Iterable[str] | None = None) -> int:
+def run_repair_titles_mode(dry_run: bool = True) -> int:
     """Detecta e repara retroativamente títulos institucionais/colofões, vazios ou iguais ao autor na biblioteca Zotero."""
     load_config()
     missing = check_environment_requirements(require_target=False)
@@ -13454,9 +13445,6 @@ def run_repair_titles_mode(dry_run: bool = True, parent_keys: Iterable[str] | No
         include_untitled=True,
     )
     parent_items_by_key = build_item_by_key(bibliographic_items)
-    if parent_keys:
-        allowed = {str(k).strip() for k in parent_keys if str(k).strip()}
-        parent_items_by_key = {k: v for k, v in parent_items_by_key.items() if k in allowed}
 
     planned = repair_institutional_parent_titles(
         zot,
