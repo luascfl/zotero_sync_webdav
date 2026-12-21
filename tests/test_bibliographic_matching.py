@@ -1,6 +1,7 @@
 import importlib
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 import unittest.mock
@@ -1800,7 +1801,7 @@ class BibliographicMatchingTests(unittest.TestCase):
                      "extract_title_candidate_from_pdf",
                      return_value=("A psicologia diante de demandas escolares", "pdf_first_page"),
                  ):
-                # Dry-run does not mutate
+                # Default (no include_pdf_fallback flag needed) repairs PAR_PDF when apply=False/True
                 dry_zot = FakeZotero()
                 dry_planned = zsync.repair_institutional_parent_titles(
                     dry_zot,
@@ -1808,13 +1809,12 @@ class BibliographicMatchingTests(unittest.TestCase):
                     parent_items_by_key,
                     {},
                     apply=False,
-                    include_pdf_fallback=True,
                 )
                 self.assertEqual(len(dry_planned), 1)
                 self.assertEqual(dry_planned[0]["parent_key"], "PAR_PDF")
                 self.assertEqual(dry_zot.updated, [])
 
-                # Apply mutates PAR_PDF
+                # Apply mutates PAR_PDF using the default include_pdf_fallback=True
                 apply_zot = FakeZotero()
                 apply_stats = {}
                 applied = zsync.repair_institutional_parent_titles(
@@ -1823,7 +1823,6 @@ class BibliographicMatchingTests(unittest.TestCase):
                     parent_items_by_key,
                     apply_stats,
                     apply=True,
-                    include_pdf_fallback=True,
                 )
                 self.assertEqual(len(applied), 1)
                 self.assertEqual(
@@ -1831,6 +1830,322 @@ class BibliographicMatchingTests(unittest.TestCase):
                     "A psicologia diante de demandas escolares",
                 )
                 self.assertEqual(apply_stats["repaired_institutional_titles"], 1)
+
+    def test_extract_title_candidate_splits_pages_and_rejects_creator_metadata(self):
+        text = (
+            "ESTUDO COMPARATIVO DE EDUCAÇÃO POPULAR:\n"
+            "Brasil e Nicarágua\n"
+            "\x0c"
+            "LUIZ CARLOS DOS SANTOS\n"
+            "IVETE ALVES DO SACRAMENTO\n"
+        )
+        candidate = zsync.extract_title_candidate_from_pdf_text(
+            text,
+            rejected_titles=["LUIZ CARLOS DOS SANTOS"],
+        )
+        self.assertEqual(candidate, "ESTUDO COMPARATIVO DE EDUCAÇÃO POPULAR Brasil e Nicarágua")
+
+        # Even if page 1 contains only the rejected creator name, page 2 is still extracted without merging across \x0c
+        text_creator_first = (
+            "LUIZ CARLOS DOS SANTOS\n"
+            "\x0c"
+            "ESTUDO COMPARATIVO DE EDUCAÇÃO POPULAR:\n"
+            "Brasil e Nicarágua\n"
+        )
+        self.assertEqual(
+            zsync.extract_title_candidate_from_pdf_text(
+                text_creator_first,
+                rejected_titles=["Luiz Carlos dos Santos"],
+            ),
+            "ESTUDO COMPARATIVO DE EDUCAÇÃO POPULAR Brasil e Nicarágua",
+        )
+
+        # pdfinfo returns author name in Title: -> rejected, falls back to pdftotext page 1
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "LUIZ CARLOS DOS SANTOS.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4")
+
+            def fake_run(cmd, **_kwargs):
+                exe = Path(cmd[0]).name
+                if exe == "pdfinfo":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Title:          LUIZ CARLOS DOS SANTOS\n", stderr="")
+                if exe == "pdftotext":
+                    return subprocess.CompletedProcess(cmd, 0, stdout=text, stderr="")
+                raise AssertionError(f"Unexpected binary: {cmd}")
+
+            with unittest.mock.patch.object(zsync.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), \
+                 unittest.mock.patch.object(zsync.subprocess, "run", side_effect=fake_run):
+                extracted, source = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    rejected_titles=["LUIZ CARLOS DOS SANTOS"],
+                )
+        self.assertEqual(extracted, "ESTUDO COMPARATIVO DE EDUCAÇÃO POPULAR Brasil e Nicarágua")
+        self.assertEqual(source, "pdf_first_page")
+
+    def test_repair_handles_empty_and_creator_name_titles_but_preserves_verified_books(self):
+        parent_items_by_key = {
+            "XM6M3UW2": {
+                "key": "XM6M3UW2",
+                "version": 1,
+                "data": {
+                    "key": "XM6M3UW2",
+                    "version": 1,
+                    "itemType": "journalArticle",
+                    "title": "",
+                    "creators": [{"creatorType": "author", "firstName": "LUIZ CARLOS DOS", "lastName": "SANTOS"}],
+                    "libraryCatalog": "Zotero",
+                },
+            },
+            "PAR_AUTHOR": {
+                "key": "PAR_AUTHOR",
+                "version": 2,
+                "data": {
+                    "key": "PAR_AUTHOR",
+                    "version": 2,
+                    "itemType": "journalArticle",
+                    "title": "LUIZ CARLOS DOS SANTOS",
+                    "creators": [{"creatorType": "author", "firstName": "LUIZ CARLOS DOS", "lastName": "SANTOS"}],
+                    "libraryCatalog": "Zotero",
+                },
+            },
+            "LIT5C6NU": {
+                "key": "LIT5C6NU",
+                "version": 3,
+                "data": {
+                    "key": "LIT5C6NU",
+                    "version": 3,
+                    "itemType": "book",
+                    "title": "Auguste Comte",
+                    "creators": [{"creatorType": "editor", "firstName": "José Arthur", "lastName": "Giannotti"}],
+                    "publisher": "Abril Cultural",
+                    "libraryCatalog": "Zotero",
+                },
+            },
+        }
+        attachments = [
+            {
+                "key": "PBX3GXH7",
+                "data": {
+                    "key": "PBX3GXH7",
+                    "parentItem": "XM6M3UW2",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "application/pdf",
+                    "filename": "LUIZ CARLOS DOS SANTOS.pdf",
+                },
+            },
+            {
+                "key": "ATT_AUTH",
+                "data": {
+                    "key": "ATT_AUTH",
+                    "parentItem": "PAR_AUTHOR",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "application/pdf",
+                    "filename": "Estudo sobre educação popular.pdf",
+                },
+            },
+            {
+                "key": "ATT_COMTE",
+                "data": {
+                    "key": "ATT_COMTE",
+                    "parentItem": "LIT5C6NU",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "application/pdf",
+                    "filename": "Auguste Comte.pdf",
+                },
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage_dir = Path(temp_dir) / "storage"
+            pbx_dir = storage_dir / "PBX3GXH7"
+            pbx_dir.mkdir(parents=True)
+            (pbx_dir / "LUIZ CARLOS DOS SANTOS.pdf").write_bytes(b"%PDF-1.4")
+
+            seen_rejected = []
+
+            def fake_extract(_path, *, rejected_titles=()):
+                seen_rejected.append(list(rejected_titles))
+                return "ESTUDO COMPARATIVO DE EDUCAÇÃO POPULAR: Brasil e Nicarágua", "pdf_first_page"
+
+            with unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)), \
+                 unittest.mock.patch.object(zsync, "extract_title_candidate_from_pdf", side_effect=fake_extract):
+                planned = zsync.plan_institutional_title_repairs(
+                    attachments,
+                    parent_items_by_key,
+                    include_pdf_fallback=True,
+                )
+
+        by_parent = {entry["parent_key"]: entry for entry in planned}
+        self.assertEqual(set(by_parent.keys()), {"XM6M3UW2", "PAR_AUTHOR"})
+        self.assertEqual(
+            by_parent["XM6M3UW2"]["new_title"],
+            "ESTUDO COMPARATIVO DE EDUCAÇÃO POPULAR: Brasil e Nicarágua",
+        )
+        self.assertEqual(by_parent["XM6M3UW2"]["source"], "pdf_first_page")
+        self.assertEqual(by_parent["PAR_AUTHOR"]["new_title"], "Estudo sobre educação popular")
+        self.assertEqual(by_parent["PAR_AUTHOR"]["source"], "attachment_filename")
+        self.assertTrue(any("LUIZ CARLOS DOS SANTOS" in group for group in seen_rejected))
+
+    def test_reconcile_post_recognition_handles_empty_and_author_titles(self):
+        class FakeZotero:
+            def __init__(self, items):
+                self.items = items
+                self.updated = []
+
+            def item(self, key):
+                return self.items[key]
+
+            def update_item(self, payload):
+                self.updated.append(dict(payload))
+                self.items[payload["key"]]["data"] = dict(payload)
+                return True
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage_dir = Path(temp_dir) / "storage"
+            att1_dir = storage_dir / "ATT1"
+            att1_dir.mkdir(parents=True)
+            (att1_dir / "LUIZ CARLOS DOS SANTOS.pdf").write_bytes(b"%PDF-1.4")
+
+            # Case 1: original filename is the author name and parent title is empty -> PDF page 1 fallback
+            fake_zot_pdf = FakeZotero(
+                {
+                    "PAR1": {
+                        "key": "PAR1",
+                        "version": 1,
+                        "data": {
+                            "key": "PAR1",
+                            "version": 1,
+                            "itemType": "journalArticle",
+                            "title": "",
+                            "creators": [{"creatorType": "author", "firstName": "LUIZ CARLOS DOS", "lastName": "SANTOS"}],
+                            "date": "2002",
+                            "libraryCatalog": "Zotero",
+                        },
+                    },
+                    "ATT1": {
+                        "key": "ATT1",
+                        "version": 2,
+                        "data": {
+                            "key": "ATT1",
+                            "version": 2,
+                            "parentItem": "PAR1",
+                            "itemType": "attachment",
+                            "linkMode": "imported_file",
+                            "title": "LUIZ CARLOS DOS SANTOS.pdf",
+                            "filename": "LUIZ CARLOS DOS SANTOS.pdf",
+                            "contentType": "application/pdf",
+                        },
+                    },
+                }
+            )
+            with unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)), \
+                 unittest.mock.patch.object(
+                     zsync,
+                     "extract_title_candidate_from_pdf",
+                     return_value=("ESTUDO COMPARATIVO DE EDUCAÇÃO POPULAR: Brasil e Nicarágua", "pdf_first_page"),
+                 ):
+                restored, final_name = zsync.reconcile_post_recognition_institutional_title(
+                    fake_zot_pdf,
+                    "ATT1",
+                    "PAR1",
+                    "LUIZ CARLOS DOS SANTOS.pdf",
+                    "",
+                )
+            self.assertTrue(restored)
+            self.assertEqual(
+                fake_zot_pdf.items["PAR1"]["data"]["title"],
+                "ESTUDO COMPARATIVO DE EDUCAÇÃO POPULAR: Brasil e Nicarágua",
+            )
+            self.assertEqual(
+                final_name,
+                "ESTUDO COMPARATIVO DE EDUCAÇÃO POPULAR Brasil e Nicarágua - SANTOS 2002.pdf",
+            )
+
+            # Case 2: parent title equals author name, original filename is meaningful -> preserve original filename
+            att2_dir = storage_dir / "ATT2"
+            att2_dir.mkdir(parents=True)
+            (att2_dir / "LUIZ CARLOS DOS SANTOS - SANTOS 2002.pdf").write_bytes(b"%PDF-1.4")
+            fake_zot_orig = FakeZotero(
+                {
+                    "PAR2": {
+                        "key": "PAR2",
+                        "version": 1,
+                        "data": {
+                            "key": "PAR2",
+                            "version": 1,
+                            "itemType": "journalArticle",
+                            "title": "LUIZ CARLOS DOS SANTOS",
+                            "creators": [{"creatorType": "author", "firstName": "LUIZ CARLOS DOS", "lastName": "SANTOS"}],
+                            "date": "2002",
+                            "libraryCatalog": "Zotero",
+                        },
+                    },
+                    "ATT2": {
+                        "key": "ATT2",
+                        "version": 2,
+                        "data": {
+                            "key": "ATT2",
+                            "version": 2,
+                            "parentItem": "PAR2",
+                            "itemType": "attachment",
+                            "linkMode": "imported_file",
+                            "title": "LUIZ CARLOS DOS SANTOS - SANTOS 2002.pdf",
+                            "filename": "LUIZ CARLOS DOS SANTOS - SANTOS 2002.pdf",
+                            "contentType": "application/pdf",
+                        },
+                    },
+                }
+            )
+            with unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)):
+                restored2, final_name2 = zsync.reconcile_post_recognition_institutional_title(
+                    fake_zot_orig,
+                    "ATT2",
+                    "PAR2",
+                    "Educação popular no Brasil.pdf",
+                    "LUIZ CARLOS DOS SANTOS",
+                )
+            self.assertTrue(restored2)
+            self.assertEqual(fake_zot_orig.items["PAR2"]["data"]["title"], "Educação popular no Brasil")
+            self.assertEqual(final_name2, "Educação popular no Brasil - SANTOS 2002.pdf")
+
+    def test_bibliographic_items_include_untitled_and_noise_skips_student_lines(self):
+        fake_zot = unittest.mock.Mock(library_type="user", library_id="1")
+        cache = zsync.ZoteroLibraryCache(zot=fake_zot, path="/tmp/unused_snapshot.json")
+        cache.items = {
+            "UNTITLED": {
+                "key": "UNTITLED",
+                "version": 1,
+                "data": {"key": "UNTITLED", "itemType": "journalArticle", "title": ""},
+            },
+            "TITLED": {
+                "key": "TITLED",
+                "version": 2,
+                "data": {"key": "TITLED", "itemType": "book", "title": "Educação popular"},
+            },
+            "NOTE1": {
+                "key": "NOTE1",
+                "version": 3,
+                "data": {"key": "NOTE1", "itemType": "note", "note": "hi"},
+            },
+        }
+        cache._revision = 1
+        default_keys = [item["key"] for item in cache.bibliographic_items(read_only=True)]
+        self.assertEqual(default_keys, ["TITLED"])
+        untitled_keys = {item["key"] for item in cache.bibliographic_items(read_only=True, include_untitled=True)}
+        self.assertEqual(untitled_keys, {"TITLED", "UNTITLED"})
+
+        noisy_text = (
+            "COMPONENTES CURRICULARES CURSADOS\n"
+            "Aluno LUCAS CAMILO CARVALHO\n"
+            "Matrícula 224118317\n"
+        )
+        self.assertEqual(
+            zsync.extract_title_candidate_from_pdf_text(noisy_text),
+            "COMPONENTES CURRICULARES CURSADOS",
+        )
 
 
 
