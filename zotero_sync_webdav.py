@@ -1496,15 +1496,19 @@ def resolve_confined_path(
     base_dir: str | os.PathLike[str] | None,
     *parts: str | os.PathLike[str],
     allow_base: bool = False,
+    resolved_base_root: Path | None = None,
 ) -> str | None:
     """Resolve um caminho via Path.resolve() e garante confinamento dentro de base_dir."""
-    if not base_dir:
+    if resolved_base_root is None and not base_dir:
         return None
     try:
-        base_str = str(base_dir).strip()
-        if not base_str or "\x00" in base_str:
-            return None
-        base_root = Path(base_str).expanduser().resolve()
+        if resolved_base_root is not None:
+            base_root = resolved_base_root
+        else:
+            base_str = str(base_dir).strip()
+            if not base_str or "\x00" in base_str:
+                return None
+            base_root = Path(base_str).expanduser().resolve()
         candidate = base_root
         for part in parts:
             if part is None:
@@ -8764,11 +8768,16 @@ def build_drive_hash_index(
     directory: str,
     pdf_paths: list[str],
     stats: dict | None = None,
+    stat_lookup: Callable[[str], os.stat_result | None] | None = None,
 ) -> dict[str, list[dict]]:
     """Indexa PDFs do drive por hash SHA-256 a partir de uma lista já coletada."""
     hash_index: dict[str, list[dict]] = {}
     for path in pdf_paths:
-        file_hash = compute_sha256(path)
+        cached_stat = stat_lookup(path) if stat_lookup is not None else None
+        if cached_stat is not None:
+            file_hash = compute_sha256(path, stat_result=cached_stat)
+        else:
+            file_hash = compute_sha256(path)
         if not file_hash:
             if stats is not None:
                 stats['recoverable_hash_skips'] = stats.get('recoverable_hash_skips', 0) + 1
@@ -8777,10 +8786,13 @@ def build_drive_hash_index(
 
         filename = os.path.basename(path)
         relative_path = relpath_from_root(directory, path)
-        try:
-            mtime = os.path.getmtime(path)
-        except OSError:
-            mtime = 0.0
+        if cached_stat is not None:
+            mtime = cached_stat.st_mtime
+        else:
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                mtime = 0.0
         hash_index.setdefault(file_hash, []).append({
             'path': path,
             'filename': filename,
@@ -8844,15 +8856,45 @@ def materialize_zotero_attachments_to_drive(
         return resolved_drive_hash_index
 
     seen_keys: set[str] = set()
-    protected_canonical_names: set[str] = set()
-    for attachment in attachments:
-        attachment_data = attachment.get('data', {})
-        desired = canonical_parent_pdf_filename(
-            parent_items_by_key.get(attachment_data.get('parentItem'))
-        )
-        if desired:
-            protected_canonical_names.add(normalize_filename(desired))
+    canonical_name_cache: dict[str, str | None] = {}
+    protected_canonical_names: set[str] | None = None
+    resolved_target_root: Path | None = None
+    target_root_resolved = False
 
+    def get_canonical_parent_pdf_filename(parent_key: object) -> str | None:
+        if not isinstance(parent_key, str) or not parent_key:
+            return None
+        if parent_key not in canonical_name_cache:
+            parent_item = parent_items_by_key.get(parent_key)
+            canonical_name_cache[parent_key] = (
+                canonical_parent_pdf_filename(parent_item) if parent_item else None
+            )
+        return canonical_name_cache[parent_key]
+
+    def get_protected_canonical_names() -> set[str]:
+        nonlocal protected_canonical_names
+        if protected_canonical_names is None:
+            names: set[str] = set()
+            for attachment in attachments:
+                attachment_data = attachment.get('data', {})
+                desired = get_canonical_parent_pdf_filename(attachment_data.get('parentItem'))
+                if desired:
+                    names.add(normalize_filename(desired))
+            protected_canonical_names = names
+        return protected_canonical_names
+
+    def get_resolved_target_root() -> Path | None:
+        nonlocal resolved_target_root, target_root_resolved
+        if not target_root_resolved:
+            target_root_resolved = True
+            if TARGET_FOLDER:
+                try:
+                    base_str = str(TARGET_FOLDER).strip()
+                    if base_str and "\x00" not in base_str:
+                        resolved_target_root = Path(base_str).expanduser().resolve()
+                except (OSError, ValueError, RuntimeError):
+                    resolved_target_root = None
+        return resolved_target_root
 
     for item in attachments:
         data = item.get('data', {})
@@ -8871,9 +8913,7 @@ def materialize_zotero_attachments_to_drive(
         if not filename or not filename.lower().endswith('.pdf'):
             continue
         filename = os.path.basename(filename)
-        metadata_filename = canonical_parent_pdf_filename(
-            parent_items_by_key.get(data.get('parentItem'))
-        )
+        metadata_filename = get_canonical_parent_pdf_filename(data.get('parentItem'))
         if metadata_filename:
             filename = metadata_filename
 
@@ -8884,17 +8924,22 @@ def materialize_zotero_attachments_to_drive(
             collection_by_key,
         )
         desired_relpath = location["relative_path"]
-        desired_drive_path = resolve_confined_path(TARGET_FOLDER, desired_relpath)
+        rel_norm = normalize_relative_path_key(desired_relpath)
+        rel_aggressive = normalize_relative_path_aggressive_key(desired_relpath)
+        if (rel_norm and rel_norm in drive_path_index) or (rel_aggressive and rel_aggressive in drive_path_aggressive_index):
+            continue
+
+        desired_drive_path = resolve_confined_path(
+            TARGET_FOLDER,
+            desired_relpath,
+            resolved_base_root=get_resolved_target_root(),
+        )
         if not desired_drive_path:
             logging.warning(
                 "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=%s relpath=%r",
                 key,
                 desired_relpath,
             )
-            continue
-        rel_norm = normalize_relative_path_key(desired_relpath)
-        rel_aggressive = normalize_relative_path_aggressive_key(desired_relpath)
-        if (rel_norm and rel_norm in drive_path_index) or (rel_aggressive and rel_aggressive in drive_path_aggressive_index):
             continue
 
         norm = normalize_filename(filename)
@@ -8937,8 +8982,8 @@ def materialize_zotero_attachments_to_drive(
             drive_norm = normalize_filename(drive_name)
             if (
                 metadata_filename
-                and drive_norm in protected_canonical_names
                 and drive_norm != normalize_filename(metadata_filename)
+                and drive_norm in get_protected_canonical_names()
             ):
                 dest_path = desired_drive_path
                 if os.path.exists(dest_path):
@@ -9010,7 +9055,7 @@ def materialize_zotero_attachments_to_drive(
                     drive_aggressive_index[norm_aggressive] = new_path
                     logging.info("[ZOT->DRIVE] Drive consolidado pelo nome canônico de metadados: '%s'.", metadata_filename)
                 continue
-            if not metadata_filename and normalize_filename(drive_name) in protected_canonical_names:
+            if not metadata_filename and drive_norm in get_protected_canonical_names():
                 current_zotero_name = os.path.basename(get_filename_from_item(item))
                 working_item = None
                 if current_zotero_name != drive_name or os.path.basename(local_path) != drive_name:
@@ -11908,7 +11953,7 @@ def run_recover_orphans_mode(dry_run: bool = True) -> None:
         drive_aggressive_index,
         drive_path_index,
         drive_path_aggressive_index,
-        lambda: build_drive_hash_index(TARGET_FOLDER, drive_paths, stats),
+        lambda: build_drive_hash_index(TARGET_FOLDER, drive_paths, stats, stat_lookup=drive_scan.stat_for),
         key_to_path,
         stats,
         tie_conflicts,
@@ -13242,7 +13287,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             drive_aggressive_index,
             drive_path_index,
             drive_path_aggressive_index,
-            lambda: build_drive_hash_index(TARGET_FOLDER, drive_paths, stats),
+            lambda: build_drive_hash_index(TARGET_FOLDER, drive_paths, stats, stat_lookup=drive_scan.stat_for),
             key_to_path,
             stats,
             tie_conflicts,
