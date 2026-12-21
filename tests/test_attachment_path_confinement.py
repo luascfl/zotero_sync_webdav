@@ -95,7 +95,53 @@ class AttachmentPathConfinementTests(unittest.TestCase):
         self.assertIsNone(zsync.resolve_confined_path(self.target_folder, str(outside)))
         self.assertIsNone(zsync.resolve_confined_path(self.target_folder, str(escape_link)))
         self.assertIsNone(zsync.resolve_confined_path(self.target_folder, str(self.target_folder)))
+        self.assertIsNone(zsync.resolve_confined_path(self.target_folder, "."))
+        self.assertEqual(
+            zsync.resolve_confined_path(self.target_folder, str(self.target_folder), allow_base=True),
+            str(self.target_folder),
+        )
+        self.assertEqual(
+            zsync.resolve_confined_path(self.target_folder, ".", allow_base=True),
+            str(self.target_folder),
+        )
+        self.assertEqual(
+            zsync.resolve_confined_path(self.target_folder),
+            str(self.target_folder),
+        )
+        self.assertEqual(
+            zsync.resolve_confined_path(self.target_folder, allow_base=True),
+            str(self.target_folder),
+        )
         self.assertIsNone(zsync.resolve_confined_path("", "doc.pdf"))
+        self.assertIsNone(zsync.resolve_confined_path("   ", "doc.pdf"))
+        self.assertIsNone(zsync.resolve_confined_path(None, "doc.pdf"))
+        self.assertIsNone(zsync.resolve_confined_path(f"{self.target_folder}\x00bad", "doc.pdf"))
+        self.assertIsNone(zsync.resolve_confined_path(self.target_folder, "sub", "doc\x00.pdf"))
+        self.assertIsNone(zsync.resolve_confined_path(self.target_folder, "sub", None))
+        self.assertIsNone(zsync.resolve_confined_path(self.target_folder, "sub", ""))
+
+        # Parity between resolve_confined_path and _resolve_confined_root/_resolve_confined_from_root
+        parity_cases = [
+            (self.target_folder, ("sub", "doc.pdf"), False),
+            (self.target_folder, (str(inside),), False),
+            (self.target_folder, ("..", "outside", "canary.pdf"), False),
+            (self.target_folder, (str(escape_link),), False),
+            (self.target_folder, (str(self.target_folder),), False),
+            (self.target_folder, (str(self.target_folder),), True),
+            (self.target_folder, (), False),
+            (self.target_folder, (), True),
+            (self.target_folder, ("doc\x00.pdf",), False),
+            (self.target_folder, (None,), False),
+            ("   ", ("doc.pdf",), False),
+            (None, ("doc.pdf",), False),
+        ]
+        for base_dir, parts, allow_base in parity_cases:
+            base_root = zsync._resolve_confined_root(base_dir)
+            self.assertEqual(
+                zsync.resolve_confined_path(base_dir, *parts, allow_base=allow_base),
+                zsync._resolve_confined_from_root(base_root, *parts, allow_base=allow_base),
+                f"Parity mismatch for base_dir={base_dir!r}, parts={parts!r}, allow_base={allow_base!r}",
+            )
 
     def test_get_attachment_file_path_allows_valid_storage_and_linked_paths(self):
         key_dir = self.local_storage / "ABCD1234"

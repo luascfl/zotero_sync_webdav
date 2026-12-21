@@ -1507,23 +1507,28 @@ def is_safe_storage_filename(filename: str | None) -> bool:
     return True
 
 
-def resolve_confined_path(
-    base_dir: str | os.PathLike[str] | None,
-    *parts: str | os.PathLike[str],
-    allow_base: bool = False,
-    resolved_base_root: Path | None = None,
-) -> str | None:
-    """Resolve um caminho via Path.resolve() e garante confinamento dentro de base_dir."""
-    if resolved_base_root is None and not base_dir:
+def _resolve_confined_root(base_dir: str | os.PathLike[str] | None) -> Path | None:
+    """Resolve um diretório-raiz uma única vez para reutilização em checagens confinadas."""
+    if not base_dir:
         return None
     try:
-        if resolved_base_root is not None:
-            base_root = resolved_base_root
-        else:
-            base_str = str(base_dir).strip()
-            if not base_str or "\x00" in base_str:
-                return None
-            base_root = Path(base_str).expanduser().resolve()
+        base_str = str(base_dir).strip()
+        if not base_str or "\x00" in base_str:
+            return None
+        return Path(base_str).expanduser().resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _resolve_confined_from_root(
+    base_root: Path | None,
+    *parts: str | os.PathLike[str],
+    allow_base: bool = False,
+) -> str | None:
+    """Resolve um caminho relativo a uma raiz já resolvida e garante confinamento."""
+    if base_root is None:
+        return None
+    try:
         candidate = base_root
         for part in parts:
             if part is None:
@@ -1540,6 +1545,21 @@ def resolve_confined_path(
         return str(resolved)
     except (OSError, ValueError, RuntimeError):
         return None
+
+
+def resolve_confined_path(
+    base_dir: str | os.PathLike[str] | None,
+    *parts: str | os.PathLike[str],
+    allow_base: bool = False,
+    resolved_base_root: Path | None = None,
+) -> str | None:
+    """Resolve um caminho via Path.resolve() e garante confinamento dentro de base_dir."""
+    base_root = (
+        resolved_base_root
+        if resolved_base_root is not None
+        else _resolve_confined_root(base_dir)
+    )
+    return _resolve_confined_from_root(base_root, *parts, allow_base=allow_base)
 
 
 def resolve_local_storage_key_dir(key: str | None) -> str | None:
@@ -7828,46 +7848,6 @@ def web_cache_enabled() -> bool:
     """Indica se a cópia limitada para leitura no Zotero Web foi configurada."""
     load_config()
     return bool(WEB_CACHE_GROUP_ID and WEB_CACHE_BUDGET_BYTES > 0)
-
-
-def _resolve_confined_root(base_dir: str | os.PathLike[str] | None) -> Path | None:
-    """Resolve um diretório-raiz uma única vez para reutilização em checagens confinadas."""
-    if not base_dir:
-        return None
-    try:
-        base_str = str(base_dir).strip()
-        if not base_str or "\x00" in base_str:
-            return None
-        return Path(base_str).expanduser().resolve()
-    except (OSError, ValueError, RuntimeError):
-        return None
-
-
-def _resolve_confined_from_root(
-    base_root: Path | None,
-    *parts: str | os.PathLike[str],
-    allow_base: bool = False,
-) -> str | None:
-    """Resolve um caminho relativo a uma raiz já resolvida e garante confinamento."""
-    if base_root is None:
-        return None
-    try:
-        candidate = base_root
-        for part in parts:
-            if part is None:
-                return None
-            part_str = str(part)
-            if not part_str or "\x00" in part_str:
-                return None
-            candidate = candidate.joinpath(part_str)
-        resolved = candidate.expanduser().resolve()
-        if not resolved.is_relative_to(base_root):
-            return None
-        if parts and not allow_base and resolved == base_root:
-            return None
-        return str(resolved)
-    except (OSError, ValueError, RuntimeError):
-        return None
 
 
 def _resolve_local_storage_key_dir_from_root(
