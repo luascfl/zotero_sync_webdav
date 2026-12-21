@@ -1,6 +1,9 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import call, mock_open, patch
+from unittest.mock import call, patch
 
 import zotero_sync_webdav as zsync
 
@@ -146,40 +149,216 @@ class DesktopNotificationTests(unittest.TestCase):
             "skipped": 2,
             "errors": 0,
         }
-        mocked_open = mock_open()
 
-        with patch.object(zsync, "update_pending_import_queue_files") as mock_update_queue:
-            with patch.object(zsync, "send_completion_notification") as mock_completion:
-                with patch.object(zsync, "publish_sync_status"):
-                    with patch.object(zsync, "LOG_FILE_PATH", "/tmp/zotero-sync.log"):
-                        with patch("builtins.open", mocked_open) as mock_file:
-                            with patch.object(zsync, "datetime") as mock_datetime:
-                                mock_datetime.now.return_value.isoformat.return_value = (
-                                    "2026-07-09T14:30:00"
-                                )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_dir = Path(temp_dir) / "logs"
+            log_path = log_dir / "zotero_sync_today.log"
+            pending_log = log_dir / zsync.PENDING_IMPORTS_LOG_FILE_NAME
+            pending_date = log_dir / ".last_pending_imports_log_date"
+            status_file = Path(temp_dir) / "sync_status.json"
+            log_dir.mkdir(parents=True, exist_ok=True)
 
-                                zsync.finalize_execution(
-                                    stats,
-                                    "Resumo da sync",
-                                    notify_completion=False,
-                                )
+            with (
+                patch.object(zsync, "LOG_DIR", str(log_dir)),
+                patch.object(zsync, "PENDING_IMPORTS_LOG_DATE_FILE", str(pending_date)),
+                patch.object(zsync, "LOG_FILE_PATH", str(log_path)),
+                patch.object(zsync, "SYNC_STATUS_FILE", str(status_file)),
+                patch.object(zsync, "send_desktop_notification") as mock_notify,
+                patch.object(zsync, "send_desktop_notification_action") as mock_action,
+            ):
+                zsync.finalize_execution(
+                    stats,
+                    "Resumo da sync",
+                    notify_completion=False,
+                )
 
-        mock_update_queue.assert_called_once_with(["alpha.pdf"])
-        mock_file.assert_called_once_with(
-            "/tmp/zotero-sync.log",
-            "a",
-            encoding="utf-8",
+            self.assertTrue(pending_log.is_file())
+            self.assertIn("- alpha.pdf", pending_log.read_text(encoding="utf-8"))
+            log_text = log_path.read_text(encoding="utf-8")
+            self.assertIn("Resumo da sync", log_text)
+            self.assertIn("--- Execução finalizada:", log_text)
+            snapshot = json.loads(status_file.read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["state"], "completed")
+            self.assertEqual(snapshot["counts"]["pendingImports"], 1)
+
+        mock_notify.assert_not_called()
+        mock_action.assert_not_called()
+
+    def test_has_noteworthy_sync_activity_classifies_idle_and_active_runs(self):
+        idle_stats = {
+            "added": 0,
+            "skipped": 42,
+            "processed": 42,
+            "errors": 0,
+            "updated_content": 0,
+            "renamed_webdav": 0,
+            "renamed_local": 0,
+            "downloaded_zotero": 0,
+            "materialized_drive": 0,
+            "pending": 0,
+            "pending_desktop_imports": [],
+            "review_tags_applied": 0,
+            "blocked_duplicate_risk": 0,
+            "auto_duplicate_cleanup_skipped": 0,
+        }
+        self.assertFalse(zsync.has_noteworthy_sync_activity(idle_stats))
+
+        active_cases = [
+            ("added", {"added": 1}),
+            ("updated_content", {"updated_content": 1}),
+            ("renamed_webdav", {"renamed_webdav": 1}),
+            ("renamed_local", {"renamed_local": 1}),
+            ("downloaded_zotero", {"downloaded_zotero": 1}),
+            ("materialized_drive", {"materialized_drive": 1}),
+            ("pending_desktop_imports", {"pending_desktop_imports": ["new.pdf"]}),
+            ("pending", {"pending": 1}),
+            ("review_tags_applied", {"review_tags_applied": 1}),
+            ("blocked_duplicate_risk", {"blocked_duplicate_risk": 1}),
+            ("auto_duplicate_cleanup_skipped", {"auto_duplicate_cleanup_skipped": 1}),
+            ("errors", {"errors": 1}),
+        ]
+        for name, override in active_cases:
+            with self.subTest(case=name):
+                stats = dict(idle_stats)
+                stats.update(override)
+                self.assertTrue(zsync.has_noteworthy_sync_activity(stats))
+
+        failed_outcome = zsync.SyncOutcome(
+            terminal_state="failed",
+            exit_code=1,
+            stage="Falha",
+            error_message="boom",
+            notification_urgency="critical",
         )
-        self.assertEqual(
-            mocked_open().write.mock_calls,
-            [
-                call("\n"),
-                call("Resumo da sync"),
-                call("\n"),
-                call("--- Execução finalizada: 2026-07-09T14:30:00 ---\n"),
-            ],
+        self.assertTrue(
+            zsync.has_noteworthy_sync_activity(idle_stats, outcome=failed_outcome)
         )
-        mock_completion.assert_not_called()
+
+    def test_finalize_execution_suppresses_toast_on_idle_run_but_writes_log_and_status(self):
+        stats = {
+            "added": 0,
+            "skipped": 15,
+            "processed": 15,
+            "errors": 0,
+            "pending_desktop_imports": [],
+        }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_dir = Path(temp_dir) / "logs"
+            log_path = log_dir / "zotero_sync_today.log"
+            pending_date = log_dir / ".last_pending_imports_log_date"
+            status_file = Path(temp_dir) / "sync_status.json"
+            log_dir.mkdir(parents=True, exist_ok=True)
+
+            with (
+                patch.object(zsync, "LOG_DIR", str(log_dir)),
+                patch.object(zsync, "PENDING_IMPORTS_LOG_DATE_FILE", str(pending_date)),
+                patch.object(zsync, "LOG_FILE_PATH", str(log_path)),
+                patch.object(zsync, "SYNC_STATUS_FILE", str(status_file)),
+                patch.object(zsync, "send_desktop_notification") as mock_notify,
+                patch.object(zsync, "send_desktop_notification_action") as mock_action,
+            ):
+                outcome = zsync.finalize_execution(
+                    stats,
+                    "Resumo ocioso",
+                    notify_completion=True,
+                )
+
+            self.assertEqual(outcome.terminal_state, "completed")
+            self.assertIn("Resumo ocioso", log_path.read_text(encoding="utf-8"))
+            snapshot = json.loads(status_file.read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["state"], "completed")
+            self.assertEqual(snapshot["counts"]["existing"], 15)
+
+        mock_notify.assert_not_called()
+        mock_action.assert_not_called()
+
+    def test_finalize_execution_sends_toast_on_idle_run_when_notify_when_idle_is_enabled(self):
+        stats = {"added": 0, "skipped": 5, "errors": 0}
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_dir = Path(temp_dir) / "logs"
+            pending_date = log_dir / ".last_pending_imports_log_date"
+            status_file = Path(temp_dir) / "sync_status.json"
+
+            with (
+                patch.object(zsync, "LOG_DIR", str(log_dir)),
+                patch.object(zsync, "PENDING_IMPORTS_LOG_DATE_FILE", str(pending_date)),
+                patch.object(zsync, "LOG_FILE_PATH", None),
+                patch.object(zsync, "SYNC_STATUS_FILE", str(status_file)),
+                patch.object(zsync, "send_desktop_notification") as mock_notify,
+            ):
+                zsync.finalize_execution(
+                    stats,
+                    "Resumo ocioso",
+                    notify_completion=True,
+                    notify_when_idle=True,
+                )
+
+        mock_notify.assert_called_once_with(
+            zsync.COMPLETION_NOTIFICATION_SUMMARY,
+            "Adicionados: 0 • Existentes: 5",
+            icon="text-x-log",
+            desktop_hint=None,
+            urgency="normal",
+        )
+
+    def test_finalize_execution_with_pending_desktop_imports_emits_single_consolidated_toast(self):
+        stats = {
+            "added": 0,
+            "skipped": 4,
+            "errors": 0,
+            "pending_desktop_imports": ["alpha.pdf", "beta.pdf"],
+        }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_dir = Path(temp_dir) / "logs"
+            pending_log = log_dir / zsync.PENDING_IMPORTS_LOG_FILE_NAME
+            pending_date = log_dir / ".last_pending_imports_log_date"
+            status_file = Path(temp_dir) / "sync_status.json"
+
+            with (
+                patch.object(zsync, "LOG_DIR", str(log_dir)),
+                patch.object(zsync, "PENDING_IMPORTS_LOG_DATE_FILE", str(pending_date)),
+                patch.object(zsync, "LOG_FILE_PATH", None),
+                patch.object(zsync, "SYNC_STATUS_FILE", str(status_file)),
+                patch.object(zsync, "send_desktop_notification") as mock_notify,
+                patch.object(zsync, "send_desktop_notification_action") as mock_action,
+            ):
+                zsync.finalize_execution(stats, "Resumo com fila", notify_completion=True)
+
+            self.assertTrue(pending_log.is_file())
+            pending_text = pending_log.read_text(encoding="utf-8")
+            self.assertIn("- alpha.pdf", pending_text)
+            self.assertIn("- beta.pdf", pending_text)
+
+        mock_action.assert_not_called()
+        mock_notify.assert_called_once_with(
+            zsync.COMPLETION_NOTIFICATION_SUMMARY,
+            (
+                "Adicionados: 0 • Existentes: 4 • Fila: 2\n"
+                "2 PDFs novos estão na fila. Abra o Zotero para sincronizá-los."
+            ),
+            icon="text-x-log",
+            desktop_hint=None,
+            urgency="normal",
+        )
+
+    def test_build_completion_notification_body_includes_pending_queue_guidance(self):
+        singular = zsync.build_completion_notification_body(
+            {"added": 1, "skipped": 2, "errors": 0, "pending_desktop_imports": ["a.pdf"]},
+            "/tmp/today.log",
+        )
+        self.assertIn("Fila: 1", singular)
+        self.assertIn("1 PDF novo está na fila. Abra o Zotero para sincronizá-lo.", singular)
+        self.assertIn("Clique para abrir o log de hoje.", singular)
+
+        plural = zsync.build_completion_notification_body(
+            {"added": 0, "skipped": 2, "errors": 0, "pending_desktop_imports": ["a.pdf", "b.pdf"]},
+            None,
+        )
+        self.assertIn("Fila: 2", plural)
+        self.assertIn("2 PDFs novos estão na fila. Abra o Zotero para sincronizá-los.", plural)
 
     def test_run_open_zotero_sync_loop_only_notifies_on_first_loop_when_zotero_starts_open(self):
         with patch.object(
