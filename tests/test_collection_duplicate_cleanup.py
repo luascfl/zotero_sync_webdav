@@ -306,7 +306,7 @@ class CollectionOccupancyShortCircuitTests(unittest.TestCase):
             self.assertTrue(old_dir.exists())
             self.assertEqual(stats_live["skipped_drive_renamed_collections"], 1)
 
-    def test_cleanup_empty_drive_folders_short_circuits_occupied_and_handles_fallback_and_errors(self):
+    def test_plan_and_execute_empty_drive_folders_cleanup_short_circuits_occupied_and_handles_fallback_and_errors(self):
         class DriveFakeZotero(FakeZotero):
             def __init__(self, collections_payload, nonempty_keys=None, error_keys=None):
                 super().__init__(nonempty_keys=nonempty_keys)
@@ -344,7 +344,8 @@ class CollectionOccupancyShortCircuitTests(unittest.TestCase):
             for name in ("PastaOcupada", "PastaVaziaZero", "PastaStaleZero", "PastaErroAPI"):
                 (root / name).mkdir()
 
-            removed, skipped = zsync.cleanup_empty_drive_folders(zot, temp_dir, dry_run=False)
+            plan = zsync.plan_empty_drive_folders_cleanup(zot, temp_dir)
+            removed, skipped = zsync.execute_empty_drive_folders_cleanup(plan, dry_run=False)
 
             self.assertEqual(removed, 1)
             self.assertEqual(skipped, 3)
