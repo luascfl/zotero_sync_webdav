@@ -2614,6 +2614,105 @@ class BibliographicMatchingTests(unittest.TestCase):
         self.assertFalse(zsync._item_has_tag(parent_item_meaningful, zsync.REVIEW_TITLE_TAG))
         self.assertTrue(final_name2.endswith(".pdf"))
 
+    def test_manual_removal_of_title_review_tag_keeps_title_until_changed(self):
+        screen_share_title = "Você está visualizando a tela de Bianca - Instituto Cactus Visualizar Opções"
+        parent_items = {
+            "5JHU95IG": {
+                "key": "5JHU95IG",
+                "version": 1,
+                "data": {
+                    "key": "5JHU95IG",
+                    "version": 1,
+                    "itemType": "journalArticle",
+                    "title": screen_share_title,
+                    "tags": [],
+                    "libraryCatalog": "Zotero",
+                },
+            },
+        }
+        attachments = [
+            {
+                "key": "VFU5392S",
+                "data": {
+                    "key": "VFU5392S",
+                    "parentItem": "5JHU95IG",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "application/pdf",
+                    "filename": "Slide propósito e valores.pdf",
+                },
+            },
+        ]
+
+        fake_zot = unittest.mock.Mock()
+        captured_batches = []
+
+        def fake_batch(_zot, pending, rebuild_on_conflict=None):
+            captured_batches.append([entry["key"] for entry in pending])
+            confirmed = {}
+            for entry in pending:
+                payload = dict(entry["payload"])
+                payload["version"] = int(payload.get("version", 0)) + 1
+                confirmed[entry["key"]] = {"data": payload, "version": payload["version"]}
+            return {"confirmed": confirmed, "failed": {}}
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = str(Path(temp_dir) / "title_review_state.json")
+
+            # 1. Initial sync tags the item and records it as tagged.
+            stats1 = {}
+            with unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_batch):
+                zsync.sync_title_review_tags(fake_zot, attachments, parent_items, stats1, apply=True, state_path=state_path)
+            self.assertEqual(stats1["title_review_tags_applied"], 1)
+            self.assertTrue(zsync._item_has_tag(parent_items["5JHU95IG"], zsync.REVIEW_TITLE_TAG))
+
+            # 2. User removes the tag in Zotero while keeping the same title -> treated as keep/dismissed.
+            parent_items["5JHU95IG"]["data"]["tags"] = []
+            captured_batches.clear()
+            stats2 = {}
+            with unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_batch):
+                reviews2 = zsync.sync_title_review_tags(
+                    fake_zot, attachments, parent_items, stats2, apply=True, state_path=state_path,
+                )
+            self.assertEqual(reviews2, [])
+            self.assertEqual(captured_batches, [])
+            self.assertEqual(stats2["title_review_needed"], 0)
+            self.assertEqual(stats2["title_review_tags_applied"], 0)
+            self.assertEqual(stats2["title_review_dismissed"], 1)
+            self.assertFalse(zsync._item_has_tag(parent_items["5JHU95IG"], zsync.REVIEW_TITLE_TAG))
+
+            # Auto-repair must also skip the dismissed item.
+            loaded = zsync.load_title_review_state(state_path)
+            _, dismissed_keys, _ = zsync.reconcile_title_review_dismissals(parent_items, loaded)
+            self.assertEqual(dismissed_keys, {"5JHU95IG"})
+            self.assertEqual(
+                zsync.plan_institutional_title_repairs(
+                    attachments, parent_items, include_pdf_fallback=False, dismissed_parent_keys=dismissed_keys,
+                ),
+                [],
+            )
+
+            # 3. Title changes to a different bad title -> flagged again.
+            parent_items["5JHU95IG"]["data"]["title"] = "You are viewing Bianca's screen"
+            captured_batches.clear()
+            stats3 = {}
+            with unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_batch):
+                reviews3 = zsync.sync_title_review_tags(
+                    fake_zot, attachments, parent_items, stats3, apply=True, state_path=state_path,
+                )
+            self.assertEqual([r["parent_key"] for r in reviews3], ["5JHU95IG"])
+            self.assertEqual(stats3["title_review_tags_applied"], 1)
+
+            # 4. Title fixed to a valid title -> both tagged and dismissed state cleared.
+            parent_items["5JHU95IG"]["data"]["title"] = "Adolescentes e mulheres na saúde mental"
+            stats4 = {}
+            with unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_batch):
+                zsync.sync_title_review_tags(
+                    fake_zot, attachments, parent_items, stats4, apply=True, state_path=state_path,
+                )
+            self.assertEqual(stats4["title_review_tags_removed"], 1)
+            self.assertEqual(zsync.load_title_review_state(state_path), {"tagged": {}, "dismissed": {}})
+
 
 
 if __name__ == "__main__":

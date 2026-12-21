@@ -360,6 +360,7 @@ QUARANTINE_RETENTION_DAYS = 30
 
 REVIEW_DUPLICATE_TAG = "zotero-sync: revisar duplicata"
 REVIEW_TITLE_TAG = "zotero-sync: revisar titulo"
+TITLE_REVIEW_STATE_FILE = os.path.join(CACHE_DIR, "title_review_state.json")
 ZOTERO_READONLY_UPDATE_FIELDS = {"lastRead", "dateAdded", "dateModified", "library"}
 PENDING_QUEUE_NOTIFICATION_SUMMARY = "Zotero fechado"
 COMPLETION_NOTIFICATION_SUMMARY = "Sync concluído"
@@ -2156,8 +2157,10 @@ def plan_institutional_title_repairs(
     parent_items_by_key: dict[str, dict],
     *,
     include_pdf_fallback: bool = True,
+    dismissed_parent_keys: Iterable[str] = (),
 ) -> list[dict]:
     """Plan retroactive title repairs for parent items with unverified institutional/header, empty, or creator-name titles."""
+    dismissed_set = set(dismissed_parent_keys or ())
     attachments_by_parent: dict[str, list[dict]] = {}
     for item in attachments:
         data = item.get('data', {})
@@ -2167,6 +2170,8 @@ def plan_institutional_title_repairs(
 
     repairs: list[dict] = []
     for parent_key, parent_item in parent_items_by_key.items():
+        if parent_key in dismissed_set:
+            continue
         if not is_unverified_bad_parent_title(parent_item):
             continue
         parent_data = parent_item.get('data', parent_item)
@@ -2233,6 +2238,7 @@ def repair_institutional_parent_titles(
     *,
     apply: bool = True,
     include_pdf_fallback: bool = True,
+    dismissed_parent_keys: Iterable[str] = (),
 ) -> list[dict]:
     """Repair existing parent items whose titles were scraped from institutional/header lines."""
     stats.setdefault('repaired_institutional_titles', 0)
@@ -2240,6 +2246,7 @@ def repair_institutional_parent_titles(
         attachments,
         parent_items_by_key,
         include_pdf_fallback=include_pdf_fallback,
+        dismissed_parent_keys=dismissed_parent_keys,
     )
     if not planned or not apply or zot is None:
         return planned
@@ -2340,14 +2347,130 @@ def _apply_single_item_tag(zot: zotero.Zotero | None, parent_item: dict, tag_nam
         return False
 
 
+def load_title_review_state(path: str | None = None) -> dict[str, dict[str, str]]:
+    """Load persisted manual title review tag/dismissal state."""
+    target = path or TITLE_REVIEW_STATE_FILE
+    empty: dict[str, dict[str, str]] = {"tagged": {}, "dismissed": {}}
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(raw, dict):
+        return empty
+    tagged = {
+        str(k): str(v)
+        for k, v in (raw.get("tagged") or {}).items()
+        if isinstance(k, str) and isinstance(v, str)
+    } if isinstance(raw.get("tagged"), dict) else {}
+    dismissed = {
+        str(k): str(v)
+        for k, v in (raw.get("dismissed") or {}).items()
+        if isinstance(k, str) and isinstance(v, str)
+    } if isinstance(raw.get("dismissed"), dict) else {}
+    return {"tagged": tagged, "dismissed": dismissed}
+
+
+def save_title_review_state(
+    state: dict[str, dict[str, str]],
+    path: str | None = None,
+) -> None:
+    """Persist manual title review tag/dismissal state atomically."""
+    target = path or TITLE_REVIEW_STATE_FILE
+    parent_dir = os.path.dirname(target)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = f"{target}.tmp.{os.getpid()}"
+    payload = {
+        "tagged": dict(state.get("tagged") or {}),
+        "dismissed": dict(state.get("dismissed") or {}),
+    }
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        os.replace(tmp_path, target)
+    except OSError as exc:
+        logging.warning("[TITULO-REVISAO] Falha ao salvar estado em '%s': %s", target, exc)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def reconcile_title_review_dismissals(
+    parent_items_by_key: dict[str, dict],
+    state: dict[str, dict[str, str]],
+    *,
+    tag_name: str = REVIEW_TITLE_TAG,
+) -> tuple[dict[str, dict[str, str]], set[str], bool]:
+    """Honor manual removal of REVIEW_TITLE_TAG as an explicit choice to keep the current title."""
+    tagged = dict(state.get("tagged") or {})
+    dismissed = dict(state.get("dismissed") or {})
+    dirty = False
+
+    for parent_key, parent_item in parent_items_by_key.items():
+        reason = classify_bad_parent_title_reason(parent_item)
+        norm_title = normalize_title_for_header_check(
+            parent_item.get("data", parent_item).get("title") or ""
+        )
+        has_tag = _item_has_tag(parent_item, tag_name)
+
+        if not reason:
+            if parent_key in tagged:
+                tagged.pop(parent_key, None)
+                dirty = True
+            if parent_key in dismissed:
+                dismissed.pop(parent_key, None)
+                dirty = True
+            continue
+
+        if has_tag:
+            if tagged.get(parent_key) != norm_title:
+                tagged[parent_key] = norm_title
+                dirty = True
+            if parent_key in dismissed:
+                dismissed.pop(parent_key, None)
+                dirty = True
+            continue
+
+        if parent_key in tagged and tagged.get(parent_key) == norm_title:
+            tagged.pop(parent_key, None)
+            dismissed[parent_key] = norm_title
+            dirty = True
+            logging.info(
+                "[TITULO-REVISAO] Tag '%s' removida manualmente em %s; mantendo título escolhido pelo usuário.",
+                tag_name,
+                parent_key,
+            )
+        elif parent_key in tagged:
+            tagged.pop(parent_key, None)
+            dirty = True
+        elif parent_key in dismissed and dismissed.get(parent_key) != norm_title:
+            dismissed.pop(parent_key, None)
+            dirty = True
+
+    dismissed_keys = {
+        key
+        for key, norm in dismissed.items()
+        if key in parent_items_by_key
+        and normalize_title_for_header_check(
+            parent_items_by_key[key].get("data", parent_items_by_key[key]).get("title") or ""
+        ) == norm
+    }
+    return {"tagged": tagged, "dismissed": dismissed}, dismissed_keys, dirty
+
+
 def plan_manual_title_reviews(
     attachments: list[dict],
     parent_items_by_key: dict[str, dict],
     *,
     repaired_parent_keys: Iterable[str] = (),
+    dismissed_parent_keys: Iterable[str] = (),
 ) -> list[dict]:
     """Plan manual title review alerts for PDF-backed items with unrepairable bad titles."""
     repaired_set = set(repaired_parent_keys or ())
+    dismissed_set = set(dismissed_parent_keys or ())
     attachments_by_parent: dict[str, list[dict]] = {}
     for item in attachments:
         data = item.get('data', {})
@@ -2357,7 +2480,7 @@ def plan_manual_title_reviews(
 
     reviews: list[dict] = []
     for parent_key, parent_item in parent_items_by_key.items():
-        if parent_key in repaired_set:
+        if parent_key in repaired_set or parent_key in dismissed_set:
             continue
         parent_attachments = attachments_by_parent.get(parent_key)
         if not parent_attachments:
@@ -2392,17 +2515,28 @@ def sync_title_review_tags(
     repaired_parent_keys: Iterable[str] = (),
     apply: bool = True,
     tag_name: str = REVIEW_TITLE_TAG,
+    state_path: str | None = None,
 ) -> list[dict]:
-    """Tag items that need manual title review and clear stale tags once fixed."""
+    """Tag items that need manual title review, respect manual tag removals, and clear stale tags once fixed."""
     stats.setdefault('title_review_needed', 0)
     stats.setdefault('title_review_tags_applied', 0)
     stats.setdefault('title_review_tags_removed', 0)
+    stats.setdefault('title_review_dismissed', 0)
     stats.setdefault('title_review_items', [])
+
+    state = load_title_review_state(state_path)
+    state, dismissed_keys, state_dirty = reconcile_title_review_dismissals(
+        parent_items_by_key,
+        state,
+        tag_name=tag_name,
+    )
+    stats['title_review_dismissed'] = len(dismissed_keys)
 
     reviews = plan_manual_title_reviews(
         attachments,
         parent_items_by_key,
         repaired_parent_keys=repaired_parent_keys,
+        dismissed_parent_keys=dismissed_keys,
     )
     flagged_keys = {entry["parent_key"] for entry in reviews}
     stats['title_review_needed'] = len(reviews)
@@ -2425,7 +2559,13 @@ def sync_title_review_tags(
     for entry in reviews:
         parent_key = entry["parent_key"]
         parent_item = parent_items_by_key.get(parent_key)
-        if not parent_item or _item_has_tag(parent_item, tag_name):
+        if not parent_item:
+            continue
+        if _item_has_tag(parent_item, tag_name):
+            norm_title = normalize_title_for_header_check(entry["title"])
+            if state["tagged"].get(parent_key) != norm_title:
+                state["tagged"][parent_key] = norm_title
+                state_dirty = True
             continue
         parent_data = dict(parent_item.get('data', parent_item))
         tags = list(parent_data.get('tags') or [])
@@ -2437,6 +2577,7 @@ def sync_title_review_tags(
                 "payload": parent_data,
                 "parent_item": parent_item,
                 "tags": tags,
+                "norm_title": normalize_title_for_header_check(entry["title"]),
             }
         )
 
@@ -2466,6 +2607,9 @@ def sync_title_review_tags(
                 if "version" in item_entry["parent_item"]:
                     item_entry["parent_item"]["version"] = confirmed_info["version"]
             item_entry["parent_item"]['data'] = updated_data
+            state["tagged"][parent_key] = item_entry["norm_title"]
+            state["dismissed"].pop(parent_key, None)
+            state_dirty = True
             stats['title_review_tags_applied'] += 1
 
     pending_remove: list[dict] = []
@@ -2516,7 +2660,13 @@ def sync_title_review_tags(
                 if "version" in item_entry["parent_item"]:
                     item_entry["parent_item"]["version"] = confirmed_info["version"]
             item_entry["parent_item"]['data'] = updated_data
+            state["tagged"].pop(parent_key, None)
+            state["dismissed"].pop(parent_key, None)
+            state_dirty = True
             stats['title_review_tags_removed'] += 1
+
+    if state_dirty:
+        save_title_review_state(state, state_path)
 
     return reviews
 
@@ -7715,7 +7865,11 @@ def reconcile_post_recognition_institutional_title(
 
     if not replacement_title:
         reason = classify_bad_parent_title_reason(parent_item)
-        _apply_single_item_tag(zot, parent_item, REVIEW_TITLE_TAG)
+        if _apply_single_item_tag(zot, parent_item, REVIEW_TITLE_TAG):
+            state = load_title_review_state()
+            state["tagged"][parent_key] = normalize_title_for_header_check(previous_title)
+            state["dismissed"].pop(parent_key, None)
+            save_title_review_state(state)
         logging.warning(
             "[TITULO-REVISAO] Reconhecimento deixou título inválido em %s (%s): '%s'. "
             "Defina o título real pelo contexto (tag '%s').",
@@ -7906,8 +8060,11 @@ def enforce_attachment_metadata_filenames(
     attachments: list[dict],
     parent_items_by_key: dict[str, dict],
     stats: dict,
+    *,
+    dismissed_parent_keys: Iterable[str] = (),
 ) -> bool:
     """Força anexos PDF com pai a usarem 'título - sobrenome ano.pdf'."""
+    dismissed_set = set(dismissed_parent_keys or ())
     stats.setdefault('canonical_attachment_names', 0)
     candidates: list[dict] = []
 
@@ -7926,7 +8083,7 @@ def enforce_attachment_metadata_filenames(
         current_name = os.path.basename(get_filename_from_item(item))
         if current_name == desired_name:
             continue
-        if should_skip_institutional_rename(parent_item, current_name):
+        if parent_key not in dismissed_set and should_skip_institutional_rename(parent_item, current_name):
             logging.info(
                 "[NOME-CANONICO] Mantendo nome atual de '%s' em vez do cabeçalho institucional do pai %s.",
                 current_name,
@@ -13036,6 +13193,13 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         except Exception as exc:
             logging.debug("[TITULO-REPARO] Não foi possível consultar pais sem título no cache: %s", exc)
 
+    title_review_state, dismissed_title_keys, title_review_state_dirty = reconcile_title_review_dismissals(
+        parent_items_by_key,
+        load_title_review_state(),
+    )
+    if title_review_state_dirty:
+        save_title_review_state(title_review_state)
+
     repaired_titles = repair_institutional_parent_titles(
         zot,
         all_attachments,
@@ -13043,6 +13207,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         stats,
         apply=True,
         include_pdf_fallback=True,
+        dismissed_parent_keys=dismissed_title_keys,
     )
     if repaired_titles:
         snapshot_dirty = True
@@ -13063,6 +13228,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         all_attachments,
         parent_items_by_key,
         stats,
+        dismissed_parent_keys=dismissed_title_keys,
     )
     if canonical_names_changed:
         logging.info("[NOME-CANONICO] Recarregando anexos após normalização por metadados.")
@@ -14227,6 +14393,10 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
     )
     parent_items_by_key = build_item_by_key(bibliographic_items)
 
+    _, dismissed_title_keys, _ = reconcile_title_review_dismissals(
+        parent_items_by_key,
+        load_title_review_state(),
+    )
     planned = repair_institutional_parent_titles(
         zot,
         all_attachments,
@@ -14234,6 +14404,7 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
         stats,
         apply=not dry_run,
         include_pdf_fallback=True,
+        dismissed_parent_keys=dismissed_title_keys,
     )
     manual_reviews = sync_title_review_tags(
         zot,
