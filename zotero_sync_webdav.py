@@ -53,7 +53,7 @@ import getpass
 import hashlib
 import heapq
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -1778,16 +1778,66 @@ def has_strong_bibliographic_metadata(parent_item: dict | None) -> bool:
     return False
 
 
+def parent_creator_names(parent_item: dict | None) -> list[str]:
+    """Return deduplicated display names for all creators on parent_item."""
+    if not parent_item:
+        return []
+    data = parent_item.get('data', parent_item)
+    names: list[str] = []
+    seen: set[str] = set()
+    for creator in data.get('creators') or []:
+        if not isinstance(creator, dict):
+            continue
+        candidates: list[str] = []
+        raw_name = str(creator.get('name') or '').strip()
+        if raw_name:
+            candidates.append(raw_name)
+        first_name = str(creator.get('firstName') or '').strip()
+        last_name = str(creator.get('lastName') or '').strip()
+        full_name = " ".join(part for part in (first_name, last_name) if part).strip()
+        if full_name:
+            candidates.append(full_name)
+        if first_name and last_name:
+            candidates.append(f"{last_name}, {first_name}")
+        for candidate in candidates:
+            norm = normalize_title_for_header_check(candidate)
+            if norm and norm not in seen:
+                seen.add(norm)
+                names.append(candidate)
+    return names
+
+
+def is_creator_name_title(title: str, parent_item: dict | None) -> bool:
+    """Return True when title matches one of the parent item's creator names."""
+    normalized = normalize_title_for_header_check(title)
+    if not normalized or not parent_item:
+        return False
+    return any(normalize_title_for_header_check(name) == normalized for name in parent_creator_names(parent_item))
+
+
+def is_unverified_bad_parent_title(parent_item: dict | None) -> bool:
+    """Return True when an unverified parent has an empty, institutional, or creator-name title."""
+    if not parent_item or has_strong_bibliographic_metadata(parent_item):
+        return False
+    data = parent_item.get('data', parent_item)
+    title = str(data.get('title') or '').strip()
+    if not title:
+        return True
+    if is_institutional_header_title(title):
+        return True
+    return is_creator_name_title(title, parent_item)
+
+
 def should_preserve_original_title_over_parent(parent_item: dict | None, original_title: str) -> bool:
-    """Return True when an unverified institutional parent title should not replace original_title."""
+    """Return True when an unverified bad parent title should not replace original_title."""
     if not parent_item or not is_meaningful_original_title(original_title):
         return False
-    if has_strong_bibliographic_metadata(parent_item):
+    if is_creator_name_title(original_title, parent_item):
+        return False
+    if not is_unverified_bad_parent_title(parent_item):
         return False
     data = parent_item.get('data', parent_item)
     recognized_title = str(data.get('title') or '').strip()
-    if not is_institutional_header_title(recognized_title):
-        return False
     return normalize_title_for_header_check(recognized_title) != normalize_title_for_header_check(original_title)
 
 
@@ -1804,7 +1854,7 @@ PDF_NOISE_TITLE_LINE_RE = re.compile(
     r'\d{1,4}'
     r'|(?:rua|av\.?|avenida|travessa|pra[cç]a|cep|campus|sala|bloco|pavilh[aã]o)\b.*'
     r'|(?:salvador|s[aã]o paulo|rio de janeiro|bras[ií]lia|goi[aâ]nia|porto alegre|belo horizonte|curitiba|recife|fortaleza|tatu[ií])(?:\s*[-–/,]\s*[a-z]{2,})*(?:\s+\d{4})?'
-    r'|(?:prof\.?a?|dr\.?a?|msc\.?|discente|discentes|docente|orientador(?:a)?|coordenador(?:a)?|autor(?:a)?|capa|revis[aã]o|editora[cç][aã]o|publicada\s+no|emitido\s+em|dados\s+pessoais|portaria\s+n|ato\s+administrativo)\b.*'
+    r'|(?:prof\.?a?|dr\.?a?|msc\.?|discente|discentes|docente|aluno|aluna|matr[ií]cula|orientador(?:a)?|coordenador(?:a)?|autor(?:a)?|capa|revis[aã]o|editora[cç][aã]o|publicada\s+no|emitido\s+em|dados\s+pessoais|portaria\s+n|ato\s+administrativo)\b.*'
     r'|o\s+dos\s+autores'
     r'|\d+[º°ª]?\s+edi[cç][aã]o\b.*'
     r'|sum[aá]rio|resumo|abstract|apresenta[cç][aã]o|introdu[cç][aã]o|agradecimentos|dedicat[oó]ria|ep[ií]grafe'
@@ -1830,36 +1880,56 @@ def _is_pdf_title_noise_line(line: str) -> bool:
     return False
 
 
-def extract_title_candidate_from_pdf_text(text: str) -> str | None:
+def extract_title_candidate_from_pdf_text(text: str, *, rejected_titles: Iterable[str] = ()) -> str | None:
     """Extract a conservative work-title candidate from the opening text of a PDF."""
-    raw_lines = [re.sub(r'\s+', ' ', line).strip() for line in str(text or '').splitlines()]
-    lines = [line for line in raw_lines if line]
-    if not lines:
-        return None
+    rejected_norm = {
+        normalize_title_for_header_check(value)
+        for value in rejected_titles
+        if normalize_title_for_header_check(value)
+    }
 
-    for idx, line in enumerate(lines[:30]):
-        if _is_pdf_title_noise_line(line):
+    for page_text in str(text or '').split('\x0c'):
+        raw_lines = [re.sub(r'\s+', ' ', line).strip() for line in page_text.splitlines()]
+        lines = [line for line in raw_lines if line]
+        if not lines:
             continue
-        # Skip probable single author-name lines in ALL CAPS right before a longer title
-        parts = [line]
-        for next_line in lines[idx + 1 : idx + 3]:
-            if _is_pdf_title_noise_line(next_line):
-                break
-            if len(" ".join(parts)) + 1 + len(next_line) > CANONICAL_TITLE_MAX_BYTES:
-                break
-            if parts[-1].endswith(('.', '?', '!')) or next_line.startswith(('•', '-', '–', '“', '"')):
-                break
-            parts.append(next_line)
-        candidate = sanitize_filename_component(" ".join(parts), CANONICAL_TITLE_MAX_BYTES)
-        if candidate and is_meaningful_original_title(candidate):
-            return candidate
+
+        for idx, line in enumerate(lines[:30]):
+            if _is_pdf_title_noise_line(line):
+                continue
+            if normalize_title_for_header_check(line) in rejected_norm:
+                continue
+            parts = [line]
+            for next_line in lines[idx + 1 : idx + 3]:
+                if _is_pdf_title_noise_line(next_line):
+                    break
+                if normalize_title_for_header_check(next_line) in rejected_norm:
+                    break
+                if len(" ".join(parts)) + 1 + len(next_line) > CANONICAL_TITLE_MAX_BYTES:
+                    break
+                if parts[-1].endswith(('.', '?', '!')) or next_line.startswith(('•', '-', '–', '“', '"')):
+                    break
+                parts.append(next_line)
+            candidate = sanitize_filename_component(" ".join(parts), CANONICAL_TITLE_MAX_BYTES)
+            if (
+                candidate
+                and normalize_title_for_header_check(candidate) not in rejected_norm
+                and is_meaningful_original_title(candidate)
+            ):
+                return candidate
     return None
 
 
-def extract_title_candidate_from_pdf(pdf_path: str) -> tuple[str | None, str]:
+def extract_title_candidate_from_pdf(pdf_path: str, *, rejected_titles: Iterable[str] = ()) -> tuple[str | None, str]:
     """Return (candidate_title, source) from local PDF metadata or opening page text."""
     if not pdf_path or not os.path.exists(pdf_path):
         return None, ""
+
+    rejected_norm = {
+        normalize_title_for_header_check(value)
+        for value in rejected_titles
+        if normalize_title_for_header_check(value)
+    }
 
     pdfinfo_bin = shutil.which("pdfinfo")
     if pdfinfo_bin:
@@ -1879,6 +1949,7 @@ def extract_title_candidate_from_pdf(pdf_path: str) -> tuple[str | None, str]:
                         if (
                             cleaned
                             and not PDF_METADATA_JUNK_RE.match(cleaned)
+                            and normalize_title_for_header_check(cleaned) not in rejected_norm
                             and is_meaningful_original_title(cleaned)
                         ):
                             return cleaned, "pdf_metadata"
@@ -1896,7 +1967,10 @@ def extract_title_candidate_from_pdf(pdf_path: str) -> tuple[str | None, str]:
                 check=False,
             )
             if extracted.returncode == 0:
-                candidate = extract_title_candidate_from_pdf_text(extracted.stdout)
+                candidate = extract_title_candidate_from_pdf_text(
+                    extracted.stdout,
+                    rejected_titles=rejected_titles,
+                )
                 if candidate:
                     return candidate, "pdf_first_page"
         except Exception as exc:
@@ -1909,9 +1983,9 @@ def plan_institutional_title_repairs(
     attachments: list[dict],
     parent_items_by_key: dict[str, dict],
     *,
-    include_pdf_fallback: bool = False,
+    include_pdf_fallback: bool = True,
 ) -> list[dict]:
-    """Plan retroactive title repairs for parent items with unverified institutional/header titles."""
+    """Plan retroactive title repairs for parent items with unverified institutional/header, empty, or creator-name titles."""
     attachments_by_parent: dict[str, list[dict]] = {}
     for item in attachments:
         data = item.get('data', {})
@@ -1921,12 +1995,11 @@ def plan_institutional_title_repairs(
 
     repairs: list[dict] = []
     for parent_key, parent_item in parent_items_by_key.items():
-        if has_strong_bibliographic_metadata(parent_item):
+        if not is_unverified_bad_parent_title(parent_item):
             continue
         parent_data = parent_item.get('data', parent_item)
         old_title = str(parent_data.get('title') or '').strip()
-        if not is_institutional_header_title(old_title):
-            continue
+        rejected_titles = parent_creator_names(parent_item) + ([old_title] if old_title else [])
 
         parent_attachments = attachments_by_parent.get(parent_key, [])
         chosen_title = ""
@@ -1957,7 +2030,10 @@ def plan_institutional_title_repairs(
                     local_path = get_latest_pdf_path(key_dir) if key_dir else None
                 if not local_path or not os.path.exists(local_path):
                     continue
-                candidate, source = extract_title_candidate_from_pdf(local_path)
+                candidate, source = extract_title_candidate_from_pdf(
+                    local_path,
+                    rejected_titles=rejected_titles,
+                )
                 if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
                     chosen_title = candidate
                     chosen_source = source
@@ -1984,7 +2060,7 @@ def repair_institutional_parent_titles(
     stats: dict,
     *,
     apply: bool = True,
-    include_pdf_fallback: bool = False,
+    include_pdf_fallback: bool = True,
 ) -> list[dict]:
     """Repair existing parent items whose titles were scraped from institutional/header lines."""
     stats.setdefault('repaired_institutional_titles', 0)
@@ -2850,36 +2926,6 @@ def record_current_review_duplicate(stats: dict, item_key: str) -> None:
         stats.setdefault('current_review_duplicate_keys', set()).add(item_key)
 
 
-def remove_review_tag_from_item(
-    zot: zotero.Zotero,
-    item_key: str,
-    item: dict | None = None,
-    tag_name: str = REVIEW_DUPLICATE_TAG,
-) -> bool:
-    """Remove a tag de revisão quando o item deixou de bater como duplicado."""
-    if not item_key:
-        return False
-    try:
-        current_item = item if item and item.get("data") else zot.item(item_key)
-        item_data = dict(current_item.get("data") or current_item)
-        tags = list(item_data.get("tags") or [])
-        kept_tags = [
-            tag for tag in tags
-            if not (isinstance(tag, dict) and tag.get("tag") == tag_name)
-        ]
-        if len(kept_tags) == len(tags):
-            return False
-        item_data["tags"] = kept_tags
-        zot.update_item(sanitize_zotero_update_payload(item_data))
-        if item is not None:
-            item.setdefault("data", {})["tags"] = kept_tags
-        logging.info("[TAG] Item %s deixou de bater como duplicado; tag '%s' removida.", item_key, tag_name)
-        return True
-    except Exception as exc:
-        logging.warning("[TAG] Falha ao remover tag de revisão do item %s: %s", item_key, exc)
-        return False
-
-
 def clear_stale_review_duplicate_tags(
     zot: zotero.Zotero,
     parent_index: list[dict],
@@ -3336,8 +3382,18 @@ class ZoteroLibraryCache:
         )
         return view if read_only else copy.deepcopy(view)
 
-    def bibliographic_items(self, read_only: bool = False) -> list[dict]:
-        """Itens top-level não-anexo com título, do mais recente ao mais antigo."""
+    def bibliographic_items(self, read_only: bool = False, *, include_untitled: bool = False) -> list[dict]:
+        """Itens top-level não-anexo (com título por padrão), do mais recente ao mais antigo."""
+        if include_untitled:
+            view = self._get_view(
+                "bibliographic_items_with_untitled",
+                lambda: [
+                    item for item in self.items.values()
+                    if not (item.get("data") or {}).get("parentItem")
+                    and (item.get("data") or {}).get("itemType") not in ("attachment", "note", "annotation")
+                ],
+            )
+            return view if read_only else copy.deepcopy(view)
         view = self._get_view(
             "bibliographic_items",
             lambda: [
@@ -3516,7 +3572,12 @@ def collect_all_attachments(
     return index_attachment_items(items, stats)
 
 
-def collect_all_bibliographic_items_full(zot: zotero.Zotero, stats: dict) -> list[dict]:
+def collect_all_bibliographic_items_full(
+    zot: zotero.Zotero,
+    stats: dict,
+    *,
+    include_untitled: bool = False,
+) -> list[dict]:
     """Lista itens bibliográficos top-level paginando a API, sem snapshot."""
     page_size = 100
     start = 0
@@ -3542,9 +3603,9 @@ def collect_all_bibliographic_items_full(zot: zotero.Zotero, stats: dict) -> lis
         logging.debug("[BIB] Página recebida. start=%d | itens=%d.", start, len(items))
         for item in items:
             data = item.get('data', {})
-            if data.get('itemType') == 'attachment':
+            if data.get('itemType') in ('attachment', 'note', 'annotation'):
                 continue
-            if data.get('title'):
+            if include_untitled or data.get('title'):
                 all_items.append(item)
 
         if len(items) < page_size:
@@ -3559,6 +3620,8 @@ def collect_all_bibliographic_items(
     stats: dict,
     refresh: bool = True,
     read_only: bool = False,
+    *,
+    include_untitled: bool = False,
 ) -> list[dict]:
     """Itens bibliográficos top-level, a partir do snapshot incremental, para evitar anexos soltos duplicadores."""
     try:
@@ -3570,12 +3633,18 @@ def collect_all_bibliographic_items(
         )
         if refresh or not has_snapshot:
             cache.refresh()
-        all_items = cache.bibliographic_items(read_only=read_only)
+        if include_untitled:
+            try:
+                all_items = cache.bibliographic_items(read_only=read_only, include_untitled=True)
+            except TypeError:
+                all_items = cache.bibliographic_items(read_only=read_only)
+        else:
+            all_items = cache.bibliographic_items(read_only=read_only)
         stats['library_fetch_mode'] = cache.last_mode
     except Exception as exc:
         logging.warning("[SNAPSHOT] Snapshot indisponível (%s); usando listagem completa de itens.", exc)
         stats['library_fetch_mode'] = 'fallback'
-        all_items = collect_all_bibliographic_items_full(zot, stats)
+        all_items = collect_all_bibliographic_items_full(zot, stats, include_untitled=include_untitled)
 
     stats['zotero_bibliographic_scanned'] = len(all_items)
     logging.info("[BIB] Itens bibliográficos: %d.", len(all_items))
@@ -4632,20 +4701,6 @@ def execute_empty_drive_folders_cleanup(
             removed += 1
 
     return removed, skipped
-
-
-def cleanup_empty_drive_folders(
-    zot: zotero.Zotero,
-    target_folder: str,
-    dry_run: bool,
-) -> tuple[int, int]:
-    """Remove pastas duplicadas vazias e pastas órfãs vazias do drive.
-
-    Retorna (removed_ok, skipped).
-    """
-    plan = plan_empty_drive_folders_cleanup(zot, target_folder)
-    print_empty_drive_folders_plan(plan, dry_run=dry_run)
-    return execute_empty_drive_folders_cleanup(plan, dry_run=dry_run)
 
 
 def run_duplicate_cleanup_mode(execute: bool) -> None:
@@ -7139,15 +7194,11 @@ def reconcile_post_recognition_institutional_title(
     parent_item: dict | None = None,
     attachment_item: dict | None = None,
 ) -> tuple[bool, str]:
-    """Restore original title when Zotero metadata recognition replaced it with an institutional header."""
+    """Restore original or PDF title when Zotero metadata recognition left an institutional, empty, or creator-name title."""
     if not zot or not parent_key or not original_filename:
         return False, original_filename
 
     original_title = Path(canonical_duplicate_filename(os.path.basename(original_filename))).stem.strip()
-    if not is_meaningful_original_title(original_title):
-        return False, original_filename
-    if recognized_parent_title and not is_institutional_header_title(recognized_parent_title):
-        return False, original_filename
 
     if parent_item is None:
         try:
@@ -7156,12 +7207,46 @@ def reconcile_post_recognition_institutional_title(
             logging.warning("[DESKTOP] Falha ao consultar item pai %s para validar título: %s", parent_key, exc)
             return False, original_filename
 
-    if not should_preserve_original_title_over_parent(parent_item, original_title):
+    if not is_unverified_bad_parent_title(parent_item):
         return False, original_filename
 
     parent_data = dict(parent_item.get('data', parent_item))
     previous_title = str(parent_data.get('title') or '').strip()
-    parent_data['title'] = original_title
+
+    replacement_title = ""
+    if should_preserve_original_title_over_parent(parent_item, original_title):
+        replacement_title = original_title
+    elif attachment_key:
+        if attachment_item is None:
+            try:
+                attachment_item = zot.item(attachment_key)
+            except Exception as exc:
+                logging.warning("[DESKTOP] Falha ao consultar anexo %s após reconhecimento sem título válido: %s", attachment_key, exc)
+                attachment_item = None
+        if attachment_item is not None:
+            att_data = attachment_item.get('data', {})
+            if att_data.get('linkMode') == 'linked_file':
+                local_path = get_attachment_file_path(attachment_item)
+            else:
+                key_dir = resolve_local_storage_key_dir(attachment_key)
+                local_path = get_latest_pdf_path(key_dir) if key_dir else None
+            if local_path and os.path.exists(local_path):
+                rejected_titles = (
+                    parent_creator_names(parent_item)
+                    + ([previous_title] if previous_title else [])
+                    + ([original_title] if original_title else [])
+                )
+                candidate, _source = extract_title_candidate_from_pdf(
+                    local_path,
+                    rejected_titles=rejected_titles,
+                )
+                if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
+                    replacement_title = candidate
+
+    if not replacement_title:
+        return False, original_filename
+
+    parent_data['title'] = replacement_title
     try:
         zot.update_item(sanitize_zotero_update_payload(parent_data))
         parent_item['data'] = parent_data
@@ -7196,10 +7281,10 @@ def reconcile_post_recognition_institutional_title(
                         update_zotero_attachment_filename(zot, attachment_key, restored_name, attachment_item)
 
     logging.info(
-        "[DESKTOP] Título original restaurado em %s após reconhecimento institucional ('%s' -> '%s').",
+        "[DESKTOP] Título original restaurado em %s após reconhecimento inválido ('%s' -> '%s').",
         parent_key,
         previous_title,
-        original_title,
+        replacement_title,
     )
     return True, restored_name
 
@@ -7738,18 +7823,6 @@ def _resolve_web_cache_source_with_size(
     if not key_dir:
         return None, None
     return _get_latest_pdf_with_size(key_dir)
-
-
-def get_web_cache_source_path(item: dict) -> str | None:
-    """Resolve somente uma cópia local já existente dentro dos diretórios permitidos."""
-    local_copy_root = _resolve_confined_root(LOCAL_COPY_DIR)
-    target_folder_root = _resolve_confined_root(TARGET_FOLDER)
-    local_path, _ = _resolve_web_cache_source_with_size(
-        item,
-        local_copy_root=local_copy_root,
-        target_folder_root=target_folder_root,
-    )
-    return local_path
 
 
 def build_web_cache_candidates(
@@ -12230,13 +12303,31 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             stage="Falha ao coletar itens bibliográficos",
         ) from e
 
+    missing_parent_keys = {
+        att.get('data', {}).get('parentItem')
+        for att in all_attachments
+        if attachment_is_pdf(att)
+        and att.get('data', {}).get('parentItem')
+        and att.get('data', {}).get('parentItem') not in parent_items_by_key
+    }
+    if missing_parent_keys:
+        try:
+            cache = get_library_cache(zot)
+            all_parents = cache.bibliographic_items(read_only=False, include_untitled=True)
+            for candidate_parent in all_parents:
+                pkey = candidate_parent.get('key') or candidate_parent.get('data', {}).get('key')
+                if pkey in missing_parent_keys and pkey not in parent_items_by_key:
+                    parent_items_by_key[pkey] = candidate_parent
+        except Exception as exc:
+            logging.debug("[TITULO-REPARO] Não foi possível consultar pais sem título no cache: %s", exc)
+
     repaired_titles = repair_institutional_parent_titles(
         zot,
         all_attachments,
         parent_items_by_key,
         stats,
         apply=True,
-        include_pdf_fallback=False,
+        include_pdf_fallback=True,
     )
     if repaired_titles:
         snapshot_dirty = True
@@ -13331,7 +13422,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def run_repair_titles_mode(dry_run: bool = True) -> int:
-    """Detecta e repara retroativamente títulos institucionais/colofões na biblioteca Zotero."""
+    """Detecta e repara retroativamente títulos institucionais/colofões, vazios ou iguais ao autor na biblioteca Zotero."""
     load_config()
     missing = check_environment_requirements(require_target=False)
     if missing:
@@ -13341,7 +13432,12 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
     zot = connect_zotero_client(require_target=False)
     stats: dict = {}
     all_attachments, _, _ = collect_all_attachments(zot, stats, read_only=True, include_indexes=False)
-    bibliographic_items = collect_all_bibliographic_items(zot, stats, read_only=True)
+    bibliographic_items = collect_all_bibliographic_items(
+        zot,
+        stats,
+        read_only=True,
+        include_untitled=True,
+    )
     parent_items_by_key = build_item_by_key(bibliographic_items)
 
     planned = repair_institutional_parent_titles(
