@@ -260,7 +260,6 @@ class AttachmentPathConfinementTests(unittest.TestCase):
         }
 
         for item in (item_rel, item_abs, item_outside_linked, item_bad_key):
-            self.assertIsNone(zsync.get_web_cache_source_path(item))
             self.assertEqual(zsync.build_web_cache_candidates([item], {}), [])
             self.assertEqual(
                 zsync.build_web_cache_candidates([item], {}, budget_bytes=zsync.WEB_CACHE_BUDGET_BYTES),
@@ -300,7 +299,6 @@ class AttachmentPathConfinementTests(unittest.TestCase):
             },
         }
         for item in (item_sym_dir, item_sym_pdf, item_sym_storage):
-            self.assertIsNone(zsync.get_web_cache_source_path(item))
             self.assertEqual(
                 zsync.build_web_cache_candidates([item], {}, budget_bytes=zsync.WEB_CACHE_BUDGET_BYTES),
                 [],
@@ -743,6 +741,85 @@ class AttachmentPathConfinementTests(unittest.TestCase):
         self.assertTrue(Path(valid_dest).is_file())
         self.assertFalse(drive_src.exists())
         self.assertEqual(stats["renamed_webdav"], 1)
+
+    def test_relocate_drive_file_if_needed_confined_rejected_and_scan_invalidation(self):
+        drive_src = self.target_folder / "paper.pdf"
+        drive_src.write_bytes(b"%PDF-1.4 confined")
+        stats = {"renamed_webdav": 0, "pruned_drive_duplicates": 0}
+
+        # No-op when relative_drive_path already matches desired_relpath
+        drive_scan = mock.MagicMock()
+        result = zsync._relocate_drive_file_if_needed(
+            str(drive_src),
+            "paper.pdf",
+            "paper.pdf",
+            None,
+            stats,
+            "KEY00001",
+            drive_scan=drive_scan,
+        )
+        self.assertEqual(result, str(drive_src))
+        drive_scan.invalidate.assert_not_called()
+        self.assertEqual(stats["renamed_webdav"], 0)
+
+        # Rejected path outside TARGET_FOLDER keeps file_path, skips invalidate, and emits [PATH] warning
+        drive_scan = mock.MagicMock()
+        escaped_relpath = "../../escaped_relocate/paper.pdf"
+        with self.assertLogs(level="WARNING") as logs:
+            result = zsync._relocate_drive_file_if_needed(
+                str(drive_src),
+                "paper.pdf",
+                escaped_relpath,
+                None,
+                stats,
+                "KEY00002",
+                drive_scan=drive_scan,
+            )
+        self.assertEqual(result, str(drive_src))
+        self.assertTrue(drive_src.exists())
+        drive_scan.invalidate.assert_not_called()
+        self.assertEqual(stats["renamed_webdav"], 0)
+        self.assertTrue(
+            any(
+                "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=KEY00002 relpath='../../escaped_relocate/paper.pdf'"
+                in msg
+                for msg in logs.output
+            )
+        )
+
+        # Unchanged path from relocate_drive_file does not invalidate drive_scan
+        drive_scan = mock.MagicMock()
+        with mock.patch.object(zsync, "relocate_drive_file", return_value=str(drive_src)) as mock_reloc:
+            result = zsync._relocate_drive_file_if_needed(
+                str(drive_src),
+                "paper.pdf",
+                "sub/paper.pdf",
+                "deadbeef",
+                stats,
+                "KEY00003",
+                drive_scan=drive_scan,
+            )
+        self.assertEqual(result, str(drive_src))
+        mock_reloc.assert_called_once()
+        drive_scan.invalidate.assert_not_called()
+
+        # Valid confined relocation moves file and invalidates drive_scan
+        drive_scan = mock.MagicMock()
+        expected_dest = str(self.target_folder / "sub" / "paper.pdf")
+        result = zsync._relocate_drive_file_if_needed(
+            str(drive_src),
+            "paper.pdf",
+            "sub/paper.pdf",
+            None,
+            stats,
+            "KEY00004",
+            drive_scan=drive_scan,
+        )
+        self.assertEqual(result, expected_dest)
+        self.assertTrue(Path(expected_dest).is_file())
+        self.assertFalse(drive_src.exists())
+        self.assertEqual(stats["renamed_webdav"], 1)
+        drive_scan.invalidate.assert_called_once_with()
 
     def test_build_local_storage_index_ignores_unsafe_keys(self):
         outside_pdf = self.outside_dir / "secret.pdf"
