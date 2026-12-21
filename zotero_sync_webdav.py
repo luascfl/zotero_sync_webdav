@@ -1063,11 +1063,6 @@ def update_pending_import_queue_files(pending: list[str]) -> None:
             for item in pending:
                 fh.write(f"- {item}\n")
         Path(PENDING_IMPORTS_LOG_DATE_FILE).write_text(today, encoding="utf-8")
-        send_desktop_notification(
-            PENDING_QUEUE_NOTIFICATION_SUMMARY,
-            build_pending_queue_notification_body(len(pending)),
-            icon="zotero",
-        )
     except Exception as exc:
         logging.warning("[FILA] Erro ao atualizar lista de pendentes: %s", exc)
 
@@ -1203,6 +1198,33 @@ def record_sync_error(stats: dict, message: str) -> None:
     stats["last_error"] = message
 
 
+def has_noteworthy_sync_activity(
+    stats: dict,
+    outcome: SyncOutcome | None = None,
+) -> bool:
+    """Retorna se a execução teve mudanças, pendências, revisões ou falhas que justifiquem alerta."""
+    resolved_outcome = outcome or derive_sync_outcome(stats)
+    if resolved_outcome.terminal_state == "failed":
+        return True
+    if int(stats.get("errors", 0) or 0) > 0:
+        return True
+    if len(stats.get("pending_desktop_imports", []) or []) > 0:
+        return True
+    noteworthy_counters = (
+        "added",
+        "updated_content",
+        "renamed_webdav",
+        "renamed_local",
+        "downloaded_zotero",
+        "materialized_drive",
+        "pending",
+        "review_tags_applied",
+        "blocked_duplicate_risk",
+        "auto_duplicate_cleanup_skipped",
+    )
+    return any(int(stats.get(key, 0) or 0) > 0 for key in noteworthy_counters)
+
+
 def build_completion_notification_body(
     stats: dict,
     log_path: str | None,
@@ -1231,6 +1253,8 @@ def build_completion_notification_body(
         int(stats.get('auto_duplicate_cleanup_skipped', 0) or 0),
     )
     body = " • ".join(body_parts)
+    if pending_count > 0:
+        body += f"\n{build_pending_queue_notification_body(pending_count)}"
     if review_count > 0:
         body += (
             f"\nRevisar duplicatas: {review_count}. "
@@ -1285,6 +1309,7 @@ def finalize_execution(
     notify_completion: bool = True,
     terminal_state: str | None = None,
     outcome: SyncOutcome | None = None,
+    notify_when_idle: bool = False,
 ) -> SyncOutcome:
     """Atualiza o log diário e dispara a notificação."""
     global _HEADLESS_ZOTERO_PROC
@@ -1322,7 +1347,9 @@ def finalize_execution(
         except OSError as exc:
             logging.warning("[LOG] Não foi possível gravar o resumo no log diário: %s", exc)
 
-    if notify_completion:
+    if notify_completion and (
+        notify_when_idle or has_noteworthy_sync_activity(stats, outcome=resolved_outcome)
+    ):
         send_completion_notification(stats, LOG_FILE_PATH, outcome=resolved_outcome)
 
     return resolved_outcome
@@ -12030,21 +12057,28 @@ def run_sync_mode(notification_policy: dict | None = None):
     # 0. Preflight
     pf_errors = preflight_checks()
     if pf_errors:
-        publish_sync_status(
-            {
-                "errors": len(pf_errors),
-                "last_error": pf_errors[0],
-            },
-            "failed",
-            "Pré-requisitos indisponíveis",
-            datetime.now(UTC).isoformat(),
-        )
         for e in pf_errors:
             log_event("ZSW-SYS-002", "%s", e, subject=str(e), in_stats=True)
-        print("❌ Preflight falhou:")
-        for e in pf_errors:
-            print(f"  - {e}")
-        sys.exit(1)
+        pf_summary = "❌ Preflight falhou:\n" + "\n".join(f"  - {e}" for e in pf_errors)
+        print(pf_summary)
+        pf_stats = {
+            "errors": len(pf_errors),
+            "last_error": pf_errors[0],
+        }
+        pf_outcome = SyncOutcome(
+            terminal_state="failed",
+            exit_code=1,
+            stage="Pré-requisitos indisponíveis",
+            error_message=pf_errors[0],
+            notification_urgency="critical",
+        )
+        finalize_execution(
+            pf_stats,
+            pf_summary,
+            notify_completion=True,
+            outcome=pf_outcome,
+        )
+        sys.exit(pf_outcome.exit_code)
     
     print("Iniciando o sincronizador Zotero/WebDAV (v2.0)")
     stats = {
@@ -12130,11 +12164,13 @@ def run_sync_mode(notification_policy: dict | None = None):
         bool(notification_policy.get("completion", True))
         or outcome.terminal_state == "failed"
     )
+    notify_when_idle = bool(notification_policy.get("verbose_completion", False))
     finalize_execution(
         stats,
         summary,
         notify_completion=notify_completion,
         outcome=outcome,
+        notify_when_idle=notify_when_idle,
     )
     if outcome.exit_code != 0:
         sys.exit(outcome.exit_code)
