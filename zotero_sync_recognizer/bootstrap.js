@@ -1242,6 +1242,45 @@ function hasAttentionCounts(counts) {
 	return ATTENTION_METRIC_KEYS.some((key) => Number(counts[key] || 0) > 0);
 }
 
+async function openDuplicateReviewInZotero() {
+	let mainWin = (typeof Zotero != "undefined" && Zotero && typeof Zotero.getMainWindow == "function")
+		? Zotero.getMainWindow()
+		: null;
+	let pane = mainWin && mainWin.ZoteroPane;
+	if (
+		!pane ||
+		(typeof pane.selectItems != "function" && typeof pane.selectItem != "function")
+	) {
+		return { ok: false, reason: "pane-unavailable", count: 0 };
+	}
+	if (typeof Zotero.Search != "function" || !Zotero.Libraries) {
+		return { ok: false, reason: "search-unavailable", count: 0 };
+	}
+	try {
+		let search = new Zotero.Search();
+		search.libraryID = Zotero.Libraries.userLibraryID;
+		search.addCondition("tag", "is", REVIEW_DUPLICATE_TAG);
+		let foundIDs = await search.search();
+		let itemIDs = Array.isArray(foundIDs)
+			? foundIDs.filter((id) => id !== null && id !== undefined)
+			: [];
+		if (!itemIDs.length) {
+			return { ok: false, reason: "not-found", count: 0 };
+		}
+		if (typeof mainWin.focus == "function") {
+			mainWin.focus();
+		}
+		await revealItems(itemIDs.map((id) => ({ id })));
+		return { ok: true, count: itemIDs.length, itemIDs };
+	}
+	catch (e) {
+		if (typeof Zotero != "undefined" && Zotero && typeof Zotero.logError == "function") {
+			Zotero.logError(e);
+		}
+		return { ok: false, reason: "error", count: 0 };
+	}
+}
+
 function buildCompletedWarningGuidance(counts) {
 	if (!hasAttentionCounts(counts)) {
 		return null;
@@ -1263,13 +1302,13 @@ function buildCompletedWarningGuidance(counts) {
 				? " (1 bloqueio)"
 				: " (" + duplicateBlocks + " bloqueios)";
 		}
-		parts.push(reviewText + ". No Zotero, pesquise a tag '" + REVIEW_DUPLICATE_TAG + "'.");
+		parts.push(reviewText + ". Clique em 'Revisar duplicatas' para selecionar esses itens no Zotero.");
 	}
 	else if (duplicateBlocks > 0) {
 		let blockText = duplicateBlocks == 1
 			? "1 bloqueio de duplicata exige atenção."
 			: duplicateBlocks + " bloqueios de duplicata exigem atenção.";
-		parts.push(blockText + " No Zotero, pesquise a tag '" + REVIEW_DUPLICATE_TAG + "'.");
+		parts.push(blockText + " Clique em 'Revisar duplicatas' para selecionar os itens marcados no Zotero.");
 	}
 	else if (duplicateGroups > 0) {
 		parts.push(
@@ -1804,10 +1843,42 @@ function clearAlertBoxWithoutSnapshot(statusState) {
 	);
 }
 
+function showTransientNotice(statusState, noticeSpec, triggerButton = null, nowMs = Date.now()) {
+	if (!statusState) {
+		return null;
+	}
+	let notice = setTransientNotice(statusState, noticeSpec);
+	statusState.lastNoticeTriggerButton = triggerButton || null;
+	scheduleStatusPolling(statusState, STATUS_POLL_INTERVAL_MS);
+	if (statusState.lastSnapshot) {
+		renderStatusWindow(statusState, statusState.lastSnapshot, nowMs);
+	}
+	else if (notice) {
+		statusState.lastRenderKey = null;
+		statusState.alertBox.hidden = false;
+		statusState.alertBox.className = notice.tone == "error"
+			? "status-alert is-error"
+			: "status-alert is-warning";
+		statusState.alertTitle.textContent = notice.title;
+		statusState.alertHelper.textContent = notice.helper;
+		if (statusState.alertDismissButton) {
+			statusState.alertDismissButton.hidden = false;
+		}
+		statusState.lastAlertAnnouncement = updateLiveRegion(
+			statusState.alertLiveRegion,
+			statusState.lastAlertAnnouncement,
+			[notice.title, notice.helper].filter(Boolean).join(" ")
+		);
+	}
+	return notice;
+}
+
 function dismissTransientNotice(statusState, nowMs = Date.now()) {
 	if (!statusState) {
 		return;
 	}
+	let preferredFocus = statusState.lastNoticeTriggerButton || null;
+	statusState.lastNoticeTriggerButton = null;
 	setTransientNotice(statusState, null);
 	if (statusState.lastSnapshot) {
 		renderStatusWindow(statusState, statusState.lastSnapshot, nowMs);
@@ -1815,22 +1886,22 @@ function dismissTransientNotice(statusState, nowMs = Date.now()) {
 	else {
 		clearAlertBoxWithoutSnapshot(statusState);
 	}
+	let focusCandidates = [
+		preferredFocus,
+		statusState.openLogButton,
+		statusState.refreshButton,
+	];
 	let focusTarget = null;
-	if (
-		statusState.openLogButton &&
-		!statusState.openLogButton.disabled &&
-		!statusState.openLogButton.hidden &&
-		typeof statusState.openLogButton.focus == "function"
-	) {
-		focusTarget = statusState.openLogButton;
-	}
-	else if (
-		statusState.refreshButton &&
-		!statusState.refreshButton.disabled &&
-		!statusState.refreshButton.hidden &&
-		typeof statusState.refreshButton.focus == "function"
-	) {
-		focusTarget = statusState.refreshButton;
+	for (let candidate of focusCandidates) {
+		if (
+			candidate &&
+			!candidate.disabled &&
+			!candidate.hidden &&
+			typeof candidate.focus == "function"
+		) {
+			focusTarget = candidate;
+			break;
+		}
 	}
 	if (focusTarget) {
 		focusTarget.focus();
@@ -1927,17 +1998,17 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		}
 	}
 
+	let addedCount = unavailable ? 0 : Number(counts.added || 0);
+	let existingCount = unavailable ? 0 : Number(counts.existing || 0);
+	let pendingCount = unavailable ? 0 : Number(counts.pending || 0);
+	let pendingImportsCount = unavailable ? 0 : Number(counts.pendingImports || 0);
+	let errorsCount = unavailable ? 0 : Number(counts.errors || 0);
+	let duplicateBlocksCount = unavailable ? 0 : Number(counts.duplicateBlocks || 0);
+	let duplicateReviewCount = unavailable ? 0 : Number(counts.duplicateReview || 0);
+	let duplicateGroupsCount = unavailable ? 0 : Number(counts.duplicateGroups || 0);
+
 	statusState.summarySection.hidden = unavailable;
 	if (!unavailable) {
-		let addedCount = Number(counts.added || 0);
-		let existingCount = Number(counts.existing || 0);
-		let pendingCount = Number(counts.pending || 0);
-		let pendingImportsCount = Number(counts.pendingImports || 0);
-		let errorsCount = Number(counts.errors || 0);
-		let duplicateBlocksCount = Number(counts.duplicateBlocks || 0);
-		let duplicateReviewCount = Number(counts.duplicateReview || 0);
-		let duplicateGroupsCount = Number(counts.duplicateGroups || 0);
-
 		statusState.metrics.added.textContent = String(addedCount);
 		setMetricTone(statusState.metrics.added, null);
 		statusState.metrics.existing.textContent = String(existingCount);
@@ -2018,9 +2089,20 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 
 	statusState.readonlyNote.hidden = !unavailable;
 	statusState.updated.textContent = "Atualizado: " + formatTimestamp(snapshot.updatedAt || snapshot.completedAt);
+	let hasDuplicateReview = !unavailable && (duplicateReviewCount > 0 || duplicateBlocksCount > 0);
+	let urgentLogPriority = stale || failed || Boolean(snapshot.lastError);
+	let highlightReviewDuplicates = !urgentLogPriority && hasDuplicateReview;
+	let hasLogDirectedCompletedWarning = snapshot.state == "completed"
+		&& (errorsCount > 0 || pendingCount > 0 || duplicateGroupsCount > 0);
+	let highlightOpenLog = urgentLogPriority || (!highlightReviewDuplicates && hasLogDirectedCompletedWarning);
+	if (statusState.reviewDuplicatesButton) {
+		statusState.reviewDuplicatesButton.hidden = !hasDuplicateReview;
+		statusState.reviewDuplicatesButton.disabled = false;
+		setButtonHighlighted(statusState.reviewDuplicatesButton, highlightReviewDuplicates);
+	}
 	if (statusState.openLogButton) {
 		statusState.openLogButton.disabled = false;
-		setButtonHighlighted(statusState.openLogButton, stale || failed || Boolean(snapshot.lastError));
+		setButtonHighlighted(statusState.openLogButton, highlightOpenLog);
 	}
 
 	let politeMessage = "";
@@ -2288,6 +2370,8 @@ function buildStatusWindow(statusState) {
 	statusState.lastPoliteAnnouncement = "";
 	statusState.lastAlertAnnouncement = "";
 	statusState.transientNotice = null;
+	statusState.lastNoticeTriggerButton = null;
+	statusState.reviewingDuplicates = false;
 	statusState.lastSnapshot = null;
 	statusState.lastRenderKey = null;
 	statusState.snapshotCache = { raw: null, snapshot: null };
@@ -2306,32 +2390,19 @@ function buildStatusWindow(statusState) {
 		let outcome = openSyncLog();
 		let nowMs = Date.now();
 		if (!outcome.ok) {
-			let notice = setTransientNotice(statusState, {
-				tone: "warning",
-				title: "Log diário indisponível.",
-				helper: "O arquivo de log e a pasta de logs ainda não existem neste computador.",
-			});
-			scheduleStatusPolling(statusState, STATUS_POLL_INTERVAL_MS);
-			if (statusState.lastSnapshot) {
-				renderStatusWindow(statusState, statusState.lastSnapshot, nowMs);
-			}
-			else if (notice) {
-				statusState.lastRenderKey = null;
-				statusState.alertBox.hidden = false;
-				statusState.alertBox.className = "status-alert is-warning";
-				statusState.alertTitle.textContent = notice.title;
-				statusState.alertHelper.textContent = notice.helper;
-				if (statusState.alertDismissButton) {
-					statusState.alertDismissButton.hidden = false;
-				}
-				statusState.lastAlertAnnouncement = updateLiveRegion(
-					statusState.alertLiveRegion,
-					statusState.lastAlertAnnouncement,
-					[notice.title, notice.helper].filter(Boolean).join(" ")
-				);
-			}
+			showTransientNotice(
+				statusState,
+				{
+					tone: "warning",
+					title: "Log diário indisponível.",
+					helper: "O arquivo de log e a pasta de logs ainda não existem neste computador.",
+				},
+				statusState.openLogButton,
+				nowMs
+			);
 		}
 		else if (statusState.transientNotice) {
+			statusState.lastNoticeTriggerButton = null;
 			setTransientNotice(statusState, null);
 			if (statusState.lastSnapshot) {
 				renderStatusWindow(statusState, statusState.lastSnapshot, nowMs);
@@ -2339,6 +2410,62 @@ function buildStatusWindow(statusState) {
 			else {
 				clearAlertBoxWithoutSnapshot(statusState);
 			}
+		}
+	});
+
+	statusState.reviewDuplicatesButton = appendStatusElement(doc, footerLeft, "button", "Revisar duplicatas", "status-btn");
+	statusState.reviewDuplicatesButton.type = "button";
+	statusState.reviewDuplicatesButton.hidden = true;
+	statusState.reviewDuplicatesButton.addEventListener("click", async () => {
+		if (statusState.reviewingDuplicates) {
+			return;
+		}
+		statusState.reviewingDuplicates = true;
+		try {
+			let outcome = await openDuplicateReviewInZotero();
+			let nowMs = Date.now();
+			if (!outcome.ok) {
+				let noticeSpec = outcome.reason == "not-found"
+					? {
+						tone: "warning",
+						title: "Nenhum item encontrado para revisão de duplicatas.",
+						helper: "Nenhum item na biblioteca local possui a tag '" + REVIEW_DUPLICATE_TAG + "' no momento.",
+					}
+					: {
+						tone: "warning",
+						title: "Não foi possível abrir a revisão de duplicatas no Zotero.",
+						helper: "A janela principal do Zotero não está disponível no momento. Tente novamente com a biblioteca aberta.",
+					};
+				showTransientNotice(
+					statusState,
+					noticeSpec,
+					statusState.reviewDuplicatesButton,
+					nowMs
+				);
+			}
+			else {
+				if (statusState.transientNotice) {
+					statusState.lastNoticeTriggerButton = null;
+					setTransientNotice(statusState, null);
+					if (statusState.lastSnapshot) {
+						renderStatusWindow(statusState, statusState.lastSnapshot, nowMs);
+					}
+					else {
+						clearAlertBoxWithoutSnapshot(statusState);
+					}
+				}
+				let selectedMessage = outcome.count == 1
+					? "1 item selecionado no Zotero para revisão de duplicatas."
+					: outcome.count + " itens selecionados no Zotero para revisão de duplicatas.";
+				statusState.lastPoliteAnnouncement = updateLiveRegion(
+					statusState.statusLiveRegion,
+					statusState.lastPoliteAnnouncement,
+					selectedMessage
+				);
+			}
+		}
+		finally {
+			statusState.reviewingDuplicates = false;
 		}
 	});
 

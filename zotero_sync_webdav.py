@@ -45,6 +45,8 @@ Limites atuais importantes:
   script faz probes e usa timeouts para distinguir lentidão de mount quebrado.
 """
 
+from __future__ import annotations
+
 import copy
 import argparse
 import atexit
@@ -79,9 +81,62 @@ import urllib.request
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PureWindowsPath
+from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import unquote, urlparse, urlsplit
-from pyzotero import zotero, zotero_errors
-from tqdm import tqdm
+
+if TYPE_CHECKING:
+    from pyzotero import zotero
+
+
+def _handle_missing_dependency(package_name: str, exc: ModuleNotFoundError) -> NoReturn:
+    """Informa dependência Python ausente sem traceback opaco e encerra com código 1."""
+    print(
+        f"Erro: dependência Python obrigatória ausente: '{package_name}'. "
+        "Instale as dependências com: python3 -m pip install -r requirements.txt",
+        file=sys.stderr,
+    )
+    raise SystemExit(1) from exc
+
+
+def _require_pyzotero() -> tuple[Any, Any]:
+    """Importa pyzotero sob demanda, preservando compatibilidade com patches em globals()."""
+    _zotero = globals().get("zotero")
+    _zotero_errors = globals().get("zotero_errors")
+    if _zotero is not None and _zotero_errors is not None:
+        return _zotero, _zotero_errors
+    try:
+        from pyzotero import zotero as imported_zotero, zotero_errors as imported_zotero_errors
+    except ModuleNotFoundError as exc:
+        _handle_missing_dependency("pyzotero", exc)
+    if _zotero is None:
+        globals()["zotero"] = imported_zotero
+        _zotero = imported_zotero
+    if _zotero_errors is None:
+        globals()["zotero_errors"] = imported_zotero_errors
+        _zotero_errors = imported_zotero_errors
+    return _zotero, _zotero_errors
+
+
+def _require_tqdm() -> Any:
+    """Importa tqdm sob demanda, preservando compatibilidade com patches em globals()."""
+    _tqdm = globals().get("tqdm")
+    if _tqdm is not None:
+        return _tqdm
+    try:
+        from tqdm import tqdm as imported_tqdm
+    except ModuleNotFoundError as exc:
+        _handle_missing_dependency("tqdm", exc)
+    globals()["tqdm"] = imported_tqdm
+    return imported_tqdm
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("zotero", "zotero_errors"):
+        _zotero, _zotero_errors = _require_pyzotero()
+        return _zotero if name == "zotero" else _zotero_errors
+    if name == "tqdm":
+        return _require_tqdm()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
@@ -190,12 +245,17 @@ WEB_CACHE_UPLOAD_WORKERS_DEFAULT = 4
 WEB_CACHE_UPLOAD_WORKERS_MIN = 1
 WEB_CACHE_UPLOAD_WORKERS_MAX = 8
 WEB_CACHE_UPLOAD_WORKERS = WEB_CACHE_UPLOAD_WORKERS_DEFAULT
+MATERIALIZE_DOWNLOAD_WORKERS_DEFAULT = 4
+MATERIALIZE_DOWNLOAD_WORKERS_MIN = 1
+MATERIALIZE_DOWNLOAD_WORKERS_MAX = 8
+MATERIALIZE_DOWNLOAD_WORKERS = MATERIALIZE_DOWNLOAD_WORKERS_DEFAULT
 
 _config_loaded = False
 
 def load_config() -> None:
     global LIBRARY_ID, LIBRARY_TYPE, API_KEY, TARGET_FOLDER_RAW, TARGET_FOLDER
-    global WEB_CACHE_GROUP_ID, WEB_CACHE_BUDGET_BYTES, WEB_CACHE_UPLOAD_WORKERS, _config_loaded
+    global WEB_CACHE_GROUP_ID, WEB_CACHE_BUDGET_BYTES, WEB_CACHE_UPLOAD_WORKERS
+    global MATERIALIZE_DOWNLOAD_WORKERS, _config_loaded
     if _config_loaded:
         return
     
@@ -221,6 +281,16 @@ def load_config() -> None:
         min(
             WEB_CACHE_UPLOAD_WORKERS_MAX,
             get_env_int("ZOTERO_WEB_CACHE_UPLOAD_WORKERS", WEB_CACHE_UPLOAD_WORKERS_DEFAULT),
+        ),
+    )
+    MATERIALIZE_DOWNLOAD_WORKERS = max(
+        MATERIALIZE_DOWNLOAD_WORKERS_MIN,
+        min(
+            MATERIALIZE_DOWNLOAD_WORKERS_MAX,
+            get_env_int(
+                "ZOTERO_MATERIALIZE_DOWNLOAD_WORKERS",
+                MATERIALIZE_DOWNLOAD_WORKERS_DEFAULT,
+            ),
         ),
     )
     if TARGET_FOLDER_RAW != TARGET_FOLDER:
@@ -1063,11 +1133,6 @@ def update_pending_import_queue_files(pending: list[str]) -> None:
             for item in pending:
                 fh.write(f"- {item}\n")
         Path(PENDING_IMPORTS_LOG_DATE_FILE).write_text(today, encoding="utf-8")
-        send_desktop_notification(
-            PENDING_QUEUE_NOTIFICATION_SUMMARY,
-            build_pending_queue_notification_body(len(pending)),
-            icon="zotero",
-        )
     except Exception as exc:
         logging.warning("[FILA] Erro ao atualizar lista de pendentes: %s", exc)
 
@@ -1203,6 +1268,33 @@ def record_sync_error(stats: dict, message: str) -> None:
     stats["last_error"] = message
 
 
+def has_noteworthy_sync_activity(
+    stats: dict,
+    outcome: SyncOutcome | None = None,
+) -> bool:
+    """Retorna se a execução teve mudanças, pendências, revisões ou falhas que justifiquem alerta."""
+    resolved_outcome = outcome or derive_sync_outcome(stats)
+    if resolved_outcome.terminal_state == "failed":
+        return True
+    if int(stats.get("errors", 0) or 0) > 0:
+        return True
+    if len(stats.get("pending_desktop_imports", []) or []) > 0:
+        return True
+    noteworthy_counters = (
+        "added",
+        "updated_content",
+        "renamed_webdav",
+        "renamed_local",
+        "downloaded_zotero",
+        "materialized_drive",
+        "pending",
+        "review_tags_applied",
+        "blocked_duplicate_risk",
+        "auto_duplicate_cleanup_skipped",
+    )
+    return any(int(stats.get(key, 0) or 0) > 0 for key in noteworthy_counters)
+
+
 def build_completion_notification_body(
     stats: dict,
     log_path: str | None,
@@ -1231,6 +1323,8 @@ def build_completion_notification_body(
         int(stats.get('auto_duplicate_cleanup_skipped', 0) or 0),
     )
     body = " • ".join(body_parts)
+    if pending_count > 0:
+        body += f"\n{build_pending_queue_notification_body(pending_count)}"
     if review_count > 0:
         body += (
             f"\nRevisar duplicatas: {review_count}. "
@@ -1285,6 +1379,7 @@ def finalize_execution(
     notify_completion: bool = True,
     terminal_state: str | None = None,
     outcome: SyncOutcome | None = None,
+    notify_when_idle: bool = False,
 ) -> SyncOutcome:
     """Atualiza o log diário e dispara a notificação."""
     global _HEADLESS_ZOTERO_PROC
@@ -1322,7 +1417,9 @@ def finalize_execution(
         except OSError as exc:
             logging.warning("[LOG] Não foi possível gravar o resumo no log diário: %s", exc)
 
-    if notify_completion:
+    if notify_completion and (
+        notify_when_idle or has_noteworthy_sync_activity(stats, outcome=resolved_outcome)
+    ):
         send_completion_notification(stats, LOG_FILE_PATH, outcome=resolved_outcome)
 
     return resolved_outcome
@@ -1414,15 +1511,19 @@ def resolve_confined_path(
     base_dir: str | os.PathLike[str] | None,
     *parts: str | os.PathLike[str],
     allow_base: bool = False,
+    resolved_base_root: Path | None = None,
 ) -> str | None:
     """Resolve um caminho via Path.resolve() e garante confinamento dentro de base_dir."""
-    if not base_dir:
+    if resolved_base_root is None and not base_dir:
         return None
     try:
-        base_str = str(base_dir).strip()
-        if not base_str or "\x00" in base_str:
-            return None
-        base_root = Path(base_str).expanduser().resolve()
+        if resolved_base_root is not None:
+            base_root = resolved_base_root
+        else:
+            base_str = str(base_dir).strip()
+            if not base_str or "\x00" in base_str:
+                return None
+            base_root = Path(base_str).expanduser().resolve()
         candidate = base_root
         for part in parts:
             if part is None:
@@ -2939,18 +3040,25 @@ def clear_stale_review_duplicate_tags(
     pending: list[dict] = []
     seen_keys: set[str] = set()
     for entry in parent_index:
-        item_key = entry.get('key')
+        if not isinstance(entry, dict):
+            continue
+        item_obj = entry.get('item') if 'item' in entry else entry
+        raw_data = (item_obj or {}).get('data') or item_obj or {}
+        if not isinstance(raw_data, dict):
+            continue
+        item_key = entry.get('key') or (item_obj or {}).get('key') or raw_data.get('key')
         if not item_key or item_key in current_keys or item_key in seen_keys:
             continue
-        item_obj = entry.get('item')
-        item_data = dict((item_obj or {}).get('data') or item_obj or {})
-        tags = list(item_data.get('tags') or [])
+        tags = raw_data.get('tags')
+        if not tags:
+            continue
         kept_tags = [
             tag for tag in tags
             if not (isinstance(tag, dict) and tag.get("tag") == tag_name)
         ]
         if len(kept_tags) == len(tags):
             continue
+        item_data = dict(raw_data)
         item_data['tags'] = kept_tags
         seen_keys.add(item_key)
         pending.append(
@@ -3409,6 +3517,16 @@ class ZoteroLibraryCache:
         )
         return view if read_only else copy.deepcopy(view)
 
+    def bibliographic_parent_index(self, read_only: bool = False) -> list[dict]:
+        """Índice de itens bibliográficos para parent matching, em cache em memória por revisão."""
+        cached = self._views.get("bibliographic_parent_index")
+        if cached is not None and cached[0] == self._revision:
+            view = cached[1]
+        else:
+            view = build_bibliographic_parent_index(self.bibliographic_items(read_only=True))
+            self._views["bibliographic_parent_index"] = (self._revision, view)
+        return view if read_only else copy.deepcopy(view)
+
     def all_items(self, read_only: bool = False) -> list[dict]:
         """Todos os itens do snapshot, sem anotações; por padrão devolve cópias independentes."""
         view = self._get_view("all_items", lambda: list(self.items.values()))
@@ -3653,6 +3771,61 @@ def collect_all_bibliographic_items(
     stats['zotero_bibliographic_scanned'] = len(all_items)
     logging.info("[BIB] Itens bibliográficos: %d.", len(all_items))
     return all_items
+
+
+def collect_bibliographic_parent_index(
+    zot: zotero.Zotero,
+    stats: dict,
+    refresh: bool = True,
+    read_only: bool = False,
+) -> list[dict]:
+    """Índice de itens bibliográficos top-level, a partir da visão em cache por revisão."""
+    try:
+        cache = get_library_cache(zot)
+        has_snapshot = (
+            cache.has_snapshot()
+            if hasattr(cache, "has_snapshot")
+            else bool(getattr(cache, "_loaded", False))
+        )
+        if refresh or not has_snapshot:
+            cache.refresh()
+        parent_index = cache.bibliographic_parent_index(read_only=read_only)
+        stats['library_fetch_mode'] = cache.last_mode
+        return parent_index
+    except Exception as exc:
+        logging.warning("[SNAPSHOT] Snapshot indisponível (%s); usando listagem completa de itens.", exc)
+        stats['library_fetch_mode'] = 'fallback'
+        return build_bibliographic_parent_index(
+            collect_all_bibliographic_items_full(zot, stats)
+        )
+
+
+def _resolve_bibliographic_parent_index(
+    zot: zotero.Zotero,
+    stats: dict,
+    bibliographic_items: list[dict],
+    *,
+    read_only: bool = True,
+) -> list[dict]:
+    """Reusa a visão em cache do índice quando bibliographic_items veio do snapshot ativo."""
+    if stats.get('library_fetch_mode') in {'full', 'incremental', 'unchanged'}:
+        try:
+            cache = get_library_cache(zot)
+            has_snapshot = (
+                cache.has_snapshot()
+                if hasattr(cache, "has_snapshot")
+                else bool(getattr(cache, "_loaded", False))
+            )
+            if has_snapshot and cache.bibliographic_items(read_only=True) is bibliographic_items:
+                return collect_bibliographic_parent_index(
+                    zot,
+                    stats,
+                    refresh=False,
+                    read_only=read_only,
+                )
+        except Exception:
+            pass
+    return build_bibliographic_parent_index(bibliographic_items)
 
 
 def extract_pdf_content_preview(key: str, filename: str, max_lines: int = 5) -> str:
@@ -3954,7 +4127,12 @@ def run_safe_bibliographic_duplicate_cleanup(
             refresh=refresh,
             read_only=True,
         )
-        parent_index = build_bibliographic_parent_index(bibliographic_items)
+        parent_index = _resolve_bibliographic_parent_index(
+            zot,
+            stats,
+            bibliographic_items,
+            read_only=True,
+        )
     except Exception as exc:
         stats['errors'] += 1
         logging.error("[DUP-BIB] Falha ao coletar itens bibliográficos para limpeza automática: %s", exc)
@@ -4316,7 +4494,8 @@ def connect_zotero_client(require_target: bool = True) -> zotero.Zotero:
     `require_target=False` dispensa a pasta do drive, para modos que só usam a API.
     """
     check_environment_requirements(require_target=require_target)
-    client = zotero.Zotero(
+    _zotero, _ = _require_pyzotero()
+    client = _zotero.Zotero(
         LIBRARY_ID,
         LIBRARY_TYPE,
         API_KEY,
@@ -6208,7 +6387,13 @@ def _prepare_attachment_filename_update(
 
 def _is_zotero_precondition_failed(exc: BaseException) -> bool:
     """Identifica conflito de concorrência otimista (HTTP 412 / PreConditionFailedError)."""
-    if isinstance(exc, zotero_errors.PreConditionFailedError):
+    _zotero_errors = globals().get("zotero_errors")
+    if _zotero_errors is None:
+        try:
+            from pyzotero import zotero_errors as _zotero_errors
+        except ModuleNotFoundError:
+            _zotero_errors = None
+    if _zotero_errors is not None and isinstance(exc, _zotero_errors.PreConditionFailedError):
         return True
     if getattr(exc, 'status_code', None) == 412:
         return True
@@ -7555,12 +7740,17 @@ def set_mtime_from_zotero_date(path: str, date_modified: str | None) -> None:
         logging.warning("[ZOT->DRIVE] Não foi possível ajustar mtime de '%s': %s", path, exc)
 
 
-def download_zotero_attachment_to_local(
+def _download_zotero_attachment_to_local_file(
     zot: zotero.Zotero,
     item: dict,
     filename: str,
-    ) -> str | None:
-    """Baixa o arquivo do anexo Zotero para ~/Zotero/storage/<key>/ quando a cópia local falta."""
+    *,
+    backoff_gate: "WebCacheBackoffGate | None" = None,
+) -> str | None:
+    """Baixa o arquivo do anexo Zotero para ~/Zotero/storage/<key>/ sem calcular hash.
+
+    Seguro para execução em worker threads: não acessa HASH_CACHE nem usa SIGALRM.
+    """
     key = item.get('key')
     if not key or not filename:
         return None
@@ -7592,6 +7782,8 @@ def download_zotero_attachment_to_local(
 
     try:
         os.makedirs(dest_dir, exist_ok=True)
+        if backoff_gate is not None:
+            backoff_gate.wait_if_needed()
         zot.dump(key, filename=filename, path=dest_dir)
     except Exception as exc:
         logging.warning("[ZOT->DRIVE] Falha ao baixar anexo %s do Zotero: %s", key, exc)
@@ -7603,8 +7795,19 @@ def download_zotero_attachment_to_local(
 
     data = item.get('data', {})
     set_mtime_from_zotero_date(dest_file, data.get('dateModified'))
-    compute_sha256(dest_file)
     logging.info("[ZOT->DRIVE] Anexo %s baixado para cópia local: %s", key, dest_file)
+    return dest_file
+
+
+def download_zotero_attachment_to_local(
+    zot: zotero.Zotero,
+    item: dict,
+    filename: str,
+    ) -> str | None:
+    """Baixa o arquivo do anexo Zotero para ~/Zotero/storage/<key>/ quando a cópia local falta."""
+    dest_file = _download_zotero_attachment_to_local_file(zot, item, filename)
+    if dest_file:
+        compute_sha256(dest_file)
     return dest_file
 
 
@@ -7969,91 +8172,52 @@ def select_recent_web_cache_candidates(
         root_key = ""
         root_neg_index = 0
 
-        if pool is None:
-            for index, candidate in enumerate(candidates):
-                size_bytes = candidate["size_bytes"]
-                if size_bytes <= 0 or size_bytes > remaining_bytes:
-                    continue
-                date_added = candidate["date_added"]
-                if heap_len == batch_size:
-                    if date_added < root_date:
-                        if size_bytes < min_unseen_size:
-                            min_unseen_size = size_bytes
-                    elif date_added > root_date:
-                        evicted = heapreplace(
-                            heap,
-                            (date_added, candidate["source_attachment_key"], -index, candidate),
-                        )
-                        evicted_size = evicted[3]["size_bytes"]
-                        if evicted_size < min_unseen_size:
-                            min_unseen_size = evicted_size
-                        root_date, root_key, root_neg_index, _ = heap[0]
-                    else:
-                        source_key = candidate["source_attachment_key"]
-                        neg_index = -index
-                        if source_key > root_key or (
-                            source_key == root_key and neg_index > root_neg_index
-                        ):
-                            evicted = heapreplace(
-                                heap,
-                                (date_added, source_key, neg_index, candidate),
-                            )
-                            evicted_size = evicted[3]["size_bytes"]
-                            if evicted_size < min_unseen_size:
-                                min_unseen_size = evicted_size
-                            root_date, root_key, root_neg_index, _ = heap[0]
-                        elif size_bytes < min_unseen_size:
-                            min_unseen_size = size_bytes
-                else:
-                    heappush(
-                        heap,
-                        (date_added, candidate["source_attachment_key"], -index, candidate),
-                    )
-                    heap_len += 1
-                    if heap_len == batch_size:
-                        root_date, root_key, root_neg_index, _ = heap[0]
-        else:
-            for neg_index, candidate in pool:
-                size_bytes = candidate["size_bytes"]
-                if size_bytes <= 0 or size_bytes > remaining_bytes:
-                    continue
-                date_added = candidate["date_added"]
-                if heap_len == batch_size:
-                    if date_added < root_date:
-                        if size_bytes < min_unseen_size:
-                            min_unseen_size = size_bytes
-                    elif date_added > root_date:
-                        evicted = heapreplace(
-                            heap,
-                            (date_added, candidate["source_attachment_key"], neg_index, candidate),
-                        )
-                        evicted_size = evicted[3]["size_bytes"]
-                        if evicted_size < min_unseen_size:
-                            min_unseen_size = evicted_size
-                        root_date, root_key, root_neg_index, _ = heap[0]
-                    else:
-                        source_key = candidate["source_attachment_key"]
-                        if source_key > root_key or (
-                            source_key == root_key and neg_index > root_neg_index
-                        ):
-                            evicted = heapreplace(
-                                heap,
-                                (date_added, source_key, neg_index, candidate),
-                            )
-                            evicted_size = evicted[3]["size_bytes"]
-                            if evicted_size < min_unseen_size:
-                                min_unseen_size = evicted_size
-                            root_date, root_key, root_neg_index, _ = heap[0]
-                        elif size_bytes < min_unseen_size:
-                            min_unseen_size = size_bytes
-                else:
-                    heappush(
+        source = (
+            zip(range(0, -len(candidates), -1), candidates)
+            if pool is None
+            else pool
+        )
+        for neg_index, candidate in source:
+            size_bytes = candidate["size_bytes"]
+            if size_bytes <= 0 or size_bytes > remaining_bytes:
+                continue
+            date_added = candidate["date_added"]
+            if heap_len == batch_size:
+                if date_added < root_date:
+                    if size_bytes < min_unseen_size:
+                        min_unseen_size = size_bytes
+                elif date_added > root_date:
+                    evicted = heapreplace(
                         heap,
                         (date_added, candidate["source_attachment_key"], neg_index, candidate),
                     )
-                    heap_len += 1
-                    if heap_len == batch_size:
+                    evicted_size = evicted[3]["size_bytes"]
+                    if evicted_size < min_unseen_size:
+                        min_unseen_size = evicted_size
+                    root_date, root_key, root_neg_index, _ = heap[0]
+                else:
+                    source_key = candidate["source_attachment_key"]
+                    if source_key > root_key or (
+                        source_key == root_key and neg_index > root_neg_index
+                    ):
+                        evicted = heapreplace(
+                            heap,
+                            (date_added, source_key, neg_index, candidate),
+                        )
+                        evicted_size = evicted[3]["size_bytes"]
+                        if evicted_size < min_unseen_size:
+                            min_unseen_size = evicted_size
                         root_date, root_key, root_neg_index, _ = heap[0]
+                    elif size_bytes < min_unseen_size:
+                        min_unseen_size = size_bytes
+            else:
+                heappush(
+                    heap,
+                    (date_added, candidate["source_attachment_key"], neg_index, candidate),
+                )
+                heap_len += 1
+                if heap_len == batch_size:
+                    root_date, root_key, root_neg_index, _ = heap[0]
 
         if not heap:
             return selected, budget_bytes - remaining_bytes
@@ -8072,35 +8236,24 @@ def select_recent_web_cache_candidates(
 
         cutoff_date, cutoff_key, cutoff_neg_index, _ = heap[-1]
         next_pool: list[tuple[int, dict]] = []
-        if pool is None:
-            for index, candidate in enumerate(candidates):
-                size_bytes = candidate["size_bytes"]
-                if size_bytes <= 0 or size_bytes > remaining_bytes:
-                    continue
-                date_added = candidate["date_added"]
-                if date_added < cutoff_date:
-                    next_pool.append((-index, candidate))
-                elif date_added == cutoff_date:
-                    source_key = candidate["source_attachment_key"]
-                    neg_index = -index
-                    if source_key < cutoff_key or (
-                        source_key == cutoff_key and neg_index < cutoff_neg_index
-                    ):
-                        next_pool.append((neg_index, candidate))
-        else:
-            for neg_index, candidate in pool:
-                size_bytes = candidate["size_bytes"]
-                if size_bytes <= 0 or size_bytes > remaining_bytes:
-                    continue
-                date_added = candidate["date_added"]
-                if date_added < cutoff_date:
+        cutoff_source = (
+            zip(range(0, -len(candidates), -1), candidates)
+            if pool is None
+            else pool
+        )
+        for neg_index, candidate in cutoff_source:
+            size_bytes = candidate["size_bytes"]
+            if size_bytes <= 0 or size_bytes > remaining_bytes:
+                continue
+            date_added = candidate["date_added"]
+            if date_added < cutoff_date:
+                next_pool.append((neg_index, candidate))
+            elif date_added == cutoff_date:
+                source_key = candidate["source_attachment_key"]
+                if source_key < cutoff_key or (
+                    source_key == cutoff_key and neg_index < cutoff_neg_index
+                ):
                     next_pool.append((neg_index, candidate))
-                elif date_added == cutoff_date:
-                    source_key = candidate["source_attachment_key"]
-                    if source_key < cutoff_key or (
-                        source_key == cutoff_key and neg_index < cutoff_neg_index
-                    ):
-                        next_pool.append((neg_index, candidate))
 
         pool = next_pool
         if not pool:
@@ -8236,7 +8389,8 @@ def upload_web_cache_attachment(
     attachment = cache_zot._attachment_template("imported_file")
     attachment["title"] = source_path.name
     attachment["filename"] = source_path.name
-    return zotero.Zupload(
+    _zotero, _ = _require_pyzotero()
+    return _zotero.Zupload(
         cache_zot,
         [attachment],
         parentid=parent_key,
@@ -8258,6 +8412,25 @@ def resolve_web_cache_upload_workers(workers: int | None = None) -> int:
     else:
         effective = workers
     return max(WEB_CACHE_UPLOAD_WORKERS_MIN, min(WEB_CACHE_UPLOAD_WORKERS_MAX, effective))
+
+
+def resolve_materialize_download_workers(workers: int | None = None) -> int:
+    """Resolve e limita a concorrência de downloads de materialização entre 1 e 8 workers."""
+    if workers is None:
+        raw_env = os.environ.get("ZOTERO_MATERIALIZE_DOWNLOAD_WORKERS", "").strip()
+        if raw_env:
+            effective = get_env_int(
+                "ZOTERO_MATERIALIZE_DOWNLOAD_WORKERS",
+                MATERIALIZE_DOWNLOAD_WORKERS,
+            )
+        else:
+            effective = MATERIALIZE_DOWNLOAD_WORKERS
+    else:
+        effective = workers
+    return max(
+        MATERIALIZE_DOWNLOAD_WORKERS_MIN,
+        min(MATERIALIZE_DOWNLOAD_WORKERS_MAX, effective),
+    )
 
 
 class WebCacheBackoffGate:
@@ -8320,11 +8493,41 @@ def _create_web_cache_client(
     backoff_gate: WebCacheBackoffGate | None = None,
 ) -> zotero.Zotero:
     """Cria uma instância dedicada de zotero.Zotero para o grupo de web cache."""
-    client = zotero.Zotero(
+    _zotero, _ = _require_pyzotero()
+    client = _zotero.Zotero(
         WEB_CACHE_GROUP_ID,
         "group",
         API_KEY,
         upload_timeout=resolve_pyzotero_upload_timeout(),
+    )
+    if backoff_gate is not None:
+        backoff_gate.attach(client)
+    return client
+
+
+def _create_materialize_download_client(
+    source_zot: zotero.Zotero,
+    backoff_gate: WebCacheBackoffGate | None = None,
+) -> zotero.Zotero:
+    """Cria uma instância dedicada de zotero.Zotero para download paralelo em worker thread."""
+    library_id = getattr(source_zot, "library_id", None) or LIBRARY_ID
+    raw_library_type = getattr(source_zot, "library_type", None) or LIBRARY_TYPE
+    if raw_library_type == "users":
+        library_type = "user"
+    elif raw_library_type == "groups":
+        library_type = "group"
+    else:
+        library_type = raw_library_type
+    api_key = getattr(source_zot, "api_key", None) or API_KEY
+    upload_timeout = getattr(source_zot, "upload_timeout", None)
+    if upload_timeout is None:
+        upload_timeout = resolve_pyzotero_upload_timeout()
+    zotero_mod, _ = _require_pyzotero()
+    client = zotero_mod.Zotero(
+        library_id,
+        library_type,
+        api_key,
+        upload_timeout=upload_timeout,
     )
     if backoff_gate is not None:
         backoff_gate.attach(client)
@@ -8727,11 +8930,16 @@ def build_drive_hash_index(
     directory: str,
     pdf_paths: list[str],
     stats: dict | None = None,
+    stat_lookup: Callable[[str], os.stat_result | None] | None = None,
 ) -> dict[str, list[dict]]:
     """Indexa PDFs do drive por hash SHA-256 a partir de uma lista já coletada."""
     hash_index: dict[str, list[dict]] = {}
     for path in pdf_paths:
-        file_hash = compute_sha256(path)
+        cached_stat = stat_lookup(path) if stat_lookup is not None else None
+        if cached_stat is not None:
+            file_hash = compute_sha256(path, stat_result=cached_stat)
+        else:
+            file_hash = compute_sha256(path)
         if not file_hash:
             if stats is not None:
                 stats['recoverable_hash_skips'] = stats.get('recoverable_hash_skips', 0) + 1
@@ -8740,10 +8948,13 @@ def build_drive_hash_index(
 
         filename = os.path.basename(path)
         relative_path = relpath_from_root(directory, path)
-        try:
-            mtime = os.path.getmtime(path)
-        except OSError:
-            mtime = 0.0
+        if cached_stat is not None:
+            mtime = cached_stat.st_mtime
+        else:
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                mtime = 0.0
         hash_index.setdefault(file_hash, []).append({
             'path': path,
             'filename': filename,
@@ -8796,6 +9007,10 @@ def materialize_zotero_attachments_to_drive(
     key_to_path: dict[str, str],
     stats: dict,
     tie_conflicts: list[dict[str, str]],
+    *,
+    download_workers: int | None = None,
+    worker_client_factory: Callable[[WebCacheBackoffGate], zotero.Zotero] | None = None,
+    backoff_gate: WebCacheBackoffGate | None = None,
     ) -> None:
     """Materializa no drive PDFs conhecidos pelo Zotero respeitando caminhos de coleção."""
     resolved_drive_hash_index: dict | None = None if callable(drive_hash_index) else drive_hash_index
@@ -8806,16 +9021,175 @@ def materialize_zotero_attachments_to_drive(
             resolved_drive_hash_index = drive_hash_index()
         return resolved_drive_hash_index
 
-    seen_keys: set[str] = set()
-    protected_canonical_names: set[str] = set()
-    for attachment in attachments:
-        attachment_data = attachment.get('data', {})
-        desired = canonical_parent_pdf_filename(
-            parent_items_by_key.get(attachment_data.get('parentItem'))
-        )
-        if desired:
-            protected_canonical_names.add(normalize_filename(desired))
+    canonical_name_cache: dict[str, str | None] = {}
+    protected_canonical_names: set[str] | None = None
+    resolved_target_root: Path | None = None
+    target_root_resolved = False
 
+    def get_canonical_parent_pdf_filename(parent_key: object) -> str | None:
+        if not isinstance(parent_key, str) or not parent_key:
+            return None
+        if parent_key not in canonical_name_cache:
+            parent_item = parent_items_by_key.get(parent_key)
+            canonical_name_cache[parent_key] = (
+                canonical_parent_pdf_filename(parent_item) if parent_item else None
+            )
+        return canonical_name_cache[parent_key]
+
+    def get_protected_canonical_names() -> set[str]:
+        nonlocal protected_canonical_names
+        if protected_canonical_names is None:
+            names: set[str] = set()
+            for attachment in attachments:
+                attachment_data = attachment.get('data', {})
+                desired = get_canonical_parent_pdf_filename(attachment_data.get('parentItem'))
+                if desired:
+                    names.add(normalize_filename(desired))
+            protected_canonical_names = names
+        return protected_canonical_names
+
+    def get_resolved_target_root() -> Path | None:
+        nonlocal resolved_target_root, target_root_resolved
+        if not target_root_resolved:
+            target_root_resolved = True
+            if TARGET_FOLDER:
+                try:
+                    base_str = str(TARGET_FOLDER).strip()
+                    if base_str and "\x00" not in base_str:
+                        resolved_target_root = Path(base_str).expanduser().resolve()
+                except (OSError, ValueError, RuntimeError):
+                    resolved_target_root = None
+        return resolved_target_root
+
+    # Fase 1: varredura em ordem original para coletar downloads ausentes (deduplicados por chave e caminho)
+    phase1_seen_keys: set[str] = set()
+    planned_rel_norms: set[str] = set()
+    planned_rel_aggressives: set[str] = set()
+    planned_downloads: list[tuple[str, dict, str]] = []
+    phase1_drive_paths: dict[str, str] = {}
+
+    for item in attachments:
+        data = item.get('data', {})
+        key = item.get('key')
+        if not key or key in phase1_seen_keys:
+            continue
+        phase1_seen_keys.add(key)
+        if not is_safe_zotero_key(key):
+            continue
+
+        filename = get_filename_from_item(item)
+        if not filename or not filename.lower().endswith('.pdf'):
+            continue
+        filename = os.path.basename(filename)
+        metadata_filename = get_canonical_parent_pdf_filename(data.get('parentItem'))
+        if metadata_filename:
+            filename = metadata_filename
+
+        location = attachment_target_location(
+            item,
+            filename,
+            parent_items_by_key,
+            collection_by_key,
+        )
+        desired_relpath = location["relative_path"]
+        rel_norm = normalize_relative_path_key(desired_relpath)
+        rel_aggressive = normalize_relative_path_aggressive_key(desired_relpath)
+        if (rel_norm and rel_norm in drive_path_index) or (
+            rel_aggressive and rel_aggressive in drive_path_aggressive_index
+        ):
+            continue
+
+        desired_drive_path = phase1_drive_paths.get(key) or resolve_confined_path(
+            TARGET_FOLDER,
+            desired_relpath,
+            resolved_base_root=get_resolved_target_root(),
+        )
+        if not desired_drive_path:
+            continue
+        phase1_drive_paths[key] = desired_drive_path
+
+        if (rel_norm and rel_norm in planned_rel_norms) or (
+            rel_aggressive and rel_aggressive in planned_rel_aggressives
+        ):
+            continue
+
+        local_key_dir = resolve_local_storage_key_dir(key)
+        local_path = key_to_path.get(key) or (get_latest_pdf_path(local_key_dir) if local_key_dir else None)
+        if rel_norm:
+            planned_rel_norms.add(rel_norm)
+        if rel_aggressive:
+            planned_rel_aggressives.add(rel_aggressive)
+        if local_path and os.path.exists(local_path):
+            continue
+
+        planned_downloads.append((key, item, filename))
+
+    prefetched_downloads: dict[str, str | None] = {}
+    effective_workers = resolve_materialize_download_workers(download_workers)
+    effective_factory: Callable[[WebCacheBackoffGate], Any] | None
+    if worker_client_factory is not None:
+        effective_factory = worker_client_factory
+    elif effective_workers > 1 and len(planned_downloads) > 1:
+        zotero_mod, _ = _require_pyzotero()
+        if isinstance(zot, zotero_mod.Zotero):
+            def _default_worker_client_factory(gate: WebCacheBackoffGate) -> Any:
+                return _create_materialize_download_client(zot, gate)
+
+            effective_factory = _default_worker_client_factory
+        else:
+            effective_factory = None
+    else:
+        effective_factory = None
+
+    if effective_workers > 1 and len(planned_downloads) > 1 and effective_factory is not None:
+        active_backoff_gate = backoff_gate if backoff_gate is not None else WebCacheBackoffGate()
+        thread_local = threading.local()
+        worker_clients: list[zotero.Zotero] = []
+        clients_lock = threading.Lock()
+
+        def _get_worker_client() -> zotero.Zotero:
+            client = getattr(thread_local, "zot", None)
+            if client is None:
+                client = effective_factory(active_backoff_gate)
+                thread_local.zot = client
+                with clients_lock:
+                    worker_clients.append(client)
+            return client
+
+        def _worker_download(
+            key: str,
+            item: dict,
+            filename: str,
+        ) -> tuple[str, str | None]:
+            try:
+                worker_zot = _get_worker_client()
+                downloaded = _download_zotero_attachment_to_local_file(
+                    worker_zot,
+                    item,
+                    filename,
+                    backoff_gate=active_backoff_gate,
+                )
+                return key, downloaded
+            except Exception as exc:
+                logging.warning("[ZOT->DRIVE] Falha ao baixar anexo %s do Zotero: %s", key, exc)
+                return key, None
+
+        pool_size = min(effective_workers, len(planned_downloads))
+        try:
+            with ThreadPoolExecutor(max_workers=pool_size) as executor:
+                futures = [
+                    executor.submit(_worker_download, key, item, filename)
+                    for key, item, filename in planned_downloads
+                ]
+                for future in as_completed(futures):
+                    dl_key, dl_path = future.result()
+                    prefetched_downloads[dl_key] = dl_path
+        finally:
+            for client in worker_clients:
+                _close_zotero_client(client)
+
+    # Fase 2: commit determinístico na thread principal em ordem original
+    seen_keys: set[str] = set()
 
     for item in attachments:
         data = item.get('data', {})
@@ -8834,9 +9208,7 @@ def materialize_zotero_attachments_to_drive(
         if not filename or not filename.lower().endswith('.pdf'):
             continue
         filename = os.path.basename(filename)
-        metadata_filename = canonical_parent_pdf_filename(
-            parent_items_by_key.get(data.get('parentItem'))
-        )
+        metadata_filename = get_canonical_parent_pdf_filename(data.get('parentItem'))
         if metadata_filename:
             filename = metadata_filename
 
@@ -8847,7 +9219,16 @@ def materialize_zotero_attachments_to_drive(
             collection_by_key,
         )
         desired_relpath = location["relative_path"]
-        desired_drive_path = resolve_confined_path(TARGET_FOLDER, desired_relpath)
+        rel_norm = normalize_relative_path_key(desired_relpath)
+        rel_aggressive = normalize_relative_path_aggressive_key(desired_relpath)
+        if (rel_norm and rel_norm in drive_path_index) or (rel_aggressive and rel_aggressive in drive_path_aggressive_index):
+            continue
+
+        desired_drive_path = phase1_drive_paths.get(key) or resolve_confined_path(
+            TARGET_FOLDER,
+            desired_relpath,
+            resolved_base_root=get_resolved_target_root(),
+        )
         if not desired_drive_path:
             logging.warning(
                 "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=%s relpath=%r",
@@ -8855,20 +9236,22 @@ def materialize_zotero_attachments_to_drive(
                 desired_relpath,
             )
             continue
-        rel_norm = normalize_relative_path_key(desired_relpath)
-        rel_aggressive = normalize_relative_path_aggressive_key(desired_relpath)
-        if (rel_norm and rel_norm in drive_path_index) or (rel_aggressive and rel_aggressive in drive_path_aggressive_index):
-            continue
 
         norm = normalize_filename(filename)
         norm_aggressive = normalize_aggressive(filename)
-        local_key_dir = resolve_local_storage_key_dir(key)
-        local_path = key_to_path.get(key) or (get_latest_pdf_path(local_key_dir) if local_key_dir else None)
-        if not local_path or not os.path.exists(local_path):
-            local_path = download_zotero_attachment_to_local(zot, item, filename)
+        if key in prefetched_downloads:
+            local_path = prefetched_downloads[key]
             if local_path:
                 stats['downloaded_zotero'] += 1
                 stats['local_copies'] += 1
+        else:
+            local_key_dir = resolve_local_storage_key_dir(key)
+            local_path = key_to_path.get(key) or (get_latest_pdf_path(local_key_dir) if local_key_dir else None)
+            if not local_path or not os.path.exists(local_path):
+                local_path = download_zotero_attachment_to_local(zot, item, filename)
+                if local_path:
+                    stats['downloaded_zotero'] += 1
+                    stats['local_copies'] += 1
 
         if not local_path or not os.path.exists(local_path):
             stats['errors'] += 1
@@ -8900,8 +9283,8 @@ def materialize_zotero_attachments_to_drive(
             drive_norm = normalize_filename(drive_name)
             if (
                 metadata_filename
-                and drive_norm in protected_canonical_names
                 and drive_norm != normalize_filename(metadata_filename)
+                and drive_norm in get_protected_canonical_names()
             ):
                 dest_path = desired_drive_path
                 if os.path.exists(dest_path):
@@ -8973,7 +9356,7 @@ def materialize_zotero_attachments_to_drive(
                     drive_aggressive_index[norm_aggressive] = new_path
                     logging.info("[ZOT->DRIVE] Drive consolidado pelo nome canônico de metadados: '%s'.", metadata_filename)
                 continue
-            if not metadata_filename and normalize_filename(drive_name) in protected_canonical_names:
+            if not metadata_filename and drive_norm in get_protected_canonical_names():
                 current_zotero_name = os.path.basename(get_filename_from_item(item))
                 working_item = None
                 if current_zotero_name != drive_name or os.path.basename(local_path) != drive_name:
@@ -11283,6 +11666,15 @@ def run_obsidian_setup_mode(args: argparse.Namespace) -> None:
         )
 
 
+def _check_bootstrap_target_folder(drive_path: Path) -> tuple[bool, str]:
+    """Verifica se a pasta alvo do Drive existe e tem permissão de leitura."""
+    if not drive_path.is_dir():
+        return False, f"Pasta do drive não encontrada: {drive_path}"
+    if not os.access(drive_path, os.R_OK):
+        return False, f"Pasta do drive sem permissão de leitura: {drive_path}"
+    return True, ""
+
+
 def run_bootstrap() -> int:
     """Configura um PC Linux novo para sync automático do Zotero."""
     import importlib
@@ -11334,7 +11726,7 @@ def run_bootstrap() -> int:
     # --- Step 2: Python dependencies ---
     print("2/6  Dependências Python")
     print("-" * 40)
-    py_deps = ["pyzotero", "python-dotenv"]
+    py_deps = ["pyzotero", "python-dotenv", "tqdm"]
     missing_py = []
     for pkg in py_deps:
         try:
@@ -11352,7 +11744,8 @@ def run_bootstrap() -> int:
     # --- Step 3: rclone mount ---
     print("3/6  Mount do Google Drive (rclone)")
     print("-" * 40)
-    if _query_systemd_user_unit("is-active", "rclone-google-drive.service") == "active":
+    rclone_active = _query_systemd_user_unit("is-active", "rclone-google-drive.service") == "active"
+    if rclone_active:
         print("  ✔ rclone-google-drive.service: active")
     else:
         print("  ✗ rclone-google-drive.service: não encontrado ou inativo")
@@ -11361,10 +11754,11 @@ def run_bootstrap() -> int:
         print("    1. rclone config  (criar remote 'Google Drive:')")
         print("    2. Criar ~/.config/systemd/user/rclone-google-drive.service")
         print("    3. systemctl --user enable --now rclone-google-drive.service")
-    if drive_path.is_dir():
+    target_folder_ok, target_folder_err = _check_bootstrap_target_folder(drive_path)
+    if target_folder_ok:
         print(f"  ✔ Pasta do drive: {drive_path}")
     else:
-        print(f"  ✗ Pasta do drive não encontrada: {drive_path}")
+        print(f"  ✗ {target_folder_err}")
     print()
 
     # --- Step 4: .env / credentials ---
@@ -11400,7 +11794,14 @@ def run_bootstrap() -> int:
             active_env_source = env_file
             configured_lib_type = new_values.get("ZOTERO_LIBRARY_TYPE", configured_lib_type)
             if new_values.get("ZOTERO_SYNC_TARGET_FOLDER"):
-                drive_path = Path(resolve_target_folder(new_values["ZOTERO_SYNC_TARGET_FOLDER"]))
+                updated_drive_path = Path(resolve_target_folder(new_values["ZOTERO_SYNC_TARGET_FOLDER"]))
+                if updated_drive_path != drive_path:
+                    drive_path = updated_drive_path
+                    target_folder_ok, target_folder_err = _check_bootstrap_target_folder(drive_path)
+                    if target_folder_ok:
+                        print(f"  ✔ Pasta do drive: {drive_path}")
+                    else:
+                        print(f"  ✗ {target_folder_err}")
     print()
 
     # --- Step 5: Validate Zotero API connection ---
@@ -11448,6 +11849,19 @@ def run_bootstrap() -> int:
                         env_ok = True
                         env_values.update(new_values)
                         active_env_source = env_file
+                        if new_values.get("ZOTERO_SYNC_TARGET_FOLDER"):
+                            updated_drive_path = Path(
+                                resolve_target_folder(new_values["ZOTERO_SYNC_TARGET_FOLDER"])
+                            )
+                            if updated_drive_path != drive_path:
+                                drive_path = updated_drive_path
+                                target_folder_ok, target_folder_err = _check_bootstrap_target_folder(
+                                    drive_path
+                                )
+                                if target_folder_ok:
+                                    print(f"  ✔ Pasta do drive: {drive_path}")
+                                else:
+                                    print(f"  ✗ {target_folder_err}")
                         print(
                             f"  ✔ Conectado à biblioteca {new_values['ZOTERO_LIBRARY_ID']} "
                             f"({new_values['ZOTERO_LIBRARY_TYPE']})"
@@ -11459,6 +11873,8 @@ def run_bootstrap() -> int:
     else:
         print("  ⏭️  Pulando (dependências ou .env ausentes)")
     print()
+
+    drive_ok = rclone_active and target_folder_ok
 
     # --- Step 6: Install systemd services ---
     print("6/6  Serviços systemd (autostart)")
@@ -11474,9 +11890,17 @@ def run_bootstrap() -> int:
     else:
         print("  ✗ zotero-sync-watch.service: não instalado")
 
-    if not timer_active or not watcher_ok:
+    if not target_folder_ok:
         print()
-        if api_ok:
+        print(
+            f"  ✗ Pasta alvo do Google Drive indisponível ({drive_path}); "
+            "zotero-sync.service falharia em ExecStartPre."
+        )
+        print("  Monte o Google Drive e rode novamente:")
+        print(f"    python3 {script_path.name} bootstrap")
+    elif not timer_active or not watcher_ok:
+        print()
+        if api_ok and drive_ok and not missing_py:
             print("  Instalando serviços...")
             setup_rc = run_setup_autostart_mode([])
             if setup_rc != 0:
@@ -11493,6 +11917,11 @@ def run_bootstrap() -> int:
                 if watcher_ok
                 else "  ✗ zotero-sync-watch.service: desabilitado após instalação"
             )
+        elif not drive_ok:
+            print("  ⏭️  Pulando ativação do autostart: rclone-google-drive.service não está ativo.")
+            print("  Ative o mount do Google Drive e rode novamente:")
+            print("    systemctl --user enable --now rclone-google-drive.service")
+            print(f"    python3 {script_path.name} bootstrap")
         else:
             print("  Resolva os passos anteriores e rode:")
             print(f"    python3 {script_path.name} setup-autostart")
@@ -11500,7 +11929,15 @@ def run_bootstrap() -> int:
 
     # --- Summary ---
     print("=" * 60)
-    all_ok = not missing_sys and not missing_py and env_ok and api_ok and timer_active and watcher_ok
+    all_ok = (
+        not missing_sys
+        and not missing_py
+        and drive_ok
+        and env_ok
+        and api_ok
+        and timer_active
+        and watcher_ok
+    )
     if all_ok:
         print("  ✅ Tudo configurado! O Zotero sincroniza sozinho em segundo plano.")
         print()
@@ -11510,6 +11947,11 @@ def run_bootstrap() -> int:
         print(f"    3. python3 {script_path.name} bootstrap")
     else:
         print("  ⚠️  Há itens pendentes acima. Resolva e rode bootstrap novamente.")
+        if not drive_ok:
+            print(
+                "  Monte o Google Drive (systemctl --user enable --now rclone-google-drive.service) "
+                f"e verifique a pasta {drive_path} antes de rodar bootstrap novamente."
+            )
     print("=" * 60)
     return 0 if all_ok else 1
 def add_dry_run_apply_flags(
@@ -11812,7 +12254,7 @@ def run_recover_orphans_mode(dry_run: bool = True) -> None:
         drive_aggressive_index,
         drive_path_index,
         drive_path_aggressive_index,
-        lambda: build_drive_hash_index(TARGET_FOLDER, drive_paths, stats),
+        lambda: build_drive_hash_index(TARGET_FOLDER, drive_paths, stats, stat_lookup=drive_scan.stat_for),
         key_to_path,
         stats,
         tie_conflicts,
@@ -12084,21 +12526,28 @@ def run_sync_mode(notification_policy: dict | None = None):
     # 0. Preflight
     pf_errors = preflight_checks()
     if pf_errors:
-        publish_sync_status(
-            {
-                "errors": len(pf_errors),
-                "last_error": pf_errors[0],
-            },
-            "failed",
-            "Pré-requisitos indisponíveis",
-            datetime.now(UTC).isoformat(),
-        )
         for e in pf_errors:
             log_event("ZSW-SYS-002", "%s", e, subject=str(e), in_stats=True)
-        print("❌ Preflight falhou:")
-        for e in pf_errors:
-            print(f"  - {e}")
-        sys.exit(1)
+        pf_summary = "❌ Preflight falhou:\n" + "\n".join(f"  - {e}" for e in pf_errors)
+        print(pf_summary)
+        pf_stats = {
+            "errors": len(pf_errors),
+            "last_error": pf_errors[0],
+        }
+        pf_outcome = SyncOutcome(
+            terminal_state="failed",
+            exit_code=1,
+            stage="Pré-requisitos indisponíveis",
+            error_message=pf_errors[0],
+            notification_urgency="critical",
+        )
+        finalize_execution(
+            pf_stats,
+            pf_summary,
+            notify_completion=True,
+            outcome=pf_outcome,
+        )
+        sys.exit(pf_outcome.exit_code)
     
     print("Iniciando o sincronizador Zotero/WebDAV (v2.0)")
     stats = {
@@ -12184,11 +12633,13 @@ def run_sync_mode(notification_policy: dict | None = None):
         bool(notification_policy.get("completion", True))
         or outcome.terminal_state == "failed"
     )
+    notify_when_idle = bool(notification_policy.get("verbose_completion", False))
     finalize_execution(
         stats,
         summary,
         notify_completion=notify_completion,
         outcome=outcome,
+        notify_when_idle=notify_when_idle,
     )
     if outcome.exit_code != 0:
         sys.exit(outcome.exit_code)
@@ -12289,7 +12740,12 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             read_only=True,
         )
         snapshot_dirty = False
-        bibliographic_parent_index = build_bibliographic_parent_index(bibliographic_items)
+        bibliographic_parent_index = _resolve_bibliographic_parent_index(
+            zot,
+            stats,
+            bibliographic_items,
+            read_only=True,
+        )
         stats['zotero_bibliographic_indexed'] = len(bibliographic_parent_index)
         parent_items_by_key = build_item_by_key(bibliographic_items)
         print(
@@ -12486,7 +12942,8 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         except (OSError, ValueError, RuntimeError):
             resolved_local_copy_dir = ""
 
-        for index, file_path in enumerate(tqdm(files_to_process, desc="Verificando arquivos locais"), start=1):
+        _tqdm = _require_tqdm()
+        for index, file_path in enumerate(_tqdm(files_to_process, desc="Verificando arquivos locais"), start=1):
             stats['processed'] += 1
             file_name = os.path.basename(file_path)
             relative_drive_path = relpath_from_root(TARGET_FOLDER, file_path)
@@ -13120,11 +13577,10 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                 read_only=True,
             )
             snapshot_dirty = False
-            refreshed_parent_index = build_bibliographic_parent_index(refreshed_bibliographic_items)
             before_tags_removed = stats['review_tags_removed']
             clear_stale_review_duplicate_tags(
                 zot,
-                refreshed_parent_index,
+                refreshed_bibliographic_items,
                 stats,
                 mutate_items=False,
             )
@@ -13169,7 +13625,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             drive_aggressive_index,
             drive_path_index,
             drive_path_aggressive_index,
-            lambda: build_drive_hash_index(TARGET_FOLDER, drive_paths, stats),
+            lambda: build_drive_hash_index(TARGET_FOLDER, drive_paths, stats, stat_lookup=drive_scan.stat_for),
             key_to_path,
             stats,
             tie_conflicts,

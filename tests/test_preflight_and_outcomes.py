@@ -130,7 +130,12 @@ class RunOutcomeTests(unittest.TestCase):
 class RunSyncModeFailureContractTests(unittest.TestCase):
     """Verify every fatal abort path and unexpected exception in run_sync_mode fails explicitly."""
 
-    def _run_sync_and_capture(self, target_folder: str, patches: dict):
+    def _run_sync_and_capture(
+        self,
+        target_folder: str,
+        patches: dict,
+        notification_policy: dict | None = None,
+    ):
         with tempfile.TemporaryDirectory() as temp_dir:
             status_file = Path(temp_dir) / "sync_status.json"
             base_patches = {
@@ -176,13 +181,58 @@ class RunSyncModeFailureContractTests(unittest.TestCase):
                     stack.append(p)
                 with patch.object(zsync, "send_desktop_notification") as mock_notify:
                     with self.assertRaises(SystemExit) as raised:
-                        zsync.run_sync_mode()
+                        zsync.run_sync_mode(notification_policy=notification_policy)
             finally:
                 for p in reversed(stack):
                     p.stop()
 
             snapshot = json.loads(status_file.read_text(encoding="utf-8"))
             return raised.exception.code, snapshot, mock_notify
+
+    def test_preflight_failure_publishes_status_logs_zsw_sys_002_and_emits_critical_toast(self):
+        pf_errors = [
+            "Pasta alvo não encontrada: /mnt/unmounted-drive",
+            "ZOTERO_API_KEY ausente",
+        ]
+        with tempfile.TemporaryDirectory() as drive_dir:
+            log_file = Path(drive_dir) / "zotero_sync_today.log"
+            with (
+                patch.object(zsync, "log_event") as mock_log_event,
+                patch.object(zsync, "send_desktop_notification_action", return_value=False),
+            ):
+                code, snapshot, mock_notify = self._run_sync_and_capture(
+                    drive_dir,
+                    {
+                        "preflight_checks": lambda: pf_errors,
+                        "LOG_FILE_PATH": str(log_file),
+                    },
+                )
+            log_text = log_file.read_text(encoding="utf-8")
+
+        self._assert_explicit_failure(code, snapshot, mock_notify, "Pré-requisitos indisponíveis")
+        self.assertEqual(snapshot["counts"]["errors"], 2)
+        self.assertEqual(snapshot["lastError"], pf_errors[0])
+        self.assertIn("Preflight falhou", log_text)
+        self.assertIn(pf_errors[0], log_text)
+        self.assertEqual(mock_log_event.call_count, 2)
+        for err, call_obj in zip(pf_errors, mock_log_event.call_args_list):
+            self.assertEqual(call_obj.args[:3], ("ZSW-SYS-002", "%s", err))
+            self.assertEqual(call_obj.kwargs, {"subject": err, "in_stats": True})
+
+    def test_preflight_failure_still_alerts_under_silent_watcher_policy(self):
+        pf_errors = ["Pasta alvo não encontrada: /mnt/unmounted-drive"]
+        with tempfile.TemporaryDirectory() as drive_dir:
+            code, snapshot, mock_notify = self._run_sync_and_capture(
+                drive_dir,
+                {"preflight_checks": lambda: pf_errors},
+                notification_policy={
+                    "announce_start": False,
+                    "progress": False,
+                    "completion": False,
+                },
+            )
+        self._assert_explicit_failure(code, snapshot, mock_notify, "Pré-requisitos indisponíveis")
+        self.assertEqual(snapshot["lastError"], pf_errors[0])
 
     def _assert_explicit_failure(self, exit_code, snapshot, mock_notify, expected_stage_substr):
         self.assertEqual(exit_code, 1)

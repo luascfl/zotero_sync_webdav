@@ -157,6 +157,55 @@ class DriveScanTests(unittest.TestCase):
         self.assertIsInstance(entry["mtime"], float)
         self.assertGreater(entry["mtime"], 0.0)
 
+    def test_build_drive_hash_index_reuses_drivescan_stats_with_zero_stat_and_getmtime(self):
+        self.write("Col/First.pdf", b"%PDF-1.4 first")
+        self.write("Col/Second.pdf", b"%PDF-1.4 second")
+        stats = {"folder_total_pdfs": 0, "folder_checked_pdfs": 0, "recoverable_hash_skips": 0}
+        scan = zsync.DriveScan(self.root, stats)
+        paths = scan.paths()
+
+        warm_cache = {}
+        expected_hashes = {}
+        for path in paths:
+            cached_stat = scan.stat_for(path)
+            self.assertIsNotNone(cached_stat)
+            digest = zsync.compute_sha256(path, cache=warm_cache, stat_result=cached_stat)
+            self.assertIsNotNone(digest)
+            expected_hashes[path] = digest
+
+        with patch.object(zsync, "HASH_CACHE", warm_cache), \
+             patch.object(os, "stat", side_effect=AssertionError("não deve chamar os.stat")), \
+             patch.object(os.path, "getmtime", side_effect=AssertionError("não deve chamar getmtime")):
+            hash_index = zsync.build_drive_hash_index(
+                self.root,
+                paths,
+                stats,
+                stat_lookup=scan.stat_for,
+            )
+
+        self.assertEqual(stats["recoverable_hash_skips"], 0)
+        for path in paths:
+            digest = expected_hashes[path]
+            self.assertIn(digest, hash_index)
+            entry = hash_index[digest][0]
+            self.assertEqual(entry["path"], path)
+            self.assertEqual(entry["mtime"], scan.stat_for(path).st_mtime)
+
+    def test_build_drive_hash_index_falls_back_when_stat_lookup_returns_none(self):
+        pdf_path = self.write("Col/Fallback.pdf", b"%PDF-1.4 fallback")
+        stats = {"recoverable_hash_skips": 0}
+        with patch.object(zsync, "HASH_CACHE", {}):
+            hash_index = zsync.build_drive_hash_index(
+                self.root,
+                [pdf_path],
+                stats,
+                stat_lookup=lambda _p: None,
+            )
+        self.assertEqual(len(hash_index), 1)
+        entry = next(iter(hash_index.values()))[0]
+        self.assertEqual(entry["path"], pdf_path)
+        self.assertAlmostEqual(entry["mtime"], os.path.getmtime(pdf_path), places=3)
+
     def test_preprocess_drive_copy_variants_skips_exists_when_trusted(self):
         p1 = self.write("A/doc1.pdf")
         p2 = self.write("B/doc2.pdf")
@@ -460,6 +509,187 @@ class LazyMaterializationHashIndexTests(unittest.TestCase):
         self.assertEqual(len(built_index), 2)
         self.assertIn(zsync.normalize_filename("One.pdf"), drive_name_index)
         self.assertIn(zsync.normalize_filename("Two.pdf"), drive_name_index)
+
+    def test_materialize_steady_state_zero_resolve_stat_lstat_and_deduped_canonical_names(self):
+        parent_items = {
+            "PAR00001": {
+                "key": "PAR00001",
+                "data": {
+                    "key": "PAR00001",
+                    "title": "Shared Parent Study",
+                    "creators": [{"lastName": "Silva", "creatorType": "author"}],
+                    "date": "2024",
+                    "collections": ["COL00001"],
+                },
+            },
+            "PAR00002": {
+                "key": "PAR00002",
+                "data": {
+                    "key": "PAR00002",
+                    "title": "Second Study",
+                    "creators": [{"lastName": "Costa", "creatorType": "author"}],
+                    "date": "2023",
+                    "collections": ["COL00001"],
+                },
+            },
+        }
+        collection_by_key = {
+            "COL00001": {
+                "key": "COL00001",
+                "relative_path": "Area/Topic",
+                "relative_parts": ["Area", "Topic"],
+            }
+        }
+        canon_1 = zsync.canonical_parent_pdf_filename(parent_items["PAR00001"])
+        canon_2 = zsync.canonical_parent_pdf_filename(parent_items["PAR00002"])
+        p1 = self.write(self.drive_root, f"Area/Topic/{canon_1}", b"%PDF-1.4 one")
+        p2 = self.write(self.drive_root, f"Area/Topic/{canon_2}", b"%PDF-1.4 two")
+
+        attachments = [
+            {
+                "key": "ATT00001",
+                "data": {"key": "ATT00001", "parentItem": "PAR00001", "filename": canon_1, "contentType": "application/pdf"},
+            },
+            {
+                "key": "ATT00002",
+                "data": {"key": "ATT00002", "parentItem": "PAR00001", "filename": canon_1, "contentType": "application/pdf"},
+            },
+            {
+                "key": "ATT00003",
+                "data": {"key": "ATT00003", "parentItem": "PAR00002", "filename": canon_2, "contentType": "application/pdf"},
+            },
+        ]
+        (
+            drive_name_index,
+            drive_aggressive_index,
+            drive_path_index,
+            drive_path_aggressive_index,
+        ) = zsync.build_drive_name_path_indexes(self.drive_root, [p1, p2])
+
+        stats = {"downloaded_zotero": 0, "local_copies": 0, "errors": 0, "materialized_drive": 0}
+        with patch.object(zsync, "TARGET_FOLDER", self.drive_root), \
+             patch.object(zsync, "LOCAL_COPY_DIR", self.local_root), \
+             patch.object(zsync, "resolve_confined_path", side_effect=AssertionError("não deve resolver caminho")) as mock_resolve, \
+             patch.object(os, "stat", side_effect=AssertionError("não deve chamar os.stat")), \
+             patch.object(os, "lstat", side_effect=AssertionError("não deve chamar os.lstat")), \
+             patch.object(
+                 zsync,
+                 "canonical_parent_pdf_filename",
+                 wraps=zsync.canonical_parent_pdf_filename,
+             ) as canon_spy:
+            zsync.materialize_zotero_attachments_to_drive(
+                zot=None,
+                attachments=attachments,
+                parent_items_by_key=parent_items,
+                collection_by_key=collection_by_key,
+                drive_name_index=drive_name_index,
+                drive_aggressive_index=drive_aggressive_index,
+                drive_path_index=drive_path_index,
+                drive_path_aggressive_index=drive_path_aggressive_index,
+                drive_hash_index=lambda: (_ for _ in ()).throw(AssertionError("não deve calcular hash")),
+                key_to_path={},
+                stats=stats,
+                tie_conflicts=[],
+            )
+
+        self.assertEqual(mock_resolve.call_count, 0)
+        self.assertEqual(canon_spy.call_count, 2)
+        self.assertEqual(stats["materialized_drive"], 0)
+        self.assertEqual(stats["errors"], 0)
+
+    def test_materialize_passes_preresolved_target_root_and_protects_shared_hash_names(self):
+        shared_bytes = b"%PDF-1.4 shared-content"
+        parent_items = {
+            "PAR00001": {
+                "key": "PAR00001",
+                "data": {
+                    "key": "PAR00001",
+                    "title": "Protected Alpha",
+                    "creators": [{"lastName": "Alves", "creatorType": "author"}],
+                    "date": "2024",
+                },
+            },
+            "PAR00002": {
+                "key": "PAR00002",
+                "data": {
+                    "key": "PAR00002",
+                    "title": "Distinct Beta",
+                    "creators": [{"lastName": "Brito", "creatorType": "author"}],
+                    "date": "2025",
+                },
+            },
+        }
+        alpha_name = zsync.canonical_parent_pdf_filename(parent_items["PAR00001"])
+        beta_name = zsync.canonical_parent_pdf_filename(parent_items["PAR00002"])
+        drive_alpha = self.write(self.drive_root, alpha_name, shared_bytes)
+        local_beta = self.write(self.local_root, f"ATT00002/{beta_name}", shared_bytes)
+
+        attachments = [
+            {
+                "key": "ATT00001",
+                "data": {"key": "ATT00001", "parentItem": "PAR00001", "filename": alpha_name, "contentType": "application/pdf"},
+            },
+            {
+                "key": "ATT00002",
+                "data": {"key": "ATT00002", "parentItem": "PAR00002", "filename": beta_name, "contentType": "application/pdf"},
+            },
+        ]
+        (
+            drive_name_index,
+            drive_aggressive_index,
+            drive_path_index,
+            drive_path_aggressive_index,
+        ) = zsync.build_drive_name_path_indexes(self.drive_root, [drive_alpha])
+
+        stats = {
+            "downloaded_zotero": 0,
+            "local_copies": 0,
+            "errors": 0,
+            "materialized_drive": 0,
+            "canonical_attachment_names": 0,
+            "renamed_local": 0,
+            "mtime_ties": 0,
+        }
+        with patch.object(zsync, "TARGET_FOLDER", self.drive_root), \
+             patch.object(zsync, "LOCAL_COPY_DIR", self.local_root), \
+             patch.object(zsync, "HASH_CACHE", {}), \
+             patch.object(
+                 zsync,
+                 "resolve_confined_path",
+                 wraps=zsync.resolve_confined_path,
+             ) as resolve_spy, \
+             patch.object(
+                 zsync,
+                 "canonical_parent_pdf_filename",
+                 wraps=zsync.canonical_parent_pdf_filename,
+             ) as canon_spy:
+            zsync.materialize_zotero_attachments_to_drive(
+                zot=None,
+                attachments=attachments,
+                parent_items_by_key=parent_items,
+                collection_by_key={},
+                drive_name_index=drive_name_index,
+                drive_aggressive_index=drive_aggressive_index,
+                drive_path_index=drive_path_index,
+                drive_path_aggressive_index=drive_path_aggressive_index,
+                drive_hash_index=lambda: zsync.build_drive_hash_index(self.drive_root, [drive_alpha], stats),
+                key_to_path={"ATT00002": local_beta},
+                stats=stats,
+                tie_conflicts=[],
+            )
+
+        # ATT00001 was already in drive_path_index; only ATT00002 missed and resolved.
+        drive_resolve_calls = [
+            call for call in resolve_spy.call_args_list if call.args and call.args[0] == self.drive_root
+        ]
+        self.assertEqual(len(drive_resolve_calls), 1)
+        self.assertIsNotNone(drive_resolve_calls[0].kwargs.get("resolved_base_root"))
+        # Each unique parent item computed at most once even though protected_canonical_names ran lazily.
+        self.assertEqual(canon_spy.call_count, 2)
+        self.assertEqual(stats["materialized_drive"], 1)
+        self.assertEqual(stats["errors"], 0)
+        self.assertTrue(os.path.exists(drive_alpha))
+        self.assertTrue(os.path.exists(os.path.join(self.drive_root, beta_name)))
 
 
 class RunSyncModeDriveScanInvalidationTests(unittest.TestCase):

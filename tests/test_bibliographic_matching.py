@@ -1147,6 +1147,91 @@ class BibliographicMatchingTests(unittest.TestCase):
         self.assertEqual(item["data"]["tags"], [{"tag": zsync.REVIEW_DUPLICATE_TAG}])
         self.assertEqual(stats["review_tags_removed"], 0)
 
+    def test_clear_stale_review_duplicate_tags_accepts_raw_items_and_parent_index_identically(self):
+        class FakeZotero:
+            def __init__(self):
+                self.updated = []
+
+            def update_item(self, item):
+                self.updated.append(item)
+
+        for mutate_items in (True, False):
+            raw_item = make_item("BOOK0001", "O que é a Psicologia Moderna", item_type="book")
+            raw_item["data"]["tags"] = [
+                {"tag": zsync.REVIEW_DUPLICATE_TAG},
+                {"tag": "preservar"},
+            ]
+            indexed_item = make_item("BOOK0001", "O que é a Psicologia Moderna", item_type="book")
+            indexed_item["data"]["tags"] = [
+                {"tag": zsync.REVIEW_DUPLICATE_TAG},
+                {"tag": "preservar"},
+            ]
+
+            zot_raw = FakeZotero()
+            stats_raw = {"current_review_duplicate_keys": set(), "review_tags_removed": 0}
+            zsync.clear_stale_review_duplicate_tags(
+                zot_raw,
+                [raw_item],
+                stats_raw,
+                mutate_items=mutate_items,
+            )
+
+            zot_indexed = FakeZotero()
+            stats_indexed = {"current_review_duplicate_keys": set(), "review_tags_removed": 0}
+            zsync.clear_stale_review_duplicate_tags(
+                zot_indexed,
+                zsync.build_bibliographic_parent_index([indexed_item]),
+                stats_indexed,
+                mutate_items=mutate_items,
+            )
+
+            self.assertEqual(stats_raw["review_tags_removed"], 1)
+            self.assertEqual(stats_indexed["review_tags_removed"], 1)
+            self.assertEqual(zot_raw.updated, zot_indexed.updated)
+            if mutate_items:
+                self.assertEqual(raw_item["data"]["tags"], [{"tag": "preservar"}])
+                self.assertEqual(indexed_item["data"]["tags"], [{"tag": "preservar"}])
+            else:
+                self.assertEqual(
+                    raw_item["data"]["tags"],
+                    [{"tag": zsync.REVIEW_DUPLICATE_TAG}, {"tag": "preservar"}],
+                )
+                self.assertEqual(
+                    indexed_item["data"]["tags"],
+                    [{"tag": zsync.REVIEW_DUPLICATE_TAG}, {"tag": "preservar"}],
+                )
+
+    def test_clear_stale_review_duplicate_tags_handles_short_title_items_safely(self):
+        class FakeZotero:
+            def __init__(self):
+                self.updated = []
+
+            def update_item(self, item):
+                self.updated.append(item)
+
+        untouched_short = make_item("SHORT1", "Brief Title", item_type="book")
+        untouched_short["data"]["tags"] = [{"tag": "normal"}]
+        stale_short = make_item("SHORT2", "Tiny Title", item_type="book")
+        stale_short["data"]["tags"] = [{"tag": zsync.REVIEW_DUPLICATE_TAG}, {"tag": "keep"}]
+        active_short = make_item("SHORT3", "Small Book", item_type="book")
+        active_short["data"]["tags"] = [{"tag": zsync.REVIEW_DUPLICATE_TAG}]
+
+        zot = FakeZotero()
+        stats = {
+            "current_review_duplicate_keys": {"SHORT3"},
+            "review_tags_removed": 0,
+        }
+        zsync.clear_stale_review_duplicate_tags(
+            zot,
+            [untouched_short, stale_short, active_short],
+            stats,
+            mutate_items=False,
+        )
+
+        self.assertEqual(stats["review_tags_removed"], 1)
+        self.assertEqual([item["key"] for item in zot.updated], ["SHORT2"])
+        self.assertEqual(zot.updated[0]["tags"], [{"tag": "keep"}])
+
     def test_unsafe_duplicate_child_classifies_highlight_annotation(self):
         detail = zsync.classify_unsafe_duplicate_child({
             "key": "ANN1",

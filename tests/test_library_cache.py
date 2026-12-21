@@ -1103,5 +1103,234 @@ class CollectionCacheTests(LibraryCacheTestCase):
         self.assertEqual(cache.collections()[0]["data"]["name"], "Pesquisa Renomeada")
 
 
+class BibliographicParentIndexCacheTests(LibraryCacheTestCase):
+    def test_parent_index_memoizes_per_revision_copies_when_mutable_and_stays_in_memory(self):
+        library = FakeLibrary([
+            make_item("A", title="Comparative Analysis of Clinical Outcomes Part One", version=10),
+            make_item("B", title="Short title", version=10),
+        ])
+        cache = self.cache(library)
+        self.assertEqual(cache.refresh(), "full")
+
+        with patch.object(
+            zsync,
+            "build_bibliographic_parent_index",
+            wraps=zsync.build_bibliographic_parent_index,
+        ) as build_spy:
+            with patch.object(
+                zsync.copy,
+                "deepcopy",
+                side_effect=AssertionError("deepcopy must not run for read_only=True"),
+            ):
+                ro1 = cache.bibliographic_parent_index(read_only=True)
+                ro2 = cache.bibliographic_parent_index(read_only=True)
+            self.assertIs(ro1, ro2)
+            self.assertEqual([entry["key"] for entry in ro1], ["A"])
+            self.assertEqual(build_spy.call_count, 1)
+
+            copied = cache.bibliographic_parent_index(read_only=False)
+            self.assertEqual(build_spy.call_count, 1)
+            self.assertIsNot(copied, ro1)
+            copied[0]["title"] = "mutated"
+            copied[0]["item"]["data"]["title"] = "mutated item"
+            self.assertEqual(cache.bibliographic_parent_index(read_only=True)[0]["title"], ro1[0]["title"])
+            self.assertNotEqual(
+                cache.bibliographic_parent_index(read_only=True)[0]["item"]["data"]["title"],
+                "mutated item",
+            )
+
+        with open(self.path, encoding="utf-8") as handle:
+            persisted = json.load(handle)
+        self.assertNotIn("bibliographic_parent_index", persisted)
+        self.assertNotIn("_views", persisted)
+
+    def test_parent_index_invalidates_on_incremental_full_and_load(self):
+        library = FakeLibrary([
+            make_item("A", title="First Bibliographic Article Title Over Twenty Chars", version=10),
+        ])
+        cache = self.cache(library)
+        cache.refresh()
+
+        with patch.object(
+            zsync,
+            "build_bibliographic_parent_index",
+            wraps=zsync.build_bibliographic_parent_index,
+        ) as build_spy:
+            first = cache.bibliographic_parent_index(read_only=True)
+            self.assertEqual([entry["key"] for entry in first], ["A"])
+            self.assertEqual(build_spy.call_count, 1)
+
+            # Incremental refresh bumps revision and invalidates cached parent index
+            library.upsert(make_item("B", title="Second Bibliographic Article Title Over Twenty Chars"))
+            self.assertEqual(cache.refresh(), "incremental")
+            second = cache.bibliographic_parent_index(read_only=True)
+            self.assertIsNot(second, first)
+            self.assertEqual({entry["key"] for entry in second}, {"A", "B"})
+            self.assertEqual(build_spy.call_count, 2)
+
+            # Full refresh bumps revision and invalidates cached parent index
+            library.upsert(make_item("C", title="Third Bibliographic Article Title Over Twenty Chars"))
+            library.fail_incremental = True
+            self.assertEqual(cache.refresh(), "full")
+            third = cache.bibliographic_parent_index(read_only=True)
+            self.assertIsNot(third, second)
+            self.assertEqual({entry["key"] for entry in third}, {"A", "B", "C"})
+            self.assertEqual(build_spy.call_count, 3)
+
+            # _load bumps revision and clears cached parent index
+            cache._load()
+            self.assertNotIn("bibliographic_parent_index", cache._views)
+            fourth = cache.bibliographic_parent_index(read_only=True)
+            self.assertIsNot(fourth, third)
+            self.assertEqual({entry["key"] for entry in fourth}, {"A", "B", "C"})
+            self.assertEqual(build_spy.call_count, 4)
+
+    def test_collect_bibliographic_parent_index_uses_cache_and_falls_back_on_error(self):
+        library = FakeLibrary([
+            make_item("A", title="Long Enough Bibliographic Title For Indexing One", version=10),
+        ])
+        cold_cache = self.cache(library)
+        stats = {}
+        with patch.object(zsync, "get_library_cache", return_value=cold_cache), \
+                patch.object(
+                    zsync,
+                    "build_bibliographic_parent_index",
+                    wraps=zsync.build_bibliographic_parent_index,
+                ) as build_spy:
+            first = zsync.collect_bibliographic_parent_index(library, stats, refresh=False, read_only=True)
+            self.assertEqual([entry["key"] for entry in first], ["A"])
+            self.assertEqual(stats["library_fetch_mode"], "full")
+            self.assertEqual(build_spy.call_count, 1)
+
+            library.calls.clear()
+            second = zsync.collect_bibliographic_parent_index(library, stats, refresh=False, read_only=True)
+            self.assertIs(second, first)
+            self.assertEqual(library.calls, [])
+            self.assertEqual(build_spy.call_count, 1)
+
+            third = zsync.collect_bibliographic_parent_index(library, stats, refresh=True, read_only=True)
+            self.assertIs(third, first)
+            self.assertEqual(stats["library_fetch_mode"], "unchanged")
+            self.assertEqual(library.calls, ["version"])
+            self.assertEqual(build_spy.call_count, 1)
+
+        fallback_items = [make_item("FB1", title="Fallback Bibliographic Title Long Enough To Index")]
+        fallback_stats = {}
+        with patch.object(zsync, "get_library_cache", side_effect=RuntimeError("snapshot broken")), \
+                patch.object(zsync, "collect_all_bibliographic_items_full", return_value=fallback_items):
+            fallback_index = zsync.collect_bibliographic_parent_index(library, fallback_stats)
+        self.assertEqual([entry["key"] for entry in fallback_index], ["FB1"])
+        self.assertEqual(fallback_stats["library_fetch_mode"], "fallback")
+
+    def _run_sync_with_cache(self, library, cache, *, cleanup_side_effect=None):
+        import io
+        from contextlib import ExitStack, redirect_stdout
+
+        pdf_dir = os.path.join(self.dir, "drive_parent_idx")
+        local_dir = os.path.join(self.dir, "storage_parent_idx")
+        os.makedirs(pdf_dir, exist_ok=True)
+        os.makedirs(os.path.join(local_dir, "ATT_NEW"), exist_ok=True)
+        for path in (
+            os.path.join(pdf_dir, "b.pdf"),
+            os.path.join(local_dir, "ATT_NEW", "b.pdf"),
+        ):
+            with open(path, "wb") as handle:
+                handle.write(b"%PDF-1.4 parent index regression test")
+
+        contexts = [
+            patch.object(zsync, "TARGET_FOLDER", pdf_dir),
+            patch.object(zsync, "LOCAL_COPY_DIR", local_dir),
+            patch.object(zsync, "ensure_single_instance"),
+            patch.object(zsync, "check_environment_requirements"),
+            patch.object(zsync, "connect_zotero_client", return_value=library),
+            patch.object(zsync, "get_library_cache", return_value=cache),
+            patch.object(zsync, "publish_sync_status"),
+            patch.object(zsync, "finalize_execution"),
+            patch.object(zsync, "preprocess_drive_duplicate_folders"),
+            patch.object(zsync, "normalize_standalone_attachment_names", return_value=False),
+            patch.object(zsync, "recognize_standalone_pdf_attachments", return_value=False),
+            patch.object(zsync, "enforce_attachment_metadata_filenames", return_value=False),
+            patch.object(zsync, "fetch_zotero_collections", return_value=[]),
+            patch.object(zsync, "reconcile_collection_folder_renames", return_value=False),
+            patch.object(zsync, "ensure_drive_content_collections", return_value=False),
+            patch.object(zsync, "ensure_unified_vault_collection_directories"),
+            patch.object(zsync, "ensure_desktop_recognizer_available", return_value=False),
+            patch.object(zsync, "probe_pdf_content_read", return_value=True),
+            patch.object(zsync, "materialize_zotero_attachments_to_drive"),
+            patch.object(zsync, "reconcile_drive_collection_paths"),
+            patch.object(zsync, "prune_superseded_collections", return_value=False),
+            patch.object(zsync, "web_cache_enabled", return_value=False),
+            patch.object(zsync, "write_folder_ledger_if_clean"),
+            redirect_stdout(io.StringIO()),
+        ]
+        if cleanup_side_effect is not None:
+            contexts.append(
+                patch.object(
+                    zsync,
+                    "run_safe_bibliographic_duplicate_cleanup",
+                    side_effect=cleanup_side_effect,
+                )
+            )
+        with ExitStack() as stack:
+            for ctx in contexts:
+                stack.enter_context(ctx)
+            build_spy = stack.enter_context(
+                patch.object(
+                    zsync,
+                    "build_bibliographic_parent_index",
+                    wraps=zsync.build_bibliographic_parent_index,
+                )
+            )
+            zsync.run_sync_mode()
+            return build_spy.call_count
+
+    def test_steady_state_sync_builds_parent_index_at_most_once_per_revision(self):
+        library = FakeLibrary([
+            make_item("NEW", title="newer article title long enough to index", date_added="2026-01-01T00:00:00Z", version=10),
+            make_item("ATT_NEW", item_type="attachment", title="b.pdf", parent="NEW", date_added="2026-01-02T00:00:00Z", version=10),
+        ])
+        cache = self.cache(library)
+        cache.refresh()
+
+        first_cycle_builds = self._run_sync_with_cache(library, cache)
+        self.assertEqual(first_cycle_builds, 1)
+
+        second_cycle_builds = self._run_sync_with_cache(library, cache)
+        self.assertEqual(second_cycle_builds, 0)
+
+    def test_dirty_sync_after_duplicate_cleanup_does_not_rebuild_parent_index_for_stale_tags(self):
+        library = FakeLibrary([
+            make_item("NEW", title="newer article title long enough to index", date_added="2026-01-01T00:00:00Z", version=10),
+            make_item("ATT_NEW", item_type="attachment", title="b.pdf", parent="NEW", date_added="2026-01-02T00:00:00Z", version=10),
+        ])
+        cache = self.cache(library)
+        cache.refresh()
+        events = []
+
+        real_build = zsync.build_bibliographic_parent_index
+
+        def tracked_build(items):
+            events.append("build_parent_index")
+            return real_build(items)
+
+        def dirty_cleanup(zot, stats, key_to_path, refresh=True):
+            events.append("cleanup")
+            library.upsert(
+                make_item(
+                    "NEW",
+                    title="newer article title long enough to index updated",
+                    date_added="2026-01-01T00:00:00Z",
+                )
+            )
+            return True
+
+        with patch.object(zsync, "build_bibliographic_parent_index", side_effect=tracked_build):
+            self._run_sync_with_cache(library, cache, cleanup_side_effect=dirty_cleanup)
+
+        # build_bibliographic_parent_index runs once before cleanup, and zero times after cleanup
+        # even though cleanup mutated the library and triggered a cache refresh before stale-tag clearing.
+        self.assertEqual(events, ["build_parent_index", "cleanup"])
+
+
 if __name__ == "__main__":
     unittest.main()

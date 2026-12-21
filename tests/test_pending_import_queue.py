@@ -63,22 +63,15 @@ class PendingImportQueueTests(unittest.TestCase):
         self.assertIn("- beta.pdf", log_text)
         self.assertEqual(self.pending_log_date_file.read_text(encoding="utf-8"), "2026-07-09")
 
-    def test_pending_queue_notification_uses_zotero_fechado_summary(self):
-        """A queue notification keeps its dedicated title instead of reusing the completion wording."""
+    def test_update_pending_import_queue_files_does_not_emit_direct_desktop_notification(self):
+        """Queue persistence writes the daily log without bypassing notification_policy."""
         with patch.object(zsync, "datetime") as mock_datetime:
             mock_datetime.now.return_value = datetime(2026, 7, 9, 14, 0, 0)
             zsync.update_pending_import_queue_files(["gamma.pdf"])
 
-        self.assertEqual(zsync.PENDING_QUEUE_NOTIFICATION_SUMMARY, "Zotero fechado")
-        self.assertNotEqual(
-            zsync.PENDING_QUEUE_NOTIFICATION_SUMMARY,
-            zsync.COMPLETION_NOTIFICATION_SUMMARY,
-        )
-        self.mock_send_desktop_notification.assert_called_once_with(
-            "Zotero fechado",
-            "1 PDF novo está na fila. Abra o Zotero para sincronizá-lo.",
-            icon="zotero",
-        )
+        self.assertTrue(self.pending_log.exists())
+        self.assertIn("- gamma.pdf", self.pending_log.read_text(encoding="utf-8"))
+        self.mock_send_desktop_notification.assert_not_called()
 
     def test_empty_pending_clears_pending_log_artifacts_without_txt_queue_file(self):
         """An empty queue removes the pending log artifacts and never leaves a txt queue file behind."""
