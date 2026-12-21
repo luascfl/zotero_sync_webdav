@@ -1,7 +1,10 @@
 import contextlib
+import importlib
 import io
 import os
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,18 +27,31 @@ class BootstrapTests(unittest.TestCase):
         api_keys: list[str] | None = None,
         timer_post_install: str = "active",
         watcher_post_install: str = "enabled",
+        rclone_state: str = "active",
+        missing_py_modules: set[str] | None = None,
         zotero_key_info_side_effect=None,
         is_tty: bool = True,
         env_overrides: dict[str, str] | None = None,
         via_main: bool = False,
     ) -> str:
         installed = {"done": False}
+        missing_mods = set(missing_py_modules or ())
+        real_import_module = importlib.import_module
+
+        def fake_import_module(name, package=None):
+            if name in missing_mods:
+                raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+            return real_import_module(name, package=package)
 
         def fake_subprocess_run(cmd, *args, **kwargs):
             if cmd[:3] == ["systemctl", "--user", "is-active"]:
                 unit = cmd[3]
                 if unit == "rclone-google-drive.service":
-                    return SimpleNamespace(returncode=0, stdout="active\n", stderr="")
+                    return SimpleNamespace(
+                        returncode=0 if rclone_state == "active" else 3,
+                        stdout=f"{rclone_state}\n",
+                        stderr="",
+                    )
                 if unit == "zotero-sync.timer":
                     state = timer_post_install if installed["done"] else "inactive"
                     return SimpleNamespace(
@@ -103,6 +119,7 @@ class BootstrapTests(unittest.TestCase):
                 patch.object(zsync.sys, "stdin", fake_tty),
                 patch.object(zsync.shutil, "which", side_effect=fake_which),
                 patch.object(zsync.subprocess, "run", side_effect=fake_subprocess_run),
+                patch.object(importlib, "import_module", side_effect=fake_import_module),
                 patch("builtins.input", **input_kwargs) as mock_input,
                 patch.object(zsync.getpass, "getpass", **getpass_kwargs) as mock_getpass,
                 patch("pyzotero.zotero.Zotero", return_value=fake_zot_instance) as mock_zotero_cls,
@@ -111,6 +128,7 @@ class BootstrapTests(unittest.TestCase):
             ):
                 rc = zsync.main(["bootstrap"]) if via_main else zsync.run_bootstrap()
                 self._last_rc = rc
+                self._last_autostart_installed = installed["done"]
                 self._last_getpass_mock = mock_getpass
                 self._last_input_mock = mock_input
                 self._last_zotero_cls_mock = mock_zotero_cls
@@ -600,6 +618,214 @@ class BootstrapTests(unittest.TestCase):
             self.assertIn("ZOTERO_LIBRARY_TYPE=group", text)
             self.assertIn("ZOTERO_API_KEY=explicit-key", text)
             self.assertIn(f'ZOTERO_SYNC_TARGET_FOLDER="{explicit_dir}"', text)
+
+    def test_bootstrap_runs_stdlib_only_without_pyzotero_or_tqdm(self):
+        script_path = Path(zsync.__file__).resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir(parents=True)
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith(("ZOTERO_", "ZSW_", "PYTHONPATH"))
+            }
+            clean_env["HOME"] = str(fake_home)
+
+            proc = subprocess.run(
+                [sys.executable, "-S", str(script_path), "bootstrap"],
+                cwd=tmp,
+                env=clean_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+            self.assertEqual(proc.returncode, 1)
+            self.assertNotIn("ModuleNotFoundError", proc.stderr)
+            self.assertNotIn("ModuleNotFoundError", proc.stdout)
+            self.assertIn("1/6  Dependências do sistema", proc.stdout)
+            self.assertIn("2/6  Dependências Python", proc.stdout)
+            self.assertIn("✗ pyzotero: NÃO INSTALADO", proc.stdout)
+            self.assertIn("✗ python-dotenv: NÃO INSTALADO", proc.stdout)
+            self.assertIn("✗ tqdm: NÃO INSTALADO", proc.stdout)
+            self.assertIn("pip install pyzotero python-dotenv tqdm", proc.stdout)
+            self.assertIn("5/6  Conexão com Zotero API", proc.stdout)
+            self.assertIn("Pulando (dependências ou .env ausentes)", proc.stdout)
+            self.assertIn("Há itens pendentes acima", proc.stdout)
+            self.assertNotIn("Tudo configurado!", proc.stdout)
+
+    def test_bootstrap_reports_missing_tqdm_and_exits_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            (fake_home / "Google Drive" / "zoterodb").mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=["5551234", ""],
+                api_key="secret-key",
+                missing_py_modules={"tqdm"},
+            )
+
+            self.assertEqual(self._last_rc, 1)
+            self.assertIn("✗ tqdm: NÃO INSTALADO", output)
+            self.assertIn("pip install tqdm", output)
+            self.assertIn("Há itens pendentes acima", output)
+            self.assertNotIn("Tudo configurado!", output)
+            self.assertFalse(self._last_autostart_installed)
+
+    def test_bootstrap_fails_when_rclone_service_is_inactive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            (fake_home / "Google Drive" / "zoterodb").mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=["5551234", ""],
+                api_key="secret-key",
+                rclone_state="inactive",
+            )
+
+            self.assertEqual(self._last_rc, 1)
+            self.assertIn("✗ rclone-google-drive.service: não encontrado ou inativo", output)
+            self.assertIn("Há itens pendentes acima", output)
+            self.assertNotIn("Tudo configurado!", output)
+            self.assertFalse(self._last_autostart_installed)
+
+    def test_bootstrap_fails_when_target_folder_is_missing_and_skips_autostart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            fake_home.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=["5551234", ""],
+                api_key="secret-key",
+                rclone_state="active",
+            )
+
+            self.assertEqual(self._last_rc, 1)
+            self.assertIn("✗ Pasta do drive não encontrada:", output)
+            self.assertIn("ExecStartPre", output)
+            self.assertIn("Há itens pendentes acima", output)
+            self.assertNotIn("Tudo configurado!", output)
+            self.assertFalse(self._last_autostart_installed)
+
+    def test_bootstrap_fails_when_target_folder_is_unreadable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            drive_dir = fake_home / "Google Drive" / "zoterodb"
+            drive_dir.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            real_access = os.access
+
+            def fake_access(path, mode):
+                if Path(path) == drive_dir and mode == os.R_OK:
+                    return False
+                return real_access(path, mode)
+
+            with patch.object(zsync.os, "access", side_effect=fake_access):
+                output = self._run_bootstrap_isolated(
+                    fake_home=fake_home,
+                    fake_cwd=fake_cwd,
+                    inputs=["5551234", ""],
+                    api_key="secret-key",
+                    rclone_state="active",
+                )
+
+            self.assertEqual(self._last_rc, 1)
+            self.assertIn("sem permissão de leitura", output)
+            self.assertIn("Há itens pendentes acima", output)
+            self.assertNotIn("Tudo configurado!", output)
+            self.assertFalse(self._last_autostart_installed)
+
+    def test_bootstrap_rechecks_custom_target_folder_entered_in_step4_and_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            custom_dir = fake_home / "custom_zotero_drive"
+            custom_dir.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=["5551234", str(custom_dir)],
+                api_key="secret-key",
+                rclone_state="active",
+            )
+
+            self.assertEqual(self._last_rc, 0)
+            self.assertIn(f"✔ Pasta do drive: {custom_dir}", output)
+            self.assertIn("Tudo configurado!", output)
+            self.assertTrue(self._last_autostart_installed)
+
+    def test_bootstrap_rechecks_missing_custom_target_folder_entered_in_step4_and_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            (fake_home / "Google Drive" / "zoterodb").mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+            missing_custom = fake_home / "missing_custom_drive"
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=["5551234", str(missing_custom)],
+                api_key="secret-key",
+                rclone_state="active",
+            )
+
+            self.assertEqual(self._last_rc, 1)
+            self.assertIn(f"✗ Pasta do drive não encontrada: {missing_custom}", output)
+            self.assertIn("Há itens pendentes acima", output)
+            self.assertNotIn("Tudo configurado!", output)
+            self.assertFalse(self._last_autostart_installed)
+
+    def test_missing_pyzotero_at_runtime_prints_actionable_error_without_traceback(self):
+        script_path = Path(zsync.__file__).resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir(parents=True)
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith(("ZOTERO_", "ZSW_", "PYTHONPATH"))
+            }
+            clean_env.update(
+                {
+                    "HOME": str(fake_home),
+                    "ZOTERO_LIBRARY_ID": "12345",
+                    "ZOTERO_API_KEY": "dummy-key",
+                    "ZOTERO_SYNC_TARGET_FOLDER": str(fake_home),
+                }
+            )
+
+            proc = subprocess.run(
+                [sys.executable, "-S", str(script_path), "diagnostico"],
+                cwd=tmp,
+                env=clean_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("pyzotero", proc.stderr)
+            self.assertIn("pip install -r requirements.txt", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
 
 
 if __name__ == "__main__":
