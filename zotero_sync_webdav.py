@@ -245,12 +245,17 @@ WEB_CACHE_UPLOAD_WORKERS_DEFAULT = 4
 WEB_CACHE_UPLOAD_WORKERS_MIN = 1
 WEB_CACHE_UPLOAD_WORKERS_MAX = 8
 WEB_CACHE_UPLOAD_WORKERS = WEB_CACHE_UPLOAD_WORKERS_DEFAULT
+MATERIALIZE_DOWNLOAD_WORKERS_DEFAULT = 4
+MATERIALIZE_DOWNLOAD_WORKERS_MIN = 1
+MATERIALIZE_DOWNLOAD_WORKERS_MAX = 8
+MATERIALIZE_DOWNLOAD_WORKERS = MATERIALIZE_DOWNLOAD_WORKERS_DEFAULT
 
 _config_loaded = False
 
 def load_config() -> None:
     global LIBRARY_ID, LIBRARY_TYPE, API_KEY, TARGET_FOLDER_RAW, TARGET_FOLDER
-    global WEB_CACHE_GROUP_ID, WEB_CACHE_BUDGET_BYTES, WEB_CACHE_UPLOAD_WORKERS, _config_loaded
+    global WEB_CACHE_GROUP_ID, WEB_CACHE_BUDGET_BYTES, WEB_CACHE_UPLOAD_WORKERS
+    global MATERIALIZE_DOWNLOAD_WORKERS, _config_loaded
     if _config_loaded:
         return
     
@@ -276,6 +281,16 @@ def load_config() -> None:
         min(
             WEB_CACHE_UPLOAD_WORKERS_MAX,
             get_env_int("ZOTERO_WEB_CACHE_UPLOAD_WORKERS", WEB_CACHE_UPLOAD_WORKERS_DEFAULT),
+        ),
+    )
+    MATERIALIZE_DOWNLOAD_WORKERS = max(
+        MATERIALIZE_DOWNLOAD_WORKERS_MIN,
+        min(
+            MATERIALIZE_DOWNLOAD_WORKERS_MAX,
+            get_env_int(
+                "ZOTERO_MATERIALIZE_DOWNLOAD_WORKERS",
+                MATERIALIZE_DOWNLOAD_WORKERS_DEFAULT,
+            ),
         ),
     )
     if TARGET_FOLDER_RAW != TARGET_FOLDER:
@@ -7644,12 +7659,17 @@ def set_mtime_from_zotero_date(path: str, date_modified: str | None) -> None:
         logging.warning("[ZOT->DRIVE] Não foi possível ajustar mtime de '%s': %s", path, exc)
 
 
-def download_zotero_attachment_to_local(
+def _download_zotero_attachment_to_local_file(
     zot: zotero.Zotero,
     item: dict,
     filename: str,
-    ) -> str | None:
-    """Baixa o arquivo do anexo Zotero para ~/Zotero/storage/<key>/ quando a cópia local falta."""
+    *,
+    backoff_gate: "WebCacheBackoffGate | None" = None,
+) -> str | None:
+    """Baixa o arquivo do anexo Zotero para ~/Zotero/storage/<key>/ sem calcular hash.
+
+    Seguro para execução em worker threads: não acessa HASH_CACHE nem usa SIGALRM.
+    """
     key = item.get('key')
     if not key or not filename:
         return None
@@ -7681,6 +7701,8 @@ def download_zotero_attachment_to_local(
 
     try:
         os.makedirs(dest_dir, exist_ok=True)
+        if backoff_gate is not None:
+            backoff_gate.wait_if_needed()
         zot.dump(key, filename=filename, path=dest_dir)
     except Exception as exc:
         logging.warning("[ZOT->DRIVE] Falha ao baixar anexo %s do Zotero: %s", key, exc)
@@ -7692,8 +7714,19 @@ def download_zotero_attachment_to_local(
 
     data = item.get('data', {})
     set_mtime_from_zotero_date(dest_file, data.get('dateModified'))
-    compute_sha256(dest_file)
     logging.info("[ZOT->DRIVE] Anexo %s baixado para cópia local: %s", key, dest_file)
+    return dest_file
+
+
+def download_zotero_attachment_to_local(
+    zot: zotero.Zotero,
+    item: dict,
+    filename: str,
+    ) -> str | None:
+    """Baixa o arquivo do anexo Zotero para ~/Zotero/storage/<key>/ quando a cópia local falta."""
+    dest_file = _download_zotero_attachment_to_local_file(zot, item, filename)
+    if dest_file:
+        compute_sha256(dest_file)
     return dest_file
 
 
@@ -8300,6 +8333,25 @@ def resolve_web_cache_upload_workers(workers: int | None = None) -> int:
     return max(WEB_CACHE_UPLOAD_WORKERS_MIN, min(WEB_CACHE_UPLOAD_WORKERS_MAX, effective))
 
 
+def resolve_materialize_download_workers(workers: int | None = None) -> int:
+    """Resolve e limita a concorrência de downloads de materialização entre 1 e 8 workers."""
+    if workers is None:
+        raw_env = os.environ.get("ZOTERO_MATERIALIZE_DOWNLOAD_WORKERS", "").strip()
+        if raw_env:
+            effective = get_env_int(
+                "ZOTERO_MATERIALIZE_DOWNLOAD_WORKERS",
+                MATERIALIZE_DOWNLOAD_WORKERS,
+            )
+        else:
+            effective = MATERIALIZE_DOWNLOAD_WORKERS
+    else:
+        effective = workers
+    return max(
+        MATERIALIZE_DOWNLOAD_WORKERS_MIN,
+        min(MATERIALIZE_DOWNLOAD_WORKERS_MAX, effective),
+    )
+
+
 class WebCacheBackoffGate:
     """Coordena janelas de backoff/rate-limit (HTTP 429 / Backoff) entre workers."""
 
@@ -8366,6 +8418,35 @@ def _create_web_cache_client(
         "group",
         API_KEY,
         upload_timeout=resolve_pyzotero_upload_timeout(),
+    )
+    if backoff_gate is not None:
+        backoff_gate.attach(client)
+    return client
+
+
+def _create_materialize_download_client(
+    source_zot: zotero.Zotero,
+    backoff_gate: WebCacheBackoffGate | None = None,
+) -> zotero.Zotero:
+    """Cria uma instância dedicada de zotero.Zotero para download paralelo em worker thread."""
+    library_id = getattr(source_zot, "library_id", None) or LIBRARY_ID
+    raw_library_type = getattr(source_zot, "library_type", None) or LIBRARY_TYPE
+    if raw_library_type == "users":
+        library_type = "user"
+    elif raw_library_type == "groups":
+        library_type = "group"
+    else:
+        library_type = raw_library_type
+    api_key = getattr(source_zot, "api_key", None) or API_KEY
+    upload_timeout = getattr(source_zot, "upload_timeout", None)
+    if upload_timeout is None:
+        upload_timeout = resolve_pyzotero_upload_timeout()
+    zotero_mod, _ = _require_pyzotero()
+    client = zotero_mod.Zotero(
+        library_id,
+        library_type,
+        api_key,
+        upload_timeout=upload_timeout,
     )
     if backoff_gate is not None:
         backoff_gate.attach(client)
@@ -8845,6 +8926,10 @@ def materialize_zotero_attachments_to_drive(
     key_to_path: dict[str, str],
     stats: dict,
     tie_conflicts: list[dict[str, str]],
+    *,
+    download_workers: int | None = None,
+    worker_client_factory: Callable[[WebCacheBackoffGate], zotero.Zotero] | None = None,
+    backoff_gate: WebCacheBackoffGate | None = None,
     ) -> None:
     """Materializa no drive PDFs conhecidos pelo Zotero respeitando caminhos de coleção."""
     resolved_drive_hash_index: dict | None = None if callable(drive_hash_index) else drive_hash_index
@@ -8855,7 +8940,6 @@ def materialize_zotero_attachments_to_drive(
             resolved_drive_hash_index = drive_hash_index()
         return resolved_drive_hash_index
 
-    seen_keys: set[str] = set()
     canonical_name_cache: dict[str, str | None] = {}
     protected_canonical_names: set[str] | None = None
     resolved_target_root: Path | None = None
@@ -8896,6 +8980,136 @@ def materialize_zotero_attachments_to_drive(
                     resolved_target_root = None
         return resolved_target_root
 
+    # Fase 1: varredura em ordem original para coletar downloads ausentes (deduplicados por chave e caminho)
+    phase1_seen_keys: set[str] = set()
+    planned_rel_norms: set[str] = set()
+    planned_rel_aggressives: set[str] = set()
+    planned_downloads: list[tuple[str, dict, str]] = []
+    phase1_drive_paths: dict[str, str] = {}
+
+    for item in attachments:
+        data = item.get('data', {})
+        key = item.get('key')
+        if not key or key in phase1_seen_keys:
+            continue
+        phase1_seen_keys.add(key)
+        if not is_safe_zotero_key(key):
+            continue
+
+        filename = get_filename_from_item(item)
+        if not filename or not filename.lower().endswith('.pdf'):
+            continue
+        filename = os.path.basename(filename)
+        metadata_filename = get_canonical_parent_pdf_filename(data.get('parentItem'))
+        if metadata_filename:
+            filename = metadata_filename
+
+        location = attachment_target_location(
+            item,
+            filename,
+            parent_items_by_key,
+            collection_by_key,
+        )
+        desired_relpath = location["relative_path"]
+        rel_norm = normalize_relative_path_key(desired_relpath)
+        rel_aggressive = normalize_relative_path_aggressive_key(desired_relpath)
+        if (rel_norm and rel_norm in drive_path_index) or (
+            rel_aggressive and rel_aggressive in drive_path_aggressive_index
+        ):
+            continue
+
+        desired_drive_path = phase1_drive_paths.get(key) or resolve_confined_path(
+            TARGET_FOLDER,
+            desired_relpath,
+            resolved_base_root=get_resolved_target_root(),
+        )
+        if not desired_drive_path:
+            continue
+        phase1_drive_paths[key] = desired_drive_path
+
+        if (rel_norm and rel_norm in planned_rel_norms) or (
+            rel_aggressive and rel_aggressive in planned_rel_aggressives
+        ):
+            continue
+
+        local_key_dir = resolve_local_storage_key_dir(key)
+        local_path = key_to_path.get(key) or (get_latest_pdf_path(local_key_dir) if local_key_dir else None)
+        if rel_norm:
+            planned_rel_norms.add(rel_norm)
+        if rel_aggressive:
+            planned_rel_aggressives.add(rel_aggressive)
+        if local_path and os.path.exists(local_path):
+            continue
+
+        planned_downloads.append((key, item, filename))
+
+    prefetched_downloads: dict[str, str | None] = {}
+    effective_workers = resolve_materialize_download_workers(download_workers)
+    effective_factory: Callable[[WebCacheBackoffGate], Any] | None
+    if worker_client_factory is not None:
+        effective_factory = worker_client_factory
+    elif effective_workers > 1 and len(planned_downloads) > 1:
+        zotero_mod, _ = _require_pyzotero()
+        if isinstance(zot, zotero_mod.Zotero):
+            def _default_worker_client_factory(gate: WebCacheBackoffGate) -> Any:
+                return _create_materialize_download_client(zot, gate)
+
+            effective_factory = _default_worker_client_factory
+        else:
+            effective_factory = None
+    else:
+        effective_factory = None
+
+    if effective_workers > 1 and len(planned_downloads) > 1 and effective_factory is not None:
+        active_backoff_gate = backoff_gate if backoff_gate is not None else WebCacheBackoffGate()
+        thread_local = threading.local()
+        worker_clients: list[zotero.Zotero] = []
+        clients_lock = threading.Lock()
+
+        def _get_worker_client() -> zotero.Zotero:
+            client = getattr(thread_local, "zot", None)
+            if client is None:
+                client = effective_factory(active_backoff_gate)
+                thread_local.zot = client
+                with clients_lock:
+                    worker_clients.append(client)
+            return client
+
+        def _worker_download(
+            key: str,
+            item: dict,
+            filename: str,
+        ) -> tuple[str, str | None]:
+            try:
+                worker_zot = _get_worker_client()
+                downloaded = _download_zotero_attachment_to_local_file(
+                    worker_zot,
+                    item,
+                    filename,
+                    backoff_gate=active_backoff_gate,
+                )
+                return key, downloaded
+            except Exception as exc:
+                logging.warning("[ZOT->DRIVE] Falha ao baixar anexo %s do Zotero: %s", key, exc)
+                return key, None
+
+        pool_size = min(effective_workers, len(planned_downloads))
+        try:
+            with ThreadPoolExecutor(max_workers=pool_size) as executor:
+                futures = [
+                    executor.submit(_worker_download, key, item, filename)
+                    for key, item, filename in planned_downloads
+                ]
+                for future in as_completed(futures):
+                    dl_key, dl_path = future.result()
+                    prefetched_downloads[dl_key] = dl_path
+        finally:
+            for client in worker_clients:
+                _close_zotero_client(client)
+
+    # Fase 2: commit determinístico na thread principal em ordem original
+    seen_keys: set[str] = set()
+
     for item in attachments:
         data = item.get('data', {})
         key = item.get('key')
@@ -8929,7 +9143,7 @@ def materialize_zotero_attachments_to_drive(
         if (rel_norm and rel_norm in drive_path_index) or (rel_aggressive and rel_aggressive in drive_path_aggressive_index):
             continue
 
-        desired_drive_path = resolve_confined_path(
+        desired_drive_path = phase1_drive_paths.get(key) or resolve_confined_path(
             TARGET_FOLDER,
             desired_relpath,
             resolved_base_root=get_resolved_target_root(),
@@ -8944,13 +9158,19 @@ def materialize_zotero_attachments_to_drive(
 
         norm = normalize_filename(filename)
         norm_aggressive = normalize_aggressive(filename)
-        local_key_dir = resolve_local_storage_key_dir(key)
-        local_path = key_to_path.get(key) or (get_latest_pdf_path(local_key_dir) if local_key_dir else None)
-        if not local_path or not os.path.exists(local_path):
-            local_path = download_zotero_attachment_to_local(zot, item, filename)
+        if key in prefetched_downloads:
+            local_path = prefetched_downloads[key]
             if local_path:
                 stats['downloaded_zotero'] += 1
                 stats['local_copies'] += 1
+        else:
+            local_key_dir = resolve_local_storage_key_dir(key)
+            local_path = key_to_path.get(key) or (get_latest_pdf_path(local_key_dir) if local_key_dir else None)
+            if not local_path or not os.path.exists(local_path):
+                local_path = download_zotero_attachment_to_local(zot, item, filename)
+                if local_path:
+                    stats['downloaded_zotero'] += 1
+                    stats['local_copies'] += 1
 
         if not local_path or not os.path.exists(local_path):
             stats['errors'] += 1
