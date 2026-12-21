@@ -2926,36 +2926,6 @@ def record_current_review_duplicate(stats: dict, item_key: str) -> None:
         stats.setdefault('current_review_duplicate_keys', set()).add(item_key)
 
 
-def remove_review_tag_from_item(
-    zot: zotero.Zotero,
-    item_key: str,
-    item: dict | None = None,
-    tag_name: str = REVIEW_DUPLICATE_TAG,
-) -> bool:
-    """Remove a tag de revisão quando o item deixou de bater como duplicado."""
-    if not item_key:
-        return False
-    try:
-        current_item = item if item and item.get("data") else zot.item(item_key)
-        item_data = dict(current_item.get("data") or current_item)
-        tags = list(item_data.get("tags") or [])
-        kept_tags = [
-            tag for tag in tags
-            if not (isinstance(tag, dict) and tag.get("tag") == tag_name)
-        ]
-        if len(kept_tags) == len(tags):
-            return False
-        item_data["tags"] = kept_tags
-        zot.update_item(sanitize_zotero_update_payload(item_data))
-        if item is not None:
-            item.setdefault("data", {})["tags"] = kept_tags
-        logging.info("[TAG] Item %s deixou de bater como duplicado; tag '%s' removida.", item_key, tag_name)
-        return True
-    except Exception as exc:
-        logging.warning("[TAG] Falha ao remover tag de revisão do item %s: %s", item_key, exc)
-        return False
-
-
 def clear_stale_review_duplicate_tags(
     zot: zotero.Zotero,
     parent_index: list[dict],
@@ -4731,20 +4701,6 @@ def execute_empty_drive_folders_cleanup(
             removed += 1
 
     return removed, skipped
-
-
-def cleanup_empty_drive_folders(
-    zot: zotero.Zotero,
-    target_folder: str,
-    dry_run: bool,
-) -> tuple[int, int]:
-    """Remove pastas duplicadas vazias e pastas órfãs vazias do drive.
-
-    Retorna (removed_ok, skipped).
-    """
-    plan = plan_empty_drive_folders_cleanup(zot, target_folder)
-    print_empty_drive_folders_plan(plan, dry_run=dry_run)
-    return execute_empty_drive_folders_cleanup(plan, dry_run=dry_run)
 
 
 def run_duplicate_cleanup_mode(execute: bool) -> None:
@@ -7793,18 +7749,6 @@ def _resolve_web_cache_source_with_size(
     if not key_dir:
         return None, None
     return _get_latest_pdf_with_size(key_dir)
-
-
-def get_web_cache_source_path(item: dict) -> str | None:
-    """Resolve somente uma cópia local já existente dentro dos diretórios permitidos."""
-    local_copy_root = _resolve_confined_root(LOCAL_COPY_DIR)
-    target_folder_root = _resolve_confined_root(TARGET_FOLDER)
-    local_path, _ = _resolve_web_cache_source_with_size(
-        item,
-        local_copy_root=local_copy_root,
-        target_folder_root=target_folder_root,
-    )
-    return local_path
 
 
 def build_web_cache_candidates(

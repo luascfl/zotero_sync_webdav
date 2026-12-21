@@ -214,7 +214,6 @@ class AttachmentPathConfinementTests(unittest.TestCase):
         }
 
         for item in (item_rel, item_abs, item_outside_linked, item_bad_key):
-            self.assertIsNone(zsync.get_web_cache_source_path(item))
             self.assertEqual(zsync.build_web_cache_candidates([item], {}), [])
             self.assertEqual(
                 zsync.build_web_cache_candidates([item], {}, budget_bytes=zsync.WEB_CACHE_BUDGET_BYTES),
@@ -254,7 +253,6 @@ class AttachmentPathConfinementTests(unittest.TestCase):
             },
         }
         for item in (item_sym_dir, item_sym_pdf, item_sym_storage):
-            self.assertIsNone(zsync.get_web_cache_source_path(item))
             self.assertEqual(
                 zsync.build_web_cache_candidates([item], {}, budget_bytes=zsync.WEB_CACHE_BUDGET_BYTES),
                 [],
