@@ -1118,11 +1118,6 @@ def update_pending_import_queue_files(pending: list[str]) -> None:
             for item in pending:
                 fh.write(f"- {item}\n")
         Path(PENDING_IMPORTS_LOG_DATE_FILE).write_text(today, encoding="utf-8")
-        send_desktop_notification(
-            PENDING_QUEUE_NOTIFICATION_SUMMARY,
-            build_pending_queue_notification_body(len(pending)),
-            icon="zotero",
-        )
     except Exception as exc:
         logging.warning("[FILA] Erro ao atualizar lista de pendentes: %s", exc)
 
@@ -1258,6 +1253,33 @@ def record_sync_error(stats: dict, message: str) -> None:
     stats["last_error"] = message
 
 
+def has_noteworthy_sync_activity(
+    stats: dict,
+    outcome: SyncOutcome | None = None,
+) -> bool:
+    """Retorna se a execução teve mudanças, pendências, revisões ou falhas que justifiquem alerta."""
+    resolved_outcome = outcome or derive_sync_outcome(stats)
+    if resolved_outcome.terminal_state == "failed":
+        return True
+    if int(stats.get("errors", 0) or 0) > 0:
+        return True
+    if len(stats.get("pending_desktop_imports", []) or []) > 0:
+        return True
+    noteworthy_counters = (
+        "added",
+        "updated_content",
+        "renamed_webdav",
+        "renamed_local",
+        "downloaded_zotero",
+        "materialized_drive",
+        "pending",
+        "review_tags_applied",
+        "blocked_duplicate_risk",
+        "auto_duplicate_cleanup_skipped",
+    )
+    return any(int(stats.get(key, 0) or 0) > 0 for key in noteworthy_counters)
+
+
 def build_completion_notification_body(
     stats: dict,
     log_path: str | None,
@@ -1286,6 +1308,8 @@ def build_completion_notification_body(
         int(stats.get('auto_duplicate_cleanup_skipped', 0) or 0),
     )
     body = " • ".join(body_parts)
+    if pending_count > 0:
+        body += f"\n{build_pending_queue_notification_body(pending_count)}"
     if review_count > 0:
         body += (
             f"\nRevisar duplicatas: {review_count}. "
@@ -1340,6 +1364,7 @@ def finalize_execution(
     notify_completion: bool = True,
     terminal_state: str | None = None,
     outcome: SyncOutcome | None = None,
+    notify_when_idle: bool = False,
 ) -> SyncOutcome:
     """Atualiza o log diário e dispara a notificação."""
     global _HEADLESS_ZOTERO_PROC
@@ -1377,7 +1402,9 @@ def finalize_execution(
         except OSError as exc:
             logging.warning("[LOG] Não foi possível gravar o resumo no log diário: %s", exc)
 
-    if notify_completion:
+    if notify_completion and (
+        notify_when_idle or has_noteworthy_sync_activity(stats, outcome=resolved_outcome)
+    ):
         send_completion_notification(stats, LOG_FILE_PATH, outcome=resolved_outcome)
 
     return resolved_outcome
@@ -2979,36 +3006,6 @@ def record_current_review_duplicate(stats: dict, item_key: str) -> None:
     """Registra item que ainda precisa manter tag de revisão nesta execução."""
     if item_key:
         stats.setdefault('current_review_duplicate_keys', set()).add(item_key)
-
-
-def remove_review_tag_from_item(
-    zot: zotero.Zotero,
-    item_key: str,
-    item: dict | None = None,
-    tag_name: str = REVIEW_DUPLICATE_TAG,
-) -> bool:
-    """Remove a tag de revisão quando o item deixou de bater como duplicado."""
-    if not item_key:
-        return False
-    try:
-        current_item = item if item and item.get("data") else zot.item(item_key)
-        item_data = dict(current_item.get("data") or current_item)
-        tags = list(item_data.get("tags") or [])
-        kept_tags = [
-            tag for tag in tags
-            if not (isinstance(tag, dict) and tag.get("tag") == tag_name)
-        ]
-        if len(kept_tags) == len(tags):
-            return False
-        item_data["tags"] = kept_tags
-        zot.update_item(sanitize_zotero_update_payload(item_data))
-        if item is not None:
-            item.setdefault("data", {})["tags"] = kept_tags
-        logging.info("[TAG] Item %s deixou de bater como duplicado; tag '%s' removida.", item_key, tag_name)
-        return True
-    except Exception as exc:
-        logging.warning("[TAG] Falha ao remover tag de revisão do item %s: %s", item_key, exc)
-        return False
 
 
 def clear_stale_review_duplicate_tags(
@@ -4789,20 +4786,6 @@ def execute_empty_drive_folders_cleanup(
     return removed, skipped
 
 
-def cleanup_empty_drive_folders(
-    zot: zotero.Zotero,
-    target_folder: str,
-    dry_run: bool,
-) -> tuple[int, int]:
-    """Remove pastas duplicadas vazias e pastas órfãs vazias do drive.
-
-    Retorna (removed_ok, skipped).
-    """
-    plan = plan_empty_drive_folders_cleanup(zot, target_folder)
-    print_empty_drive_folders_plan(plan, dry_run=dry_run)
-    return execute_empty_drive_folders_cleanup(plan, dry_run=dry_run)
-
-
 def run_duplicate_cleanup_mode(execute: bool) -> None:
     dry_run = not execute
     mode_label = '🔍 DRY-RUN (simulação)' if dry_run else '⚠️  MODO REAL (aplicar alterações)'
@@ -5874,6 +5857,35 @@ def relocate_drive_file(
         return current_path
 
 
+def _relocate_drive_file_if_needed(
+    file_path: str,
+    relative_drive_path: str,
+    desired_relpath: str,
+    file_hash: str | None,
+    stats: dict,
+    zotero_key: str,
+    *,
+    drive_scan: DriveScan | None = None,
+) -> str:
+    """Realoca um arquivo no drive dentro de TARGET_FOLDER quando o caminho relativo difere do desejado."""
+    if relative_drive_path == desired_relpath:
+        return file_path
+    desired_drive_path = resolve_confined_path(TARGET_FOLDER, desired_relpath)
+    if desired_drive_path:
+        relocated_path = relocate_drive_file(file_path, desired_drive_path, file_hash, stats)
+        if relocated_path != file_path:
+            if drive_scan is not None:
+                drive_scan.invalidate()
+            return relocated_path
+        return file_path
+    logging.warning(
+        "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=%s relpath=%r",
+        zotero_key,
+        desired_relpath,
+    )
+    return file_path
+
+
 def previous_timeout_attempts(cache: dict[str, dict] | None, abspath: str, stat: os.stat_result) -> int:
     """Quantas vezes este mesmo arquivo já estourou o tempo de leitura (0 se mudou ou nunca falhou).
 
@@ -6574,6 +6586,51 @@ def _rename_caso3_local_attachment(
         if log_message:
             logging.info(log_message, target_name)
     return updated_path
+
+
+def _apply_caso3_zotero_preferred_name(
+    zot: zotero.Zotero,
+    canonical_key: str,
+    canonical_path: str,
+    local_copy_name: str,
+    zotero_name: str,
+    entry: dict,
+    key_to_path: dict[str, str],
+    file_path: str,
+    file_name: str,
+    file_hash: str,
+    stats: dict,
+    drive_log_message: str,
+    *,
+    item: dict | None = None,
+    drive_scan: DriveScan | None = None,
+    snapshot_dirty: bool = False,
+) -> tuple[str, str, bool]:
+    """Aplica o nome preferencial do Zotero no anexo local (se necessário) e no drive no CASO 3."""
+    if local_copy_name != zotero_name:
+        updated_path = _rename_caso3_local_attachment(
+            zot,
+            canonical_key,
+            canonical_path,
+            zotero_name,
+            entry,
+            key_to_path,
+            stats,
+            item=item,
+        )
+        if updated_path != canonical_path:
+            snapshot_dirty = True
+
+    file_path, file_name = _canonicalize_caso3_drive_file(
+        file_path,
+        file_name,
+        zotero_name,
+        file_hash,
+        stats,
+        drive_log_message,
+        drive_scan=drive_scan,
+    )
+    return file_path, file_name, snapshot_dirty
 
 
 def rename_linked_attachment_file(
@@ -7857,18 +7914,6 @@ def _resolve_web_cache_source_with_size(
     return _get_latest_pdf_with_size(key_dir)
 
 
-def get_web_cache_source_path(item: dict) -> str | None:
-    """Resolve somente uma cópia local já existente dentro dos diretórios permitidos."""
-    local_copy_root = _resolve_confined_root(LOCAL_COPY_DIR)
-    target_folder_root = _resolve_confined_root(TARGET_FOLDER)
-    local_path, _ = _resolve_web_cache_source_with_size(
-        item,
-        local_copy_root=local_copy_root,
-        target_folder_root=target_folder_root,
-    )
-    return local_path
-
-
 def build_web_cache_candidates(
     attachments: list[dict],
     parent_items_by_key: dict[str, dict],
@@ -8009,91 +8054,52 @@ def select_recent_web_cache_candidates(
         root_key = ""
         root_neg_index = 0
 
-        if pool is None:
-            for index, candidate in enumerate(candidates):
-                size_bytes = candidate["size_bytes"]
-                if size_bytes <= 0 or size_bytes > remaining_bytes:
-                    continue
-                date_added = candidate["date_added"]
-                if heap_len == batch_size:
-                    if date_added < root_date:
-                        if size_bytes < min_unseen_size:
-                            min_unseen_size = size_bytes
-                    elif date_added > root_date:
-                        evicted = heapreplace(
-                            heap,
-                            (date_added, candidate["source_attachment_key"], -index, candidate),
-                        )
-                        evicted_size = evicted[3]["size_bytes"]
-                        if evicted_size < min_unseen_size:
-                            min_unseen_size = evicted_size
-                        root_date, root_key, root_neg_index, _ = heap[0]
-                    else:
-                        source_key = candidate["source_attachment_key"]
-                        neg_index = -index
-                        if source_key > root_key or (
-                            source_key == root_key and neg_index > root_neg_index
-                        ):
-                            evicted = heapreplace(
-                                heap,
-                                (date_added, source_key, neg_index, candidate),
-                            )
-                            evicted_size = evicted[3]["size_bytes"]
-                            if evicted_size < min_unseen_size:
-                                min_unseen_size = evicted_size
-                            root_date, root_key, root_neg_index, _ = heap[0]
-                        elif size_bytes < min_unseen_size:
-                            min_unseen_size = size_bytes
-                else:
-                    heappush(
-                        heap,
-                        (date_added, candidate["source_attachment_key"], -index, candidate),
-                    )
-                    heap_len += 1
-                    if heap_len == batch_size:
-                        root_date, root_key, root_neg_index, _ = heap[0]
-        else:
-            for neg_index, candidate in pool:
-                size_bytes = candidate["size_bytes"]
-                if size_bytes <= 0 or size_bytes > remaining_bytes:
-                    continue
-                date_added = candidate["date_added"]
-                if heap_len == batch_size:
-                    if date_added < root_date:
-                        if size_bytes < min_unseen_size:
-                            min_unseen_size = size_bytes
-                    elif date_added > root_date:
-                        evicted = heapreplace(
-                            heap,
-                            (date_added, candidate["source_attachment_key"], neg_index, candidate),
-                        )
-                        evicted_size = evicted[3]["size_bytes"]
-                        if evicted_size < min_unseen_size:
-                            min_unseen_size = evicted_size
-                        root_date, root_key, root_neg_index, _ = heap[0]
-                    else:
-                        source_key = candidate["source_attachment_key"]
-                        if source_key > root_key or (
-                            source_key == root_key and neg_index > root_neg_index
-                        ):
-                            evicted = heapreplace(
-                                heap,
-                                (date_added, source_key, neg_index, candidate),
-                            )
-                            evicted_size = evicted[3]["size_bytes"]
-                            if evicted_size < min_unseen_size:
-                                min_unseen_size = evicted_size
-                            root_date, root_key, root_neg_index, _ = heap[0]
-                        elif size_bytes < min_unseen_size:
-                            min_unseen_size = size_bytes
-                else:
-                    heappush(
+        source = (
+            zip(range(0, -len(candidates), -1), candidates)
+            if pool is None
+            else pool
+        )
+        for neg_index, candidate in source:
+            size_bytes = candidate["size_bytes"]
+            if size_bytes <= 0 or size_bytes > remaining_bytes:
+                continue
+            date_added = candidate["date_added"]
+            if heap_len == batch_size:
+                if date_added < root_date:
+                    if size_bytes < min_unseen_size:
+                        min_unseen_size = size_bytes
+                elif date_added > root_date:
+                    evicted = heapreplace(
                         heap,
                         (date_added, candidate["source_attachment_key"], neg_index, candidate),
                     )
-                    heap_len += 1
-                    if heap_len == batch_size:
+                    evicted_size = evicted[3]["size_bytes"]
+                    if evicted_size < min_unseen_size:
+                        min_unseen_size = evicted_size
+                    root_date, root_key, root_neg_index, _ = heap[0]
+                else:
+                    source_key = candidate["source_attachment_key"]
+                    if source_key > root_key or (
+                        source_key == root_key and neg_index > root_neg_index
+                    ):
+                        evicted = heapreplace(
+                            heap,
+                            (date_added, source_key, neg_index, candidate),
+                        )
+                        evicted_size = evicted[3]["size_bytes"]
+                        if evicted_size < min_unseen_size:
+                            min_unseen_size = evicted_size
                         root_date, root_key, root_neg_index, _ = heap[0]
+                    elif size_bytes < min_unseen_size:
+                        min_unseen_size = size_bytes
+            else:
+                heappush(
+                    heap,
+                    (date_added, candidate["source_attachment_key"], neg_index, candidate),
+                )
+                heap_len += 1
+                if heap_len == batch_size:
+                    root_date, root_key, root_neg_index, _ = heap[0]
 
         if not heap:
             return selected, budget_bytes - remaining_bytes
@@ -8112,35 +8118,24 @@ def select_recent_web_cache_candidates(
 
         cutoff_date, cutoff_key, cutoff_neg_index, _ = heap[-1]
         next_pool: list[tuple[int, dict]] = []
-        if pool is None:
-            for index, candidate in enumerate(candidates):
-                size_bytes = candidate["size_bytes"]
-                if size_bytes <= 0 or size_bytes > remaining_bytes:
-                    continue
-                date_added = candidate["date_added"]
-                if date_added < cutoff_date:
-                    next_pool.append((-index, candidate))
-                elif date_added == cutoff_date:
-                    source_key = candidate["source_attachment_key"]
-                    neg_index = -index
-                    if source_key < cutoff_key or (
-                        source_key == cutoff_key and neg_index < cutoff_neg_index
-                    ):
-                        next_pool.append((neg_index, candidate))
-        else:
-            for neg_index, candidate in pool:
-                size_bytes = candidate["size_bytes"]
-                if size_bytes <= 0 or size_bytes > remaining_bytes:
-                    continue
-                date_added = candidate["date_added"]
-                if date_added < cutoff_date:
+        cutoff_source = (
+            zip(range(0, -len(candidates), -1), candidates)
+            if pool is None
+            else pool
+        )
+        for neg_index, candidate in cutoff_source:
+            size_bytes = candidate["size_bytes"]
+            if size_bytes <= 0 or size_bytes > remaining_bytes:
+                continue
+            date_added = candidate["date_added"]
+            if date_added < cutoff_date:
+                next_pool.append((neg_index, candidate))
+            elif date_added == cutoff_date:
+                source_key = candidate["source_attachment_key"]
+                if source_key < cutoff_key or (
+                    source_key == cutoff_key and neg_index < cutoff_neg_index
+                ):
                     next_pool.append((neg_index, candidate))
-                elif date_added == cutoff_date:
-                    source_key = candidate["source_attachment_key"]
-                    if source_key < cutoff_key or (
-                        source_key == cutoff_key and neg_index < cutoff_neg_index
-                    ):
-                        next_pool.append((neg_index, candidate))
 
         pool = next_pool
         if not pool:
@@ -12185,21 +12180,28 @@ def run_sync_mode(notification_policy: dict | None = None):
     # 0. Preflight
     pf_errors = preflight_checks()
     if pf_errors:
-        publish_sync_status(
-            {
-                "errors": len(pf_errors),
-                "last_error": pf_errors[0],
-            },
-            "failed",
-            "Pré-requisitos indisponíveis",
-            datetime.now(UTC).isoformat(),
-        )
         for e in pf_errors:
             log_event("ZSW-SYS-002", "%s", e, subject=str(e), in_stats=True)
-        print("❌ Preflight falhou:")
-        for e in pf_errors:
-            print(f"  - {e}")
-        sys.exit(1)
+        pf_summary = "❌ Preflight falhou:\n" + "\n".join(f"  - {e}" for e in pf_errors)
+        print(pf_summary)
+        pf_stats = {
+            "errors": len(pf_errors),
+            "last_error": pf_errors[0],
+        }
+        pf_outcome = SyncOutcome(
+            terminal_state="failed",
+            exit_code=1,
+            stage="Pré-requisitos indisponíveis",
+            error_message=pf_errors[0],
+            notification_urgency="critical",
+        )
+        finalize_execution(
+            pf_stats,
+            pf_summary,
+            notify_completion=True,
+            outcome=pf_outcome,
+        )
+        sys.exit(pf_outcome.exit_code)
     
     print("Iniciando o sincronizador Zotero/WebDAV (v2.0)")
     stats = {
@@ -12285,11 +12287,13 @@ def run_sync_mode(notification_policy: dict | None = None):
         bool(notification_policy.get("completion", True))
         or outcome.terminal_state == "failed"
     )
+    notify_when_idle = bool(notification_policy.get("verbose_completion", False))
     finalize_execution(
         stats,
         summary,
         notify_completion=notify_completion,
         outcome=outcome,
+        notify_when_idle=notify_when_idle,
     )
     if outcome.exit_code != 0:
         sys.exit(outcome.exit_code)
@@ -12702,19 +12706,15 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
 
                     if local_hash and webdav_hash and local_hash == webdav_hash:
                         # CASO 1: nome ok, conteúdo igual → já sincronizado
-                        if relative_drive_path != desired_relpath:
-                            desired_drive_path = resolve_confined_path(TARGET_FOLDER, desired_relpath)
-                            if desired_drive_path:
-                                relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
-                                if relocated_path != file_path:
-                                    file_path = relocated_path
-                                    drive_scan.invalidate()
-                            else:
-                                logging.warning(
-                                    "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=%s relpath=%r",
-                                    zotero_key,
-                                    desired_relpath,
-                                )
+                        file_path = _relocate_drive_file_if_needed(
+                            file_path,
+                            relative_drive_path,
+                            desired_relpath,
+                            webdav_hash,
+                            stats,
+                            zotero_key,
+                            drive_scan=drive_scan,
+                        )
                         logging.info("[CASO 1] '%s' já sincronizado (key=%s).", relative_drive_path, zotero_key)
                         stats['skipped'] += 1
                         stats['hash_matches'] += 1
@@ -12736,19 +12736,15 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                         except Exception as exc:
                             logging.warning("[CASO 2] Falha ao atualizar storage local de '%s': %s", file_name, exc)
                             stats['errors'] += 1
-                        if relative_drive_path != desired_relpath:
-                            desired_drive_path = resolve_confined_path(TARGET_FOLDER, desired_relpath)
-                            if desired_drive_path:
-                                relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
-                                if relocated_path != file_path:
-                                    file_path = relocated_path
-                                    drive_scan.invalidate()
-                            else:
-                                logging.warning(
-                                    "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=%s relpath=%r",
-                                    zotero_key,
-                                    desired_relpath,
-                                )
+                        file_path = _relocate_drive_file_if_needed(
+                            file_path,
+                            relative_drive_path,
+                            desired_relpath,
+                            webdav_hash,
+                            stats,
+                            zotero_key,
+                            drive_scan=drive_scan,
+                        )
                         stats['skipped'] += 1
                         continue
 
@@ -12773,19 +12769,15 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                                 register_local_hash(hash_index, key_to_path, zotero_key, new_local, nome_info)
                             else:
                                 key_to_path[zotero_key] = new_local
-                    if relative_drive_path != desired_relpath:
-                        desired_drive_path = resolve_confined_path(TARGET_FOLDER, desired_relpath)
-                        if desired_drive_path:
-                            relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
-                            if relocated_path != file_path:
-                                file_path = relocated_path
-                                drive_scan.invalidate()
-                        else:
-                            logging.warning(
-                                "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=%s relpath=%r",
-                                zotero_key,
-                                desired_relpath,
-                            )
+                    file_path = _relocate_drive_file_if_needed(
+                        file_path,
+                        relative_drive_path,
+                        desired_relpath,
+                        webdav_hash,
+                        stats,
+                        zotero_key,
+                        drive_scan=drive_scan,
+                    )
                     stats['skipped'] += 1
                     continue
 
@@ -12898,28 +12890,22 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                     if metadata_canonical_applied:
                         pass
                     elif copy_preferred_name == zotero_name:
-                        if local_copy_name != zotero_name:
-                            updated_path = _rename_caso3_local_attachment(
-                                zot,
-                                canonical_key,
-                                canonical_path,
-                                zotero_name,
-                                entry,
-                                key_to_path,
-                                stats,
-                                item=attachment_item,
-                            )
-                            if updated_path != canonical_path:
-                                snapshot_dirty = True
-
-                        file_path, file_name = _canonicalize_caso3_drive_file(
+                        file_path, file_name, snapshot_dirty = _apply_caso3_zotero_preferred_name(
+                            zot,
+                            canonical_key,
+                            canonical_path,
+                            local_copy_name,
+                            zotero_name,
+                            entry,
+                            key_to_path,
                             file_path,
                             file_name,
-                            zotero_name,
                             file_hash,
                             stats,
                             "[CASO 3] Nome de cópia no drive consolidado para canônico do Zotero: '%s'.",
+                            item=attachment_item,
                             drive_scan=drive_scan,
+                            snapshot_dirty=snapshot_dirty,
                         )
                         canonical_name = zotero_name
                     elif copy_preferred_name == webdav_name:
@@ -12962,28 +12948,22 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                                 stats['pruned_drive_duplicates'] += 1
                                 drive_scan.invalidate()
                     elif zotero_mtime > webdav_mtime:
-                        if local_copy_name != zotero_name:
-                            updated_path = _rename_caso3_local_attachment(
-                                zot,
-                                canonical_key,
-                                canonical_path,
-                                zotero_name,
-                                entry,
-                                key_to_path,
-                                stats,
-                                item=attachment_item,
-                            )
-                            if updated_path != canonical_path:
-                                snapshot_dirty = True
-
-                        file_path, file_name = _canonicalize_caso3_drive_file(
+                        file_path, file_name, snapshot_dirty = _apply_caso3_zotero_preferred_name(
+                            zot,
+                            canonical_key,
+                            canonical_path,
+                            local_copy_name,
+                            zotero_name,
+                            entry,
+                            key_to_path,
                             file_path,
                             file_name,
-                            zotero_name,
                             file_hash,
                             stats,
                             "[CASO 3] Drive atualizado para o nome mais recente do Zotero: '%s'.",
+                            item=attachment_item,
                             drive_scan=drive_scan,
+                            snapshot_dirty=snapshot_dirty,
                         )
                     else:
                         stats['mtime_ties'] += 1
