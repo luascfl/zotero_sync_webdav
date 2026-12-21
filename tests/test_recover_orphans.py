@@ -173,6 +173,12 @@ class RecoverOrphansLazyHashingTests(unittest.TestCase):
             self.assertIn(expected_hash, hash_index)
             self.assertEqual(hash_index[expected_hash][0]["path"], existing_pdf)
 
+            # Warm-cache invocation of the lazy loader must reuse DriveScan.stat_for with 0 os.stat calls.
+            with patch.object(os, "stat", side_effect=AssertionError("não deve chamar os.stat")), \
+                 patch.object(os.path, "getmtime", side_effect=AssertionError("não deve chamar getmtime")):
+                warm_index = received["loader"]()
+            self.assertIn(expected_hash, warm_index)
+
 
 if __name__ == "__main__":
     unittest.main()
