@@ -1874,6 +1874,33 @@ DOMAIN_OR_URL_TITLE_RE = re.compile(
     r'^(?:https?://)?(?:www\.)?(?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|br|io|app|co|info|me)(?:\.[a-z]{2})?(?:/\S*)?$',
     re.IGNORECASE,
 )
+NUMBERED_SECTION_HEADING_RE = re.compile(r'^\d+(?:\.\d+)*[.)]\s+\S')
+SCRAPED_STOPWORD_CREATOR_TOKENS = frozenset({
+    "da",
+    "de",
+    "do",
+    "das",
+    "dos",
+    "em",
+    "na",
+    "no",
+    "nas",
+    "nos",
+    "para",
+    "por",
+    "com",
+    "sem",
+    "of",
+    "the",
+    "and",
+    "in",
+    "on",
+    "to",
+    "for",
+    "from",
+    "by",
+    "with",
+})
 CERTIFICATE_CUE_RE = re.compile(
     r'(?:certificamos\s+que|certificado\s+de|conferimos\s+o\s+presente\s+certificado|'
     r'declaracao\s+de\s+participacao|this\s+certifies\s+that|'
@@ -1925,6 +1952,43 @@ def is_domain_or_url_title(title: str) -> bool:
     if not cleaned:
         return False
     return bool(DOMAIN_OR_URL_TITLE_RE.match(cleaned))
+
+
+def is_numbered_section_heading_title(title: str) -> bool:
+    """Return True when title starts with a numbered section heading (e.g. '3. ANTECEDENTES PESSOAIS')."""
+    cleaned = str(title or '').strip()
+    return bool(cleaned and NUMBERED_SECTION_HEADING_RE.match(cleaned))
+
+
+def is_garbage_scraped_creator(creator: dict) -> bool:
+    """Return True when a Zotero-scraped creator looks like a stopword/preposition fragment."""
+    if not isinstance(creator, dict):
+        return False
+    raw_name = normalize_title_for_header_check(creator.get('name') or '')
+    first = normalize_title_for_header_check(creator.get('firstName') or '')
+    last = normalize_title_for_header_check(creator.get('lastName') or '')
+    if raw_name and not first and not last:
+        parts = raw_name.split()
+        if not parts:
+            return False
+        if raw_name in SCRAPED_STOPWORD_CREATOR_TOKENS:
+            return True
+        return len(parts) <= 2 and parts[0] in SCRAPED_STOPWORD_CREATOR_TOKENS
+    if first in SCRAPED_STOPWORD_CREATOR_TOKENS or last in SCRAPED_STOPWORD_CREATOR_TOKENS:
+        return True
+    first_parts = first.split() if first else []
+    return bool(first_parts and first_parts[0] in SCRAPED_STOPWORD_CREATOR_TOKENS)
+
+
+def has_only_garbage_scraped_creators(parent_item: dict | None) -> bool:
+    """Return True when an unverified Zotero-scraped item has only stopword-garbage creators."""
+    if not parent_item or has_strong_bibliographic_metadata(parent_item):
+        return False
+    data = parent_item.get('data', parent_item)
+    if str(data.get('libraryCatalog') or '').strip().lower() != 'zotero':
+        return False
+    creators = [c for c in (data.get('creators') or []) if isinstance(c, dict)]
+    return bool(creators) and all(is_garbage_scraped_creator(c) for c in creators)
 
 
 def is_institutional_header_title(title: str) -> bool:
@@ -2029,6 +2093,9 @@ def classify_bad_parent_title_reason(parent_item: dict | None) -> str:
         return "institutional_header"
     if is_creator_name_title(title, parent_item):
         return "creator_name"
+    catalog = str(data.get('libraryCatalog') or '').strip().lower()
+    if catalog == 'zotero' and is_numbered_section_heading_title(title):
+        return "section_heading"
     return ""
 
 
@@ -2043,7 +2110,10 @@ def should_preserve_original_title_over_parent(parent_item: dict | None, origina
         return False
     if is_creator_name_title(original_title, parent_item):
         return False
-    if not is_unverified_bad_parent_title(parent_item):
+    reason = classify_bad_parent_title_reason(parent_item)
+    if not reason:
+        return False
+    if reason == "section_heading" and is_numbered_section_heading_title(original_title):
         return False
     data = parent_item.get('data', parent_item)
     recognized_title = str(data.get('title') or '').strip()
@@ -2081,7 +2151,12 @@ def _is_pdf_title_noise_line(line: str) -> bool:
         return True
     if not re.search(r'[A-Za-z\u00C0-\u024F]{3,}', cleaned):
         return True
-    if is_screen_share_ui_title(cleaned) or is_domain_or_url_title(cleaned) or is_institutional_header_title(cleaned):
+    if (
+        is_screen_share_ui_title(cleaned)
+        or is_domain_or_url_title(cleaned)
+        or is_institutional_header_title(cleaned)
+        or is_numbered_section_heading_title(cleaned)
+    ):
         return True
     normalized = normalize_title_for_header_check(cleaned)
     if PDF_NOISE_TITLE_LINE_RE.match(normalized):
@@ -2112,19 +2187,24 @@ def extract_certificate_title_from_pdf_text(text: str) -> str | None:
     return None
 
 
+def _normalize_rejected_title_key(value: str) -> str:
+    """Normalize a title or creator name ignoring accents and punctuation for rejection matching."""
+    return re.sub(r'[^a-z0-9]+', ' ', normalize_title_for_header_check(value)).strip()
+
+
 def extract_title_candidate_from_pdf_text(text: str, *, rejected_titles: Iterable[str] = ()) -> str | None:
     """Extract a conservative work-title candidate from the opening text of a PDF."""
     rejected_norm = {
-        normalize_title_for_header_check(value)
+        _normalize_rejected_title_key(value)
         for value in rejected_titles
-        if normalize_title_for_header_check(value)
+        if _normalize_rejected_title_key(value)
     }
 
     for page_text in str(text or '').split('\x0c'):
         cert_candidate = extract_certificate_title_from_pdf_text(page_text)
         if (
             cert_candidate
-            and normalize_title_for_header_check(cert_candidate) not in rejected_norm
+            and _normalize_rejected_title_key(cert_candidate) not in rejected_norm
         ):
             return cert_candidate
 
@@ -2133,16 +2213,24 @@ def extract_title_candidate_from_pdf_text(text: str, *, rejected_titles: Iterabl
         if not lines:
             continue
 
+        skip_heading_continuation = False
         for idx, line in enumerate(lines[:30]):
+            if is_numbered_section_heading_title(line):
+                skip_heading_continuation = True
+                continue
+            if skip_heading_continuation:
+                if line[:1].islower():
+                    continue
+                skip_heading_continuation = False
             if _is_pdf_title_noise_line(line):
                 continue
-            if normalize_title_for_header_check(line) in rejected_norm:
+            if _normalize_rejected_title_key(line) in rejected_norm:
                 continue
             parts = [line]
             for next_line in lines[idx + 1 : idx + 3]:
                 if _is_pdf_title_noise_line(next_line):
                     break
-                if normalize_title_for_header_check(next_line) in rejected_norm:
+                if _normalize_rejected_title_key(next_line) in rejected_norm:
                     break
                 if len(" ".join(parts)) + 1 + len(next_line) > CANONICAL_TITLE_MAX_BYTES:
                     break
@@ -2152,22 +2240,27 @@ def extract_title_candidate_from_pdf_text(text: str, *, rejected_titles: Iterabl
             candidate = sanitize_filename_component(" ".join(parts), CANONICAL_TITLE_MAX_BYTES)
             if (
                 candidate
-                and normalize_title_for_header_check(candidate) not in rejected_norm
+                and _normalize_rejected_title_key(candidate) not in rejected_norm
                 and is_meaningful_original_title(candidate)
             ):
                 return candidate
     return None
 
 
-def extract_title_candidate_from_pdf(pdf_path: str, *, rejected_titles: Iterable[str] = ()) -> tuple[str | None, str]:
+def extract_title_candidate_from_pdf(
+    pdf_path: str,
+    *,
+    rejected_titles: Iterable[str] = (),
+    allow_pdf_metadata: bool = True,
+) -> tuple[str | None, str]:
     """Return (candidate_title, source) from local PDF metadata or opening page text."""
     if not pdf_path or not os.path.exists(pdf_path):
         return None, ""
 
     rejected_norm = {
-        normalize_title_for_header_check(value)
+        _normalize_rejected_title_key(value)
         for value in rejected_titles
-        if normalize_title_for_header_check(value)
+        if _normalize_rejected_title_key(value)
     }
 
     pdf_text = ""
@@ -2189,7 +2282,7 @@ def extract_title_candidate_from_pdf(pdf_path: str, *, rejected_titles: Iterable
             logging.debug("[TITULO-REPARO] pdftotext falhou em '%s': %s", pdf_path, exc)
 
     pdfinfo_bin = shutil.which("pdfinfo")
-    if pdfinfo_bin:
+    if allow_pdf_metadata and pdfinfo_bin:
         try:
             info = subprocess.run(
                 [pdfinfo_bin, pdf_path],
@@ -2206,7 +2299,7 @@ def extract_title_candidate_from_pdf(pdf_path: str, *, rejected_titles: Iterable
                         if (
                             cleaned
                             and not PDF_METADATA_JUNK_RE.match(cleaned)
-                            and normalize_title_for_header_check(cleaned) not in rejected_norm
+                            and _normalize_rejected_title_key(cleaned) not in rejected_norm
                             and is_meaningful_original_title(cleaned)
                         ):
                             return cleaned, "pdf_metadata"
@@ -2244,7 +2337,8 @@ def plan_institutional_title_repairs(
     for parent_key, parent_item in parent_items_by_key.items():
         if parent_key in dismissed_set:
             continue
-        if not is_unverified_bad_parent_title(parent_item):
+        bad_reason = classify_bad_parent_title_reason(parent_item)
+        if not bad_reason:
             continue
         parent_data = parent_item.get('data', parent_item)
         old_title = str(parent_data.get('title') or '').strip()
@@ -2282,6 +2376,7 @@ def plan_institutional_title_repairs(
                 candidate, source = extract_title_candidate_from_pdf(
                     local_path,
                     rejected_titles=rejected_titles,
+                    allow_pdf_metadata=(bad_reason != "section_heading"),
                 )
                 if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
                     chosen_title = candidate
@@ -2297,6 +2392,7 @@ def plan_institutional_title_repairs(
                     "old_title": old_title,
                     "new_title": chosen_title,
                     "source": chosen_source,
+                    "clear_creators": has_only_garbage_scraped_creators(parent_item),
                 }
             )
     return repairs
@@ -2331,6 +2427,8 @@ def repair_institutional_parent_titles(
             continue
         parent_data = dict(parent_item.get('data', parent_item))
         parent_data['title'] = entry["new_title"]
+        if entry.get("clear_creators"):
+            parent_data['creators'] = []
         pending.append(
             {
                 "key": parent_key,
@@ -2347,9 +2445,15 @@ def repair_institutional_parent_titles(
         fresh_data = dict(fresh_item.get("data") or fresh_item)
         if fresh_data.get("deleted"):
             return False
-        if fresh_data.get("title") == batch_entry["plan_entry"]["new_title"]:
+        want_clear = bool(
+            batch_entry["plan_entry"].get("clear_creators")
+            and has_only_garbage_scraped_creators(fresh_item)
+        )
+        if fresh_data.get("title") == batch_entry["plan_entry"]["new_title"] and not want_clear:
             return None
         fresh_data["title"] = batch_entry["plan_entry"]["new_title"]
+        if want_clear:
+            fresh_data["creators"] = []
         return fresh_data
 
     batch_result = update_zotero_items_batch(
@@ -7899,7 +8003,8 @@ def reconcile_post_recognition_institutional_title(
             logging.warning("[DESKTOP] Falha ao consultar item pai %s para validar título: %s", parent_key, exc)
             return False, original_filename
 
-    if not is_unverified_bad_parent_title(parent_item):
+    bad_reason = classify_bad_parent_title_reason(parent_item)
+    if not bad_reason:
         return False, original_filename
 
     parent_data = dict(parent_item.get('data', parent_item))
@@ -7931,6 +8036,7 @@ def reconcile_post_recognition_institutional_title(
                 candidate, _source = extract_title_candidate_from_pdf(
                     local_path,
                     rejected_titles=rejected_titles,
+                    allow_pdf_metadata=(bad_reason != "section_heading"),
                 )
                 if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
                     replacement_title = candidate
@@ -7953,6 +8059,8 @@ def reconcile_post_recognition_institutional_title(
         return False, original_filename
 
     parent_data['title'] = replacement_title
+    if has_only_garbage_scraped_creators(parent_item):
+        parent_data['creators'] = []
     try:
         zot.update_item(sanitize_zotero_update_payload(parent_data))
         parent_item['data'] = parent_data
@@ -8161,7 +8269,13 @@ def enforce_attachment_metadata_filenames(
                 parent_title
                 and is_meaningful_original_title(parent_title)
                 and not is_unverified_bad_parent_title(parent_item)
-                and not is_meaningful_original_title(current_stem)
+                and (
+                    not is_meaningful_original_title(current_stem)
+                    or (
+                        is_numbered_section_heading_title(current_stem)
+                        and not is_numbered_section_heading_title(parent_title)
+                    )
+                )
             ):
                 safe_stem = sanitize_filename_component(
                     parent_title,

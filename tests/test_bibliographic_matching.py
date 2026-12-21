@@ -2216,7 +2216,7 @@ class BibliographicMatchingTests(unittest.TestCase):
 
             seen_rejected = []
 
-            def fake_extract(_path, *, rejected_titles=()):
+            def fake_extract(_path, *, rejected_titles=(), allow_pdf_metadata=True):
                 seen_rejected.append(list(rejected_titles))
                 return "ESTUDO COMPARATIVO DE EDUCAÇÃO POPULAR: Brasil e Nicarágua", "pdf_first_page"
 
@@ -2840,6 +2840,323 @@ class BibliographicMatchingTests(unittest.TestCase):
             captured[0]["desired_name"],
             "Certificado - Carreira de Excelência Na Prática.pdf",
         )
+
+    def test_numbered_section_heading_classification_and_noise_filter(self):
+        self.assertTrue(zsync.is_numbered_section_heading_title("3. ANTECEDENTES PESSOAIS"))
+        self.assertTrue(zsync.is_numbered_section_heading_title("4.1. O surgimento do behaviorismo"))
+        self.assertTrue(
+            zsync.is_numbered_section_heading_title(
+                "3. O DSM-II: O Casamento entre Psicodinâmica e Psiquiatria (1952-1968)"
+            )
+        )
+        self.assertFalse(zsync.is_numbered_section_heading_title("Anamnese caso Davi"))
+        self.assertFalse(zsync.is_numbered_section_heading_title("2024: Um estudo"))
+
+        self.assertTrue(zsync._is_pdf_title_noise_line("1. IDENTIFICAÇÃO"))
+        self.assertTrue(zsync._is_pdf_title_noise_line("3. ANTECEDENTES PESSOAIS"))
+        self.assertTrue(zsync._is_pdf_title_noise_line("4.1. O surgimento do behaviorismo"))
+
+        scraped_item = {
+            "key": "UGG47IWH",
+            "version": 1,
+            "data": {
+                "key": "UGG47IWH",
+                "itemType": "journalArticle",
+                "title": "3. ANTECEDENTES PESSOAIS",
+                "libraryCatalog": "Zotero",
+                "creators": [
+                    {"creatorType": "author", "firstName": "Da", "lastName": "Mãe"},
+                    {"creatorType": "author", "firstName": "Do", "lastName": "Pai"},
+                ],
+            },
+        }
+        manual_item = {
+            "key": "MANUAL1",
+            "version": 1,
+            "data": {
+                "key": "MANUAL1",
+                "itemType": "document",
+                "title": "2. A produção do fracasso escolar (PARTE I)",
+                "libraryCatalog": "",
+                "creators": [],
+            },
+        }
+        verified_item = {
+            "key": "VERIF1",
+            "version": 1,
+            "data": {
+                "key": "VERIF1",
+                "itemType": "journalArticle",
+                "title": "3. O DSM-II e sua história",
+                "libraryCatalog": "Zotero",
+                "DOI": "10.1234/example",
+                "creators": [],
+            },
+        }
+
+        self.assertEqual(zsync.classify_bad_parent_title_reason(scraped_item), "section_heading")
+        self.assertEqual(zsync.classify_bad_parent_title_reason(manual_item), "")
+        self.assertEqual(zsync.classify_bad_parent_title_reason(verified_item), "")
+
+        self.assertTrue(zsync.has_only_garbage_scraped_creators(scraped_item))
+        dsm_item = {
+            "key": "TYSTX6CY",
+            "version": 1,
+            "data": {
+                "key": "TYSTX6CY",
+                "itemType": "journalArticle",
+                "title": "3. O DSM-II: O Casamento entre Psicodinâmica e Psiquiatria (1952-1968)",
+                "libraryCatalog": "Zotero",
+                "creators": [
+                    {"creatorType": "author", "firstName": "A Noção", "lastName": "de"},
+                    {"creatorType": "author", "firstName": "de Adolf", "lastName": "Meyer"},
+                ],
+            },
+        }
+        self.assertTrue(zsync.has_only_garbage_scraped_creators(dsm_item))
+
+        watson_item = {
+            "key": "3PYAPQMV",
+            "version": 1,
+            "data": {
+                "key": "3PYAPQMV",
+                "itemType": "journalArticle",
+                "title": "4.1. O surgimento do behaviorismo",
+                "libraryCatalog": "Zotero",
+                "creators": [{"creatorType": "author", "firstName": "John", "lastName": "Watson"}],
+            },
+        }
+        self.assertFalse(zsync.has_only_garbage_scraped_creators(watson_item))
+        self.assertFalse(
+            zsync.is_garbage_scraped_creator(
+                {"creatorType": "author", "firstName": "Maria", "lastName": "de Souza"}
+            )
+        )
+        self.assertFalse(zsync.has_only_garbage_scraped_creators(verified_item))
+        self.assertFalse(zsync.should_preserve_original_title_over_parent(dsm_item, "3. O DSM-II - de"))
+        self.assertTrue(zsync.should_preserve_original_title_over_parent(scraped_item, "Anamnese caso Davi"))
+
+    def test_reconcile_post_recognition_restores_title_and_clears_garbage_creators(self):
+        parent_item = {
+            "key": "UGG47IWH",
+            "version": 5,
+            "data": {
+                "key": "UGG47IWH",
+                "version": 5,
+                "itemType": "journalArticle",
+                "title": "3. ANTECEDENTES PESSOAIS",
+                "libraryCatalog": "Zotero",
+                "creators": [
+                    {"creatorType": "author", "firstName": "Da", "lastName": "Mãe"},
+                    {"creatorType": "author", "firstName": "Do", "lastName": "Pai"},
+                ],
+                "tags": [],
+            },
+        }
+        attachment_item = {
+            "key": "EQHDMBQ6",
+            "version": 3,
+            "data": {
+                "key": "EQHDMBQ6",
+                "version": 3,
+                "parentItem": "UGG47IWH",
+                "itemType": "attachment",
+                "linkMode": "imported_file",
+                "contentType": "application/pdf",
+                "filename": "3. ANTECEDENTES PESSOAIS - Mãe.pdf",
+            },
+        }
+        updated_payloads = []
+
+        class FakeZotero:
+            def update_item(self, payload):
+                updated_payloads.append(dict(payload))
+
+        with (
+            unittest.mock.patch.object(zsync, "resolve_local_storage_key_dir", return_value=None),
+            unittest.mock.patch.object(zsync, "update_zotero_attachment_filename") as mock_rename,
+        ):
+            restored, restored_name = zsync.reconcile_post_recognition_institutional_title(
+                FakeZotero(),
+                "EQHDMBQ6",
+                "UGG47IWH",
+                "Anamnese caso Davi.pdf",
+                "3. ANTECEDENTES PESSOAIS",
+                parent_item=parent_item,
+                attachment_item=attachment_item,
+            )
+
+        self.assertTrue(restored)
+        self.assertEqual(restored_name, "Anamnese caso Davi.pdf")
+        self.assertEqual(len(updated_payloads), 1)
+        self.assertEqual(updated_payloads[0]["title"], "Anamnese caso Davi")
+        self.assertEqual(updated_payloads[0]["creators"], [])
+        mock_rename.assert_called_once()
+        self.assertEqual(mock_rename.call_args.args[2], "Anamnese caso Davi.pdf")
+
+    def test_plan_section_heading_repairs_ignores_pdf_metadata_and_tags_ambiguous(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            dsm_pdf = Path(temp_dir) / "dsm.pdf"
+            behav_pdf = Path(temp_dir) / "behaviorismo.pdf"
+            dsm_pdf.write_bytes(b"%PDF-1.4")
+            behav_pdf.write_bytes(b"%PDF-1.4")
+
+            parent_items = {
+                "TYSTX6CY": {
+                    "key": "TYSTX6CY",
+                    "version": 1,
+                    "data": {
+                        "key": "TYSTX6CY",
+                        "itemType": "journalArticle",
+                        "title": "3. O DSM-II: O Casamento entre Psicodinâmica e Psiquiatria (1952-1968)",
+                        "libraryCatalog": "Zotero",
+                        "creators": [
+                            {"creatorType": "author", "firstName": "A Noção", "lastName": "de"},
+                            {"creatorType": "author", "firstName": "de Adolf", "lastName": "Meyer"},
+                        ],
+                    },
+                },
+                "3PYAPQMV": {
+                    "key": "3PYAPQMV",
+                    "version": 1,
+                    "data": {
+                        "key": "3PYAPQMV",
+                        "itemType": "journalArticle",
+                        "title": "4.1. O surgimento do behaviorismo",
+                        "libraryCatalog": "Zotero",
+                        "creators": [
+                            {"creatorType": "author", "firstName": "John", "lastName": "Watson"},
+                        ],
+                    },
+                },
+            }
+            attachments = [
+                {
+                    "key": "5B5AP63F",
+                    "data": {
+                        "key": "5B5AP63F",
+                        "parentItem": "TYSTX6CY",
+                        "itemType": "attachment",
+                        "linkMode": "linked_file",
+                        "contentType": "application/pdf",
+                        "path": str(dsm_pdf),
+                        "filename": "3. O DSM-II O Casamento entre Psicodinâmica e Psiquiatria (1952-1968) - de.pdf",
+                    },
+                },
+                {
+                    "key": "6LR8RRNT",
+                    "data": {
+                        "key": "6LR8RRNT",
+                        "parentItem": "3PYAPQMV",
+                        "itemType": "attachment",
+                        "linkMode": "linked_file",
+                        "contentType": "application/pdf",
+                        "path": str(behav_pdf),
+                        "filename": "4.1. O surgimento do behaviorismo - Watson.pdf",
+                    },
+                },
+            ]
+
+            def fake_run(cmd, **_kwargs):
+                target = cmd[-2] if cmd[0].endswith("pdftotext") else cmd[-1]
+                if cmd[0].endswith("pdfinfo"):
+                    raise AssertionError("pdfinfo should be skipped for section_heading items")
+                if target == str(dsm_pdf):
+                    text = (
+                        "Guia de Estudo: Psicanálise e a Evolução\n"
+                        "do DSM — Uma Perspectiva Crítica de\n"
+                        "Christian Dunker\n"
+                        "1. Introdução\n"
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, stdout=text, stderr="")
+                if target == str(behav_pdf):
+                    text = (
+                        "4. BEHAVIORISMO\n\n"
+                        "profa. Ísis Vasconcelos\n\x0c"
+                        "4.1. O surgimento do\n"
+                        "behaviorismo\n\n"
+                        "John. Watson\n\n"
+                        "profa. Ísis Vasconcelos\n"
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, stdout=text, stderr="")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            with (
+                unittest.mock.patch.object(zsync, "TARGET_FOLDER", temp_dir),
+                unittest.mock.patch.object(zsync.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+                unittest.mock.patch.object(zsync.subprocess, "run", side_effect=fake_run),
+            ):
+                repairs = zsync.plan_institutional_title_repairs(
+                    attachments,
+                    parent_items,
+                    include_pdf_fallback=True,
+                )
+
+            self.assertEqual(len(repairs), 1)
+            self.assertEqual(repairs[0]["parent_key"], "TYSTX6CY")
+            self.assertEqual(
+                repairs[0]["new_title"],
+                "Guia de Estudo Psicanálise e a Evolução do DSM — Uma Perspectiva Crítica de Christian Dunker",
+            )
+            self.assertEqual(repairs[0]["source"], "pdf_first_page")
+            self.assertTrue(repairs[0]["clear_creators"])
+
+            reviews = zsync.plan_manual_title_reviews(
+                attachments,
+                parent_items,
+                repaired_parent_keys={r["parent_key"] for r in repairs},
+            )
+            self.assertEqual(len(reviews), 1)
+            self.assertEqual(reviews[0]["parent_key"], "3PYAPQMV")
+            self.assertEqual(reviews[0]["reason"], "section_heading")
+
+    def test_enforce_attachment_metadata_filenames_renames_section_heading_attachment(self):
+        parent_items = {
+            "UGG47IWH": {
+                "key": "UGG47IWH",
+                "version": 6,
+                "data": {
+                    "key": "UGG47IWH",
+                    "itemType": "journalArticle",
+                    "title": "Anamnese caso Davi",
+                    "creators": [],
+                    "date": "",
+                    "libraryCatalog": "Zotero",
+                },
+            },
+        }
+        attachments = [
+            {
+                "key": "EQHDMBQ6",
+                "data": {
+                    "key": "EQHDMBQ6",
+                    "parentItem": "UGG47IWH",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "application/pdf",
+                    "filename": "3. ANTECEDENTES PESSOAIS - Mãe.pdf",
+                },
+            },
+        ]
+        captured = []
+
+        def fake_flush(_zot, candidates):
+            captured.extend(candidates)
+            return [(c, {"data": {}, "version": 4}, None) for c in candidates]
+
+        stats = {}
+        with unittest.mock.patch.object(zsync, "_flush_attachment_filename_renames_batch", side_effect=fake_flush):
+            changed = zsync.enforce_attachment_metadata_filenames(
+                unittest.mock.Mock(),
+                attachments,
+                parent_items,
+                stats,
+            )
+
+        self.assertTrue(changed)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["key"], "EQHDMBQ6")
+        self.assertEqual(captured[0]["desired_name"], "Anamnese caso Davi.pdf")
 
 
 
