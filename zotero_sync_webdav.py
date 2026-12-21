@@ -5774,6 +5774,35 @@ def relocate_drive_file(
         return current_path
 
 
+def _relocate_drive_file_if_needed(
+    file_path: str,
+    relative_drive_path: str,
+    desired_relpath: str,
+    file_hash: str | None,
+    stats: dict,
+    zotero_key: str,
+    *,
+    drive_scan: DriveScan | None = None,
+) -> str:
+    """Realoca um arquivo no drive dentro de TARGET_FOLDER quando o caminho relativo difere do desejado."""
+    if relative_drive_path == desired_relpath:
+        return file_path
+    desired_drive_path = resolve_confined_path(TARGET_FOLDER, desired_relpath)
+    if desired_drive_path:
+        relocated_path = relocate_drive_file(file_path, desired_drive_path, file_hash, stats)
+        if relocated_path != file_path:
+            if drive_scan is not None:
+                drive_scan.invalidate()
+            return relocated_path
+        return file_path
+    logging.warning(
+        "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=%s relpath=%r",
+        zotero_key,
+        desired_relpath,
+    )
+    return file_path
+
+
 def previous_timeout_attempts(cache: dict[str, dict] | None, abspath: str, stat: os.stat_result) -> int:
     """Quantas vezes este mesmo arquivo já estourou o tempo de leitura (0 se mudou ou nunca falhou).
 
@@ -6468,6 +6497,51 @@ def _rename_caso3_local_attachment(
         if log_message:
             logging.info(log_message, target_name)
     return updated_path
+
+
+def _apply_caso3_zotero_preferred_name(
+    zot: zotero.Zotero,
+    canonical_key: str,
+    canonical_path: str,
+    local_copy_name: str,
+    zotero_name: str,
+    entry: dict,
+    key_to_path: dict[str, str],
+    file_path: str,
+    file_name: str,
+    file_hash: str,
+    stats: dict,
+    drive_log_message: str,
+    *,
+    item: dict | None = None,
+    drive_scan: DriveScan | None = None,
+    snapshot_dirty: bool = False,
+) -> tuple[str, str, bool]:
+    """Aplica o nome preferencial do Zotero no anexo local (se necessário) e no drive no CASO 3."""
+    if local_copy_name != zotero_name:
+        updated_path = _rename_caso3_local_attachment(
+            zot,
+            canonical_key,
+            canonical_path,
+            zotero_name,
+            entry,
+            key_to_path,
+            stats,
+            item=item,
+        )
+        if updated_path != canonical_path:
+            snapshot_dirty = True
+
+    file_path, file_name = _canonicalize_caso3_drive_file(
+        file_path,
+        file_name,
+        zotero_name,
+        file_hash,
+        stats,
+        drive_log_message,
+        drive_scan=drive_scan,
+    )
+    return file_path, file_name, snapshot_dirty
 
 
 def rename_linked_attachment_file(
@@ -12522,19 +12596,15 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
 
                     if local_hash and webdav_hash and local_hash == webdav_hash:
                         # CASO 1: nome ok, conteúdo igual → já sincronizado
-                        if relative_drive_path != desired_relpath:
-                            desired_drive_path = resolve_confined_path(TARGET_FOLDER, desired_relpath)
-                            if desired_drive_path:
-                                relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
-                                if relocated_path != file_path:
-                                    file_path = relocated_path
-                                    drive_scan.invalidate()
-                            else:
-                                logging.warning(
-                                    "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=%s relpath=%r",
-                                    zotero_key,
-                                    desired_relpath,
-                                )
+                        file_path = _relocate_drive_file_if_needed(
+                            file_path,
+                            relative_drive_path,
+                            desired_relpath,
+                            webdav_hash,
+                            stats,
+                            zotero_key,
+                            drive_scan=drive_scan,
+                        )
                         logging.info("[CASO 1] '%s' já sincronizado (key=%s).", relative_drive_path, zotero_key)
                         stats['skipped'] += 1
                         stats['hash_matches'] += 1
@@ -12556,19 +12626,15 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                         except Exception as exc:
                             logging.warning("[CASO 2] Falha ao atualizar storage local de '%s': %s", file_name, exc)
                             stats['errors'] += 1
-                        if relative_drive_path != desired_relpath:
-                            desired_drive_path = resolve_confined_path(TARGET_FOLDER, desired_relpath)
-                            if desired_drive_path:
-                                relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
-                                if relocated_path != file_path:
-                                    file_path = relocated_path
-                                    drive_scan.invalidate()
-                            else:
-                                logging.warning(
-                                    "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=%s relpath=%r",
-                                    zotero_key,
-                                    desired_relpath,
-                                )
+                        file_path = _relocate_drive_file_if_needed(
+                            file_path,
+                            relative_drive_path,
+                            desired_relpath,
+                            webdav_hash,
+                            stats,
+                            zotero_key,
+                            drive_scan=drive_scan,
+                        )
                         stats['skipped'] += 1
                         continue
 
@@ -12593,19 +12659,15 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                                 register_local_hash(hash_index, key_to_path, zotero_key, new_local, nome_info)
                             else:
                                 key_to_path[zotero_key] = new_local
-                    if relative_drive_path != desired_relpath:
-                        desired_drive_path = resolve_confined_path(TARGET_FOLDER, desired_relpath)
-                        if desired_drive_path:
-                            relocated_path = relocate_drive_file(file_path, desired_drive_path, webdav_hash, stats)
-                            if relocated_path != file_path:
-                                file_path = relocated_path
-                                drive_scan.invalidate()
-                        else:
-                            logging.warning(
-                                "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=%s relpath=%r",
-                                zotero_key,
-                                desired_relpath,
-                            )
+                    file_path = _relocate_drive_file_if_needed(
+                        file_path,
+                        relative_drive_path,
+                        desired_relpath,
+                        webdav_hash,
+                        stats,
+                        zotero_key,
+                        drive_scan=drive_scan,
+                    )
                     stats['skipped'] += 1
                     continue
 
@@ -12718,28 +12780,22 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                     if metadata_canonical_applied:
                         pass
                     elif copy_preferred_name == zotero_name:
-                        if local_copy_name != zotero_name:
-                            updated_path = _rename_caso3_local_attachment(
-                                zot,
-                                canonical_key,
-                                canonical_path,
-                                zotero_name,
-                                entry,
-                                key_to_path,
-                                stats,
-                                item=attachment_item,
-                            )
-                            if updated_path != canonical_path:
-                                snapshot_dirty = True
-
-                        file_path, file_name = _canonicalize_caso3_drive_file(
+                        file_path, file_name, snapshot_dirty = _apply_caso3_zotero_preferred_name(
+                            zot,
+                            canonical_key,
+                            canonical_path,
+                            local_copy_name,
+                            zotero_name,
+                            entry,
+                            key_to_path,
                             file_path,
                             file_name,
-                            zotero_name,
                             file_hash,
                             stats,
                             "[CASO 3] Nome de cópia no drive consolidado para canônico do Zotero: '%s'.",
+                            item=attachment_item,
                             drive_scan=drive_scan,
+                            snapshot_dirty=snapshot_dirty,
                         )
                         canonical_name = zotero_name
                     elif copy_preferred_name == webdav_name:
@@ -12782,28 +12838,22 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                                 stats['pruned_drive_duplicates'] += 1
                                 drive_scan.invalidate()
                     elif zotero_mtime > webdav_mtime:
-                        if local_copy_name != zotero_name:
-                            updated_path = _rename_caso3_local_attachment(
-                                zot,
-                                canonical_key,
-                                canonical_path,
-                                zotero_name,
-                                entry,
-                                key_to_path,
-                                stats,
-                                item=attachment_item,
-                            )
-                            if updated_path != canonical_path:
-                                snapshot_dirty = True
-
-                        file_path, file_name = _canonicalize_caso3_drive_file(
+                        file_path, file_name, snapshot_dirty = _apply_caso3_zotero_preferred_name(
+                            zot,
+                            canonical_key,
+                            canonical_path,
+                            local_copy_name,
+                            zotero_name,
+                            entry,
+                            key_to_path,
                             file_path,
                             file_name,
-                            zotero_name,
                             file_hash,
                             stats,
                             "[CASO 3] Drive atualizado para o nome mais recente do Zotero: '%s'.",
+                            item=attachment_item,
                             drive_scan=drive_scan,
+                            snapshot_dirty=snapshot_dirty,
                         )
                     else:
                         stats['mtime_ties'] += 1
