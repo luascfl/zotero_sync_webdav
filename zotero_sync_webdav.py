@@ -45,6 +45,8 @@ Limites atuais importantes:
   script faz probes e usa timeouts para distinguir lentidão de mount quebrado.
 """
 
+from __future__ import annotations
+
 import copy
 import argparse
 import atexit
@@ -79,9 +81,62 @@ import urllib.request
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PureWindowsPath
+from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import unquote, urlparse, urlsplit
-from pyzotero import zotero, zotero_errors
-from tqdm import tqdm
+
+if TYPE_CHECKING:
+    from pyzotero import zotero
+
+
+def _handle_missing_dependency(package_name: str, exc: ModuleNotFoundError) -> NoReturn:
+    """Informa dependência Python ausente sem traceback opaco e encerra com código 1."""
+    print(
+        f"Erro: dependência Python obrigatória ausente: '{package_name}'. "
+        "Instale as dependências com: python3 -m pip install -r requirements.txt",
+        file=sys.stderr,
+    )
+    raise SystemExit(1) from exc
+
+
+def _require_pyzotero() -> tuple[Any, Any]:
+    """Importa pyzotero sob demanda, preservando compatibilidade com patches em globals()."""
+    _zotero = globals().get("zotero")
+    _zotero_errors = globals().get("zotero_errors")
+    if _zotero is not None and _zotero_errors is not None:
+        return _zotero, _zotero_errors
+    try:
+        from pyzotero import zotero as imported_zotero, zotero_errors as imported_zotero_errors
+    except ModuleNotFoundError as exc:
+        _handle_missing_dependency("pyzotero", exc)
+    if _zotero is None:
+        globals()["zotero"] = imported_zotero
+        _zotero = imported_zotero
+    if _zotero_errors is None:
+        globals()["zotero_errors"] = imported_zotero_errors
+        _zotero_errors = imported_zotero_errors
+    return _zotero, _zotero_errors
+
+
+def _require_tqdm() -> Any:
+    """Importa tqdm sob demanda, preservando compatibilidade com patches em globals()."""
+    _tqdm = globals().get("tqdm")
+    if _tqdm is not None:
+        return _tqdm
+    try:
+        from tqdm import tqdm as imported_tqdm
+    except ModuleNotFoundError as exc:
+        _handle_missing_dependency("tqdm", exc)
+    globals()["tqdm"] = imported_tqdm
+    return imported_tqdm
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("zotero", "zotero_errors"):
+        _zotero, _zotero_errors = _require_pyzotero()
+        return _zotero if name == "zotero" else _zotero_errors
+    if name == "tqdm":
+        return _require_tqdm()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
@@ -4339,7 +4394,8 @@ def connect_zotero_client(require_target: bool = True) -> zotero.Zotero:
     `require_target=False` dispensa a pasta do drive, para modos que só usam a API.
     """
     check_environment_requirements(require_target=require_target)
-    client = zotero.Zotero(
+    _zotero, _ = _require_pyzotero()
+    client = _zotero.Zotero(
         LIBRARY_ID,
         LIBRARY_TYPE,
         API_KEY,
@@ -6231,7 +6287,13 @@ def _prepare_attachment_filename_update(
 
 def _is_zotero_precondition_failed(exc: BaseException) -> bool:
     """Identifica conflito de concorrência otimista (HTTP 412 / PreConditionFailedError)."""
-    if isinstance(exc, zotero_errors.PreConditionFailedError):
+    _zotero_errors = globals().get("zotero_errors")
+    if _zotero_errors is None:
+        try:
+            from pyzotero import zotero_errors as _zotero_errors
+        except ModuleNotFoundError:
+            _zotero_errors = None
+    if _zotero_errors is not None and isinstance(exc, _zotero_errors.PreConditionFailedError):
         return True
     if getattr(exc, 'status_code', None) == 412:
         return True
@@ -8209,7 +8271,8 @@ def upload_web_cache_attachment(
     attachment = cache_zot._attachment_template("imported_file")
     attachment["title"] = source_path.name
     attachment["filename"] = source_path.name
-    return zotero.Zupload(
+    _zotero, _ = _require_pyzotero()
+    return _zotero.Zupload(
         cache_zot,
         [attachment],
         parentid=parent_key,
@@ -8293,7 +8356,8 @@ def _create_web_cache_client(
     backoff_gate: WebCacheBackoffGate | None = None,
 ) -> zotero.Zotero:
     """Cria uma instância dedicada de zotero.Zotero para o grupo de web cache."""
-    client = zotero.Zotero(
+    _zotero, _ = _require_pyzotero()
+    client = _zotero.Zotero(
         WEB_CACHE_GROUP_ID,
         "group",
         API_KEY,
@@ -11256,6 +11320,15 @@ def run_obsidian_setup_mode(args: argparse.Namespace) -> None:
         )
 
 
+def _check_bootstrap_target_folder(drive_path: Path) -> tuple[bool, str]:
+    """Verifica se a pasta alvo do Drive existe e tem permissão de leitura."""
+    if not drive_path.is_dir():
+        return False, f"Pasta do drive não encontrada: {drive_path}"
+    if not os.access(drive_path, os.R_OK):
+        return False, f"Pasta do drive sem permissão de leitura: {drive_path}"
+    return True, ""
+
+
 def run_bootstrap() -> int:
     """Configura um PC Linux novo para sync automático do Zotero."""
     import importlib
@@ -11307,7 +11380,7 @@ def run_bootstrap() -> int:
     # --- Step 2: Python dependencies ---
     print("2/6  Dependências Python")
     print("-" * 40)
-    py_deps = ["pyzotero", "python-dotenv"]
+    py_deps = ["pyzotero", "python-dotenv", "tqdm"]
     missing_py = []
     for pkg in py_deps:
         try:
@@ -11325,7 +11398,8 @@ def run_bootstrap() -> int:
     # --- Step 3: rclone mount ---
     print("3/6  Mount do Google Drive (rclone)")
     print("-" * 40)
-    if _query_systemd_user_unit("is-active", "rclone-google-drive.service") == "active":
+    rclone_active = _query_systemd_user_unit("is-active", "rclone-google-drive.service") == "active"
+    if rclone_active:
         print("  ✔ rclone-google-drive.service: active")
     else:
         print("  ✗ rclone-google-drive.service: não encontrado ou inativo")
@@ -11334,10 +11408,11 @@ def run_bootstrap() -> int:
         print("    1. rclone config  (criar remote 'Google Drive:')")
         print("    2. Criar ~/.config/systemd/user/rclone-google-drive.service")
         print("    3. systemctl --user enable --now rclone-google-drive.service")
-    if drive_path.is_dir():
+    target_folder_ok, target_folder_err = _check_bootstrap_target_folder(drive_path)
+    if target_folder_ok:
         print(f"  ✔ Pasta do drive: {drive_path}")
     else:
-        print(f"  ✗ Pasta do drive não encontrada: {drive_path}")
+        print(f"  ✗ {target_folder_err}")
     print()
 
     # --- Step 4: .env / credentials ---
@@ -11373,7 +11448,14 @@ def run_bootstrap() -> int:
             active_env_source = env_file
             configured_lib_type = new_values.get("ZOTERO_LIBRARY_TYPE", configured_lib_type)
             if new_values.get("ZOTERO_SYNC_TARGET_FOLDER"):
-                drive_path = Path(resolve_target_folder(new_values["ZOTERO_SYNC_TARGET_FOLDER"]))
+                updated_drive_path = Path(resolve_target_folder(new_values["ZOTERO_SYNC_TARGET_FOLDER"]))
+                if updated_drive_path != drive_path:
+                    drive_path = updated_drive_path
+                    target_folder_ok, target_folder_err = _check_bootstrap_target_folder(drive_path)
+                    if target_folder_ok:
+                        print(f"  ✔ Pasta do drive: {drive_path}")
+                    else:
+                        print(f"  ✗ {target_folder_err}")
     print()
 
     # --- Step 5: Validate Zotero API connection ---
@@ -11421,6 +11503,19 @@ def run_bootstrap() -> int:
                         env_ok = True
                         env_values.update(new_values)
                         active_env_source = env_file
+                        if new_values.get("ZOTERO_SYNC_TARGET_FOLDER"):
+                            updated_drive_path = Path(
+                                resolve_target_folder(new_values["ZOTERO_SYNC_TARGET_FOLDER"])
+                            )
+                            if updated_drive_path != drive_path:
+                                drive_path = updated_drive_path
+                                target_folder_ok, target_folder_err = _check_bootstrap_target_folder(
+                                    drive_path
+                                )
+                                if target_folder_ok:
+                                    print(f"  ✔ Pasta do drive: {drive_path}")
+                                else:
+                                    print(f"  ✗ {target_folder_err}")
                         print(
                             f"  ✔ Conectado à biblioteca {new_values['ZOTERO_LIBRARY_ID']} "
                             f"({new_values['ZOTERO_LIBRARY_TYPE']})"
@@ -11432,6 +11527,8 @@ def run_bootstrap() -> int:
     else:
         print("  ⏭️  Pulando (dependências ou .env ausentes)")
     print()
+
+    drive_ok = rclone_active and target_folder_ok
 
     # --- Step 6: Install systemd services ---
     print("6/6  Serviços systemd (autostart)")
@@ -11447,9 +11544,17 @@ def run_bootstrap() -> int:
     else:
         print("  ✗ zotero-sync-watch.service: não instalado")
 
-    if not timer_active or not watcher_ok:
+    if not target_folder_ok:
         print()
-        if api_ok:
+        print(
+            f"  ✗ Pasta alvo do Google Drive indisponível ({drive_path}); "
+            "zotero-sync.service falharia em ExecStartPre."
+        )
+        print("  Monte o Google Drive e rode novamente:")
+        print(f"    python3 {script_path.name} bootstrap")
+    elif not timer_active or not watcher_ok:
+        print()
+        if api_ok and drive_ok and not missing_py:
             print("  Instalando serviços...")
             setup_rc = run_setup_autostart_mode([])
             if setup_rc != 0:
@@ -11466,6 +11571,11 @@ def run_bootstrap() -> int:
                 if watcher_ok
                 else "  ✗ zotero-sync-watch.service: desabilitado após instalação"
             )
+        elif not drive_ok:
+            print("  ⏭️  Pulando ativação do autostart: rclone-google-drive.service não está ativo.")
+            print("  Ative o mount do Google Drive e rode novamente:")
+            print("    systemctl --user enable --now rclone-google-drive.service")
+            print(f"    python3 {script_path.name} bootstrap")
         else:
             print("  Resolva os passos anteriores e rode:")
             print(f"    python3 {script_path.name} setup-autostart")
@@ -11473,7 +11583,15 @@ def run_bootstrap() -> int:
 
     # --- Summary ---
     print("=" * 60)
-    all_ok = not missing_sys and not missing_py and env_ok and api_ok and timer_active and watcher_ok
+    all_ok = (
+        not missing_sys
+        and not missing_py
+        and drive_ok
+        and env_ok
+        and api_ok
+        and timer_active
+        and watcher_ok
+    )
     if all_ok:
         print("  ✅ Tudo configurado! O Zotero sincroniza sozinho em segundo plano.")
         print()
@@ -11483,6 +11601,11 @@ def run_bootstrap() -> int:
         print(f"    3. python3 {script_path.name} bootstrap")
     else:
         print("  ⚠️  Há itens pendentes acima. Resolva e rode bootstrap novamente.")
+        if not drive_ok:
+            print(
+                "  Monte o Google Drive (systemctl --user enable --now rclone-google-drive.service) "
+                f"e verifique a pasta {drive_path} antes de rodar bootstrap novamente."
+            )
     print("=" * 60)
     return 0 if all_ok else 1
 def add_dry_run_apply_flags(
@@ -12466,7 +12589,8 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         except (OSError, ValueError, RuntimeError):
             resolved_local_copy_dir = ""
 
-        for index, file_path in enumerate(tqdm(files_to_process, desc="Verificando arquivos locais"), start=1):
+        _tqdm = _require_tqdm()
+        for index, file_path in enumerate(_tqdm(files_to_process, desc="Verificando arquivos locais"), start=1):
             stats['processed'] += 1
             file_name = os.path.basename(file_path)
             relative_drive_path = relpath_from_root(TARGET_FOLDER, file_path)
