@@ -1870,6 +1870,38 @@ SCREEN_SHARE_UI_TITLE_RE = re.compile(
     r'|\b(?:you\s+are|is)\s+presenting\b'
     r')'
 )
+DOMAIN_OR_URL_TITLE_RE = re.compile(
+    r'^(?:https?://)?(?:www\.)?(?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|br|io|app|co|info|me)(?:\.[a-z]{2})?(?:/\S*)?$',
+    re.IGNORECASE,
+)
+CERTIFICATE_CUE_RE = re.compile(
+    r'(?:certificamos\s+que|certificado\s+de|conferimos\s+o\s+presente\s+certificado|'
+    r'declaracao\s+de\s+participacao|this\s+certifies\s+that|'
+    r'certificate\s+of\s+(?:completion|participation))',
+    re.IGNORECASE,
+)
+CERTIFICATE_TITLE_PATTERNS = (
+    re.compile(
+        r'(?:concluiu|participou\s+d[oa]|completou|realizou|frequentou|assistiu\s+[aà])\s+'
+        r'(?:(?:o|a|do|da)\s+)?'
+        r'(?:curso|evento|palestra|minicurso|oficina|workshop|semin[aá]rio|congresso|'
+        r'simp[oó]sio|encontro|forma[cç][aã]o|programa|treinamento|jornada|semana|ciclo)\s+'
+        r'(?:de\s+|intitulad[oa]\s+|denominad[oa]\s+)?'
+        r'["“«\']?(?P<title>[^,.;“”"»()]{3,140})',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'(?:completed|attended|participated\s+in)\s+(?:the\s+)?'
+        r'(?:course|workshop|event|seminar|conference|training|program)\s+'
+        r'["“«\']?(?P<title>[^,.;“”"»()]{3,140})',
+        re.IGNORECASE,
+    ),
+)
+CERTIFICATE_TITLE_TRAILING_CLAUSE_RE = re.compile(
+    r'\s+(?:executad[oa]|realizad[oa]|promovid[oa]|oferecid[oa]|no\s+dia|nos\s+dias|'
+    r'no\s+per[ií]odo|com\s+carga|held|hosted|offered)\b.*$',
+    re.IGNORECASE,
+)
 
 
 def normalize_title_for_header_check(value: str) -> str:
@@ -1885,6 +1917,14 @@ def is_screen_share_ui_title(title: str) -> bool:
     if not normalized:
         return False
     return bool(SCREEN_SHARE_UI_TITLE_RE.search(normalized))
+
+
+def is_domain_or_url_title(title: str) -> bool:
+    """Return True when title is just a bare domain or URL (e.g. 'e-certificado.com' or 'e-certificado.com -  ')."""
+    cleaned = re.sub(r'(?:\s*-\s*)+$', '', str(title or '').strip()).strip()
+    if not cleaned:
+        return False
+    return bool(DOMAIN_OR_URL_TITLE_RE.match(cleaned))
 
 
 def is_institutional_header_title(title: str) -> bool:
@@ -1906,7 +1946,7 @@ def is_meaningful_original_title(title: str) -> bool:
         return False
     if not re.search(r'[A-Za-z\u00C0-\u024F]{3,}', cleaned):
         return False
-    if is_screen_share_ui_title(cleaned):
+    if is_screen_share_ui_title(cleaned) or is_domain_or_url_title(cleaned):
         return False
     return not is_institutional_header_title(cleaned)
 
@@ -1983,6 +2023,8 @@ def classify_bad_parent_title_reason(parent_item: dict | None) -> str:
         return "empty_title"
     if is_screen_share_ui_title(title):
         return "screen_share_ui"
+    if is_domain_or_url_title(title):
+        return "domain_or_url"
     if is_institutional_header_title(title):
         return "institutional_header"
     if is_creator_name_title(title, parent_item):
@@ -2039,12 +2081,35 @@ def _is_pdf_title_noise_line(line: str) -> bool:
         return True
     if not re.search(r'[A-Za-z\u00C0-\u024F]{3,}', cleaned):
         return True
-    if is_screen_share_ui_title(cleaned) or is_institutional_header_title(cleaned):
+    if is_screen_share_ui_title(cleaned) or is_domain_or_url_title(cleaned) or is_institutional_header_title(cleaned):
         return True
     normalized = normalize_title_for_header_check(cleaned)
     if PDF_NOISE_TITLE_LINE_RE.match(normalized):
         return True
     return False
+
+
+def extract_certificate_title_from_pdf_text(text: str) -> str | None:
+    """Extract 'Certificado - <course/event title>' from certificate PDF text when unambiguous."""
+    raw = str(text or '')
+    if not raw.strip():
+        return None
+    normalized = normalize_title_for_header_check(raw)
+    if not CERTIFICATE_CUE_RE.search(normalized):
+        return None
+    collapsed = re.sub(r'\s+', ' ', raw).strip()
+    for pattern in CERTIFICATE_TITLE_PATTERNS:
+        match = pattern.search(collapsed)
+        if not match:
+            continue
+        extracted = re.sub(r'\s+', ' ', match.group('title')).strip(' :-–—')
+        extracted = CERTIFICATE_TITLE_TRAILING_CLAUSE_RE.sub('', extracted).strip(' :-–—')
+        if not extracted or not is_meaningful_original_title(extracted):
+            continue
+        candidate = sanitize_filename_component(f"Certificado - {extracted}", CANONICAL_TITLE_MAX_BYTES)
+        if candidate and is_meaningful_original_title(candidate):
+            return candidate
+    return None
 
 
 def extract_title_candidate_from_pdf_text(text: str, *, rejected_titles: Iterable[str] = ()) -> str | None:
@@ -2056,6 +2121,13 @@ def extract_title_candidate_from_pdf_text(text: str, *, rejected_titles: Iterabl
     }
 
     for page_text in str(text or '').split('\x0c'):
+        cert_candidate = extract_certificate_title_from_pdf_text(page_text)
+        if (
+            cert_candidate
+            and normalize_title_for_header_check(cert_candidate) not in rejected_norm
+        ):
+            return cert_candidate
+
         raw_lines = [re.sub(r'\s+', ' ', line).strip() for line in page_text.splitlines()]
         lines = [line for line in raw_lines if line]
         if not lines:
@@ -8076,11 +8148,30 @@ def enforce_attachment_metadata_filenames(
             continue
 
         parent_item = parent_items_by_key.get(parent_key)
+        current_name = os.path.basename(get_filename_from_item(item))
         desired_name = canonical_parent_pdf_filename(parent_item)
+        if not desired_name and parent_item and current_name:
+            current_stem = re.sub(
+                r'(?:\s*-\s*)+$',
+                '',
+                Path(canonical_duplicate_filename(current_name)).stem.strip(),
+            ).strip()
+            parent_title = str(parent_item.get('data', parent_item).get('title') or '').strip()
+            if (
+                parent_title
+                and is_meaningful_original_title(parent_title)
+                and not is_unverified_bad_parent_title(parent_item)
+                and not is_meaningful_original_title(current_stem)
+            ):
+                safe_stem = sanitize_filename_component(
+                    parent_title,
+                    CANONICAL_FILENAME_MAX_BYTES - len('.pdf'),
+                )
+                if safe_stem:
+                    desired_name = f"{safe_stem}.pdf"
         if not desired_name:
             continue
 
-        current_name = os.path.basename(get_filename_from_item(item))
         if current_name == desired_name:
             continue
         if parent_key not in dismissed_set and should_skip_institutional_rename(parent_item, current_name):

@@ -2713,6 +2713,134 @@ class BibliographicMatchingTests(unittest.TestCase):
             self.assertEqual(stats4["title_review_tags_removed"], 1)
             self.assertEqual(zsync.load_title_review_state(state_path), {"tagged": {}, "dismissed": {}})
 
+    def test_domain_title_detection_and_certificate_extraction(self):
+        self.assertTrue(zsync.is_domain_or_url_title("e-certificado.com"))
+        self.assertTrue(zsync.is_domain_or_url_title("e-certificado.com -  "))
+        self.assertTrue(zsync.is_domain_or_url_title("https://even3.com.br/cert/123"))
+        self.assertFalse(zsync.is_domain_or_url_title("Certificado - Carreira de Excelência Na Prática"))
+        self.assertFalse(zsync.is_meaningful_original_title("e-certificado.com"))
+        self.assertTrue(zsync._is_pdf_title_noise_line("e-certificado.com"))
+
+        bad_item = {
+            "key": "45GD6U99",
+            "version": 1,
+            "data": {
+                "key": "45GD6U99",
+                "itemType": "journalArticle",
+                "title": "e-certificado.com",
+                "libraryCatalog": "Zotero",
+            },
+        }
+        self.assertEqual(zsync.classify_bad_parent_title_reason(bad_item), "domain_or_url")
+        self.assertTrue(zsync.is_unverified_bad_parent_title(bad_item))
+
+        cert_text = (
+            "Certificamos que LUCAS CAMILO CARVALHO concluiu o curso Carreira de Excelência\n"
+            "Na Prática, executado pela Na Prática, realizado de norte a sul do Brasil, com um módulo\n"
+            "presencial no dia 13 de setembro de 2025 e um módulo online no dia 11 de outubro de\n"
+            "2025.\n"
+            "Código do Certificado: 2712036A2F9E2B5C17564340 · Verifique autenticidade em: e-certificado.com\n"
+        )
+        self.assertEqual(
+            zsync.extract_certificate_title_from_pdf_text(cert_text),
+            "Certificado - Carreira de Excelência Na Prática",
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "cert.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4")
+
+            def fake_run(cmd, **_kwargs):
+                if cmd[0].endswith("pdftotext"):
+                    return subprocess.CompletedProcess(cmd, 0, stdout=cert_text, stderr="")
+                if cmd[0].endswith("pdfinfo"):
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Title: e-certificado.com\n", stderr="")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            with (
+                unittest.mock.patch.object(zsync.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+                unittest.mock.patch.object(zsync.subprocess, "run", side_effect=fake_run),
+            ):
+                candidate, source = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    rejected_titles=["e-certificado.com"],
+                )
+        self.assertEqual(candidate, "Certificado - Carreira de Excelência Na Prática")
+        self.assertEqual(source, "pdf_first_page")
+
+    def test_enforce_attachment_metadata_filenames_renames_junk_filename_without_author_year(self):
+        parent_items = {
+            "CERT1": {
+                "key": "CERT1",
+                "version": 1,
+                "data": {
+                    "key": "CERT1",
+                    "itemType": "journalArticle",
+                    "title": "Certificado - Carreira de Excelência Na Prática",
+                    "creators": [],
+                    "date": "",
+                    "libraryCatalog": "Zotero",
+                },
+            },
+            "KEEP1": {
+                "key": "KEEP1",
+                "version": 1,
+                "data": {
+                    "key": "KEEP1",
+                    "itemType": "document",
+                    "title": "Outro documento sem autor",
+                    "creators": [],
+                    "date": "",
+                    "libraryCatalog": "",
+                },
+            },
+        }
+        attachments = [
+            {
+                "key": "ATTC1",
+                "data": {
+                    "key": "ATTC1",
+                    "parentItem": "CERT1",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "application/pdf",
+                    "filename": "e-certificado.com -  .pdf",
+                },
+            },
+            {
+                "key": "ATTK1",
+                "data": {
+                    "key": "ATTK1",
+                    "parentItem": "KEEP1",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "application/pdf",
+                    "filename": "Nome descritivo existente.pdf",
+                },
+            },
+        ]
+        captured = []
+
+        def fake_flush(_zot, candidates):
+            captured.extend(candidates)
+            return [(c, {"data": {}, "version": 2}, None) for c in candidates]
+
+        stats = {}
+        with unittest.mock.patch.object(zsync, "_flush_attachment_filename_renames_batch", side_effect=fake_flush):
+            changed = zsync.enforce_attachment_metadata_filenames(
+                unittest.mock.Mock(),
+                attachments,
+                parent_items,
+                stats,
+            )
+        self.assertTrue(changed)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["key"], "ATTC1")
+        self.assertEqual(
+            captured[0]["desired_name"],
+            "Certificado - Carreira de Excelência Na Prática.pdf",
+        )
+
 
 
 if __name__ == "__main__":
