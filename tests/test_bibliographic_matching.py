@@ -730,6 +730,171 @@ class BibliographicMatchingTests(unittest.TestCase):
         self.assertEqual(stats["renamed_webdav"], 0)
         drive_scan.invalidate.assert_not_called()
 
+    def test_apply_caso3_zotero_preferred_name_copy_branch_renames_local_and_drive(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir)
+            drive_copy = folder / "Cópia de Canonico.pdf"
+            drive_copy.write_bytes(b"same pdf content")
+            file_hash = zsync.compute_sha256(str(drive_copy), cache={})
+            entry = {
+                "key": "ATT10",
+                "path": "/tmp/storage/ATT10/LocalVelho.pdf",
+                "filename": "LocalVelho.pdf",
+                "info": {"original": "Canonico.pdf"},
+            }
+            key_to_path = {"ATT10": "/tmp/storage/ATT10/LocalVelho.pdf"}
+            stats = {"renamed_local": 0, "pruned_drive_duplicates": 0, "renamed_webdav": 0}
+            drive_scan = unittest.mock.MagicMock()
+            attachment_item = {"key": "ATT10", "data": {"key": "ATT10", "filename": "Canonico.pdf"}}
+            zot = object()
+            renamed_local = "/tmp/storage/ATT10/Canonico.pdf"
+            log_msg = "[CASO 3] Nome de cópia no drive consolidado para canônico do Zotero: '%s'."
+
+            with unittest.mock.patch.object(zsync, "TARGET_FOLDER", temp_dir), unittest.mock.patch.object(
+                zsync, "rename_local_attachment", return_value=renamed_local
+            ) as mock_rename, self.assertLogs(level="INFO") as logs:
+                new_path, new_name, snapshot_dirty = zsync._apply_caso3_zotero_preferred_name(
+                    zot,
+                    "ATT10",
+                    "/tmp/storage/ATT10/LocalVelho.pdf",
+                    "LocalVelho.pdf",
+                    "Canonico.pdf",
+                    entry,
+                    key_to_path,
+                    str(drive_copy),
+                    drive_copy.name,
+                    file_hash,
+                    stats,
+                    log_msg,
+                    item=attachment_item,
+                    drive_scan=drive_scan,
+                    snapshot_dirty=False,
+                )
+
+            mock_rename.assert_called_once_with(
+                zot,
+                "ATT10",
+                "/tmp/storage/ATT10/LocalVelho.pdf",
+                "Canonico.pdf",
+                item=attachment_item,
+            )
+            self.assertEqual(Path(new_path), folder / "Canonico.pdf")
+            self.assertEqual(new_name, "Canonico.pdf")
+            self.assertTrue(snapshot_dirty)
+            self.assertEqual(stats["renamed_local"], 1)
+            self.assertEqual(stats["renamed_webdav"], 1)
+            self.assertEqual(entry["path"], renamed_local)
+            self.assertEqual(entry["filename"], "Canonico.pdf")
+            self.assertEqual(key_to_path["ATT10"], renamed_local)
+            drive_scan.invalidate.assert_called_once_with()
+            self.assertTrue(
+                any(
+                    "[CASO 3] Nome de cópia no drive consolidado para canônico do Zotero: 'Canonico.pdf'." in msg
+                    for msg in logs.output
+                )
+            )
+
+    def test_apply_caso3_zotero_preferred_name_mtime_branch_skips_local_and_preserves_dirty(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir)
+            drive_old = folder / "NomeAntigo.pdf"
+            drive_old.write_bytes(b"same pdf content")
+            file_hash = zsync.compute_sha256(str(drive_old), cache={})
+            entry = {
+                "key": "ATT11",
+                "path": "/tmp/storage/ATT11/ZoteroMaisNovo.pdf",
+                "filename": "ZoteroMaisNovo.pdf",
+                "info": {"original": "ZoteroMaisNovo.pdf"},
+            }
+            key_to_path = {"ATT11": "/tmp/storage/ATT11/ZoteroMaisNovo.pdf"}
+            stats = {"renamed_local": 0, "pruned_drive_duplicates": 0, "renamed_webdav": 0}
+            drive_scan = unittest.mock.MagicMock()
+            log_msg = "[CASO 3] Drive atualizado para o nome mais recente do Zotero: '%s'."
+
+            with unittest.mock.patch.object(zsync, "TARGET_FOLDER", temp_dir), unittest.mock.patch.object(
+                zsync, "_rename_caso3_local_attachment"
+            ) as mock_local_rename, self.assertLogs(level="INFO") as logs:
+                new_path, new_name, snapshot_dirty = zsync._apply_caso3_zotero_preferred_name(
+                    object(),
+                    "ATT11",
+                    "/tmp/storage/ATT11/ZoteroMaisNovo.pdf",
+                    "ZoteroMaisNovo.pdf",
+                    "ZoteroMaisNovo.pdf",
+                    entry,
+                    key_to_path,
+                    str(drive_old),
+                    drive_old.name,
+                    file_hash,
+                    stats,
+                    log_msg,
+                    drive_scan=drive_scan,
+                    snapshot_dirty=False,
+                )
+
+            mock_local_rename.assert_not_called()
+            self.assertEqual(Path(new_path), folder / "ZoteroMaisNovo.pdf")
+            self.assertEqual(new_name, "ZoteroMaisNovo.pdf")
+            self.assertFalse(snapshot_dirty)
+            self.assertEqual(stats["renamed_local"], 0)
+            self.assertEqual(stats["renamed_webdav"], 1)
+            drive_scan.invalidate.assert_called_once_with()
+            self.assertTrue(
+                any(
+                    "[CASO 3] Drive atualizado para o nome mais recente do Zotero: 'ZoteroMaisNovo.pdf'." in msg
+                    for msg in logs.output
+                )
+            )
+
+    def test_apply_caso3_zotero_preferred_name_preserves_dirty_when_local_rename_unchanged(self):
+        original_local = "/tmp/storage/ATT12/LocalVelho.pdf"
+        entry = {
+            "key": "ATT12",
+            "path": original_local,
+            "filename": "LocalVelho.pdf",
+            "info": {"original": "Canonico.pdf"},
+        }
+        key_to_path = {"ATT12": original_local}
+        stats = {"renamed_local": 0, "pruned_drive_duplicates": 0, "renamed_webdav": 0}
+        drive_scan = unittest.mock.MagicMock()
+        log_msg = "[CASO 3] Drive atualizado para o nome mais recente do Zotero: '%s'."
+
+        for incoming_dirty in (False, True):
+            with unittest.mock.patch.object(
+                zsync, "_rename_caso3_local_attachment", return_value=original_local
+            ) as mock_local_rename, unittest.mock.patch.object(
+                zsync, "_canonicalize_caso3_drive_file", return_value=("/tmp/drive/Canonico.pdf", "Canonico.pdf")
+            ) as mock_canon:
+                new_path, new_name, snapshot_dirty = zsync._apply_caso3_zotero_preferred_name(
+                    object(),
+                    "ATT12",
+                    original_local,
+                    "LocalVelho.pdf",
+                    "Canonico.pdf",
+                    entry,
+                    key_to_path,
+                    "/tmp/drive/DriveAntigo.pdf",
+                    "DriveAntigo.pdf",
+                    "deadbeef",
+                    stats,
+                    log_msg,
+                    drive_scan=drive_scan,
+                    snapshot_dirty=incoming_dirty,
+                )
+
+            mock_local_rename.assert_called_once()
+            mock_canon.assert_called_once_with(
+                "/tmp/drive/DriveAntigo.pdf",
+                "DriveAntigo.pdf",
+                "Canonico.pdf",
+                "deadbeef",
+                stats,
+                log_msg,
+                drive_scan=drive_scan,
+            )
+            self.assertEqual(new_path, "/tmp/drive/Canonico.pdf")
+            self.assertEqual(new_name, "Canonico.pdf")
+            self.assertEqual(snapshot_dirty, incoming_dirty)
+
     def test_preprocess_drive_copy_variants_renames_copy_before_sync(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             folder = Path(temp_dir)
