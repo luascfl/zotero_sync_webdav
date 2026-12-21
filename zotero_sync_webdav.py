@@ -2969,18 +2969,25 @@ def clear_stale_review_duplicate_tags(
     pending: list[dict] = []
     seen_keys: set[str] = set()
     for entry in parent_index:
-        item_key = entry.get('key')
+        if not isinstance(entry, dict):
+            continue
+        item_obj = entry.get('item') if 'item' in entry else entry
+        raw_data = (item_obj or {}).get('data') or item_obj or {}
+        if not isinstance(raw_data, dict):
+            continue
+        item_key = entry.get('key') or (item_obj or {}).get('key') or raw_data.get('key')
         if not item_key or item_key in current_keys or item_key in seen_keys:
             continue
-        item_obj = entry.get('item')
-        item_data = dict((item_obj or {}).get('data') or item_obj or {})
-        tags = list(item_data.get('tags') or [])
+        tags = raw_data.get('tags')
+        if not tags:
+            continue
         kept_tags = [
             tag for tag in tags
             if not (isinstance(tag, dict) and tag.get("tag") == tag_name)
         ]
         if len(kept_tags) == len(tags):
             continue
+        item_data = dict(raw_data)
         item_data['tags'] = kept_tags
         seen_keys.add(item_key)
         pending.append(
@@ -3435,6 +3442,16 @@ class ZoteroLibraryCache:
         )
         return view if read_only else copy.deepcopy(view)
 
+    def bibliographic_parent_index(self, read_only: bool = False) -> list[dict]:
+        """Índice de itens bibliográficos para parent matching, em cache em memória por revisão."""
+        cached = self._views.get("bibliographic_parent_index")
+        if cached is not None and cached[0] == self._revision:
+            view = cached[1]
+        else:
+            view = build_bibliographic_parent_index(self.bibliographic_items(read_only=True))
+            self._views["bibliographic_parent_index"] = (self._revision, view)
+        return view if read_only else copy.deepcopy(view)
+
     def all_items(self, read_only: bool = False) -> list[dict]:
         """Todos os itens do snapshot, sem anotações; por padrão devolve cópias independentes."""
         view = self._get_view("all_items", lambda: list(self.items.values()))
@@ -3679,6 +3696,61 @@ def collect_all_bibliographic_items(
     stats['zotero_bibliographic_scanned'] = len(all_items)
     logging.info("[BIB] Itens bibliográficos: %d.", len(all_items))
     return all_items
+
+
+def collect_bibliographic_parent_index(
+    zot: zotero.Zotero,
+    stats: dict,
+    refresh: bool = True,
+    read_only: bool = False,
+) -> list[dict]:
+    """Índice de itens bibliográficos top-level, a partir da visão em cache por revisão."""
+    try:
+        cache = get_library_cache(zot)
+        has_snapshot = (
+            cache.has_snapshot()
+            if hasattr(cache, "has_snapshot")
+            else bool(getattr(cache, "_loaded", False))
+        )
+        if refresh or not has_snapshot:
+            cache.refresh()
+        parent_index = cache.bibliographic_parent_index(read_only=read_only)
+        stats['library_fetch_mode'] = cache.last_mode
+        return parent_index
+    except Exception as exc:
+        logging.warning("[SNAPSHOT] Snapshot indisponível (%s); usando listagem completa de itens.", exc)
+        stats['library_fetch_mode'] = 'fallback'
+        return build_bibliographic_parent_index(
+            collect_all_bibliographic_items_full(zot, stats)
+        )
+
+
+def _resolve_bibliographic_parent_index(
+    zot: zotero.Zotero,
+    stats: dict,
+    bibliographic_items: list[dict],
+    *,
+    read_only: bool = True,
+) -> list[dict]:
+    """Reusa a visão em cache do índice quando bibliographic_items veio do snapshot ativo."""
+    if stats.get('library_fetch_mode') in {'full', 'incremental', 'unchanged'}:
+        try:
+            cache = get_library_cache(zot)
+            has_snapshot = (
+                cache.has_snapshot()
+                if hasattr(cache, "has_snapshot")
+                else bool(getattr(cache, "_loaded", False))
+            )
+            if has_snapshot and cache.bibliographic_items(read_only=True) is bibliographic_items:
+                return collect_bibliographic_parent_index(
+                    zot,
+                    stats,
+                    refresh=False,
+                    read_only=read_only,
+                )
+        except Exception:
+            pass
+    return build_bibliographic_parent_index(bibliographic_items)
 
 
 def extract_pdf_content_preview(key: str, filename: str, max_lines: int = 5) -> str:
@@ -3980,7 +4052,12 @@ def run_safe_bibliographic_duplicate_cleanup(
             refresh=refresh,
             read_only=True,
         )
-        parent_index = build_bibliographic_parent_index(bibliographic_items)
+        parent_index = _resolve_bibliographic_parent_index(
+            zot,
+            stats,
+            bibliographic_items,
+            read_only=True,
+        )
     except Exception as exc:
         stats['errors'] += 1
         logging.error("[DUP-BIB] Falha ao coletar itens bibliográficos para limpeza automática: %s", exc)
@@ -12267,7 +12344,12 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             read_only=True,
         )
         snapshot_dirty = False
-        bibliographic_parent_index = build_bibliographic_parent_index(bibliographic_items)
+        bibliographic_parent_index = _resolve_bibliographic_parent_index(
+            zot,
+            stats,
+            bibliographic_items,
+            read_only=True,
+        )
         stats['zotero_bibliographic_indexed'] = len(bibliographic_parent_index)
         parent_items_by_key = build_item_by_key(bibliographic_items)
         print(
@@ -13105,11 +13187,10 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                 read_only=True,
             )
             snapshot_dirty = False
-            refreshed_parent_index = build_bibliographic_parent_index(refreshed_bibliographic_items)
             before_tags_removed = stats['review_tags_removed']
             clear_stale_review_duplicate_tags(
                 zot,
-                refreshed_parent_index,
+                refreshed_bibliographic_items,
                 stats,
                 mutate_items=False,
             )
