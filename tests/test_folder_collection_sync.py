@@ -807,5 +807,287 @@ class CollectionOccupancyMetaShortCircuitTests(FolderSyncCase):
         self.assertEqual(stats["folder_sync_errors"], 1)
 
 
+class Pass2ReconciliationGatingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.drive_root = os.path.join(self.tmp.name, "drive")
+        self.local_root = os.path.join(self.tmp.name, "local")
+        self.quarantine_root = os.path.join(self.tmp.name, "quarantine")
+        os.makedirs(self.drive_root)
+        os.makedirs(self.local_root)
+        os.makedirs(self.quarantine_root)
+
+    def _write(self, root, relative, content=b"%PDF-1.4 content", mtime=None):
+        path = os.path.join(root, relative)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(content)
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+        return path
+
+    def _run_sync(
+        self,
+        attachments,
+        existing_filenames,
+        *,
+        parents=None,
+        collections=None,
+        cleanup_changed=False,
+        desktop_import_result=None,
+        materialize_side_effect=None,
+        rename_local_side_effect=None,
+    ):
+        from contextlib import ExitStack
+
+        parents = parents or []
+        collections = collections or []
+        existing_agg = {
+            zsync.normalize_aggressive(info["original"]): info
+            for info in existing_filenames.values()
+        }
+        fake_zot = mock.MagicMock()
+
+        patches = [
+            mock.patch.object(zsync, "TARGET_FOLDER", self.drive_root),
+            mock.patch.object(zsync, "LOCAL_COPY_DIR", self.local_root),
+            mock.patch.object(zsync, "QUARANTINE_DIR", self.quarantine_root),
+            mock.patch.object(zsync, "HASH_CACHE", {}),
+            mock.patch.object(zsync, "ensure_single_instance"),
+            mock.patch.object(zsync, "purge_quarantine"),
+            mock.patch.object(zsync, "purge_old_logs"),
+            mock.patch.object(zsync, "preflight_checks", return_value=[]),
+            mock.patch.object(zsync, "publish_sync_status"),
+            mock.patch.object(zsync, "preprocess_drive_duplicate_folders"),
+            mock.patch.object(zsync, "check_environment_requirements"),
+            mock.patch.object(zsync, "connect_zotero_client", return_value=fake_zot),
+            mock.patch.object(
+                zsync,
+                "collect_all_attachments",
+                return_value=(list(attachments), dict(existing_filenames), dict(existing_agg)),
+            ),
+            mock.patch.object(zsync, "normalize_standalone_attachment_names", return_value=False),
+            mock.patch.object(zsync, "recognize_standalone_pdf_attachments", return_value=False),
+            mock.patch.object(zsync, "collect_all_bibliographic_items", return_value=list(parents)),
+            mock.patch.object(zsync, "enforce_attachment_metadata_filenames", return_value=False),
+            mock.patch.object(zsync, "fetch_zotero_collections", return_value=list(collections)),
+            mock.patch.object(zsync, "reconcile_collection_folder_renames", return_value=False),
+            mock.patch.object(zsync, "ensure_drive_content_collections", return_value=False),
+            mock.patch.object(zsync, "ensure_unified_vault_collection_directories"),
+            mock.patch.object(
+                zsync,
+                "ensure_desktop_recognizer_available",
+                return_value=desktop_import_result is not None,
+            ),
+            mock.patch.object(zsync, "probe_pdf_content_read", return_value=True),
+            mock.patch.object(
+                zsync,
+                "run_safe_bibliographic_duplicate_cleanup",
+                return_value=cleanup_changed,
+            ),
+            mock.patch.object(zsync, "clear_stale_review_duplicate_tags"),
+            mock.patch.object(zsync, "prune_superseded_collections", return_value=False),
+            mock.patch.object(zsync, "web_cache_enabled", return_value=False),
+            mock.patch.object(zsync, "finalize_execution"),
+        ]
+        if desktop_import_result is not None:
+            patches.append(
+                mock.patch.object(
+                    zsync,
+                    "import_attachment_via_desktop",
+                    return_value=desktop_import_result,
+                )
+            )
+        if materialize_side_effect is not None:
+            patches.append(
+                mock.patch.object(
+                    zsync,
+                    "materialize_zotero_attachments_to_drive",
+                    side_effect=materialize_side_effect,
+                )
+            )
+        else:
+            patches.append(mock.patch.object(zsync, "materialize_zotero_attachments_to_drive"))
+        if rename_local_side_effect is not None:
+            patches.append(
+                mock.patch.object(
+                    zsync,
+                    "rename_local_attachment",
+                    side_effect=rename_local_side_effect,
+                )
+            )
+
+        with ExitStack() as stack:
+            for cm in patches:
+                stack.enter_context(cm)
+            build_spy = stack.enter_context(
+                mock.patch.object(
+                    zsync,
+                    "build_drive_name_path_indexes",
+                    wraps=zsync.build_drive_name_path_indexes,
+                )
+            )
+            reconcile_spy = stack.enter_context(
+                mock.patch.object(zsync, "reconcile_drive_collection_paths")
+            )
+            zsync.run_sync_mode()
+            return {
+                "build_calls": build_spy.call_count,
+                "reconcile_calls": reconcile_spy.call_count,
+            }
+
+    def _base_synced_fixture(self, filename="Doc.pdf", content=b"%PDF-1.4 synced"):
+        self._write(self.drive_root, filename, content)
+        self._write(self.local_root, f"ATT1/{filename}", content)
+        attachments = [{
+            "key": "ATT1",
+            "data": {
+                "key": "ATT1",
+                "itemType": "attachment",
+                "contentType": "application/pdf",
+                "filename": filename,
+                "title": filename,
+                "dateModified": "2026-01-01T00:00:00Z",
+            },
+        }]
+        existing = {
+            zsync.normalize_filename(filename): {
+                "original": filename,
+                "key": "ATT1",
+                "dateModified": "2026-01-01T00:00:00Z",
+            }
+        }
+        return attachments, existing
+
+    def test_steady_state_skips_pass2_reconciliation_and_index_rebuild(self):
+        attachments, existing = self._base_synced_fixture()
+        result = self._run_sync(attachments, existing)
+        self.assertEqual(result["build_calls"], 1)
+        self.assertEqual(result["reconcile_calls"], 1)
+
+    def test_caso2_local_content_update_triggers_pass2_without_rebuilding_indexes(self):
+        self._write(self.drive_root, "Doc.pdf", b"%PDF-1.4 drive v2")
+        self._write(self.local_root, "ATT1/Doc.pdf", b"%PDF-1.4 local v1")
+        attachments = [{
+            "key": "ATT1",
+            "data": {
+                "key": "ATT1",
+                "itemType": "attachment",
+                "contentType": "application/pdf",
+                "filename": "Doc.pdf",
+                "title": "Doc.pdf",
+                "dateModified": "2026-01-01T00:00:00Z",
+            },
+        }]
+        existing = {
+            zsync.normalize_filename("Doc.pdf"): {
+                "original": "Doc.pdf",
+                "key": "ATT1",
+                "dateModified": "2026-01-01T00:00:00Z",
+            }
+        }
+        result = self._run_sync(attachments, existing)
+        self.assertEqual(result["build_calls"], 1)
+        self.assertEqual(result["reconcile_calls"], 2)
+
+    def test_caso3_local_rename_triggers_pass2_without_rebuilding_indexes(self):
+        content = b"%PDF-1.4 same content"
+        self._write(self.drive_root, "NewDriveName.pdf", content, mtime=1800000000)
+        old_local = self._write(self.local_root, "ATT1/OldZoteroName.pdf", content, mtime=1700000000)
+        attachments = [{
+            "key": "ATT1",
+            "data": {
+                "key": "ATT1",
+                "itemType": "attachment",
+                "contentType": "application/pdf",
+                "filename": "OldZoteroName.pdf",
+                "title": "OldZoteroName.pdf",
+                "dateModified": "2020-01-01T00:00:00Z",
+            },
+        }]
+        existing = {
+            zsync.normalize_filename("OldZoteroName.pdf"): {
+                "original": "OldZoteroName.pdf",
+                "key": "ATT1",
+                "dateModified": "2020-01-01T00:00:00Z",
+            }
+        }
+
+        def fake_rename_local(zot, key, current_path, target_name, item=None):
+            new_path = os.path.join(os.path.dirname(current_path), target_name)
+            os.rename(current_path, new_path)
+            return new_path
+
+        result = self._run_sync(attachments, existing, rename_local_side_effect=fake_rename_local)
+        self.assertFalse(os.path.exists(old_local))
+        self.assertEqual(result["build_calls"], 1)
+        self.assertEqual(result["reconcile_calls"], 2)
+
+    def test_caso4_new_attachment_import_triggers_pass2(self):
+        self._write(self.drive_root, "BrandNew.pdf", b"%PDF-1.4 brand new")
+        result = self._run_sync(
+            attachments=[],
+            existing_filenames={},
+            desktop_import_result={"attachmentKey": "NEWATT1", "attachmentFilename": "BrandNew.pdf"},
+        )
+        self.assertEqual(result["build_calls"], 1)
+        self.assertEqual(result["reconcile_calls"], 2)
+
+    def test_caso5_missing_local_copy_creation_triggers_pass2(self):
+        self._write(self.drive_root, "MissingLocal.pdf", b"%PDF-1.4 missing local")
+        attachments = [{
+            "key": "ATT1",
+            "data": {
+                "key": "ATT1",
+                "itemType": "attachment",
+                "contentType": "application/pdf",
+                "filename": "MissingLocal.pdf",
+                "title": "MissingLocal.pdf",
+                "dateModified": "2026-01-01T00:00:00Z",
+            },
+        }]
+        existing = {
+            zsync.normalize_filename("MissingLocal.pdf"): {
+                "original": "MissingLocal.pdf",
+                "key": "ATT1",
+                "dateModified": "2026-01-01T00:00:00Z",
+            }
+        }
+        result = self._run_sync(attachments, existing)
+        self.assertEqual(result["build_calls"], 1)
+        self.assertEqual(result["reconcile_calls"], 2)
+
+    def test_cleanup_changed_reloading_attachments_triggers_pass2(self):
+        attachments, existing = self._base_synced_fixture()
+        result = self._run_sync(attachments, existing, cleanup_changed=True)
+        self.assertEqual(result["build_calls"], 1)
+        self.assertEqual(result["reconcile_calls"], 2)
+
+    def test_materialize_mutations_trigger_pass2(self):
+        attachments, existing = self._base_synced_fixture()
+        for stat_key in (
+            "downloaded_zotero",
+            "local_copies",
+            "materialized_drive",
+            "canonical_attachment_names",
+            "renamed_local",
+            "renamed_webdav",
+            "pruned_drive_duplicates",
+        ):
+            with self.subTest(stat_key=stat_key):
+                def mutate_materialize(*args, _key=stat_key, **kwargs):
+                    stats = args[10]
+                    stats[_key] = stats.get(_key, 0) + 1
+
+                result = self._run_sync(
+                    attachments,
+                    existing,
+                    materialize_side_effect=mutate_materialize,
+                )
+                self.assertEqual(result["build_calls"], 1)
+                self.assertEqual(result["reconcile_calls"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()
