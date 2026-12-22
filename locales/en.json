@@ -456,6 +456,7 @@
   "sync.summary.merged_metadata": "🔀 Merged metadata:",
   "sync.summary.moved_to_collection": "Files moved to collection:",
   "sync.summary.no_ocr_pdfs": "PDFs without OCR:",
+  "sync.summary.no_ocr_shortcuts": "Drive OCR shortcuts:",
   "sync.summary.no_ocr_tags": "No-OCR tags:",
   "sync.summary.normalized_standalone": "Normalized standalone:",
   "sync.summary.preprocessed_copies": "Pre-sync copies consolidated:",
