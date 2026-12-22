@@ -3259,3 +3259,554 @@ class StatusWindowPollingOptimizationTests(unittest.TestCase):
                 0,
                 f"Polling optimization test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
             )
+
+
+class PhaseScopedStatusProgressTests(unittest.TestCase):
+    """Verify phase-scoped status contract, post-scan updates, and UI rendering."""
+
+    def _run_status_harness(self, home_dir: Path, scenario: dict) -> dict:
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node is required to test bootstrap.js status window")
+        proc = subprocess.run(
+            [
+                node,
+                "-e",
+                NODE_STATUS_HARNESS,
+                str(PLUGIN_BOOTSTRAP_PATH),
+                str(home_dir),
+                json.dumps(scenario),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(proc.stdout)
+
+    def test_snapshot_includes_additive_phase_metadata_while_preserving_top_level_progress(self):
+        stats = {
+            "sync_started_at": "2026-12-22T10:00:00+00:00",
+            "processed": 40,
+            "folder_total_pdfs": 40,
+            "added": 3,
+            "skipped": 37,
+        }
+        indeterminate_snap = zsync.build_sync_status_snapshot(
+            stats,
+            "running",
+            "Limpando duplicatas bibliográficas",
+            phase="bibliographic_cleanup",
+            phase_progress=zsync.build_phase_progress(
+                "indeterminate",
+                label="Limpando duplicatas bibliográficas...",
+            ),
+        )
+        self.assertEqual(indeterminate_snap["schemaVersion"], 1)
+        self.assertEqual(indeterminate_snap["progress"], {"processed": 40, "total": 40})
+        self.assertEqual(indeterminate_snap["phase"], "bibliographic_cleanup")
+        self.assertEqual(
+            indeterminate_snap["phaseProgress"],
+            {
+                "mode": "indeterminate",
+                "label": "Limpando duplicatas bibliográficas...",
+            },
+        )
+
+        determinate_snap = zsync.build_sync_status_snapshot(
+            stats,
+            "running",
+            "Baixando anexo 5 de 12",
+            phase="materialize_downloads",
+            phase_progress=zsync.build_phase_progress(
+                "determinate",
+                completed=5,
+                total=12,
+                label="Anexos baixados",
+            ),
+        )
+        self.assertEqual(determinate_snap["progress"], {"processed": 40, "total": 40})
+        self.assertEqual(determinate_snap["phase"], "materialize_downloads")
+        self.assertEqual(
+            determinate_snap["phaseProgress"],
+            {
+                "mode": "determinate",
+                "completed": 5,
+                "total": 12,
+                "label": "Anexos baixados",
+            },
+        )
+
+        # Throttling helper emits on 1st, interval multiples, and final item only.
+        emitted = [
+            i for i in range(1, 13) if zsync.should_publish_progress_update(i, 12, interval=5)
+        ]
+        self.assertEqual(emitted, [1, 5, 10, 12])
+
+    def test_execute_sync_body_publishes_all_post_scan_phases(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            drive_dir = Path(temp_dir) / "drive"
+            storage_dir = Path(temp_dir) / "storage"
+            drive_dir.mkdir()
+            storage_dir.mkdir()
+            pdf_file = drive_dir / "doc1.pdf"
+            pdf_file.write_bytes(b"%PDF-1.4\nhello\n%%EOF\n")
+
+            published: list[dict] = []
+
+            def capture_publish(
+                stats,
+                state,
+                stage,
+                completed_at=None,
+                *,
+                phase=None,
+                phase_progress=None,
+            ):
+                published.append(
+                    zsync.build_sync_status_snapshot(
+                        stats,
+                        state,
+                        stage,
+                        completed_at,
+                        phase=phase,
+                        phase_progress=phase_progress,
+                    )
+                )
+
+            class _FakeZot:
+                pass
+
+            def fake_materialize(*args, **kwargs):
+                # Trigger post_pass1_mutated so reconcile_drive_collection_paths runs too.
+                args[10]["materialized_drive"] += 1
+
+            from contextlib import ExitStack
+
+            quarantine_dir = Path(temp_dir) / "quarantine"
+            quarantine_dir.mkdir()
+            patches = [
+                patch.object(zsync, "TARGET_FOLDER", str(drive_dir)),
+                patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+                patch.object(zsync, "QUARANTINE_DIR", str(quarantine_dir)),
+                patch.object(zsync, "HASH_CACHE", {}),
+                patch.object(zsync, "ensure_single_instance"),
+                patch.object(zsync, "purge_quarantine"),
+                patch.object(zsync, "purge_old_logs"),
+                patch.object(zsync, "preflight_checks", return_value=[]),
+                patch.object(zsync, "publish_sync_status", side_effect=capture_publish),
+                patch.object(zsync, "preprocess_drive_duplicate_folders"),
+                patch.object(zsync, "check_environment_requirements"),
+                patch.object(zsync, "connect_zotero_client", return_value=_FakeZot()),
+                patch.object(zsync, "collect_all_attachments", return_value=([], {}, {})),
+                patch.object(zsync, "normalize_standalone_attachment_names", return_value=False),
+                patch.object(zsync, "recognize_standalone_pdf_attachments", return_value=False),
+                patch.object(zsync, "collect_all_bibliographic_items", return_value=[]),
+                patch.object(zsync, "enforce_attachment_metadata_filenames", return_value=False),
+                patch.object(zsync, "fetch_zotero_collections", return_value=[]),
+                patch.object(zsync, "reconcile_collection_folder_renames", return_value=False),
+                patch.object(zsync, "ensure_drive_content_collections", return_value=False),
+                patch.object(zsync, "ensure_unified_vault_collection_directories"),
+                patch.object(zsync, "ensure_desktop_recognizer_available", return_value=False),
+                patch.object(zsync, "reconcile_drive_collection_paths"),
+                patch.object(zsync, "probe_pdf_content_read", return_value=True),
+                patch.object(zsync, "run_safe_bibliographic_duplicate_cleanup", return_value=False),
+                patch.object(zsync, "clear_stale_review_duplicate_tags"),
+                patch.object(zsync, "materialize_zotero_attachments_to_drive", side_effect=fake_materialize),
+                patch.object(zsync, "prune_superseded_collections", return_value=False),
+                patch.object(zsync, "web_cache_enabled", return_value=True),
+                patch.object(zsync, "reconcile_zotero_web_cache"),
+                patch.object(zsync, "write_folder_ledger_if_clean"),
+                patch.object(zsync, "apply_run_events_to_stats"),
+                patch.object(zsync, "update_pending_import_queue_files"),
+            ]
+            with ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                zsync.run_sync_mode(
+                    notification_policy={
+                        "announce_start": False,
+                        "progress": False,
+                        "completion": False,
+                    }
+                )
+
+        phases = [snap.get("phase") for snap in published]
+        for expected_phase in (
+            "preparing",
+            "drive_scan",
+            "bibliographic_cleanup",
+            "stale_review_tags",
+            "materialize_zotero_to_drive",
+            "reconcile_collections",
+            "prune_collections",
+            "web_cache",
+            "completed",
+        ):
+            self.assertIn(expected_phase, phases, f"Missing phase {expected_phase} in {phases}")
+
+        # Verify ordering: drive_scan precedes all post-scan phases in exact pipeline order.
+        post_scan_phases = [
+            "bibliographic_cleanup",
+            "stale_review_tags",
+            "materialize_zotero_to_drive",
+            "reconcile_collections",
+            "prune_collections",
+            "web_cache",
+        ]
+        last_drive_scan_idx = max(i for i, p in enumerate(phases) if p == "drive_scan")
+        post_indices = [phases.index(p) for p in post_scan_phases]
+        self.assertGreater(post_indices[0], last_drive_scan_idx)
+        self.assertEqual(post_indices, sorted(post_indices))
+
+        for phase_name in post_scan_phases:
+            snap = next(s for s in published if s.get("phase") == phase_name)
+            self.assertEqual(snap["state"], "running")
+            self.assertEqual(snap["phaseProgress"]["mode"], "indeterminate")
+            self.assertTrue(snap["stage"])
+
+    def test_materialize_parallel_downloads_publishes_throttled_determinate_progress(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            drive_dir = Path(temp_dir) / "drive"
+            storage_dir = Path(temp_dir) / "storage"
+            status_file = Path(temp_dir) / "sync_status.json"
+            drive_dir.mkdir()
+            storage_dir.mkdir()
+
+            attachments = []
+            for idx in range(12):
+                key = f"DLKY{idx:04d}"
+                attachments.append(
+                    {
+                        "key": key,
+                        "data": {
+                            "key": key,
+                            "itemType": "attachment",
+                            "filename": f"paper-{idx:02d}.pdf",
+                            "contentType": "application/pdf",
+                            "dateModified": "2026-12-22T10:00:00Z",
+                        },
+                    }
+                )
+
+            class _FakeWorkerClient:
+                def dump(self, key, filename, path):
+                    (Path(path) / filename).write_bytes(f"%PDF-1.4 {key}\n%%EOF\n".encode("utf-8"))
+
+            published_snapshots: list[dict] = []
+            orig_publish = zsync.publish_sync_status
+
+            def spy_publish(*args, **kwargs):
+                orig_publish(*args, **kwargs)
+                published_snapshots.append(json.loads(status_file.read_text(encoding="utf-8")))
+
+            stats = {
+                "processed": 40,
+                "folder_total_pdfs": 40,
+                "downloaded_zotero": 0,
+                "local_copies": 0,
+                "materialized_drive": 0,
+                "errors": 0,
+                "renamed_local": 0,
+                "renamed_webdav": 0,
+                "pruned_drive_duplicates": 0,
+                "canonical_attachment_names": 0,
+            }
+
+            with (
+                patch.object(zsync, "TARGET_FOLDER", str(drive_dir)),
+                patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+                patch.object(zsync, "SYNC_STATUS_FILE", str(status_file)),
+                patch.object(zsync, "SYNC_STATUS_PROGRESS_INTERVAL", 5),
+                patch.object(zsync, "publish_sync_status", side_effect=spy_publish),
+            ):
+                zsync.materialize_zotero_attachments_to_drive(
+                    object(),
+                    attachments,
+                    {},
+                    {},
+                    {},
+                    {},
+                    {},
+                    {},
+                    lambda: {},
+                    {},
+                    stats,
+                    [],
+                    download_workers=3,
+                    worker_client_factory=lambda _gate: _FakeWorkerClient(),
+                )
+
+            self.assertEqual(stats["downloaded_zotero"], 12)
+            # Throttled to 1st, 5th, 10th, and 12th (4 writes, not 12).
+            self.assertEqual(len(published_snapshots), 4)
+            completed_counts = [s["phaseProgress"]["completed"] for s in published_snapshots]
+            self.assertEqual(completed_counts, [1, 5, 10, 12])
+            for snap in published_snapshots:
+                self.assertEqual(snap["state"], "running")
+                self.assertEqual(snap["phase"], "materialize_downloads")
+                self.assertEqual(snap["phaseProgress"]["mode"], "determinate")
+                self.assertEqual(snap["phaseProgress"]["total"], 12)
+                self.assertEqual(snap["phaseProgress"]["label"], "Anexos baixados")
+                self.assertEqual(snap["progress"], {"processed": 40, "total": 40})
+                self.assertTrue(snap["updatedAt"])
+
+    def test_status_window_renders_indeterminate_for_all_post_scan_phases(self):
+        post_scan_cases = [
+            ("bibliographic_cleanup", "Limpando duplicatas bibliográficas", "Limpando duplicatas bibliográficas..."),
+            ("stale_review_tags", "Limpando tags de revisão antigas", "Limpando tags de revisão antigas..."),
+            ("materialize_zotero_to_drive", "Sincronizando anexos do Zotero para o Drive", "Verificando anexos ausentes no Drive..."),
+            ("reconcile_collections", "Reconciliando coleções com o Drive", "Reconciliando coleções com o Drive..."),
+            ("prune_collections", "Limpando coleções substituídas", "Limpando coleções substituídas..."),
+            ("web_cache", "Atualizando cache de leitura web", "Atualizando cache de leitura web..."),
+        ]
+        now_ms = 1797933660000  # 2026-12-22T10:01:00Z
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            for phase, stage, label in post_scan_cases:
+                with self.subTest(phase=phase):
+                    snapshot = {
+                        "schemaVersion": 1,
+                        "state": "running",
+                        "stage": stage,
+                        "phase": phase,
+                        "updatedAt": "2026-12-22T10:00:30Z",
+                        "progress": {"processed": 40, "total": 40},
+                        "phaseProgress": {"mode": "indeterminate", "label": label},
+                        "counts": {"added": 2, "existing": 38},
+                    }
+                    rendered = self._run_status_harness(
+                        home,
+                        {"mode": "render", "snapshot": snapshot, "nowMs": now_ms},
+                    )
+                    self.assertEqual(rendered["title"], "Sincronização em andamento")
+                    self.assertEqual(rendered["stage"], stage)
+                    self.assertFalse(rendered["progressHidden"])
+                    self.assertFalse(rendered["progressHasValueAttr"])
+                    self.assertEqual(rendered["progressLabel"], label)
+                    self.assertNotIn("100%", rendered["progressLabel"])
+                    self.assertNotIn("PDFs processados: 40 de 40", rendered["progressLabel"])
+                    self.assertTrue(rendered["alertHidden"])
+
+    def test_status_window_renders_determinate_downloads_and_avoids_false_stale_over_15_min(self):
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node is required to test bootstrap.js status window")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            script = textwrap.dedent(
+                """
+                const assert = require("assert");
+                const fs = require("fs");
+                const vm = require("vm");
+
+                const bootstrapPath = process.argv[1];
+                const homeDir = process.argv[2];
+
+                function makeElement(tagName) {
+                    const attrs = new Map();
+                    const el = {
+                        tagName: String(tagName || "").toUpperCase(),
+                        id: "",
+                        className: "",
+                        textContent: "",
+                        hidden: false,
+                        disabled: false,
+                        type: "",
+                        max: 0,
+                        value: 0,
+                        children: [],
+                        parentNode: null,
+                        style: {},
+                        get firstChild() { return this.children[0] || null; },
+                        appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
+                        remove() {},
+                        setAttribute(n, v) { attrs.set(n, String(v)); },
+                        getAttribute(n) { return attrs.has(n) ? attrs.get(n) : null; },
+                        hasAttribute(n) { return attrs.has(n); },
+                        removeAttribute(n) { attrs.delete(n); if (n === "value") this.value = undefined; },
+                        focus() {},
+                        classList: {
+                            toggle(cls, force) {
+                                const parts = new Set(String(el.className || "").split(/\\s+/).filter(Boolean));
+                                const shouldAdd = force === undefined ? !parts.has(cls) : Boolean(force);
+                                if (shouldAdd) parts.add(cls); else parts.delete(cls);
+                                el.className = Array.from(parts).join(" ");
+                                return shouldAdd;
+                            },
+                            contains(cls) { return String(el.className || "").split(/\\s+/).includes(cls); },
+                        },
+                        addEventListener() {},
+                    };
+                    return el;
+                }
+
+                const head = makeElement("head");
+                const body = makeElement("body");
+                const doc = {
+                    documentElement: makeElement("html"),
+                    title: "",
+                    head,
+                    body,
+                    createElement: makeElement,
+                    getElementById() { return null; },
+                };
+                const win = { document: doc, setInterval() { return 1; }, clearInterval() {}, close() {} };
+                const sandbox = {
+                    console, Map, Set, Date, Number, Error, JSON, String, Array, Boolean, Math,
+                    Ci: { nsIFile: "nsIFile" },
+                    Cc: { "@mozilla.org/file/local;1": { createInstance: () => ({ initWithPath() {}, exists: () => false }) } },
+                    Services: { dirsvc: { get: () => ({ path: homeDir }) } },
+                    Zotero: {
+                        debug() {},
+                        logError() {},
+                        File: {
+                            pathToFile: (p) => ({ path: p, exists: () => false }),
+                            async getContentsAsync() { throw Object.assign(new Error("missing"), { name: "NotFoundError" }); },
+                        },
+                    },
+                };
+                vm.createContext(sandbox);
+                vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: bootstrapPath });
+
+                (async () => {
+                    const statusState = { window: win, timer: null, refreshing: false };
+                    sandbox.buildStatusWindow(statusState);
+                    await new Promise(r => setImmediate(r));
+
+                    const baseMs = Date.parse("2026-12-22T10:00:00Z");
+
+                    // 1. Simulate a 20-minute download batch refreshing updatedAt every 4 minutes.
+                    const steps = [
+                        { completed: 1, minute: 1, pct: 4 },
+                        { completed: 5, minute: 5, pct: 20 },
+                        { completed: 10, minute: 9, pct: 40 },
+                        { completed: 15, minute: 13, pct: 60 },
+                        { completed: 20, minute: 17, pct: 80 },
+                        { completed: 25, minute: 20, pct: 100 },
+                    ];
+                    for (const step of steps) {
+                        const updatedMs = baseMs + step.minute * 60 * 1000;
+                        const nowMs = updatedMs + 30 * 1000;
+                        const snap = {
+                            schemaVersion: 1,
+                            state: "running",
+                            stage: `Baixando anexo ${step.completed} de 25`,
+                            phase: "materialize_downloads",
+                            updatedAt: new Date(updatedMs).toISOString(),
+                            progress: { processed: 40, total: 40 },
+                            phaseProgress: {
+                                mode: "determinate",
+                                completed: step.completed,
+                                total: 25,
+                                label: "Anexos baixados",
+                            },
+                            counts: { added: 2, existing: 38 },
+                        };
+                        const changed = sandbox.renderStatusWindow(statusState, snap, nowMs);
+                        assert.strictEqual(changed, true, `step ${step.completed} should re-render`);
+                        assert.strictEqual(statusState.title.textContent, "Sincronização em andamento");
+                        assert.strictEqual(statusState.progress.hasAttribute("value"), true);
+                        assert.strictEqual(statusState.progress.value, step.pct);
+                        assert.strictEqual(
+                            statusState.progressLabel.textContent,
+                            `Anexos baixados: ${step.completed} de 25 (${step.pct}%)`
+                        );
+                        assert.strictEqual(statusState.alertBox.hidden, true);
+                    }
+
+                    // 2. Render-key invalidation when only phaseProgress changes (identical progress/counts/stage/updatedAt).
+                    const fixedTs = new Date(baseMs + 21 * 60 * 1000).toISOString();
+                    const fixedNow = baseMs + 21 * 60 * 1000 + 5000;
+                    const snapA = {
+                        schemaVersion: 1,
+                        state: "running",
+                        stage: "Pós-processamento",
+                        phase: "reconcile_collections",
+                        updatedAt: fixedTs,
+                        progress: { processed: 40, total: 40 },
+                        phaseProgress: { mode: "indeterminate", label: "Reconciliando coleções com o Drive..." },
+                        counts: { added: 2, existing: 38 },
+                    };
+                    const snapB = {
+                        schemaVersion: 1,
+                        state: "running",
+                        stage: "Pós-processamento",
+                        phase: "prune_collections",
+                        updatedAt: fixedTs,
+                        progress: { processed: 40, total: 40 },
+                        phaseProgress: { mode: "indeterminate", label: "Limpando coleções substituídas..." },
+                        counts: { added: 2, existing: 38 },
+                    };
+                    assert.strictEqual(sandbox.renderStatusWindow(statusState, snapA, fixedNow), true);
+                    assert.strictEqual(statusState.progress.hasAttribute("value"), false);
+                    assert.strictEqual(statusState.progressLabel.textContent, "Reconciliando coleções com o Drive...");
+
+                    assert.strictEqual(sandbox.renderStatusWindow(statusState, snapB, fixedNow), true);
+                    assert.strictEqual(statusState.progress.hasAttribute("value"), false);
+                    assert.strictEqual(statusState.progressLabel.textContent, "Limpando coleções substituídas...");
+
+                    // 3. Genuine >15-minute hang during post-scan phase still triggers stale warning.
+                    const hangNow = Date.parse(fixedTs) + 16 * 60 * 1000;
+                    assert.strictEqual(sandbox.renderStatusWindow(statusState, snapB, hangNow), true);
+                    assert.strictEqual(statusState.title.textContent, "Sincronização possivelmente interrompida");
+                    assert.strictEqual(statusState.alertBox.hidden, false);
+                    assert.strictEqual(statusState.alertTitle.textContent, "Sem atualização há mais de 15 minutos.");
+                    assert.strictEqual(statusState.openLogButton.classList.contains("is-highlighted"), true);
+
+                    // 4. Clean transition to terminal completed state.
+                    const completedSnap = {
+                        schemaVersion: 1,
+                        state: "completed",
+                        stage: "Sincronização finalizada",
+                        phase: "completed",
+                        updatedAt: new Date(hangNow + 1000).toISOString(),
+                        completedAt: new Date(hangNow + 1000).toISOString(),
+                        progress: { processed: 40, total: 40 },
+                        counts: { added: 2, existing: 38 },
+                    };
+                    assert.strictEqual(sandbox.renderStatusWindow(statusState, completedSnap, hangNow + 2000), true);
+                    assert.strictEqual(statusState.title.textContent, "Última sincronização concluída");
+                    assert.strictEqual(statusState.progress.hasAttribute("value"), true);
+                    assert.strictEqual(statusState.progress.value, 100);
+                    assert.strictEqual(statusState.progressLabel.textContent, "PDFs processados: 40 de 40 (100%)");
+                    assert.strictEqual(statusState.alertBox.hidden, true);
+                })().catch(err => {
+                    console.error(err);
+                    process.exit(1);
+                });
+                """
+            )
+            proc = subprocess.run(
+                [node, "-e", script, str(PLUGIN_BOOTSTRAP_PATH), str(home)],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Phase-scoped UI lifecycle test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+    def test_status_window_falls_back_cleanly_for_legacy_snapshot_without_phase_metadata(self):
+        now_ms = 1797933660000  # 2026-12-22T10:01:00Z
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            legacy_snapshot = {
+                "schemaVersion": 1,
+                "state": "running",
+                "stage": "Processando PDF 12 de 40",
+                "updatedAt": "2026-12-22T10:00:30Z",
+                "progress": {"processed": 12, "total": 40},
+                "counts": {"added": 1, "existing": 11},
+            }
+            rendered = self._run_status_harness(
+                home,
+                {"mode": "render", "snapshot": legacy_snapshot, "nowMs": now_ms},
+            )
+
+        self.assertEqual(rendered["title"], "Sincronização em andamento")
+        self.assertEqual(rendered["stage"], "Processando PDF 12 de 40")
+        self.assertTrue(rendered["progressHasValueAttr"])
+        self.assertEqual(rendered["progressValue"], 30)
+        self.assertEqual(rendered["progressLabel"], "PDFs processados: 12 de 40 (30%)")
+        self.assertTrue(rendered["alertHidden"])
+

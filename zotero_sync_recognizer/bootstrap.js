@@ -1908,19 +1908,104 @@ function dismissTransientNotice(statusState, nowMs = Date.now()) {
 	}
 }
 
+function resolveStatusProgress(snapshot) {
+	let unavailable = snapshot && snapshot.state == "unavailable";
+	if (unavailable) {
+		return {
+			indeterminate: false,
+			percent: 0,
+			text: "Abra o log se o sincronizador não estiver em execução.",
+		};
+	}
+	let progress = snapshot && snapshot.progress ? snapshot.progress : {};
+	let processed = Number(progress.processed || 0);
+	let total = Number(progress.total || 0);
+	let isRunning = Boolean(snapshot && snapshot.state == "running");
+	let phaseProgress = snapshot && snapshot.phaseProgress && typeof snapshot.phaseProgress == "object"
+		? snapshot.phaseProgress
+		: null;
+
+	if (isRunning && phaseProgress) {
+		let mode = phaseProgress.mode ? String(phaseProgress.mode) : "";
+		let label = phaseProgress.label ? String(phaseProgress.label) : "";
+		if (mode == "indeterminate") {
+			let fallbackLabel = snapshot.stage
+				? snapshot.stage + "..."
+				: "Sincronização em andamento...";
+			return {
+				indeterminate: true,
+				percent: 0,
+				text: label || fallbackLabel,
+			};
+		}
+		if (mode == "determinate") {
+			let rawCompleted = Number(phaseProgress.completed || 0);
+			let rawTotal = Number(phaseProgress.total || 0);
+			let phaseCompleted = Number.isFinite(rawCompleted) ? Math.max(0, rawCompleted) : 0;
+			let phaseTotal = Number.isFinite(rawTotal) ? Math.max(0, rawTotal) : 0;
+			if (phaseTotal > 0) {
+				let phasePercent = Math.min(100, Math.max(0, Math.round((phaseCompleted / phaseTotal) * 100)));
+				let labelPrefix = label || "Itens processados";
+				return {
+					indeterminate: false,
+					percent: phasePercent,
+					text: labelPrefix + ": " + phaseCompleted + " de " + phaseTotal + " (" + phasePercent + "%)",
+				};
+			}
+			let fallbackLabel = snapshot.stage
+				? snapshot.stage + "..."
+				: "Preparando arquivos para sincronização...";
+			return {
+				indeterminate: true,
+				percent: 0,
+				text: label || fallbackLabel,
+			};
+		}
+	}
+
+	let percent = total > 0 ? Math.min(100, Math.max(0, Math.round((processed / total) * 100))) : 0;
+	let isPreparing = isRunning && total <= 0;
+	if (isPreparing) {
+		return {
+			indeterminate: true,
+			percent: 0,
+			text: "Preparando arquivos para sincronização...",
+		};
+	}
+	return {
+		indeterminate: false,
+		percent,
+		text: total > 0
+			? "PDFs processados: " + processed + " de " + total + " (" + percent + "%)"
+			: "Nenhum PDF em processamento.",
+	};
+}
+
 function buildStatusRenderKey(snapshot, stale, activeNotice) {
 	let progress = snapshot && snapshot.progress ? snapshot.progress : {};
+	let phaseProgress = snapshot && snapshot.phaseProgress && typeof snapshot.phaseProgress == "object"
+		? snapshot.phaseProgress
+		: {};
 	let counts = snapshot && snapshot.counts ? snapshot.counts : {};
 	return JSON.stringify([
 		snapshot && snapshot.state ? snapshot.state : "",
 		snapshot && snapshot.reason ? snapshot.reason : "",
 		snapshot && snapshot.message ? snapshot.message : "",
 		snapshot && snapshot.stage ? snapshot.stage : "",
+		snapshot && snapshot.phase ? snapshot.phase : "",
 		snapshot && snapshot.lastError ? snapshot.lastError : "",
 		snapshot && snapshot.updatedAt ? snapshot.updatedAt : "",
 		snapshot && snapshot.completedAt ? snapshot.completedAt : "",
 		Number(progress.processed || 0),
 		Number(progress.total || 0),
+		phaseProgress.mode ? String(phaseProgress.mode) : "",
+		phaseProgress.label ? String(phaseProgress.label) : "",
+		phaseProgress.completed !== undefined && phaseProgress.completed !== null
+			? Number(phaseProgress.completed)
+			: "",
+		phaseProgress.total !== undefined && phaseProgress.total !== null
+			? Number(phaseProgress.total)
+			: "",
 		Number(counts.added || 0),
 		Number(counts.existing || 0),
 		Number(counts.pending || 0),
@@ -1955,26 +2040,15 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		return false;
 	}
 	statusState.lastRenderKey = renderKey;
-	let progress = snapshot.progress || {};
 	let counts = snapshot.counts || {};
-	let processed = Number(progress.processed || 0);
-	let total = Number(progress.total || 0);
-	let percent = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 0;
-	let isRunning = snapshot.state == "running";
-	let isPreparing = isRunning && total <= 0;
+	let resolvedProgress = resolveStatusProgress(snapshot);
 	let hasAttention = !unavailable && hasAttentionCounts(counts);
 	let completedWarning = snapshot.state == "completed" ? buildCompletedWarningGuidance(counts) : null;
 	let titleText = statusTitle(snapshot.state, stale, hasAttention);
 	let stageText = unavailable
 		? "O sincronizador ainda não publicou um status local."
 		: (snapshot.stage || "Aguardando próxima atualização.");
-	let progressText = unavailable
-		? "Abra o log se o sincronizador não estiver em execução."
-		: (isPreparing
-			? "Preparando arquivos para sincronização..."
-			: (total > 0
-				? "PDFs processados: " + processed + " de " + total + " (" + percent + "%)"
-				: "Nenhum PDF em processamento."));
+	let progressText = resolvedProgress.text;
 
 	statusState.title.textContent = titleText;
 	statusState.stage.textContent = stageText;
@@ -1982,7 +2056,7 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	statusState.progressSection.hidden = unavailable;
 	statusState.progress.hidden = unavailable;
 	if (!unavailable) {
-		if (isPreparing) {
+		if (resolvedProgress.indeterminate) {
 			if (typeof statusState.progress.removeAttribute == "function") {
 				statusState.progress.removeAttribute("value");
 			}
@@ -1990,9 +2064,9 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		}
 		else {
 			statusState.progress.max = 100;
-			statusState.progress.value = percent;
+			statusState.progress.value = resolvedProgress.percent;
 			if (typeof statusState.progress.setAttribute == "function") {
-				statusState.progress.setAttribute("value", String(percent));
+				statusState.progress.setAttribute("value", String(resolvedProgress.percent));
 			}
 			statusState.progressLabel.textContent = progressText;
 		}
