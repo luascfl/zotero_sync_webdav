@@ -1158,11 +1158,44 @@ def update_pending_import_queue_files(pending: list[str]) -> None:
         logging.warning("[FILA] Erro ao atualizar lista de pendentes: %s", exc)
 
 
+def build_phase_progress(
+    mode: str,
+    *,
+    completed: int | None = None,
+    total: int | None = None,
+    label: str | None = None,
+) -> dict[str, Any]:
+    """Constrói metadados aditivos de progresso da fase atual para sync_status.json."""
+    normalized_mode = "determinate" if mode == "determinate" else "indeterminate"
+    payload: dict[str, Any] = {"mode": normalized_mode}
+    if normalized_mode == "determinate":
+        payload["completed"] = max(0, int(completed or 0))
+        payload["total"] = max(0, int(total or 0))
+    if label:
+        payload["label"] = str(label)
+    return payload
+
+
+def should_publish_progress_update(
+    completed: int,
+    total: int,
+    interval: int = SYNC_STATUS_PROGRESS_INTERVAL,
+) -> bool:
+    """Controla a frequência de publicação de progresso determinado (1º, intervalo, último)."""
+    if total <= 0 or completed <= 0:
+        return False
+    effective_interval = max(1, int(interval or 1))
+    return completed == 1 or completed >= total or (completed % effective_interval == 0)
+
+
 def build_sync_status_snapshot(
     stats: dict,
     state: str,
     stage: str,
     completed_at: str | None = None,
+    *,
+    phase: str | None = None,
+    phase_progress: dict | None = None,
 ) -> dict:
     """Constrói o contrato local consumido pelo painel da extensão Zotero."""
     total = int(stats.get("folder_total_pdfs", 0) or 0)
@@ -1198,6 +1231,15 @@ def build_sync_status_snapshot(
             "pending": int(stats.get("pending", 0) or 0),
         },
     }
+    if phase:
+        snapshot["phase"] = str(phase)
+    if isinstance(phase_progress, dict):
+        snapshot["phaseProgress"] = build_phase_progress(
+            str(phase_progress.get("mode", "indeterminate")),
+            completed=phase_progress.get("completed"),
+            total=phase_progress.get("total"),
+            label=phase_progress.get("label"),
+        )
     if stats.get("last_error"):
         snapshot["lastError"] = str(stats["last_error"])
     if completed_at:
@@ -1210,9 +1252,19 @@ def publish_sync_status(
     state: str,
     stage: str,
     completed_at: str | None = None,
+    *,
+    phase: str | None = None,
+    phase_progress: dict | None = None,
 ) -> None:
     """Publica status local por troca atômica, sem afetar o fluxo da sync."""
-    snapshot = build_sync_status_snapshot(stats, state, stage, completed_at)
+    snapshot = build_sync_status_snapshot(
+        stats,
+        state,
+        stage,
+        completed_at,
+        phase=phase,
+        phase_progress=phase_progress,
+    )
     target = Path(SYNC_STATUS_FILE)
     temporary = target.with_name(f".{target.name}.tmp")
     try:
@@ -1436,11 +1488,13 @@ def finalize_execution(
     update_pending_import_queue_files(stats.get('pending_desktop_imports', []))
 
     completed_at = datetime.now(UTC).isoformat()
+    terminal_phase = "completed" if resolved_outcome.terminal_state == "completed" else "failed"
     publish_sync_status(
         stats,
         resolved_outcome.terminal_state,
         resolved_outcome.stage,
         completed_at,
+        phase=terminal_phase,
     )
 
     if LOG_FILE_PATH:
@@ -10496,6 +10550,8 @@ def materialize_zotero_attachments_to_drive(
                 logging.warning("[ZOT->DRIVE] Falha ao baixar anexo %s do Zotero: %s", key, exc)
                 return key, None
 
+        total_planned_downloads = len(planned_downloads)
+        completed_downloads = 0
         for dl_key, dl_path in _run_with_zotero_worker_pool(
             planned_downloads,
             max_workers=effective_workers,
@@ -10503,9 +10559,25 @@ def materialize_zotero_attachments_to_drive(
             task_fn=_worker_download,
         ):
             prefetched_downloads[dl_key] = dl_path
+            completed_downloads += 1
+            if should_publish_progress_update(completed_downloads, total_planned_downloads):
+                publish_sync_status(
+                    stats,
+                    "running",
+                    f"Baixando anexo {completed_downloads} de {total_planned_downloads}",
+                    phase="materialize_downloads",
+                    phase_progress=build_phase_progress(
+                        "determinate",
+                        completed=completed_downloads,
+                        total=total_planned_downloads,
+                        label="Anexos baixados",
+                    ),
+                )
 
     # Fase 2: commit determinístico na thread principal em ordem original
     seen_keys: set[str] = set()
+    total_sequential_downloads = len(planned_downloads)
+    sequential_downloads_done = 0
 
     for item in attachments:
         data = item.get('data', {})
@@ -10568,6 +10640,21 @@ def materialize_zotero_attachments_to_drive(
                 if local_path:
                     stats['downloaded_zotero'] += 1
                     stats['local_copies'] += 1
+                if total_sequential_downloads > 0:
+                    sequential_downloads_done += 1
+                    if should_publish_progress_update(sequential_downloads_done, total_sequential_downloads):
+                        publish_sync_status(
+                            stats,
+                            "running",
+                            f"Baixando anexo {sequential_downloads_done} de {total_sequential_downloads}",
+                            phase="materialize_downloads",
+                            phase_progress=build_phase_progress(
+                                "determinate",
+                                completed=sequential_downloads_done,
+                                total=total_sequential_downloads,
+                                label="Anexos baixados",
+                            ),
+                        )
 
         if not local_path or not os.path.exists(local_path):
             stats['errors'] += 1
@@ -13963,7 +14050,16 @@ def run_sync_mode(notification_policy: dict | None = None):
         'web_cache_skipped_unavailable': 0,
     }
     stats["sync_started_at"] = datetime.now(UTC).isoformat()
-    publish_sync_status(stats, "running", "Preparando sincronização")
+    publish_sync_status(
+        stats,
+        "running",
+        "Preparando sincronização",
+        phase="preparing",
+        phase_progress=build_phase_progress(
+            "indeterminate",
+            label="Preparando arquivos para sincronização...",
+        ),
+    )
 
     summary: str | None = None
     try:
@@ -14286,7 +14382,18 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
 
 
         print(f"Encontrados {stats['folder_total_pdfs']} PDFs. Processando todos.")
-        publish_sync_status(stats, "running", "Processando PDFs")
+        publish_sync_status(
+            stats,
+            "running",
+            "Processando PDFs",
+            phase="drive_scan",
+            phase_progress=build_phase_progress(
+                "determinate",
+                completed=int(stats.get("processed", 0) or 0),
+                total=int(stats.get("folder_total_pdfs", 0) or 0),
+                label="PDFs processados",
+            ),
+        )
 
         if not probe_pdf_content_read(files_to_process[0]):
             logging.error(
@@ -14337,15 +14444,18 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                 collection_path_to_key,
             )
             logging.info("[LOOP] Processando %d/%d: '%s'.", index, total_files_to_process, relative_drive_path)
-            if (
-                index == 1
-                or index == total_files_to_process
-                or index % SYNC_STATUS_PROGRESS_INTERVAL == 0
-            ):
+            if should_publish_progress_update(index, total_files_to_process):
                 publish_sync_status(
                     stats,
                     "running",
                     f"Processando PDF {index} de {total_files_to_process}",
+                    phase="drive_scan",
+                    phase_progress=build_phase_progress(
+                        "determinate",
+                        completed=index,
+                        total=total_files_to_process,
+                        label="PDFs processados",
+                    ),
                 )
             norm_local = normalize_filename(file_name)
             norm_local_aggressive = normalize_aggressive(file_name)
@@ -14937,6 +15047,16 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
 
 
 
+        publish_sync_status(
+            stats,
+            "running",
+            "Limpando duplicatas bibliográficas",
+            phase="bibliographic_cleanup",
+            phase_progress=build_phase_progress(
+                "indeterminate",
+                label="Limpando duplicatas bibliográficas...",
+            ),
+        )
         before_cleanup_review_tags = stats['review_tags_applied']
         before_cleanup_merges = stats['merged_duplicate_metadata']
         cleanup_changed = run_safe_bibliographic_duplicate_cleanup(
@@ -14965,6 +15085,16 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                 parent_items_by_key,
                 collection_by_key,
             )
+        publish_sync_status(
+            stats,
+            "running",
+            "Limpando tags de revisão antigas",
+            phase="stale_review_tags",
+            phase_progress=build_phase_progress(
+                "indeterminate",
+                label="Limpando tags de revisão antigas...",
+            ),
+        )
         try:
             refreshed_bibliographic_items = collect_all_bibliographic_items(
                 zot,
@@ -14987,6 +15117,16 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             logging.warning("[TAG] Falha ao limpar tags de revisão antigas: %s", exc)
 
         logging.info("[ZOT->DRIVE] Iniciando reconciliação Zotero -> drive para anexos ausentes.")
+        publish_sync_status(
+            stats,
+            "running",
+            "Sincronizando anexos do Zotero para o Drive",
+            phase="materialize_zotero_to_drive",
+            phase_progress=build_phase_progress(
+                "indeterminate",
+                label="Verificando anexos ausentes no Drive...",
+            ),
+        )
         drive_paths = drive_scan.paths()
         if drive_scan.revision == pass1_drive_scan_revision:
             drive_name_index = drive_name_index_fast
@@ -15043,6 +15183,16 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         if after_materialize_stats != before_materialize_stats:
             post_pass1_mutated = True
         if post_pass1_mutated:
+            publish_sync_status(
+                stats,
+                "running",
+                "Reconciliando coleções com o Drive",
+                phase="reconcile_collections",
+                phase_progress=build_phase_progress(
+                    "indeterminate",
+                    label="Reconciliando coleções com o Drive...",
+                ),
+            )
             before_post_collection_updates = stats['drive_authoritative_collection_updates']
             updated_standalone_attachments = reconcile_drive_collection_paths(
                 zot,
@@ -15066,6 +15216,16 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                 )
             if stats['drive_authoritative_collection_updates'] != before_post_collection_updates:
                 snapshot_dirty = True
+        publish_sync_status(
+            stats,
+            "running",
+            "Limpando coleções substituídas",
+            phase="prune_collections",
+            phase_progress=build_phase_progress(
+                "indeterminate",
+                label="Limpando coleções substituídas...",
+            ),
+        )
         collections = fetch_zotero_collections(zot, refresh=snapshot_dirty, read_only=True)
         if prune_superseded_collections(
             zot, collections, TARGET_FOLDER, collection_move_evidence, stats,
@@ -15083,7 +15243,16 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         ) from e
     if web_cache_enabled():
         try:
-            publish_sync_status(stats, "running", "Atualizando cache de leitura web")
+            publish_sync_status(
+                stats,
+                "running",
+                "Atualizando cache de leitura web",
+                phase="web_cache",
+                phase_progress=build_phase_progress(
+                    "indeterminate",
+                    label="Atualizando cache de leitura web...",
+                ),
+            )
             cache_attachments, _, _ = collect_all_attachments(
                 zot,
                 stats,
