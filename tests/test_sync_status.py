@@ -295,6 +295,9 @@ vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: boo
 		if (scenario.clickReviewDuplicates) {
 			await statusState.reviewDuplicatesButton.click();
 		}
+		if (scenario.clickReviewTitles) {
+			await statusState.reviewTitlesButton.click();
+		}
 		if (scenario.clickDismiss) {
 			await statusState.alertDismissButton.click();
 		}
@@ -336,6 +339,10 @@ vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: boo
 			reviewDuplicatesLabel: statusState.reviewDuplicatesButton ? statusState.reviewDuplicatesButton.textContent : "",
 			reviewDuplicatesHighlighted: statusState.reviewDuplicatesButton ? statusState.reviewDuplicatesButton.classList.contains("is-highlighted") : false,
 			reviewDuplicatesDataHighlighted: statusState.reviewDuplicatesButton ? statusState.reviewDuplicatesButton.getAttribute("data-highlighted") : null,
+			reviewTitlesHidden: statusState.reviewTitlesButton ? statusState.reviewTitlesButton.hidden : true,
+			reviewTitlesLabel: statusState.reviewTitlesButton ? statusState.reviewTitlesButton.textContent : "",
+			reviewTitlesHighlighted: statusState.reviewTitlesButton ? statusState.reviewTitlesButton.classList.contains("is-highlighted") : false,
+			reviewTitlesDataHighlighted: statusState.reviewTitlesButton ? statusState.reviewTitlesButton.getAttribute("data-highlighted") : null,
 			hasRefreshButton: Boolean(statusState.refreshButton && statusState.refreshButton.textContent === "Atualizar"),
 			hasCloseButton: Boolean(statusState.closeButton && statusState.closeButton.textContent === "Fechar"),
 			focusedButton: focusedElement ? focusedElement.textContent : null,
@@ -419,6 +426,7 @@ class SyncStatusTests(unittest.TestCase):
                 "duplicateBlocks": 3,
                 "duplicateGroups": 4,
                 "duplicateReview": 3,
+                "titleReview": 0,
                 "pendingImports": 1,
                 "pending": 0,
             },
@@ -580,6 +588,7 @@ class SyncStatusTests(unittest.TestCase):
                 "duplicateBlocks": "3",
                 "duplicateReview": "3",
                 "duplicateGroups": "4",
+                "titleReview": "0",
             },
         )
         for label in (
@@ -591,6 +600,7 @@ class SyncStatusTests(unittest.TestCase):
             "Bloqueios de duplicata",
             "Revisões",
             "Grupos duplicados",
+            "Revisões de título",
         ):
             self.assertIn(label, rendered["summaryText"])
         self.assertFalse(rendered["alertHidden"])
@@ -1791,6 +1801,247 @@ class SyncStatusTests(unittest.TestCase):
             self.assertIn("janela principal do Zotero", unavailable_pane["alertHelper"])
             self.assertIn("janela principal do Zotero", unavailable_pane["alertAnnouncement"])
 
+    def test_publish_sync_status_writes_title_review_count(self):
+        cases = [
+            (
+                "needed_greater",
+                {"title_review_needed": 4, "title_review_tags_applied": 2},
+                4,
+            ),
+            (
+                "tags_applied_greater",
+                {"title_review_needed": 1, "title_review_tags_applied": 3},
+                3,
+            ),
+            (
+                "missing_title_review_stats",
+                {"added": 1},
+                0,
+            ),
+        ]
+        for label, stats, expected in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    status_file = Path(temp_dir) / "sync_status.json"
+                    with patch.object(zsync, "SYNC_STATUS_FILE", str(status_file)):
+                        zsync.publish_sync_status(stats, "completed", "Sincronização finalizada")
+                    snapshot = json.loads(status_file.read_text(encoding="utf-8"))
+                self.assertEqual(snapshot["schemaVersion"], 1)
+                self.assertEqual(snapshot["counts"]["titleReview"], expected)
+
+    def test_completed_sync_with_title_review_only_shows_warning_and_button(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            now_ms = 1797420660000
+            snapshot = {
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-16T11:30:00Z",
+                "progress": {"processed": 5, "total": 5},
+                "counts": {
+                    "added": 2,
+                    "existing": 3,
+                    "errors": 0,
+                    "duplicateBlocks": 0,
+                    "duplicateReview": 0,
+                    "duplicateGroups": 0,
+                    "titleReview": 2,
+                    "pendingImports": 0,
+                    "pending": 0,
+                },
+            }
+            rendered = self._run_status_harness(
+                home,
+                {"mode": "render", "nowMs": now_ms, "snapshot": snapshot},
+            )
+
+        self.assertEqual(rendered["title"], "Sincronização concluída com avisos")
+        self.assertEqual(rendered["metrics"]["titleReview"], "2")
+        self.assertIn("is-warning", rendered["metricClasses"]["titleReview"])
+        self.assertFalse(rendered["alertHidden"])
+        self.assertEqual(rendered["alertClass"], "status-alert is-warning")
+        self.assertEqual(rendered["alertTitle"], "Atenção após a sincronização")
+        self.assertIn("2 itens precisam de revisão de título", rendered["alertHelper"])
+        self.assertIn("Revisar títulos", rendered["alertHelper"])
+        self.assertTrue(rendered["reviewDuplicatesHidden"])
+        self.assertFalse(rendered["reviewTitlesHidden"])
+        self.assertEqual(rendered["reviewTitlesLabel"], "Revisar títulos")
+        self.assertTrue(rendered["reviewTitlesHighlighted"])
+        self.assertEqual(rendered["reviewTitlesDataHighlighted"], "true")
+        self.assertFalse(rendered["openLogHighlighted"])
+
+    def test_completed_sync_with_duplicates_and_titles_shows_both_guidance_and_buttons(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            now_ms = 1797420660000
+            snapshot = {
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-16T11:30:00Z",
+                "progress": {"processed": 8, "total": 8},
+                "counts": {
+                    "duplicateReview": 1,
+                    "titleReview": 1,
+                },
+            }
+            rendered = self._run_status_harness(
+                home,
+                {"mode": "render", "nowMs": now_ms, "snapshot": snapshot},
+            )
+            self.assertEqual(rendered["title"], "Sincronização concluída com avisos")
+            self.assertIn("1 item precisa de revisão de duplicata", rendered["alertHelper"])
+            self.assertIn("1 item precisa de revisão de título", rendered["alertHelper"])
+            self.assertEqual(len(rendered["alertHelper"].splitlines()), 2)
+            self.assertFalse(rendered["reviewDuplicatesHidden"])
+            self.assertFalse(rendered["reviewTitlesHidden"])
+            self.assertTrue(rendered["reviewDuplicatesHighlighted"])
+            self.assertFalse(rendered["reviewTitlesHighlighted"])
+            self.assertFalse(rendered["openLogHighlighted"])
+
+            # Urgent error state keeps Abrir log highlighted ahead of both review buttons
+            urgent = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "nowMs": now_ms,
+                    "snapshot": {
+                        **snapshot,
+                        "state": "failed",
+                        "lastError": "Falha no WebDAV",
+                    },
+                },
+            )
+            self.assertFalse(urgent["reviewDuplicatesHidden"])
+            self.assertFalse(urgent["reviewTitlesHidden"])
+            self.assertFalse(urgent["reviewDuplicatesHighlighted"])
+            self.assertFalse(urgent["reviewTitlesHighlighted"])
+            self.assertTrue(urgent["openLogHighlighted"])
+
+    def test_review_titles_click_searches_tag_selects_items_and_handles_empty_or_unavailable(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            snapshot = {
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-16T11:30:00Z",
+                "progress": {"processed": 10, "total": 10},
+                "counts": {"titleReview": 2},
+            }
+
+            # Standard ZoteroPane.selectItems path
+            rendered = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "snapshot": snapshot,
+                    "userLibraryID": 42,
+                    "searchItemIDs": [501, 602],
+                    "clickReviewTitles": True,
+                },
+            )
+            self.assertEqual(
+                rendered["searchCalls"],
+                [
+                    {
+                        "libraryID": 42,
+                        "conditions": [
+                            {
+                                "field": "tag",
+                                "operator": "is",
+                                "value": zsync.REVIEW_TITLE_TAG,
+                            }
+                        ],
+                    }
+                ],
+            )
+            self.assertEqual(rendered["mainWindowFocusCount"], 1)
+            self.assertEqual(rendered["selectedItemsCalls"], [[501, 602]])
+            self.assertTrue(rendered["alertDismissHidden"])
+            self.assertIn("2 itens selecionados no Zotero para revisão de títulos.", rendered["politeAnnouncement"])
+            self.assertEqual(rendered["alertAnnouncement"], "")
+
+            # Empty search results -> dismissible warning notice mentioning REVIEW_TITLE_TAG
+            empty_result = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "snapshot": snapshot,
+                    "searchItemIDs": [],
+                    "clickReviewTitles": True,
+                },
+            )
+            self.assertEqual(empty_result["mainWindowFocusCount"], 0)
+            self.assertEqual(empty_result["selectedItemsCalls"], [])
+            self.assertFalse(empty_result["alertHidden"])
+            self.assertEqual(empty_result["alertClass"], "status-alert is-warning")
+            self.assertFalse(empty_result["alertDismissHidden"])
+            self.assertIn(zsync.REVIEW_TITLE_TAG, empty_result["alertHelper"])
+            self.assertIn(zsync.REVIEW_TITLE_TAG, empty_result["alertAnnouncement"])
+
+            # Dismissing returns focus to Revisar títulos button
+            dismissed = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "snapshot": snapshot,
+                    "searchItemIDs": [],
+                    "clickReviewTitles": True,
+                    "clickDismiss": True,
+                },
+            )
+            self.assertEqual(dismissed["focusedButton"], "Revisar títulos")
+            self.assertTrue(dismissed["alertDismissHidden"])
+            self.assertEqual(dismissed["alertTitle"], "Atenção após a sincronização")
+
+            # Unavailable main Zotero pane -> dismissible warning notice
+            unavailable_pane = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "snapshot": snapshot,
+                    "mainWindowAvailable": False,
+                    "searchItemIDs": [501],
+                    "clickReviewTitles": True,
+                },
+            )
+            self.assertEqual(unavailable_pane["searchCalls"], [])
+            self.assertFalse(unavailable_pane["alertHidden"])
+            self.assertEqual(unavailable_pane["alertClass"], "status-alert is-warning")
+            self.assertFalse(unavailable_pane["alertDismissHidden"])
+            self.assertIn("janela principal do Zotero", unavailable_pane["alertHelper"])
+
+    def test_snapshot_without_title_review_field_defaults_safely_to_zero(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            legacy_snapshot = {
+                "schemaVersion": 1,
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-16T11:30:00Z",
+                "progress": {"processed": 4, "total": 4},
+                "counts": {
+                    "added": 1,
+                    "existing": 3,
+                    "errors": 0,
+                    "duplicateBlocks": 0,
+                    "duplicateGroups": 0,
+                    "duplicateReview": 0,
+                    "pendingImports": 0,
+                    "pending": 0,
+                },
+            }
+            rendered = self._run_status_harness(
+                home,
+                {"mode": "render", "nowMs": 1797420660000, "snapshot": legacy_snapshot},
+            )
+
+        self.assertEqual(rendered["title"], "Última sincronização concluída")
+        self.assertEqual(rendered["metrics"]["titleReview"], "0")
+        self.assertNotIn("is-warning", rendered["metricClasses"]["titleReview"])
+        self.assertTrue(rendered["alertHidden"])
+        self.assertTrue(rendered["reviewTitlesHidden"])
+        self.assertFalse(rendered["reviewTitlesHighlighted"])
+
     def test_finalize_execution_publishes_failed_sync_outcome_to_status_file(self):
         stats = {"added": 0, "skipped": 0, "errors": 0}
         zsync.record_sync_error(stats, "Mount rclone sem leitura")
@@ -2580,7 +2831,7 @@ window.__layoutMetrics = () => {{
   const main = document.querySelector(".status-main");
   const footer = document.querySelector(".status-footer");
   const footerRect = footer.getBoundingClientRect();
-  const buttons = Array.from(footer.querySelectorAll("button")).map((b) => {{
+  const buttons = Array.from(footer.querySelectorAll("button:not([hidden])")).map((b) => {{
     const r = b.getBoundingClientRect();
     return {{
       text: b.textContent,
