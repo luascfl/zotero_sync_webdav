@@ -431,7 +431,7 @@ REVIEW_DUPLICATE_TAG = "zotero-sync: revisar duplicata"
 REVIEW_TITLE_TAG = "zotero-sync: revisar titulo"
 TITLE_REVIEW_STATE_FILE = os.path.join(CACHE_DIR, "title_review_state.json")
 PDF_TITLE_CACHE_FILE = os.path.join(CACHE_DIR, "pdf_title_cache.json")
-PDF_TITLE_CACHE_VERSION = 1
+PDF_TITLE_CACHE_VERSION = 2
 CATALOG_CARD_CACHE_FILE = os.path.join(CACHE_DIR, "catalog_card_cache.json")
 CATALOG_CARD_CACHE_VERSION = 4
 ZOTERO_COMMON_UPDATE_FIELDS = frozenset({
@@ -2095,7 +2095,12 @@ SCREEN_SHARE_UI_TITLE_RE = re.compile(
     r')'
 )
 DOMAIN_OR_URL_TITLE_RE = re.compile(
-    r'^(?:https?://)?(?:www\.)?(?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|br|io|app|co|info|me)(?:\.[a-z]{2})?(?:/\S*)?$',
+    r'^(?:https?://)?(?:www\.)?(?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|br|io|app|co|info|me)(?:\.[a-z]{2})?(?:[/-]\S*)?$',
+    re.IGNORECASE,
+)
+PDF_TITLE_PREFIX_RE = re.compile(r'^(?:\(pdf\)|\[pdf\])\s+', re.IGNORECASE)
+PDF_URL_GENERIC_SLUG_RE = re.compile(
+    r'^(?:download\s+file|full\s+text|pdf\s+viewer|document\s+pdf|main\s+paper|view\s+pdf|open\s+pdf|get\s+pdf|paper\s+pdf|article\s+pdf|file\s+download)$',
     re.IGNORECASE,
 )
 NUMBERED_SECTION_HEADING_RE = re.compile(r'^\d+(?:\.\d+)*[.)]\s+\S')
@@ -2178,6 +2183,25 @@ def is_domain_or_url_title(title: str) -> bool:
     return bool(DOMAIN_OR_URL_TITLE_RE.match(cleaned))
 
 
+def strip_pdf_title_prefix(title: str) -> str:
+    """Strip one or more leading '(PDF) ' or '[PDF] ' prefixes from a title."""
+    cleaned = str(title or '').strip()
+    while True:
+        updated = PDF_TITLE_PREFIX_RE.sub('', cleaned, count=1).strip()
+        if updated == cleaned:
+            return cleaned
+        cleaned = updated
+
+
+def has_pdf_title_prefix(title: str) -> bool:
+    """Return True when title starts with '(PDF) ' or '[PDF] ' and has a meaningful remainder."""
+    cleaned = str(title or '').strip()
+    if not cleaned or not PDF_TITLE_PREFIX_RE.match(cleaned):
+        return False
+    stripped = strip_pdf_title_prefix(cleaned)
+    return bool(stripped and is_meaningful_original_title(stripped))
+
+
 def is_numbered_section_heading_title(title: str) -> bool:
     """Return True when title starts with a numbered section heading (e.g. '3. ANTECEDENTES PESSOAIS')."""
     cleaned = str(title or '').strip()
@@ -2239,7 +2263,7 @@ def is_meaningful_original_title(title: str) -> bool:
     return not is_institutional_header_title(cleaned)
 
 
-def has_strong_bibliographic_metadata(parent_item: dict | None) -> bool:
+def has_strong_bibliographic_metadata(parent_item: dict | None, *, include_url: bool = True) -> bool:
     """Return True when parent_item carries verified catalog or identifier metadata."""
     if not parent_item:
         return False
@@ -2247,18 +2271,20 @@ def has_strong_bibliographic_metadata(parent_item: dict | None) -> bool:
     catalog = str(data.get('libraryCatalog') or '').strip().lower()
     if catalog and catalog != 'zotero':
         return True
-    for field in (
+    fields = (
         'DOI',
         'ISBN',
         'ISSN',
         'PMID',
         'PMCID',
-        'url',
         'publicationTitle',
         'bookTitle',
         'proceedingsTitle',
         'publisher',
-    ):
+    )
+    if include_url:
+        fields = (*fields, 'url')
+    for field in fields:
         if str(data.get(field) or '').strip():
             return True
     return False
@@ -2303,16 +2329,21 @@ def is_creator_name_title(title: str, parent_item: dict | None) -> bool:
 
 def classify_bad_parent_title_reason(parent_item: dict | None) -> str:
     """Return the reason an unverified parent item title is invalid, or empty string if acceptable."""
-    if not parent_item or has_strong_bibliographic_metadata(parent_item):
+    if not parent_item:
         return ""
     data = parent_item.get('data', parent_item)
     title = str(data.get('title') or '').strip()
+    if has_pdf_title_prefix(title):
+        return "pdf_title_prefix"
+    if not has_strong_bibliographic_metadata(parent_item, include_url=False):
+        if is_screen_share_ui_title(title):
+            return "screen_share_ui"
+        if is_domain_or_url_title(title):
+            return "domain_or_url"
+    if has_strong_bibliographic_metadata(parent_item):
+        return ""
     if not title:
         return "empty_title"
-    if is_screen_share_ui_title(title):
-        return "screen_share_ui"
-    if is_domain_or_url_title(title):
-        return "domain_or_url"
     if is_institutional_header_title(title):
         return "institutional_header"
     if is_creator_name_title(title, parent_item):
@@ -2359,8 +2390,10 @@ PDF_NOISE_TITLE_LINE_RE = re.compile(
     r'|(?:salvador|s[aã]o paulo|rio de janeiro|bras[ií]lia|goi[aâ]nia|porto alegre|belo horizonte|curitiba|recife|fortaleza|tatu[ií])(?:\s*[-–/,]\s*[a-z]{2,})*(?:\s+\d{4})?'
     r'|(?:prof\.?a?|dr\.?a?|msc\.?|discente|discentes|docente|aluno|aluna|matr[ií]cula|orientador(?:a)?|coordenador(?:a)?|autor(?:a)?|capa|revis[aã]o|editora[cç][aã]o|publicada\s+no|emitido\s+em|dados\s+pessoais|portaria\s+n|ato\s+administrativo)\b.*'
     r'|o\s+dos\s+autores'
+    r'|(?:©|\(c\)|copyright\b).*'
     r'|\d+[º°ª]?\s+edi[cç][aã]o\b.*'
     r'|sum[aá]rio|resumo|abstract|apresenta[cç][aã]o|introdu[cç][aã]o|agradecimentos|dedicat[oó]ria|ep[ií]grafe'
+    r'|contents|table\s+of\s+contents|summary|introduction|acknowledg(?:e)?ments|preface|foreword'
     r')$'
 )
 PDF_METADATA_JUNK_RE = re.compile(
@@ -2416,7 +2449,91 @@ def _normalize_rejected_title_key(value: str) -> str:
     return re.sub(r'[^a-z0-9]+', ' ', normalize_title_for_header_check(value)).strip()
 
 
-def extract_title_candidate_from_pdf_text(text: str, *, rejected_titles: Iterable[str] = ()) -> str | None:
+def extract_title_candidate_from_pdf_url(url_or_title: str) -> str | None:
+    """Extract a readable title candidate from a PDF URL filename slug when meaningful."""
+    raw = str(url_or_title or '').strip()
+    if not raw:
+        return None
+    without_fragment = raw.split('#', 1)[0].split('?', 1)[0].strip()
+    if '/' not in without_fragment:
+        return None
+    basename = unquote(without_fragment.rsplit('/', 1)[1]).strip()
+    if not basename or not basename.lower().endswith('.pdf'):
+        return None
+    stem = basename[:-4].strip()
+    if not stem:
+        return None
+    cleaned = re.sub(r'[_-]+', ' ', stem)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    if len(re.findall(r'[A-Za-z\u00C0-\u024F]{2,}', cleaned)) < 2:
+        return None
+    if PDF_URL_GENERIC_SLUG_RE.match(cleaned):
+        return None
+    candidate = sanitize_filename_component(cleaned, CANONICAL_TITLE_MAX_BYTES)
+    if candidate and is_meaningful_original_title(candidate):
+        return candidate
+    return None
+
+
+def _url_slug_base_for_text_match(slug_title: str) -> str:
+    """Normalize a URL PDF slug without a trailing version marker for PDF text corroboration."""
+    base = re.sub(r'\s+v\d+(?:\.\d+)*$', '', str(slug_title or '').strip(), flags=re.IGNORECASE).strip()
+    return _normalize_rejected_title_key(base)
+
+
+def _extract_title_candidate_from_single_page(page_text: str, rejected_norm: set[str]) -> str | None:
+    cert_candidate = extract_certificate_title_from_pdf_text(page_text)
+    if (
+        cert_candidate
+        and _normalize_rejected_title_key(cert_candidate) not in rejected_norm
+    ):
+        return cert_candidate
+
+    raw_lines = [re.sub(r'\s+', ' ', line).strip() for line in page_text.splitlines()]
+    lines = [line for line in raw_lines if line]
+    if not lines:
+        return None
+
+    skip_heading_continuation = False
+    for idx, line in enumerate(lines[:30]):
+        if is_numbered_section_heading_title(line):
+            skip_heading_continuation = True
+            continue
+        if skip_heading_continuation:
+            if line[:1].islower():
+                continue
+            skip_heading_continuation = False
+        if _is_pdf_title_noise_line(line):
+            continue
+        if _normalize_rejected_title_key(line) in rejected_norm:
+            continue
+        parts = [line]
+        for next_line in lines[idx + 1 : idx + 3]:
+            if _is_pdf_title_noise_line(next_line):
+                break
+            if _normalize_rejected_title_key(next_line) in rejected_norm:
+                break
+            if len(" ".join(parts)) + 1 + len(next_line) > CANONICAL_TITLE_MAX_BYTES:
+                break
+            if parts[-1].endswith(('.', '?', '!')) or next_line.startswith(('•', '-', '–', '“', '"')):
+                break
+            parts.append(next_line)
+        candidate = sanitize_filename_component(" ".join(parts), CANONICAL_TITLE_MAX_BYTES)
+        if (
+            candidate
+            and _normalize_rejected_title_key(candidate) not in rejected_norm
+            and is_meaningful_original_title(candidate)
+        ):
+            return candidate
+    return None
+
+
+def extract_title_candidate_from_pdf_text(
+    text: str,
+    *,
+    rejected_titles: Iterable[str] = (),
+    source_url: str = "",
+) -> str | None:
     """Extract a conservative work-title candidate from the opening text of a PDF."""
     rejected_norm = {
         _normalize_rejected_title_key(value)
@@ -2424,50 +2541,30 @@ def extract_title_candidate_from_pdf_text(text: str, *, rejected_titles: Iterabl
         if _normalize_rejected_title_key(value)
     }
 
-    for page_text in str(text or '').split('\x0c'):
-        cert_candidate = extract_certificate_title_from_pdf_text(page_text)
-        if (
-            cert_candidate
-            and _normalize_rejected_title_key(cert_candidate) not in rejected_norm
-        ):
-            return cert_candidate
+    url_slug = extract_title_candidate_from_pdf_url(source_url) if source_url else None
+    if url_slug and _normalize_rejected_title_key(url_slug) in rejected_norm:
+        url_slug = None
 
-        raw_lines = [re.sub(r'\s+', ' ', line).strip() for line in page_text.splitlines()]
-        lines = [line for line in raw_lines if line]
-        if not lines:
-            continue
-
-        skip_heading_continuation = False
-        for idx, line in enumerate(lines[:30]):
-            if is_numbered_section_heading_title(line):
-                skip_heading_continuation = True
-                continue
-            if skip_heading_continuation:
-                if line[:1].islower():
-                    continue
-                skip_heading_continuation = False
-            if _is_pdf_title_noise_line(line):
-                continue
-            if _normalize_rejected_title_key(line) in rejected_norm:
-                continue
-            parts = [line]
-            for next_line in lines[idx + 1 : idx + 3]:
-                if _is_pdf_title_noise_line(next_line):
-                    break
-                if _normalize_rejected_title_key(next_line) in rejected_norm:
-                    break
-                if len(" ".join(parts)) + 1 + len(next_line) > CANONICAL_TITLE_MAX_BYTES:
-                    break
-                if parts[-1].endswith(('.', '?', '!')) or next_line.startswith(('•', '-', '–', '“', '"')):
-                    break
-                parts.append(next_line)
-            candidate = sanitize_filename_component(" ".join(parts), CANONICAL_TITLE_MAX_BYTES)
+    pages = str(text or '').split('\x0c')
+    if pages:
+        first_page_candidate = _extract_title_candidate_from_single_page(pages[0], rejected_norm)
+        if first_page_candidate:
             if (
-                candidate
-                and _normalize_rejected_title_key(candidate) not in rejected_norm
-                and is_meaningful_original_title(candidate)
+                url_slug
+                and any(ch.isalpha() for ch in first_page_candidate)
+                and first_page_candidate == first_page_candidate.upper()
             ):
-                return candidate
+                slug_base = _url_slug_base_for_text_match(url_slug)
+                if slug_base and slug_base in _normalize_rejected_title_key(text):
+                    return url_slug
+            return first_page_candidate
+        if url_slug:
+            return url_slug
+
+    for page_text in pages[1:]:
+        candidate = _extract_title_candidate_from_single_page(page_text, rejected_norm)
+        if candidate:
+            return candidate
     return None
 
 
@@ -2539,6 +2636,7 @@ def _get_cached_pdf_title(
     *,
     rejected_key: list[str],
     allow_pdf_metadata: bool,
+    source_url: str = "",
     stat_result: os.stat_result | None = None,
 ) -> tuple[bool, tuple[str | None, str]]:
     """Return (hit, (candidate_title, source)) when cached entry matches file metadata and options."""
@@ -2555,6 +2653,7 @@ def _get_cached_pdf_title(
         or entry.get("mtime_ns") != getattr(stat, "st_mtime_ns", None)
         or entry.get("allow_pdf_metadata") is not bool(allow_pdf_metadata)
         or entry.get("rejected_titles") != rejected_key
+        or entry.get("source_url", "") != str(source_url or "")
     ):
         return False, (None, "")
     title = entry.get("title")
@@ -2573,12 +2672,14 @@ def _store_cached_pdf_title(
     rejected_key: list[str],
     title: str | None,
     source: str,
+    source_url: str = "",
 ) -> None:
     pdf_title_cache[cache_key] = {
         "size": stat.st_size,
         "mtime_ns": stat.st_mtime_ns,
         "allow_pdf_metadata": bool(allow_pdf_metadata),
         "rejected_titles": list(rejected_key),
+        "source_url": str(source_url or ""),
         "title": title,
         "source": source,
     }
@@ -2589,6 +2690,7 @@ def extract_title_candidate_from_pdf(
     *,
     rejected_titles: Iterable[str] = (),
     allow_pdf_metadata: bool = True,
+    source_url: str = "",
     pdftotext_bin: str | None | object = _PDF_BIN_UNSET,
     pdfinfo_bin: str | None | object = _PDF_BIN_UNSET,
     pdf_title_cache: dict[str, dict] | None = None,
@@ -2612,6 +2714,7 @@ def extract_title_candidate_from_pdf(
             pdf_title_cache,
             rejected_key=rejected_key,
             allow_pdf_metadata=allow_pdf_metadata,
+            source_url=source_url,
             stat_result=stat_result,
         )
         if hit:
@@ -2645,6 +2748,7 @@ def extract_title_candidate_from_pdf(
                             rejected_key=rejected_key,
                             title=None,
                             source="screen_share_manual_review",
+                            source_url=source_url,
                         )
                     return None, "screen_share_manual_review"
         except Exception as exc:
@@ -2686,6 +2790,7 @@ def extract_title_candidate_from_pdf(
                                         rejected_key=rejected_key,
                                         title=cleaned,
                                         source="pdf_metadata",
+                                        source_url=source_url,
                                     )
                                 return cleaned, "pdf_metadata"
             except Exception as exc:
@@ -2697,9 +2802,14 @@ def extract_title_candidate_from_pdf(
         candidate = extract_title_candidate_from_pdf_text(
             pdf_text,
             rejected_titles=rejected_titles,
+            source_url=source_url,
         )
         if candidate:
             result = (candidate, "pdf_first_page")
+    if not result[0] and source_url:
+        url_slug = extract_title_candidate_from_pdf_url(source_url)
+        if url_slug and _normalize_rejected_title_key(url_slug) not in rejected_norm:
+            result = (url_slug, "url_pdf_slug")
 
     if pdf_title_cache is not None and stat_result is not None and cacheable:
         _store_cached_pdf_title(
@@ -2710,6 +2820,7 @@ def extract_title_candidate_from_pdf(
             rejected_key=rejected_key,
             title=result[0],
             source=result[1],
+            source_url=source_url,
         )
 
     return result
@@ -2755,69 +2866,96 @@ def plan_institutional_title_repairs(
         chosen_title = ""
         chosen_source = ""
         chosen_att_key = ""
+        source_url = str(parent_data.get('url') or old_title or '').strip() if bad_reason == "domain_or_url" else ""
 
-        for att in parent_attachments:
-            att_key = att.get('key') or att.get('data', {}).get('key') or ""
-            raw_name = os.path.basename(
-                get_filename_from_item(att) or att.get('data', {}).get('title') or ''
-            )
-            stem = Path(canonical_duplicate_filename(raw_name)).stem.strip() if raw_name else ""
-            if stem and should_preserve_original_title_over_parent(parent_item, stem):
-                chosen_title = stem
-                chosen_source = "attachment_filename"
-                chosen_att_key = att_key
-                break
-
-        if not chosen_title and include_pdf_fallback:
-            allow_pdf_metadata = bad_reason != "section_heading"
-            rejected_key = _normalize_rejected_title_keys(rejected_titles) if pdf_title_cache is not None else []
+        if bad_reason == "pdf_title_prefix":
+            stripped = strip_pdf_title_prefix(old_title)
+            if stripped and is_meaningful_original_title(stripped):
+                chosen_title = stripped
+                chosen_source = "strip_pdf_prefix"
+                if parent_attachments:
+                    chosen_att_key = (
+                        parent_attachments[0].get('key')
+                        or parent_attachments[0].get('data', {}).get('key')
+                        or ""
+                    )
+        else:
             for att in parent_attachments:
                 att_key = att.get('key') or att.get('data', {}).get('key') or ""
-                att_data = att.get('data', {})
-                local_path = None
-                if att_data.get('linkMode') == 'linked_file':
-                    local_path = get_attachment_file_path(att)
-                elif att_key:
-                    key_dir = resolve_local_storage_key_dir(att_key)
-                    local_path = get_latest_pdf_path(key_dir) if key_dir else None
-                if not local_path or not os.path.exists(local_path):
-                    continue
-                if extract_title_candidate_from_pdf is _EXTRACT_PDF_TITLE_IMPL:
-                    if pdf_title_cache is not None:
-                        hit, (candidate, source) = _get_cached_pdf_title(
-                            local_path,
-                            pdf_title_cache,
-                            rejected_key=rejected_key,
-                            allow_pdf_metadata=allow_pdf_metadata,
-                        )
+                raw_name = os.path.basename(
+                    get_filename_from_item(att) or att.get('data', {}).get('title') or ''
+                )
+                stem = Path(canonical_duplicate_filename(raw_name)).stem.strip() if raw_name else ""
+                if stem and should_preserve_original_title_over_parent(parent_item, stem):
+                    chosen_title = stem
+                    chosen_source = "attachment_filename"
+                    chosen_att_key = att_key
+                    break
+
+            if not chosen_title and include_pdf_fallback:
+                allow_pdf_metadata = bad_reason != "section_heading"
+                rejected_key = _normalize_rejected_title_keys(rejected_titles) if pdf_title_cache is not None else []
+                for att in parent_attachments:
+                    att_key = att.get('key') or att.get('data', {}).get('key') or ""
+                    att_data = att.get('data', {})
+                    local_path = None
+                    if att_data.get('linkMode') == 'linked_file':
+                        local_path = get_attachment_file_path(att)
+                    elif att_key:
+                        key_dir = resolve_local_storage_key_dir(att_key)
+                        local_path = get_latest_pdf_path(key_dir) if key_dir else None
+                    if not local_path or not os.path.exists(local_path):
+                        continue
+                    if extract_title_candidate_from_pdf is _EXTRACT_PDF_TITLE_IMPL:
+                        if pdf_title_cache is not None:
+                            hit, (candidate, source) = _get_cached_pdf_title(
+                                local_path,
+                                pdf_title_cache,
+                                rejected_key=rejected_key,
+                                allow_pdf_metadata=allow_pdf_metadata,
+                                source_url=source_url,
+                            )
+                        else:
+                            hit, candidate, source = False, None, ""
+                        if not hit:
+                            if not pdftotext_resolved:
+                                pdftotext_bin = shutil.which("pdftotext")
+                                pdftotext_resolved = True
+                            if allow_pdf_metadata and not pdfinfo_resolved:
+                                pdfinfo_bin = shutil.which("pdfinfo")
+                                pdfinfo_resolved = True
+                            candidate, source = extract_title_candidate_from_pdf(
+                                local_path,
+                                rejected_titles=rejected_titles,
+                                allow_pdf_metadata=allow_pdf_metadata,
+                                source_url=source_url,
+                                pdftotext_bin=pdftotext_bin,
+                                pdfinfo_bin=pdfinfo_bin,
+                                pdf_title_cache=pdf_title_cache,
+                            )
                     else:
-                        hit, candidate, source = False, None, ""
-                    if not hit:
-                        if not pdftotext_resolved:
-                            pdftotext_bin = shutil.which("pdftotext")
-                            pdftotext_resolved = True
-                        if allow_pdf_metadata and not pdfinfo_resolved:
-                            pdfinfo_bin = shutil.which("pdfinfo")
-                            pdfinfo_resolved = True
                         candidate, source = extract_title_candidate_from_pdf(
                             local_path,
                             rejected_titles=rejected_titles,
                             allow_pdf_metadata=allow_pdf_metadata,
-                            pdftotext_bin=pdftotext_bin,
-                            pdfinfo_bin=pdfinfo_bin,
-                            pdf_title_cache=pdf_title_cache,
                         )
-                else:
-                    candidate, source = extract_title_candidate_from_pdf(
-                        local_path,
-                        rejected_titles=rejected_titles,
-                        allow_pdf_metadata=allow_pdf_metadata,
-                    )
-                if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
-                    chosen_title = candidate
-                    chosen_source = source
-                    chosen_att_key = att_key
-                    break
+                    if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
+                        chosen_title = candidate
+                        chosen_source = source
+                        chosen_att_key = att_key
+                        break
+
+            if not chosen_title and source_url:
+                slug_candidate = extract_title_candidate_from_pdf_url(source_url)
+                if slug_candidate and should_preserve_original_title_over_parent(parent_item, slug_candidate):
+                    chosen_title = slug_candidate
+                    chosen_source = "url_pdf_slug"
+                    if parent_attachments:
+                        chosen_att_key = (
+                            parent_attachments[0].get('key')
+                            or parent_attachments[0].get('data', {}).get('key')
+                            or ""
+                        )
 
         if chosen_title:
             repairs.append(
@@ -9932,8 +10070,13 @@ def reconcile_post_recognition_institutional_title(
     parent_data = dict(parent_item.get('data', parent_item))
     previous_title = str(parent_data.get('title') or '').strip()
 
+    source_url = str(parent_data.get('url') or previous_title or '').strip() if bad_reason == "domain_or_url" else ""
     replacement_title = ""
-    if should_preserve_original_title_over_parent(parent_item, original_title):
+    if bad_reason == "pdf_title_prefix":
+        stripped = strip_pdf_title_prefix(previous_title)
+        if stripped and is_meaningful_original_title(stripped):
+            replacement_title = stripped
+    elif should_preserve_original_title_over_parent(parent_item, original_title):
         replacement_title = original_title
     elif attachment_key:
         if attachment_item is None:
@@ -9955,13 +10098,23 @@ def reconcile_post_recognition_institutional_title(
                     + ([previous_title] if previous_title else [])
                     + ([original_title] if original_title else [])
                 )
+                extract_kwargs: dict[str, Any] = {
+                    "rejected_titles": rejected_titles,
+                    "allow_pdf_metadata": (bad_reason != "section_heading"),
+                }
+                if extract_title_candidate_from_pdf is _EXTRACT_PDF_TITLE_IMPL:
+                    extract_kwargs["source_url"] = source_url
                 candidate, _source = extract_title_candidate_from_pdf(
                     local_path,
-                    rejected_titles=rejected_titles,
-                    allow_pdf_metadata=(bad_reason != "section_heading"),
+                    **extract_kwargs,
                 )
                 if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
                     replacement_title = candidate
+
+    if not replacement_title and source_url:
+        slug_candidate = extract_title_candidate_from_pdf_url(source_url)
+        if slug_candidate and should_preserve_original_title_over_parent(parent_item, slug_candidate):
+            replacement_title = slug_candidate
 
     if not replacement_title:
         reason = classify_bad_parent_title_reason(parent_item)
@@ -10116,11 +10269,14 @@ def _reconcile_post_recognition_titles_batch(
         original_title = Path(canonical_duplicate_filename(os.path.basename(original_filename))).stem.strip()
         parent_data = dict(parent_item.get('data', parent_item))
         previous_title = str(parent_data.get('title') or '').strip()
-        replacement_title = (
-            original_title
-            if should_preserve_original_title_over_parent(parent_item, original_title)
-            else ""
-        )
+        source_url = str(parent_data.get('url') or previous_title or '').strip() if bad_reason == "domain_or_url" else ""
+        if bad_reason == "pdf_title_prefix":
+            stripped = strip_pdf_title_prefix(previous_title)
+            replacement_title = stripped if stripped and is_meaningful_original_title(stripped) else ""
+        elif should_preserve_original_title_over_parent(parent_item, original_title):
+            replacement_title = original_title
+        else:
+            replacement_title = ""
         bad_entries.append(
             {
                 "attachment_key": entry["attachment_key"],
@@ -10130,6 +10286,7 @@ def _reconcile_post_recognition_titles_batch(
                 "parent_item": parent_item,
                 "bad_reason": bad_reason,
                 "previous_title": previous_title,
+                "source_url": source_url,
                 "replacement_title": replacement_title,
             }
         )
@@ -10168,13 +10325,23 @@ def _reconcile_post_recognition_titles_batch(
                     + ([entry["previous_title"]] if entry["previous_title"] else [])
                     + ([entry["original_title"]] if entry["original_title"] else [])
                 )
+                extract_kwargs: dict[str, Any] = {
+                    "rejected_titles": rejected_titles,
+                    "allow_pdf_metadata": (entry["bad_reason"] != "section_heading"),
+                }
+                if extract_title_candidate_from_pdf is _EXTRACT_PDF_TITLE_IMPL:
+                    extract_kwargs["source_url"] = entry["source_url"]
                 candidate, _source = extract_title_candidate_from_pdf(
                     local_path,
-                    rejected_titles=rejected_titles,
-                    allow_pdf_metadata=(entry["bad_reason"] != "section_heading"),
+                    **extract_kwargs,
                 )
                 if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
                     replacement_title = candidate
+
+        if not replacement_title and entry.get("source_url"):
+            slug_candidate = extract_title_candidate_from_pdf_url(entry["source_url"])
+            if slug_candidate and should_preserve_original_title_over_parent(parent_item, slug_candidate):
+                replacement_title = slug_candidate
 
         if replacement_title:
             parent_data = dict(parent_item.get('data', parent_item))
@@ -10473,6 +10640,215 @@ def recognize_standalone_pdf_attachments(
         restored_count,
     )
     return processed > 0 or fallback_parents > 0 or restored_count > 0
+
+
+def is_rerecognizable_fallback_parent(
+    parent_item: dict | None,
+    parent_attachments: list[dict] | None = None,
+) -> bool:
+    """Return True when parent_item is a bare fallback document eligible for post-OCR re-recognition."""
+    if not parent_item:
+        return False
+    data = parent_item.get('data', parent_item)
+    if str(data.get('itemType') or '').strip() != 'document':
+        return False
+    if has_strong_bibliographic_metadata(parent_item):
+        return False
+    if data.get('creators'):
+        return False
+    if str(data.get('date') or '').strip():
+        return False
+    if parent_attachments is not None and len(parent_attachments) != 1:
+        return False
+    return True
+
+
+def re_evaluate_updated_content_metadata(
+    zot: zotero.Zotero,
+    updated_attachment_keys: Sequence[str],
+    all_attachments: list[dict],
+    parent_items_by_key: dict[str, dict],
+    stats: dict,
+    *,
+    dismissed_parent_keys: Iterable[str] = (),
+    drive_info_by_att_key: dict[str, tuple[str, str]] | None = None,
+    drive_scan: Any = None,
+    pdf_title_cache: dict[str, dict] | None = None,
+    catalog_card_cache: dict[str, dict] | None = None,
+) -> bool:
+    """Re-evaluate metadata for PDF attachments whose file content changed (e.g. after OCR)."""
+    unique_keys: list[str] = []
+    seen_keys: set[str] = set()
+    for raw_key in updated_attachment_keys:
+        key = str(raw_key or "").strip()
+        if key and key not in seen_keys:
+            seen_keys.add(key)
+            unique_keys.append(key)
+    if not unique_keys:
+        return False
+
+    att_by_key = build_item_by_key(all_attachments)
+    atts_by_parent: dict[str, list[dict]] = {}
+    for att in all_attachments:
+        pkey = att.get('data', {}).get('parentItem')
+        if pkey:
+            atts_by_parent.setdefault(pkey, []).append(att)
+
+    working_parents = dict(parent_items_by_key)
+    changed = False
+
+    # Phase 1: Desktop plugin re-recognition for bare fallback document parents (non-fatal if closed).
+    rerec_keys: list[str] = []
+    original_name_by_key: dict[str, str] = {}
+    for att_key in unique_keys:
+        att = att_by_key.get(att_key)
+        if not att or not attachment_is_pdf(att):
+            continue
+        att_data = att.get('data', {})
+        parent_key = str(att_data.get('parentItem') or '').strip()
+        if not parent_key:
+            continue
+        parent_item = working_parents.get(parent_key)
+        if is_rerecognizable_fallback_parent(parent_item, atts_by_parent.get(parent_key, [])):
+            rerec_keys.append(att_key)
+            orig_name = os.path.basename(get_filename_from_item(att) or att_data.get('title') or '')
+            if orig_name:
+                original_name_by_key[att_key] = orig_name
+
+    if rerec_keys and ensure_desktop_recognizer_available(stats):
+        status, payload = request_local_json(
+            ZOTERO_DESKTOP_RECOGNIZER_RECOGNIZE_URL,
+            payload={"itemKeys": rerec_keys, "reRecognize": True},
+            timeout_seconds=ZOTERO_DESKTOP_RECOGNIZE_TIMEOUT_SECONDS,
+        )
+        if status == 200 and isinstance(payload, dict):
+            rerecognized_entries: list[dict] = []
+            affected_att_keys: list[str] = []
+            affected_parent_keys: list[str] = []
+            for created in payload.get("createdParents") or []:
+                if not isinstance(created, dict) or created.get("source") != "rerecognized":
+                    continue
+                att_key = str(created.get("attachmentKey") or "").strip()
+                par_key = str(created.get("parentKey") or "").strip()
+                par_title = str(created.get("parentTitle") or "").strip()
+                if not att_key or not par_key:
+                    continue
+                affected_att_keys.append(att_key)
+                affected_parent_keys.append(par_key)
+                orig_name = original_name_by_key.get(att_key, "")
+                if orig_name:
+                    rerecognized_entries.append(
+                        {
+                            "attachment_key": att_key,
+                            "parent_key": par_key,
+                            "original_filename": orig_name,
+                            "recognized_parent_title": par_title,
+                        }
+                    )
+            if rerecognized_entries:
+                _reconcile_post_recognition_titles_batch(zot, rerecognized_entries)
+            if affected_att_keys:
+                refreshed_atts = _fetch_zotero_items_by_keys(
+                    zot,
+                    affected_att_keys,
+                    log_prefix="[OCR-META]",
+                    item_label="anexo",
+                )
+                att_by_key.update(refreshed_atts)
+            if affected_parent_keys:
+                refreshed_parents = _fetch_zotero_items_by_keys(
+                    zot,
+                    affected_parent_keys,
+                    log_prefix="[OCR-META]",
+                    item_label="item pai",
+                )
+                working_parents.update(refreshed_parents)
+                parent_items_by_key.update(refreshed_parents)
+            if affected_att_keys or affected_parent_keys:
+                changed = True
+                logging.info(
+                    "[OCR-META] Re-reconhecimento desktop concluído para %d PDF(s) atualizado(s).",
+                    len(affected_att_keys or affected_parent_keys),
+                )
+        else:
+            logging.warning("[OCR-META] Falha ao acionar re-reconhecimento desktop: %s", payload)
+
+    # Phase 2: Python-side title repair + catalog card / ISSN enrichment (works even when Desktop is closed).
+    target_attachments: list[dict] = []
+    target_parents: dict[str, dict] = {}
+    for att_key in unique_keys:
+        att = att_by_key.get(att_key)
+        if not att or not attachment_is_pdf(att):
+            continue
+        target_attachments.append(att)
+        parent_key = str(att.get('data', {}).get('parentItem') or '').strip()
+        if parent_key and parent_key in working_parents:
+            target_parents[parent_key] = working_parents[parent_key]
+
+    if not target_attachments or not target_parents:
+        return changed
+
+    active_pdf_cache = pdf_title_cache if pdf_title_cache is not None else load_pdf_title_cache()
+    active_catalog_cache = catalog_card_cache if catalog_card_cache is not None else load_catalog_card_cache()
+
+    repaired = repair_institutional_parent_titles(
+        zot,
+        target_attachments,
+        target_parents,
+        stats,
+        apply=True,
+        include_pdf_fallback=True,
+        dismissed_parent_keys=dismissed_parent_keys,
+        pdf_title_cache=active_pdf_cache,
+    )
+    enriched = enrich_fallback_parents_from_catalog_card(
+        zot,
+        target_attachments,
+        target_parents,
+        stats,
+        apply=True,
+        dismissed_parent_keys=dismissed_parent_keys,
+        catalog_cache=active_catalog_cache,
+    )
+    if repaired or enriched:
+        changed = True
+        parent_items_by_key.update(target_parents)
+
+    repaired_keys = (
+        {entry["parent_key"] for entry in repaired}
+        | {entry["parent_key"] for entry in enriched}
+    )
+    sync_title_review_tags(
+        zot,
+        target_attachments,
+        target_parents,
+        stats,
+        repaired_parent_keys=repaired_keys,
+        apply=True,
+    )
+
+    if changed:
+        enforce_attachment_metadata_filenames(
+            zot,
+            target_attachments,
+            target_parents,
+            stats,
+            dismissed_parent_keys=dismissed_parent_keys,
+        )
+        if drive_info_by_att_key:
+            for att in target_attachments:
+                att_key = str(att.get('key') or att.get('data', {}).get('key') or '').strip()
+                drive_entry = drive_info_by_att_key.get(att_key)
+                if not drive_entry:
+                    continue
+                drive_path, drive_hash = drive_entry
+                new_filename = os.path.basename(get_filename_from_item(att) or '')
+                if new_filename and drive_path and os.path.basename(drive_path) != new_filename:
+                    new_drive_path = enforce_drive_canonical_name(drive_path, new_filename, drive_hash, stats)
+                    if new_drive_path != drive_path and drive_scan is not None:
+                        drive_scan.invalidate()
+
+    return changed
 
 
 def build_item_by_key(items: list[dict]) -> dict[str, dict]:
@@ -16181,6 +16557,8 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         except (OSError, ValueError, RuntimeError):
             resolved_local_copy_dir = ""
 
+        updated_content_attachment_keys: list[str] = []
+        updated_content_drive_info: dict[str, tuple[str, str]] = {}
         _tqdm = _require_tqdm()
         for index, file_path in enumerate(_tqdm(files_to_process, desc="Verificando arquivos locais"), start=1):
             stats['processed'] += 1
@@ -16340,6 +16718,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                             stats['local_copies'] += 1
                             stats['updated_content'] += 1
                             post_pass1_mutated = True
+                            updated_content_attachment_keys.append(zotero_key)
                             logging.info("[CASO 2] Storage local atualizado: '%s'.", local_file)
                         except Exception as exc:
                             logging.warning("[CASO 2] Falha ao atualizar storage local de '%s': %s", file_name, exc)
@@ -16353,6 +16732,8 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                             zotero_key,
                             drive_scan=drive_scan,
                         )
+                        if zotero_key in updated_content_attachment_keys:
+                            updated_content_drive_info[zotero_key] = (file_path, webdav_hash)
                         stats['skipped'] += 1
                         continue
 
@@ -16793,6 +17174,39 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                 logging.error("[ERRO] Exceção ao importar '%s' via Zotero Desktop: %s", file_name, e)
 
 
+
+        if updated_content_attachment_keys:
+            updated_meta_changed = re_evaluate_updated_content_metadata(
+                zot,
+                updated_content_attachment_keys,
+                all_attachments,
+                parent_items_by_key,
+                stats,
+                dismissed_parent_keys=dismissed_title_keys,
+                drive_info_by_att_key=updated_content_drive_info,
+                drive_scan=drive_scan,
+            )
+            if updated_meta_changed:
+                post_pass1_mutated = True
+                (
+                    all_attachments,
+                    existing_filenames,
+                    existing_filenames_aggressive,
+                ) = collect_all_attachments(zot, stats, refresh=True, read_only=True)
+                stats['zotero_unique_filenames'] = len(existing_filenames)
+                bibliographic_items = collect_all_bibliographic_items(
+                    zot,
+                    stats,
+                    refresh=True,
+                    read_only=True,
+                )
+                parent_items_by_key = build_item_by_key(bibliographic_items)
+                expected_path_index, expected_path_aggressive_index = build_expected_attachment_path_indexes(
+                    all_attachments,
+                    parent_items_by_key,
+                    collection_by_key,
+                )
+                snapshot_dirty = False
 
         publish_sync_status(
             stats,

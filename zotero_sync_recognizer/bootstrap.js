@@ -539,6 +539,203 @@ function hasStrongBibliographicMetadata(parentItem) {
 	return false;
 }
 
+function getItemTypeSafe(item) {
+	if (!item) {
+		return "";
+	}
+	if (item.itemType) {
+		return String(item.itemType);
+	}
+	if (
+		typeof Zotero != "undefined"
+		&& Zotero
+		&& Zotero.ItemTypes
+		&& typeof Zotero.ItemTypes.getName == "function"
+		&& item.itemTypeID
+	) {
+		try {
+			return String(Zotero.ItemTypes.getName(item.itemTypeID) || "");
+		}
+		catch (_e) {
+			return "";
+		}
+	}
+	return "";
+}
+
+function isWeakFallbackParentForReRecognize(parentItem) {
+	if (!parentItem) {
+		return false;
+	}
+	if (getItemTypeSafe(parentItem) !== "document") {
+		return false;
+	}
+	if (hasStrongBibliographicMetadata(parentItem)) {
+		return false;
+	}
+	let creators = typeof parentItem.getCreators == "function" ? parentItem.getCreators() : [];
+	if (Array.isArray(creators) && creators.length > 0) {
+		return false;
+	}
+	if (getFieldSafe(parentItem, "date")) {
+		return false;
+	}
+	let attachments = typeof parentItem.getAttachments == "function" ? parentItem.getAttachments() : [1];
+	if (Array.isArray(attachments) && attachments.length !== 1) {
+		return false;
+	}
+	let notes = typeof parentItem.getNotes == "function" ? parentItem.getNotes() : [];
+	if (Array.isArray(notes) && notes.length > 0) {
+		return false;
+	}
+	return true;
+}
+
+function isBetterRecognizedParent(newParent, oldParent) {
+	if (!newParent || !oldParent || newParent.id === oldParent.id) {
+		return false;
+	}
+	if (hasStrongBibliographicMetadata(newParent)) {
+		return true;
+	}
+	let creators = typeof newParent.getCreators == "function" ? newParent.getCreators() : [];
+	if (Array.isArray(creators) && creators.length > 0) {
+		return true;
+	}
+	if (getFieldSafe(newParent, "date")) {
+		return true;
+	}
+	let newType = getItemTypeSafe(newParent);
+	if (newType && newType !== "document") {
+		return true;
+	}
+	return false;
+}
+
+async function reRecognizeFallbackAttachments(libraryID, itemKeys, autoRecognize) {
+	let processed = 0;
+	let skipped = [];
+	let createdParents = [];
+
+	let resolvedItems = await mapWithConcurrency(
+		itemKeys,
+		LOOKUP_CONCURRENCY,
+		key => getItemByLibraryAndKey(libraryID, key)
+	);
+
+	for (let i = 0; i < itemKeys.length; i++) {
+		let key = itemKeys[i];
+		let item = resolvedItems[i];
+		if (!item) {
+			skipped.push({ key, reason: "not_found" });
+			continue;
+		}
+		if (!item.isAttachment || !item.isAttachment()) {
+			skipped.push({ key, reason: "not_attachment" });
+			continue;
+		}
+		let oldParentID = item.parentItemID || item.parentID;
+		if (!oldParentID) {
+			skipped.push({ key, reason: "no_parent" });
+			continue;
+		}
+		let oldParent = await Zotero.Items.getAsync(oldParentID);
+		if (!isWeakFallbackParentForReRecognize(oldParent)) {
+			skipped.push({ key, reason: "parent_not_fallback" });
+			continue;
+		}
+
+		let oldCollections = typeof oldParent.getCollections == "function"
+			? oldParent.getCollections().slice()
+			: [];
+		let oldTags = typeof oldParent.getTags == "function"
+			? oldParent.getTags().slice()
+			: [];
+
+		item.parentID = false;
+		item.parentItemID = null;
+		await item.saveTx();
+
+		let newParent = null;
+		let latest = item;
+		try {
+			if (autoRecognize && Zotero.RecognizeDocument.canRecognize(item)) {
+				processed++;
+				await Zotero.RecognizeDocument.recognizeItems([item]);
+			}
+			latest = await Zotero.Items.getAsync(item.id) || item;
+			let newParentID = latest.parentItemID || latest.parentID;
+			newParent = newParentID ? await Zotero.Items.getAsync(newParentID) : null;
+		}
+		catch (err) {
+			item.parentID = oldParent.id;
+			item.parentItemID = oldParent.id;
+			await item.saveTx();
+			skipped.push({ key, reason: "recognize_error", error: String(err && err.message || err) });
+			continue;
+		}
+
+		if (isBetterRecognizedParent(newParent, oldParent)) {
+			let newTitle = getFieldSafe(newParent, "title");
+			let keepReviewTag = isInstitutionalHeaderTitle(newTitle);
+			if (typeof newParent.addToCollection == "function") {
+				for (let cid of oldCollections) {
+					newParent.addToCollection(cid);
+				}
+			}
+			if (typeof newParent.addTag == "function") {
+				for (let tagObj of oldTags) {
+					let tagName = typeof tagObj == "string" ? tagObj : (tagObj && tagObj.tag);
+					if (!tagName) {
+						continue;
+					}
+					if (tagName === REVIEW_TITLE_TAG && !keepReviewTag) {
+						continue;
+					}
+					let tagType = (tagObj && typeof tagObj == "object" && typeof tagObj.type == "number")
+						? tagObj.type
+						: undefined;
+					if (tagType !== undefined) {
+						newParent.addTag(tagName, tagType);
+					}
+					else {
+						newParent.addTag(tagName);
+					}
+				}
+			}
+			await newParent.saveTx();
+			oldParent.deleted = true;
+			await oldParent.saveTx();
+			createdParents.push({
+				attachmentKey: latest.key,
+				parentKey: newParent.key,
+				parentTitle: newTitle,
+				source: "rerecognized",
+				replacedParentKey: oldParent.key,
+			});
+		}
+		else {
+			latest.parentID = oldParent.id;
+			latest.parentItemID = oldParent.id;
+			await latest.saveTx();
+			if (newParent && newParent.id !== oldParent.id) {
+				newParent.deleted = true;
+				await newParent.saveTx();
+			}
+			skipped.push({ key, reason: "no_better_metadata" });
+		}
+	}
+
+	return {
+		requested: itemKeys.length,
+		processed,
+		fallbackParents: 0,
+		skipped: skipped.length,
+		details: skipped,
+		createdParents,
+	};
+}
+
 function captureOriginalAttachmentMeta(item) {
 	if (!item || !item.key) {
 		return null;
@@ -2775,6 +2972,9 @@ function installEndpoints() {
 			let libraryID = payload.libraryID || Zotero.Libraries.userLibraryID;
 			let autoRecognize = payload.autoRecognize !== false;
 			let itemKeys = Array.isArray(payload.itemKeys) ? payload.itemKeys : [];
+			if (payload.reRecognize === true) {
+				return reRecognizeFallbackAttachments(libraryID, itemKeys, autoRecognize);
+			}
 			let items = [];
 			let skipped = [];
 

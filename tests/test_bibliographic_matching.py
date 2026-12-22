@@ -1523,7 +1523,7 @@ class BibliographicMatchingTests(unittest.TestCase):
             }
             name = zsync.normalize_filename("Doc - Silva 2024.pdf")
             aggressive = zsync.normalize_aggressive("Doc - Silva 2024.pdf")
-            stats = {}
+            stats = {"renamed_webdav": 0, "errors": 0}
             original_target = zsync.TARGET_FOLDER
             zsync.TARGET_FOLDER = str(drive)
             try:
@@ -1564,7 +1564,7 @@ class BibliographicMatchingTests(unittest.TestCase):
             }
             name = zsync.normalize_filename("Doc.pdf")
             aggressive = zsync.normalize_aggressive("Doc.pdf")
-            stats = {}
+            stats = {"renamed_webdav": 0, "errors": 0}
             original_target = zsync.TARGET_FOLDER
             zsync.TARGET_FOLDER = str(drive)
             try:
@@ -1610,7 +1610,7 @@ class BibliographicMatchingTests(unittest.TestCase):
             zot = FakeZotero()
             collection_by_key = {}
             collection_path_to_key = {}
-            stats = {}
+            stats = {"renamed_webdav": 0, "errors": 0}
             changed = zsync.ensure_drive_content_collections(
                 zot,
                 str(root),
@@ -2526,29 +2526,32 @@ class BibliographicMatchingTests(unittest.TestCase):
             return {"confirmed": confirmed, "failed": {}}
 
         stats = {}
-        with unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_batch):
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            unittest.mock.patch.object(zsync, "TITLE_REVIEW_STATE_FILE", str(Path(temp_dir) / "state.json")),
+            unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_batch),
+        ):
             reviews = zsync.sync_title_review_tags(fake_zot, attachments, parent_items, stats, apply=True)
 
-        self.assertEqual([r["parent_key"] for r in reviews], ["5JHU95IG"])
-        self.assertEqual(stats["title_review_needed"], 1)
-        self.assertEqual(stats["title_review_tags_applied"], 1)
-        self.assertEqual(stats["title_review_tags_removed"], 1)
-        self.assertEqual(captured_batches, [["5JHU95IG"], ["FIXED1"]])
-        self.assertTrue(zsync._item_has_tag(parent_items["5JHU95IG"], zsync.REVIEW_TITLE_TAG))
-        self.assertFalse(zsync._item_has_tag(parent_items["FIXED1"], zsync.REVIEW_TITLE_TAG))
-        self.assertTrue(zsync.has_noteworthy_sync_activity(stats))
-        body = zsync.build_completion_notification_body(stats, None)
-        self.assertIn(zsync.REVIEW_TITLE_TAG, body)
-        self.assertIn("Revisar títulos: 1", body)
+            self.assertEqual([r["parent_key"] for r in reviews], ["5JHU95IG"])
+            self.assertEqual(stats["title_review_needed"], 1)
+            self.assertEqual(stats["title_review_tags_applied"], 1)
+            self.assertEqual(stats["title_review_tags_removed"], 1)
+            self.assertEqual(captured_batches, [["5JHU95IG"], ["FIXED1"]])
+            self.assertTrue(zsync._item_has_tag(parent_items["5JHU95IG"], zsync.REVIEW_TITLE_TAG))
+            self.assertFalse(zsync._item_has_tag(parent_items["FIXED1"], zsync.REVIEW_TITLE_TAG))
+            self.assertTrue(zsync.has_noteworthy_sync_activity(stats))
+            body = zsync.build_completion_notification_body(stats, None)
+            self.assertIn(zsync.REVIEW_TITLE_TAG, body)
+            self.assertIn("Revisar títulos: 1", body)
 
-        # Second run is idempotent: no redundant batch writes.
-        stats2 = {}
-        captured_batches.clear()
-        with unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_batch):
+            # Second run is idempotent: no redundant batch writes.
+            stats2 = {}
+            captured_batches.clear()
             zsync.sync_title_review_tags(fake_zot, attachments, parent_items, stats2, apply=True)
-        self.assertEqual(captured_batches, [])
-        self.assertEqual(stats2["title_review_tags_applied"], 0)
-        self.assertEqual(stats2["title_review_tags_removed"], 0)
+            self.assertEqual(captured_batches, [])
+            self.assertEqual(stats2["title_review_tags_applied"], 0)
+            self.assertEqual(stats2["title_review_tags_removed"], 0)
 
     def test_reconcile_post_recognition_tags_unrepairable_screen_share_item(self):
         screen_share_title = "Você está visualizando a tela de Bianca - Instituto Cactus Visualizar Opções"
@@ -2565,15 +2568,19 @@ class BibliographicMatchingTests(unittest.TestCase):
             },
         }
         fake_zot = unittest.mock.Mock()
-        restored, final_name = zsync.reconcile_post_recognition_institutional_title(
-            fake_zot,
-            "ATT_SS",
-            "PAR_SS",
-            "scan1.pdf",
-            screen_share_title,
-            parent_item=parent_item,
-            attachment_item={"key": "ATT_SS", "data": {"key": "ATT_SS", "linkMode": "imported_file"}},
-        )
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            unittest.mock.patch.object(zsync, "TITLE_REVIEW_STATE_FILE", str(Path(temp_dir) / "state.json")),
+        ):
+            restored, final_name = zsync.reconcile_post_recognition_institutional_title(
+                fake_zot,
+                "ATT_SS",
+                "PAR_SS",
+                "scan1.pdf",
+                screen_share_title,
+                parent_item=parent_item,
+                attachment_item={"key": "ATT_SS", "data": {"key": "ATT_SS", "linkMode": "imported_file"}},
+            )
         self.assertFalse(restored)
         self.assertEqual(final_name, "scan1.pdf")
         fake_zot.update_item.assert_called_once()
@@ -4236,7 +4243,7 @@ class BibliographicMatchingTests(unittest.TestCase):
 
                 # Verify preventive wiring inside recognize_standalone_pdf_attachments
                 fake_zot = unittest.mock.Mock()
-                stats = {}
+                stats = {"renamed_webdav": 0, "errors": 0}
                 with (
                     unittest.mock.patch.object(zsync, "ensure_desktop_recognizer_available", return_value=True),
                     unittest.mock.patch.object(
@@ -4482,6 +4489,624 @@ class BibliographicMatchingTests(unittest.TestCase):
         self.assertEqual(uc["title"], "Artigos técnicos-científicos e textos de opinião: coletânea")
         self.assertEqual(uc["creators"], [{"creatorType": "author", "firstName": "Luiz Carlos dos", "lastName": "Santos"}])
         self.assertEqual(uc["publisher"], "Editora UNEB")
+
+    def test_url_backed_domain_and_screen_share_titles_bypass_only_url_guard(self):
+        webpage_url = {
+            "key": "KEWL9Q9Y",
+            "version": 1,
+            "data": {
+                "key": "KEWL9Q9Y",
+                "itemType": "webpage",
+                "title": "hr.jhu.edu/wp-content/uploads/manager-toolkit-resources.pdf?native-view#",
+                "url": "https://hr.jhu.edu/wp-content/uploads/Manager-Toolkit-Resources.pdf?native-view#",
+                "creators": [],
+            },
+        }
+        self.assertTrue(zsync.has_strong_bibliographic_metadata(webpage_url))
+        self.assertFalse(zsync.has_strong_bibliographic_metadata(webpage_url, include_url=False))
+        self.assertEqual(zsync.classify_bad_parent_title_reason(webpage_url), "domain_or_url")
+
+        webpage_screen = {
+            "key": "SCR1",
+            "version": 1,
+            "data": {
+                "key": "SCR1",
+                "itemType": "webpage",
+                "title": "Você está visualizando a tela de Bianca - Visualizar Opções",
+                "url": "https://example.org/slide.pdf",
+                "creators": [],
+            },
+        }
+        self.assertEqual(zsync.classify_bad_parent_title_reason(webpage_screen), "screen_share_ui")
+
+        verified_with_doi = {
+            "key": "VER1",
+            "version": 1,
+            "data": {
+                "key": "VER1",
+                "itemType": "journalArticle",
+                "title": "example.org/article",
+                "url": "https://example.org/article",
+                "DOI": "10.1000/xyz",
+                "publisher": "Some Press",
+            },
+        }
+        self.assertEqual(zsync.classify_bad_parent_title_reason(verified_with_doi), "")
+
+        pdf_prefixed = {
+            "key": "D55WT4JA",
+            "version": 1,
+            "data": {
+                "key": "D55WT4JA",
+                "itemType": "journalArticle",
+                "title": "(PDF) Introdução ao debate sobre cotas",
+                "url": "https://www.researchgate.net/publication/250984328_Introducao_ao_debate_sobre_cotas",
+                "libraryCatalog": "www.researchgate.net",
+                "publicationTitle": "ResearchGate",
+                "DOI": "10.1590/S0104-71832005000100010",
+            },
+        }
+        self.assertEqual(zsync.classify_bad_parent_title_reason(pdf_prefixed), "pdf_title_prefix")
+        self.assertEqual(
+            zsync.strip_pdf_title_prefix("(PDF) [PDF] Introdução ao debate sobre cotas"),
+            "Introdução ao debate sobre cotas",
+        )
+        self.assertFalse(zsync.has_pdf_title_prefix("(PDF) download"))
+
+        self.assertTrue(
+            zsync.is_domain_or_url_title(
+                "hr.jhu.edu-wp-content-uploads-manager-toolkit-resources.pdfnative-view# -"
+            )
+        )
+        self.assertTrue(
+            zsync.is_domain_or_url_title(
+                "web.cs.ucla.edu-classes-spring18-cs130-hw-IBM-design-thinking-field-guide-v3.4.p -"
+            )
+        )
+        self.assertTrue(
+            zsync.is_domain_or_url_title(
+                "fitech.io-app-uploads-2019-09-learning-design-toolkit-v2.pdfnative-view#page=1& -"
+            )
+        )
+
+    def test_extract_title_candidate_from_pdf_text_filters_contents_and_copyright_with_url_slug(self):
+        # 1. Filters 'Contents' heading so KEWL9Q9Y keeps only the document title
+        jhu_text = (
+            "Toolkit for Managing Remote Teams - Resources for Working Remotely\n\n"
+            "Contents\n"
+            "Toolkit for Managing Remote Teams - Resources for Working Remotely ..... 1\n"
+        )
+        self.assertTrue(zsync._is_pdf_title_noise_line("Contents"))
+        self.assertTrue(zsync._is_pdf_title_noise_line("Table of Contents"))
+        self.assertTrue(zsync._is_pdf_title_noise_line("© 2016 IBM CORPORATION"))
+        self.assertTrue(zsync._is_pdf_title_noise_line("(c) 2016 IBM"))
+        self.assertEqual(
+            zsync.extract_title_candidate_from_pdf_text(
+                jhu_text,
+                source_url="https://hr.jhu.edu/wp-content/uploads/Manager-Toolkit-Resources.pdf?native-view#",
+            ),
+            "Toolkit for Managing Remote Teams - Resources for Working Remotely",
+        )
+
+        # 2. Copyright-only graphical cover falls back to URL PDF slug instead of page 2 body text
+        ibm_text = (
+            "© 2016 IBM CORPORATION\n\n"
+            "\x0c"
+            "Human-centered\noutcomes at\nspeed and scale\n"
+        )
+        self.assertEqual(
+            zsync.extract_title_candidate_from_pdf_text(
+                ibm_text,
+                source_url="https://web.cs.ucla.edu/classes/spring18/cs130/hw/IBM-Design-Thinking-Field-Guide-v3.4.pdf?native-view#",
+            ),
+            "IBM Design Thinking Field Guide v3.4",
+        )
+
+        # 3. ALL-CAPS worksheet heading defers to URL PDF slug when slug base appears in PDF text
+        learning_text = (
+            "LEARNING EXPERIENCE IDEATION\n\n"
+            "© 2019 Aalto University.\n"
+            "Learning Design Toolkit, by Akseli Huhtanen, Aalto University.\n"
+        )
+        self.assertEqual(
+            zsync.extract_title_candidate_from_pdf_text(
+                learning_text,
+                source_url="https://fitech.io/app/uploads/2019/09/Learning-Design-Toolkit-v2.pdf?native-view#page=1&zoom=auto,-100,843",
+            ),
+            "Learning Design Toolkit v2",
+        )
+
+        # 4. Generic download slugs are rejected
+        self.assertIsNone(zsync.extract_title_candidate_from_pdf_url("https://example.org/download-file.pdf"))
+        self.assertIsNone(zsync.extract_title_candidate_from_pdf_url("https://example.org/full_text.pdf"))
+        self.assertIsNone(zsync.extract_title_candidate_from_pdf_url("https://example.org/12345.pdf"))
+
+    def test_plan_institutional_title_repairs_handles_url_webpages_and_pdf_prefix(self):
+        parent_items = {
+            "KEWL9Q9Y": {
+                "key": "KEWL9Q9Y",
+                "version": 1,
+                "data": {
+                    "key": "KEWL9Q9Y",
+                    "itemType": "webpage",
+                    "title": "hr.jhu.edu/wp-content/uploads/manager-toolkit-resources.pdf?native-view#",
+                    "url": "https://hr.jhu.edu/wp-content/uploads/Manager-Toolkit-Resources.pdf?native-view#",
+                    "creators": [],
+                },
+            },
+            "LQEJ29U8": {
+                "key": "LQEJ29U8",
+                "version": 1,
+                "data": {
+                    "key": "LQEJ29U8",
+                    "itemType": "webpage",
+                    "title": "web.cs.ucla.edu/classes/spring18/cs130/hw/IBM-design-thinking-field-guide-v3.4.pdf?native-view#",
+                    "url": "https://web.cs.ucla.edu/classes/spring18/cs130/hw/IBM-Design-Thinking-Field-Guide-v3.4.pdf?native-view#",
+                    "creators": [],
+                },
+            },
+            "EYSGJQDP": {
+                "key": "EYSGJQDP",
+                "version": 1,
+                "data": {
+                    "key": "EYSGJQDP",
+                    "itemType": "webpage",
+                    "title": "fitech.io/app/uploads/2019/09/learning-design-toolkit-v2.pdf?native-view#page=1&zoom=auto,-100,843",
+                    "url": "https://fitech.io/app/uploads/2019/09/Learning-Design-Toolkit-v2.pdf?native-view#page=1&zoom=auto,-100,843",
+                    "creators": [],
+                },
+            },
+            "D55WT4JA": {
+                "key": "D55WT4JA",
+                "version": 1,
+                "data": {
+                    "key": "D55WT4JA",
+                    "itemType": "journalArticle",
+                    "title": "(PDF) Introdução ao debate sobre cotas",
+                    "url": "https://www.researchgate.net/publication/250984328_Introducao_ao_debate_sobre_cotas",
+                    "libraryCatalog": "www.researchgate.net",
+                    "publicationTitle": "ResearchGate",
+                    "DOI": "10.1590/S0104-71832005000100010",
+                },
+            },
+        }
+        attachments = [
+            {
+                "key": "ZRVIS2PL",
+                "data": {
+                    "key": "ZRVIS2PL",
+                    "itemType": "attachment",
+                    "parentItem": "KEWL9Q9Y",
+                    "contentType": "application/pdf",
+                    "filename": "hr.jhu.edu-wp-content-uploads-manager-toolkit-resources.pdfnative-view# -  .pdf",
+                },
+            },
+            {
+                "key": "J45IJXF6",
+                "data": {
+                    "key": "J45IJXF6",
+                    "itemType": "attachment",
+                    "parentItem": "LQEJ29U8",
+                    "contentType": "application/pdf",
+                    "filename": "web.cs.ucla.edu-classes-spring18-cs130-hw-IBM-design-thinking-field-guide-v3.4.p -  .pdf",
+                },
+            },
+            {
+                "key": "MSZ9VJ3W",
+                "data": {
+                    "key": "MSZ9VJ3W",
+                    "itemType": "attachment",
+                    "parentItem": "EYSGJQDP",
+                    "contentType": "application/pdf",
+                    "filename": "fitech.io-app-uploads-2019-09-learning-design-toolkit-v2.pdfnative-view#page=1& -  .pdf",
+                },
+            },
+            {
+                "key": "G7D4GVZD",
+                "data": {
+                    "key": "G7D4GVZD",
+                    "itemType": "attachment",
+                    "parentItem": "D55WT4JA",
+                    "contentType": "application/pdf",
+                    "filename": "(PDF) Introdução ao debate sobre cotas - 2025.pdf",
+                },
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage_dir = Path(temp_dir)
+            texts = {
+                "ZRVIS2PL": "Toolkit for Managing Remote Teams - Resources for Working Remotely\n\nContents\n",
+                "J45IJXF6": "© 2016 IBM CORPORATION\n\n\x0cHuman-centered outcomes\n",
+                "MSZ9VJ3W": "LEARNING EXPERIENCE IDEATION\n\n1\n\n© 2019 Aalto University.\nLearning Design Toolkit, by Akseli Huhtanen.\n",
+            }
+            pdf_paths = {}
+            for att in attachments[:3]:
+                att_dir = storage_dir / att["key"]
+                att_dir.mkdir(parents=True)
+                pdf_file = att_dir / att["data"]["filename"]
+                pdf_file.write_bytes(b"%PDF-1.4")
+                pdf_paths[str(pdf_file)] = texts[att["key"]]
+
+            def fake_run(cmd, **_kwargs):
+                if cmd[0].endswith("pdftotext"):
+                    return subprocess.CompletedProcess(cmd, 0, stdout=pdf_paths[cmd[-2]], stderr="")
+                if cmd[0].endswith("pdfinfo"):
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Pages: 12\n", stderr="")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            with (
+                unittest.mock.patch.object(zsync, "resolve_local_storage_key_dir", side_effect=lambda k: str(storage_dir / k)),
+                unittest.mock.patch.object(zsync.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+                unittest.mock.patch.object(zsync.subprocess, "run", side_effect=fake_run),
+            ):
+                repairs = zsync.plan_institutional_title_repairs(
+                    attachments,
+                    parent_items,
+                    include_pdf_fallback=True,
+                )
+
+        by_key = {entry["parent_key"]: entry for entry in repairs}
+        self.assertEqual(
+            by_key["KEWL9Q9Y"]["new_title"],
+            "Toolkit for Managing Remote Teams - Resources for Working Remotely",
+        )
+        self.assertEqual(by_key["LQEJ29U8"]["new_title"], "IBM Design Thinking Field Guide v3.4")
+        self.assertEqual(by_key["EYSGJQDP"]["new_title"], "Learning Design Toolkit v2")
+        self.assertEqual(by_key["D55WT4JA"]["new_title"], "Introdução ao debate sobre cotas")
+        self.assertEqual(by_key["D55WT4JA"]["source"], "strip_pdf_prefix")
+
+    def test_reconcile_post_recognition_strips_pdf_prefix_and_repairs_url_title(self):
+        class FakeZot:
+            def __init__(self):
+                self.updated = []
+
+            def update_item(self, payload):
+                self.updated.append(dict(payload))
+
+        # 1. Strips '(PDF) ' prefix even with DOI / catalog set
+        zot1 = FakeZot()
+        parent1 = {
+            "key": "P1",
+            "version": 1,
+            "data": {
+                "key": "P1",
+                "version": 1,
+                "itemType": "journalArticle",
+                "title": "(PDF) Introdução ao debate sobre cotas",
+                "DOI": "10.1590/S0104-71832005000100010",
+                "publicationTitle": "ResearchGate",
+                "libraryCatalog": "www.researchgate.net",
+                "date": "2025-08-07",
+                "creators": [],
+            },
+        }
+        changed1, name1 = zsync.reconcile_post_recognition_institutional_title(
+            zot1,
+            "",
+            "P1",
+            "(PDF) Introdução ao debate sobre cotas - 2025.pdf",
+            parent_item=parent1,
+        )
+        self.assertTrue(changed1)
+        self.assertEqual(zot1.updated[0]["title"], "Introdução ao debate sobre cotas")
+        self.assertEqual(name1, "Introdução ao debate sobre cotas - 2025.pdf")
+
+        # 2. Repairs bare URL title on webpage with url populated using URL PDF slug fallback
+        zot2 = FakeZot()
+        parent2 = {
+            "key": "P2",
+            "version": 1,
+            "data": {
+                "key": "P2",
+                "version": 1,
+                "itemType": "webpage",
+                "title": "web.cs.ucla.edu/classes/spring18/cs130/hw/IBM-design-thinking-field-guide-v3.4.pdf?native-view#",
+                "url": "https://web.cs.ucla.edu/classes/spring18/cs130/hw/IBM-Design-Thinking-Field-Guide-v3.4.pdf?native-view#",
+                "creators": [],
+            },
+        }
+        changed2, name2 = zsync.reconcile_post_recognition_institutional_title(
+            zot2,
+            "",
+            "P2",
+            "web.cs.ucla.edu-classes-spring18-cs130-hw-IBM-design-thinking-field-guide-v3.4.p -  .pdf",
+            parent_item=parent2,
+        )
+        self.assertTrue(changed2)
+        self.assertEqual(zot2.updated[0]["title"], "IBM Design Thinking Field Guide v3.4")
+        self.assertEqual(
+            name2,
+            "web.cs.ucla.edu-classes-spring18-cs130-hw-IBM-design-thinking-field-guide-v3.4.p -  .pdf",
+        )
+
+    def test_is_rerecognizable_fallback_parent(self):
+        bare_doc = {
+            "key": "DOC1",
+            "data": {
+                "key": "DOC1",
+                "itemType": "document",
+                "title": "Scan sem metadados",
+                "creators": [],
+                "date": "",
+            },
+        }
+        att1 = {"key": "ATT1", "data": {"parentItem": "DOC1"}}
+        att2 = {"key": "ATT2", "data": {"parentItem": "DOC1"}}
+        self.assertTrue(zsync.is_rerecognizable_fallback_parent(bare_doc, [att1]))
+        self.assertTrue(zsync.is_rerecognizable_fallback_parent(bare_doc))
+        self.assertFalse(zsync.is_rerecognizable_fallback_parent(bare_doc, [att1, att2]))
+        self.assertFalse(zsync.is_rerecognizable_fallback_parent(None, [att1]))
+
+        journal = {"key": "J1", "data": {"itemType": "journalArticle", "title": "Artigo"}}
+        self.assertFalse(zsync.is_rerecognizable_fallback_parent(journal, [att1]))
+
+        with_creator = {
+            "key": "C1",
+            "data": {
+                "itemType": "document",
+                "title": "Doc",
+                "creators": [{"creatorType": "author", "firstName": "A", "lastName": "B"}],
+            },
+        }
+        self.assertFalse(zsync.is_rerecognizable_fallback_parent(with_creator, [att1]))
+
+        with_date = {
+            "key": "D1",
+            "data": {"itemType": "document", "title": "Doc", "creators": [], "date": "2020"},
+        }
+        self.assertFalse(zsync.is_rerecognizable_fallback_parent(with_date, [att1]))
+
+        for field, val in (
+            ("DOI", "10.1000/xyz"),
+            ("ISBN", "978-85-9581-017-4"),
+            ("publisher", "Editora X"),
+            ("url", "https://example.org/file.pdf"),
+        ):
+            strong = {
+                "key": "S1",
+                "data": {"itemType": "document", "title": "Doc", "creators": [], "date": "", field: val},
+            }
+            self.assertFalse(zsync.is_rerecognizable_fallback_parent(strong, [att1]))
+
+    def test_re_evaluate_updated_content_metadata_desktop_closed_enriches_and_renames(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            drive_dir = root / "drive"
+            storage_dir = root / "storage" / "ATTOCR01"
+            drive_dir.mkdir(parents=True)
+            storage_dir.mkdir(parents=True)
+            drive_pdf = drive_dir / "livro_sem_ocr.pdf"
+            local_pdf = storage_dir / "livro_sem_ocr.pdf"
+            drive_pdf.write_bytes(b"%PDF-1.4 ocr")
+            local_pdf.write_bytes(b"%PDF-1.4 ocr")
+            drive_hash = zsync.compute_sha256(str(drive_pdf))
+
+            parent_items = {
+                "PAROCR01": {
+                    "key": "PAROCR01",
+                    "version": 1,
+                    "data": {
+                        "key": "PAROCR01",
+                        "version": 1,
+                        "itemType": "document",
+                        "title": "livro_sem_ocr",
+                        "creators": [],
+                        "date": "",
+                        "tags": [],
+                    },
+                }
+            }
+            attachments = [
+                {
+                    "key": "ATTOCR01",
+                    "version": 1,
+                    "data": {
+                        "key": "ATTOCR01",
+                        "version": 1,
+                        "itemType": "attachment",
+                        "parentItem": "PAROCR01",
+                        "linkMode": "imported_file",
+                        "contentType": "application/pdf",
+                        "filename": "livro_sem_ocr.pdf",
+                        "title": "livro_sem_ocr.pdf",
+                    },
+                }
+            ]
+
+            catalog_meta = {
+                "itemType": "book",
+                "title": "Psicologia Social Moderna",
+                "creators": [{"creatorType": "author", "firstName": "Maria", "lastName": "Silva"}],
+                "date": "2021",
+                "publisher": "Editora Teste",
+                "ISBN": "978-85-0000-001-1",
+            }
+            stats = {"renamed_webdav": 0, "errors": 0}
+            fake_zot = unittest.mock.Mock()
+            drive_scan = unittest.mock.Mock()
+
+            def fake_batch(_zot, pending, rebuild_on_conflict=None):
+                confirmed = {}
+                for entry in pending:
+                    payload = dict(entry["payload"])
+                    payload["version"] = int(payload.get("version", 0)) + 1
+                    confirmed[entry["key"]] = {"data": payload, "version": payload["version"]}
+                return {"confirmed": confirmed, "failed": {}}
+
+            with (
+                unittest.mock.patch.object(zsync, "TARGET_FOLDER", str(drive_dir)),
+                unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(root / "storage")),
+                unittest.mock.patch.object(zsync, "TITLE_REVIEW_STATE_FILE", str(root / "review.json")),
+                unittest.mock.patch.object(zsync, "ensure_desktop_recognizer_available", return_value=False),
+                unittest.mock.patch.object(
+                    zsync,
+                    "extract_catalog_card_metadata_from_pdf",
+                    return_value=(catalog_meta, "catalog_card"),
+                ),
+                unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_batch),
+                unittest.mock.patch.object(zsync, "save_catalog_card_cache"),
+                unittest.mock.patch.object(zsync, "save_pdf_title_cache"),
+                unittest.mock.patch.object(
+                    zsync,
+                    "enforce_attachment_metadata_filenames",
+                    side_effect=lambda _z, atts, _p, _s, **_kw: atts[0]["data"].update(
+                        {"filename": "Psicologia Social Moderna - Silva 2021.pdf"}
+                    ) or True,
+                ),
+            ):
+                changed = zsync.re_evaluate_updated_content_metadata(
+                    fake_zot,
+                    ["ATTOCR01"],
+                    attachments,
+                    parent_items,
+                    stats,
+                    drive_info_by_att_key={"ATTOCR01": (str(drive_pdf), drive_hash)},
+                    drive_scan=drive_scan,
+                    pdf_title_cache={},
+                    catalog_card_cache={},
+                )
+
+            self.assertTrue(changed)
+            self.assertEqual(parent_items["PAROCR01"]["data"]["title"], "Psicologia Social Moderna")
+            self.assertEqual(parent_items["PAROCR01"]["data"]["itemType"], "book")
+            self.assertTrue((drive_dir / "Psicologia Social Moderna - Silva 2021.pdf").exists())
+            drive_scan.invalidate.assert_called_once()
+
+    def test_re_evaluate_updated_content_metadata_calls_desktop_rerecognize_and_skips_strong_parent(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            parent_items = {
+                "PAR_FB": {
+                    "key": "PAR_FB",
+                    "version": 1,
+                    "data": {
+                        "key": "PAR_FB",
+                        "version": 1,
+                        "itemType": "document",
+                        "title": "cap_sem_ocr",
+                        "creators": [],
+                        "date": "",
+                        "tags": [],
+                    },
+                },
+                "HBKD5MNY": {
+                    "key": "HBKD5MNY",
+                    "version": 1,
+                    "data": {
+                        "key": "HBKD5MNY",
+                        "version": 1,
+                        "itemType": "book",
+                        "title": "Pós-Verdade",
+                        "creators": [{"creatorType": "author", "firstName": "Matthew", "lastName": "D'Ancona"}],
+                        "date": "2018",
+                        "ISBN": "978-85-9581-017-4",
+                        "tags": [],
+                    },
+                },
+            }
+            attachments = [
+                {
+                    "key": "ATT_FB",
+                    "version": 1,
+                    "data": {
+                        "key": "ATT_FB",
+                        "version": 1,
+                        "itemType": "attachment",
+                        "parentItem": "PAR_FB",
+                        "contentType": "application/pdf",
+                        "filename": "cap_sem_ocr.pdf",
+                    },
+                },
+                {
+                    "key": "4XZC9N39",
+                    "version": 1,
+                    "data": {
+                        "key": "4XZC9N39",
+                        "version": 1,
+                        "itemType": "attachment",
+                        "parentItem": "HBKD5MNY",
+                        "contentType": "application/pdf",
+                        "filename": "Pós-Verdade - D'Ancona 2018.pdf",
+                    },
+                },
+            ]
+            refreshed_parent = {
+                "key": "PAR_NEW",
+                "version": 2,
+                "data": {
+                    "key": "PAR_NEW",
+                    "version": 2,
+                    "itemType": "journalArticle",
+                    "title": "Artigo Reconhecido",
+                    "creators": [{"creatorType": "author", "firstName": "Ana", "lastName": "Lima"}],
+                    "date": "2022",
+                    "DOI": "10.1000/abc",
+                    "tags": [],
+                },
+            }
+            refreshed_att = {
+                "key": "ATT_FB",
+                "version": 2,
+                "data": {
+                    "key": "ATT_FB",
+                    "version": 2,
+                    "itemType": "attachment",
+                    "parentItem": "PAR_NEW",
+                    "contentType": "application/pdf",
+                    "filename": "cap_sem_ocr.pdf",
+                },
+            }
+            fake_zot = unittest.mock.Mock()
+            stats = {"renamed_webdav": 0, "errors": 0}
+            with (
+                unittest.mock.patch.object(zsync, "TITLE_REVIEW_STATE_FILE", str(root / "review.json")),
+                unittest.mock.patch.object(zsync, "ensure_desktop_recognizer_available", return_value=True),
+                unittest.mock.patch.object(
+                    zsync,
+                    "request_local_json",
+                    return_value=(
+                        200,
+                        {
+                            "requested": 1,
+                            "processed": 1,
+                            "createdParents": [
+                                {
+                                    "attachmentKey": "ATT_FB",
+                                    "parentKey": "PAR_NEW",
+                                    "parentTitle": "Artigo Reconhecido",
+                                    "source": "rerecognized",
+                                    "replacedParentKey": "PAR_FB",
+                                }
+                            ],
+                        },
+                    ),
+                ) as mock_req,
+                unittest.mock.patch.object(zsync, "_reconcile_post_recognition_titles_batch") as mock_rec,
+                unittest.mock.patch.object(
+                    zsync,
+                    "_fetch_zotero_items_by_keys",
+                    side_effect=[{"ATT_FB": refreshed_att}, {"PAR_NEW": refreshed_parent}],
+                ),
+                unittest.mock.patch.object(zsync, "enforce_attachment_metadata_filenames") as mock_enforce,
+            ):
+                changed = zsync.re_evaluate_updated_content_metadata(
+                    fake_zot,
+                    ["ATT_FB", "4XZC9N39"],
+                    attachments,
+                    parent_items,
+                    stats,
+                    pdf_title_cache={},
+                    catalog_card_cache={},
+                )
+
+            self.assertTrue(changed)
+            mock_req.assert_called_once()
+            sent_payload = mock_req.call_args.kwargs["payload"]
+            self.assertEqual(sent_payload, {"itemKeys": ["ATT_FB"], "reRecognize": True})
+            mock_rec.assert_called_once()
+            mock_enforce.assert_called_once()
+            self.assertIn("PAR_NEW", parent_items)
 
 
 if __name__ == "__main__":

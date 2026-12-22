@@ -972,6 +972,276 @@ class RecognizerBatchingTests(unittest.TestCase):
             )
             self.assertIn("ALL_INSTITUTIONAL_TITLE_TESTS_OK", proc.stdout)
 
+    def test_rerecognize_fallback_attachments_success_rollback_and_skip(self):
+        bootstrap_path = Path(__file__).resolve().parent.parent / "zotero_sync_recognizer" / "bootstrap.js"
+        harness_script = textwrap.dedent(
+            """
+            const assert = require("assert");
+            const fs = require("fs");
+            const path = require("path");
+            const vm = require("vm");
+
+            const bootstrapPath = process.argv[1];
+            const fakeHome = process.argv[2];
+            const bootstrapCode = fs.readFileSync(bootstrapPath, "utf8");
+
+            function createHarness() {
+                const itemsByKey = new Map();
+                const itemsByID = new Map();
+                const endpoints = {};
+                let nextID = 9000;
+
+                function makeItem({
+                    id,
+                    key,
+                    itemType = "document",
+                    title = "",
+                    isAttachment = false,
+                    parentID = null,
+                    fields = {},
+                    creators = [],
+                    collections = [],
+                    tags = [],
+                    notes = [],
+                    attachments = null,
+                }) {
+                    const itemFields = { title, ...fields };
+                    const itemCollections = collections.slice();
+                    const itemTags = tags.slice();
+                    const item = {
+                        id,
+                        key,
+                        itemType,
+                        libraryID: 1,
+                        parentID,
+                        parentItemID: parentID,
+                        deleted: false,
+                        _isAttachment: isAttachment,
+                        getField(k) { return itemFields[k] || ""; },
+                        setField(k, v) { itemFields[k] = v; },
+                        isAttachment() { return this._isAttachment; },
+                        getCreators() { return creators.slice(); },
+                        getCollections() { return itemCollections.slice(); },
+                        addToCollection(cid) { if (!itemCollections.includes(cid)) itemCollections.push(cid); },
+                        getTags() { return itemTags.slice(); },
+                        addTag(tag, type) { itemTags.push(type !== undefined ? { tag, type } : { tag }); },
+                        getNotes() { return notes.slice(); },
+                        getAttachments() {
+                            if (attachments !== null) return attachments.slice();
+                            return Array.from(itemsByID.values())
+                                .filter((it) => it._isAttachment && (it.parentItemID === this.id || it.parentID === this.id))
+                                .map((it) => it.id);
+                        },
+                        async saveTx() {
+                            itemsByKey.set(`1:${this.key}`, this);
+                            itemsByID.set(this.id, this);
+                        },
+                    };
+                    itemsByKey.set(`1:${key}`, item);
+                    itemsByID.set(id, item);
+                    return item;
+                }
+
+                const recognitionBehavior = new Map();
+                const Zotero = {
+                    debug() {},
+                    logError(err) { throw err; },
+                    getMainWindows: () => [],
+                    Libraries: { userLibraryID: 1 },
+                    Server: { Endpoints: endpoints },
+                    Items: {
+                        getByLibraryAndKeyAsync: async (lib, key) => itemsByKey.get(`${lib}:${key}`) || null,
+                        getAsync: async (id) => itemsByID.get(id) || null,
+                    },
+                    RecognizeDocument: {
+                        canRecognize: () => true,
+                        recognizeItems: async (items) => {
+                            for (const item of items) {
+                                const spec = recognitionBehavior.get(item.key);
+                                if (!spec) continue;
+                                const newParent = makeItem({
+                                    id: nextID++,
+                                    key: spec.parentKey,
+                                    itemType: spec.itemType || "document",
+                                    title: spec.title || "",
+                                    fields: spec.fields || {},
+                                    creators: spec.creators || [],
+                                });
+                                item.parentID = newParent.id;
+                                item.parentItemID = newParent.id;
+                            }
+                        },
+                    },
+                };
+
+                const IOUtils = {
+                    readUTF8: async (p) => fs.promises.readFile(p, "utf8"),
+                    writeUTF8: async (p, data) => fs.promises.writeFile(p, data, "utf8"),
+                    makeDirectory: async (p, opts) => fs.promises.mkdir(p, { recursive: true, mode: (opts && opts.permissions) || 0o700 }),
+                    setPermissions: async (p, mode) => fs.promises.chmod(p, mode),
+                };
+
+                const Services = {
+                    dirsvc: { get: () => ({ path: fakeHome }) },
+                };
+
+                const ctx = vm.createContext({
+                    Zotero,
+                    IOUtils,
+                    Services,
+                    Ci: { nsIFile: {} },
+                    PathUtils: { join: (...parts) => path.join(...parts), parent: (p) => path.dirname(p) },
+                    setTimeout,
+                    clearTimeout,
+                    console,
+                    Map,
+                    Set,
+                    Array,
+                    Object,
+                    JSON,
+                    String,
+                    Number,
+                    Boolean,
+                    Date,
+                    Math,
+                    RegExp,
+                    Promise,
+                    Error,
+                });
+                vm.runInContext(bootstrapCode, ctx, { filename: bootstrapPath });
+                ctx.startup();
+
+                async function invoke(endpointPath, body, token) {
+                    const EndpointCtor = endpoints[endpointPath];
+                    assert(EndpointCtor, `Missing endpoint ${endpointPath}`);
+                    const ep = new EndpointCtor();
+                    const [status, _contentType, respBody] = await ep.init({
+                        headers: {
+                            host: "127.0.0.1:23119",
+                            "content-type": "application/json",
+                            "x-zotero-sync-token": token,
+                        },
+                        data: body,
+                    });
+                    return { status, json: JSON.parse(respBody) };
+                }
+
+                return { makeItem, recognitionBehavior, itemsByKey, invoke };
+            }
+
+            (async () => {
+                const tokenDir = path.join(fakeHome, ".config", "zotero_sync_webdav");
+                fs.mkdirSync(tokenDir, { recursive: true });
+                const token = "test-token-rerecognize";
+                fs.writeFileSync(path.join(tokenDir, "plugin_auth_token"), token, "utf8");
+
+                const h = createHarness();
+
+                // Case 1: Fallback document recognized as journalArticle with DOI/creator -> copies collections/tags & trashes old parent
+                const old1 = h.makeItem({
+                    id: 100,
+                    key: "OLD_FB1",
+                    itemType: "document",
+                    title: "scan_ocr",
+                    collections: ["COL_A"],
+                    tags: [{ tag: "user-tag", type: 0 }, { tag: "zotero-sync: revisar titulo", type: 0 }],
+                });
+                const att1 = h.makeItem({
+                    id: 101,
+                    key: "ATT_FB1",
+                    isAttachment: true,
+                    parentID: old1.id,
+                    title: "scan_ocr.pdf",
+                });
+                h.recognitionBehavior.set("ATT_FB1", {
+                    parentKey: "NEW_ART1",
+                    itemType: "journalArticle",
+                    title: "Real Article Title",
+                    fields: { DOI: "10.1234/real", libraryCatalog: "DOI.org (Crossref)" },
+                    creators: [{ firstName: "Ana", lastName: "Silva" }],
+                });
+
+                const res1 = await h.invoke("/zoteroSyncRecognize/recognize", { itemKeys: ["ATT_FB1"], reRecognize: true }, token);
+                assert.strictEqual(res1.status, 200);
+                assert.strictEqual(res1.json.createdParents.length, 1);
+                assert.strictEqual(res1.json.createdParents[0].source, "rerecognized");
+                assert.strictEqual(res1.json.createdParents[0].parentKey, "NEW_ART1");
+                assert.strictEqual(old1.deleted, true);
+                const new1 = h.itemsByKey.get("1:NEW_ART1");
+                assert.deepStrictEqual(new1.getCollections(), ["COL_A"]);
+                assert.deepStrictEqual(new1.getTags().map((t) => t.tag), ["user-tag"]);
+                assert.strictEqual(att1.parentID, new1.id);
+
+                // Case 2: Fallback document where recognition yields nothing better -> rollback cleanly
+                const old2 = h.makeItem({
+                    id: 200,
+                    key: "OLD_FB2",
+                    itemType: "document",
+                    title: "chapter_ocr",
+                });
+                const att2 = h.makeItem({
+                    id: 201,
+                    key: "ATT_FB2",
+                    isAttachment: true,
+                    parentID: old2.id,
+                    title: "chapter_ocr.pdf",
+                });
+                h.recognitionBehavior.set("ATT_FB2", {
+                    parentKey: "WEAK_NEW2",
+                    itemType: "document",
+                    title: "chapter_ocr",
+                });
+
+                const res2 = await h.invoke("/zoteroSyncRecognize/recognize", { itemKeys: ["ATT_FB2"], reRecognize: true }, token);
+                assert.strictEqual(res2.status, 200);
+                assert.strictEqual(res2.json.createdParents.length, 0);
+                assert.strictEqual(res2.json.details[0].reason, "no_better_metadata");
+                assert.strictEqual(old2.deleted, false);
+                assert.strictEqual(att2.parentID, old2.id);
+                assert.strictEqual(h.itemsByKey.get("1:WEAK_NEW2").deleted, true);
+
+                // Case 3: Non-fallback parent (book with ISBN) -> skipped
+                const book3 = h.makeItem({
+                    id: 300,
+                    key: "BOOK_3",
+                    itemType: "book",
+                    title: "Pós-Verdade",
+                    fields: { ISBN: "978-85-9581-017-4" },
+                });
+                h.makeItem({
+                    id: 301,
+                    key: "ATT_3",
+                    isAttachment: true,
+                    parentID: book3.id,
+                    title: "Pós-Verdade.pdf",
+                });
+                const res3 = await h.invoke("/zoteroSyncRecognize/recognize", { itemKeys: ["ATT_3"], reRecognize: true }, token);
+                assert.strictEqual(res3.status, 200);
+                assert.strictEqual(res3.json.details[0].reason, "parent_not_fallback");
+                assert.strictEqual(book3.deleted, false);
+
+                console.log("ALL_RERECOGNIZE_TESTS_OK");
+            })().catch((err) => {
+                console.error(err && err.stack ? err.stack : err);
+                process.exit(1);
+            });
+            """
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                ["node", "-e", harness_script, str(bootstrap_path), tmp],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"Node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            self.assertIn("ALL_RERECOGNIZE_TESTS_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
