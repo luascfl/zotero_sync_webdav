@@ -1,0 +1,30 @@
+# Systemd user unit template for mounting Google Drive with rclone.
+#
+# Manual installation:
+#   mkdir -p ~/.config/systemd/user
+#   cp templates/rclone-google-drive.service.example ~/.config/systemd/user/rclone-google-drive.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now rclone-google-drive.service
+#
+# Or run the interactive wizard:
+#   python3 zotero_sync_webdav.py bootstrap
+
+[Unit]
+Description=Rclone mount for Google Drive (Zotero Sync)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStartPre=/usr/bin/mkdir -p "%h/Google Drive"
+ExecStart=/usr/bin/rclone mount "Google Drive:" "%h/Google Drive" \
+    --vfs-cache-mode writes \
+    --vfs-cache-max-age 24h \
+    --dir-cache-time 5m \
+    --poll-interval 1m
+ExecStop=/usr/bin/fusermount -uz "%h/Google Drive"
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

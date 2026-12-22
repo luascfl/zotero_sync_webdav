@@ -252,10 +252,77 @@ MATERIALIZE_DOWNLOAD_WORKERS_MIN = 1
 MATERIALIZE_DOWNLOAD_WORKERS_MAX = 8
 MATERIALIZE_DOWNLOAD_WORKERS = MATERIALIZE_DOWNLOAD_WORKERS_DEFAULT
 
+ZOTERO_MOUNT_UNIT = ""
+
 _config_loaded = False
+
+
+def resolve_default_zotero_storage_dir(
+    platform_name: str | None = None,
+    home_dir: os.PathLike[str] | str | None = None,
+) -> str:
+    """Return the OS-standard default Zotero storage directory."""
+    home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    # Zotero defaults to ~/Zotero/storage across Linux, macOS, and Windows.
+    return str(home / "Zotero" / "storage")
+
+
+def resolve_default_zotero_profile_root(
+    platform_name: str | None = None,
+    home_dir: os.PathLike[str] | str | None = None,
+    env: dict[str, str] | None = None,
+) -> Path:
+    """Return the OS-standard default Zotero profile root directory."""
+    plat = (platform_name or sys.platform).lower()
+    home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    if plat == "darwin":
+        return home / "Library" / "Application Support" / "Zotero"
+    if plat.startswith("win"):
+        env_map = env if env is not None else os.environ
+        appdata = (env_map.get("APPDATA") or "").strip()
+        if appdata:
+            return Path(appdata) / "Zotero" / "Zotero"
+        return home / "AppData" / "Roaming" / "Zotero" / "Zotero"
+    return home / ".zotero" / "zotero"
+
+
+def resolve_zotero_storage_dir(
+    raw_override: str | None = None,
+    *,
+    platform_name: str | None = None,
+    home_dir: os.PathLike[str] | str | None = None,
+) -> str:
+    """Resolve LOCAL_COPY_DIR honoring ZOTERO_STORAGE_DIR when set."""
+    clean = (raw_override or "").strip()
+    if clean:
+        return os.path.expanduser(clean)
+    return resolve_default_zotero_storage_dir(
+        platform_name=platform_name,
+        home_dir=home_dir,
+    )
+
+
+def resolve_zotero_profile_root(
+    raw_override: str | None = None,
+    *,
+    platform_name: str | None = None,
+    home_dir: os.PathLike[str] | str | None = None,
+    env: dict[str, str] | None = None,
+) -> Path:
+    """Resolve ZOTERO_PROFILE_ROOT honoring the ZOTERO_PROFILE_ROOT env var when set."""
+    clean = (raw_override or "").strip()
+    if clean:
+        return Path(os.path.expanduser(clean))
+    return resolve_default_zotero_profile_root(
+        platform_name=platform_name,
+        home_dir=home_dir,
+        env=env,
+    )
+
 
 def load_config() -> None:
     global LIBRARY_ID, LIBRARY_TYPE, API_KEY, TARGET_FOLDER_RAW, TARGET_FOLDER
+    global LOCAL_COPY_DIR, ZOTERO_PROFILE_ROOT, ZOTERO_MOUNT_UNIT
     global WEB_CACHE_GROUP_ID, WEB_CACHE_BUDGET_BYTES, WEB_CACHE_UPLOAD_WORKERS
     global MATERIALIZE_DOWNLOAD_WORKERS, _config_loaded
     if _config_loaded:
@@ -273,6 +340,9 @@ def load_config() -> None:
     API_KEY = os.environ.get("ZOTERO_API_KEY", "")
     TARGET_FOLDER_RAW = os.environ.get("ZOTERO_SYNC_TARGET_FOLDER", "")
     TARGET_FOLDER = resolve_target_folder(TARGET_FOLDER_RAW)
+    LOCAL_COPY_DIR = resolve_zotero_storage_dir(os.environ.get("ZOTERO_STORAGE_DIR"))
+    ZOTERO_PROFILE_ROOT = resolve_zotero_profile_root(os.environ.get("ZOTERO_PROFILE_ROOT"))
+    ZOTERO_MOUNT_UNIT = os.environ.get("ZOTERO_MOUNT_UNIT", "").replace("\r", "").replace("\n", "").strip()
     WEB_CACHE_GROUP_ID = os.environ.get("ZOTERO_WEB_CACHE_GROUP_ID", "").strip()
     WEB_CACHE_BUDGET_BYTES = get_env_int(
         "ZOTERO_WEB_CACHE_BUDGET_MIB",
@@ -344,11 +414,10 @@ def resolve_target_folder(raw_path: str | None) -> str:
 TARGET_FOLDER = resolve_target_folder(TARGET_FOLDER_RAW)
 
 
-# Pasta onde o Zotero Desktop espera encontrar os anexos importados.
-# Esta cópia local em ~/Zotero/storage é necessária para o workflow prático do projeto:
-# sem ela, o script perde a referência de conteúdo usada para comparar hashes,
-# reconstruir anexos locais ausentes e decidir renomeações entre drive e Zotero.
-LOCAL_COPY_DIR = os.path.join(os.path.expanduser("~"), "Zotero", "storage")
+# Local Zotero attachment storage directory (override via ZOTERO_STORAGE_DIR).
+# Required so sync can compare content hashes, restore missing local copies,
+# and reconcile renames between the target folder and Zotero.
+LOCAL_COPY_DIR = resolve_zotero_storage_dir(os.environ.get("ZOTERO_STORAGE_DIR"))
 
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "zotero_sync_webdav")
 CACHE_FILE = os.path.join(CACHE_DIR, "hash_cache.json")
@@ -364,7 +433,80 @@ REVIEW_DUPLICATE_TAG = "zotero-sync: revisar duplicata"
 REVIEW_TITLE_TAG = "zotero-sync: revisar titulo"
 TITLE_REVIEW_STATE_FILE = os.path.join(CACHE_DIR, "title_review_state.json")
 PDF_TITLE_CACHE_FILE = os.path.join(CACHE_DIR, "pdf_title_cache.json")
-PDF_TITLE_CACHE_VERSION = 1
+PDF_TITLE_CACHE_VERSION = 2
+CATALOG_CARD_CACHE_FILE = os.path.join(CACHE_DIR, "catalog_card_cache.json")
+CATALOG_CARD_CACHE_VERSION = 4
+ZOTERO_COMMON_UPDATE_FIELDS = frozenset({
+    "key",
+    "version",
+    "itemType",
+    "creators",
+    "collections",
+    "tags",
+    "relations",
+    "title",
+    "abstractNote",
+    "date",
+    "shortTitle",
+    "language",
+    "libraryCatalog",
+    "callNumber",
+    "rights",
+    "extra",
+    "url",
+    "accessDate",
+    "archive",
+    "archiveLocation",
+    "citationKey",
+    "DOI",
+})
+ZOTERO_ITEM_TYPE_EXTRA_FIELDS = {
+    "document": frozenset({"type", "publisher", "place"}),
+    "book": frozenset({
+        "series",
+        "seriesNumber",
+        "volume",
+        "numberOfVolumes",
+        "edition",
+        "publisher",
+        "place",
+        "originalDate",
+        "originalPublisher",
+        "originalPlace",
+        "format",
+        "numPages",
+        "ISBN",
+        "ISSN",
+    }),
+    "thesis": frozenset({
+        "thesisType",
+        "university",
+        "place",
+        "series",
+        "seriesNumber",
+        "numPages",
+        "ISBN",
+        "ISSN",
+    }),
+    "journalArticle": frozenset({
+        "publicationTitle",
+        "publisher",
+        "place",
+        "volume",
+        "issue",
+        "section",
+        "partNumber",
+        "partTitle",
+        "pages",
+        "series",
+        "seriesTitle",
+        "seriesText",
+        "journalAbbreviation",
+        "PMID",
+        "PMCID",
+        "ISSN",
+    }),
+}
 ZOTERO_READONLY_UPDATE_FIELDS = {"lastRead", "dateAdded", "dateModified", "library"}
 PENDING_QUEUE_NOTIFICATION_SUMMARY = i18n.t("notify.summary.pending_queue")
 COMPLETION_NOTIFICATION_SUMMARY = i18n.t("notify.summary.completed")
@@ -500,7 +642,7 @@ PYZOTERO_UPLOAD_TIMEOUT_SECONDS = get_env_int(
     PYZOTERO_UPLOAD_TIMEOUT_SECONDS_DEFAULT,
 )
 
-ZOTERO_PROFILE_ROOT = Path.home() / ".zotero" / "zotero"
+ZOTERO_PROFILE_ROOT = resolve_zotero_profile_root(os.environ.get("ZOTERO_PROFILE_ROOT"))
 ZOTERO_DESKTOP_BINARY = resolve_zotero_desktop_binary(
     os.environ.get("ZOTERO_DESKTOP_BINARY"),
     shutil.which("zotero"),
@@ -509,7 +651,7 @@ ZOTERO_DESKTOP_CONNECTOR_URL = os.environ.get(
     "ZOTERO_DESKTOP_CONNECTOR_URL",
     "http://127.0.0.1:23119",
 ).rstrip("/")
-ZOTERO_DESKTOP_RECOGNIZER_PLUGIN_ID = "zotero-sync-recognizer@example.com"
+ZOTERO_DESKTOP_RECOGNIZER_PLUGIN_ID = "zotero-sync-recognizer@luascfl.github.io"
 ZOTERO_DESKTOP_RECOGNIZER_PLUGIN_DIR = resolve_desktop_recognizer_plugin_dir(
     SCRIPT_DIR,
     configured_dir=os.environ.get("ZOTERO_DESKTOP_RECOGNIZER_PLUGIN_DIR"),
@@ -1916,7 +2058,12 @@ SCREEN_SHARE_UI_TITLE_RE = re.compile(
     r')'
 )
 DOMAIN_OR_URL_TITLE_RE = re.compile(
-    r'^(?:https?://)?(?:www\.)?(?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|br|io|app|co|info|me)(?:\.[a-z]{2})?(?:/\S*)?$',
+    r'^(?:https?://)?(?:www\.)?(?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|br|io|app|co|info|me)(?:\.[a-z]{2})?(?:[/-]\S*)?$',
+    re.IGNORECASE,
+)
+PDF_TITLE_PREFIX_RE = re.compile(r'^(?:\(pdf\)|\[pdf\])\s+', re.IGNORECASE)
+PDF_URL_GENERIC_SLUG_RE = re.compile(
+    r'^(?:download\s+file|full\s+text|pdf\s+viewer|document\s+pdf|main\s+paper|view\s+pdf|open\s+pdf|get\s+pdf|paper\s+pdf|article\s+pdf|file\s+download)$',
     re.IGNORECASE,
 )
 NUMBERED_SECTION_HEADING_RE = re.compile(r'^\d+(?:\.\d+)*[.)]\s+\S')
@@ -1999,6 +2146,25 @@ def is_domain_or_url_title(title: str) -> bool:
     return bool(DOMAIN_OR_URL_TITLE_RE.match(cleaned))
 
 
+def strip_pdf_title_prefix(title: str) -> str:
+    """Strip one or more leading '(PDF) ' or '[PDF] ' prefixes from a title."""
+    cleaned = str(title or '').strip()
+    while True:
+        updated = PDF_TITLE_PREFIX_RE.sub('', cleaned, count=1).strip()
+        if updated == cleaned:
+            return cleaned
+        cleaned = updated
+
+
+def has_pdf_title_prefix(title: str) -> bool:
+    """Return True when title starts with '(PDF) ' or '[PDF] ' and has a meaningful remainder."""
+    cleaned = str(title or '').strip()
+    if not cleaned or not PDF_TITLE_PREFIX_RE.match(cleaned):
+        return False
+    stripped = strip_pdf_title_prefix(cleaned)
+    return bool(stripped and is_meaningful_original_title(stripped))
+
+
 def is_numbered_section_heading_title(title: str) -> bool:
     """Return True when title starts with a numbered section heading (e.g. '3. ANTECEDENTES PESSOAIS')."""
     cleaned = str(title or '').strip()
@@ -2060,7 +2226,7 @@ def is_meaningful_original_title(title: str) -> bool:
     return not is_institutional_header_title(cleaned)
 
 
-def has_strong_bibliographic_metadata(parent_item: dict | None) -> bool:
+def has_strong_bibliographic_metadata(parent_item: dict | None, *, include_url: bool = True) -> bool:
     """Return True when parent_item carries verified catalog or identifier metadata."""
     if not parent_item:
         return False
@@ -2068,18 +2234,20 @@ def has_strong_bibliographic_metadata(parent_item: dict | None) -> bool:
     catalog = str(data.get('libraryCatalog') or '').strip().lower()
     if catalog and catalog != 'zotero':
         return True
-    for field in (
+    fields = (
         'DOI',
         'ISBN',
         'ISSN',
         'PMID',
         'PMCID',
-        'url',
         'publicationTitle',
         'bookTitle',
         'proceedingsTitle',
         'publisher',
-    ):
+    )
+    if include_url:
+        fields = (*fields, 'url')
+    for field in fields:
         if str(data.get(field) or '').strip():
             return True
     return False
@@ -2124,16 +2292,21 @@ def is_creator_name_title(title: str, parent_item: dict | None) -> bool:
 
 def classify_bad_parent_title_reason(parent_item: dict | None) -> str:
     """Return the reason an unverified parent item title is invalid, or empty string if acceptable."""
-    if not parent_item or has_strong_bibliographic_metadata(parent_item):
+    if not parent_item:
         return ""
     data = parent_item.get('data', parent_item)
     title = str(data.get('title') or '').strip()
+    if has_pdf_title_prefix(title):
+        return "pdf_title_prefix"
+    if not has_strong_bibliographic_metadata(parent_item, include_url=False):
+        if is_screen_share_ui_title(title):
+            return "screen_share_ui"
+        if is_domain_or_url_title(title):
+            return "domain_or_url"
+    if has_strong_bibliographic_metadata(parent_item):
+        return ""
     if not title:
         return "empty_title"
-    if is_screen_share_ui_title(title):
-        return "screen_share_ui"
-    if is_domain_or_url_title(title):
-        return "domain_or_url"
     if is_institutional_header_title(title):
         return "institutional_header"
     if is_creator_name_title(title, parent_item):
@@ -2180,8 +2353,10 @@ PDF_NOISE_TITLE_LINE_RE = re.compile(
     r'|(?:salvador|s[aã]o paulo|rio de janeiro|bras[ií]lia|goi[aâ]nia|porto alegre|belo horizonte|curitiba|recife|fortaleza|tatu[ií])(?:\s*[-–/,]\s*[a-z]{2,})*(?:\s+\d{4})?'
     r'|(?:prof\.?a?|dr\.?a?|msc\.?|discente|discentes|docente|aluno|aluna|matr[ií]cula|orientador(?:a)?|coordenador(?:a)?|autor(?:a)?|capa|revis[aã]o|editora[cç][aã]o|publicada\s+no|emitido\s+em|dados\s+pessoais|portaria\s+n|ato\s+administrativo)\b.*'
     r'|o\s+dos\s+autores'
+    r'|(?:©|\(c\)|copyright\b).*'
     r'|\d+[º°ª]?\s+edi[cç][aã]o\b.*'
     r'|sum[aá]rio|resumo|abstract|apresenta[cç][aã]o|introdu[cç][aã]o|agradecimentos|dedicat[oó]ria|ep[ií]grafe'
+    r'|contents|table\s+of\s+contents|summary|introduction|acknowledg(?:e)?ments|preface|foreword'
     r')$'
 )
 PDF_METADATA_JUNK_RE = re.compile(
@@ -2237,7 +2412,91 @@ def _normalize_rejected_title_key(value: str) -> str:
     return re.sub(r'[^a-z0-9]+', ' ', normalize_title_for_header_check(value)).strip()
 
 
-def extract_title_candidate_from_pdf_text(text: str, *, rejected_titles: Iterable[str] = ()) -> str | None:
+def extract_title_candidate_from_pdf_url(url_or_title: str) -> str | None:
+    """Extract a readable title candidate from a PDF URL filename slug when meaningful."""
+    raw = str(url_or_title or '').strip()
+    if not raw:
+        return None
+    without_fragment = raw.split('#', 1)[0].split('?', 1)[0].strip()
+    if '/' not in without_fragment:
+        return None
+    basename = unquote(without_fragment.rsplit('/', 1)[1]).strip()
+    if not basename or not basename.lower().endswith('.pdf'):
+        return None
+    stem = basename[:-4].strip()
+    if not stem:
+        return None
+    cleaned = re.sub(r'[_-]+', ' ', stem)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    if len(re.findall(r'[A-Za-z\u00C0-\u024F]{2,}', cleaned)) < 2:
+        return None
+    if PDF_URL_GENERIC_SLUG_RE.match(cleaned):
+        return None
+    candidate = sanitize_filename_component(cleaned, CANONICAL_TITLE_MAX_BYTES)
+    if candidate and is_meaningful_original_title(candidate):
+        return candidate
+    return None
+
+
+def _url_slug_base_for_text_match(slug_title: str) -> str:
+    """Normalize a URL PDF slug without a trailing version marker for PDF text corroboration."""
+    base = re.sub(r'\s+v\d+(?:\.\d+)*$', '', str(slug_title or '').strip(), flags=re.IGNORECASE).strip()
+    return _normalize_rejected_title_key(base)
+
+
+def _extract_title_candidate_from_single_page(page_text: str, rejected_norm: set[str]) -> str | None:
+    cert_candidate = extract_certificate_title_from_pdf_text(page_text)
+    if (
+        cert_candidate
+        and _normalize_rejected_title_key(cert_candidate) not in rejected_norm
+    ):
+        return cert_candidate
+
+    raw_lines = [re.sub(r'\s+', ' ', line).strip() for line in page_text.splitlines()]
+    lines = [line for line in raw_lines if line]
+    if not lines:
+        return None
+
+    skip_heading_continuation = False
+    for idx, line in enumerate(lines[:30]):
+        if is_numbered_section_heading_title(line):
+            skip_heading_continuation = True
+            continue
+        if skip_heading_continuation:
+            if line[:1].islower():
+                continue
+            skip_heading_continuation = False
+        if _is_pdf_title_noise_line(line):
+            continue
+        if _normalize_rejected_title_key(line) in rejected_norm:
+            continue
+        parts = [line]
+        for next_line in lines[idx + 1 : idx + 3]:
+            if _is_pdf_title_noise_line(next_line):
+                break
+            if _normalize_rejected_title_key(next_line) in rejected_norm:
+                break
+            if len(" ".join(parts)) + 1 + len(next_line) > CANONICAL_TITLE_MAX_BYTES:
+                break
+            if parts[-1].endswith(('.', '?', '!')) or next_line.startswith(('•', '-', '–', '“', '"')):
+                break
+            parts.append(next_line)
+        candidate = sanitize_filename_component(" ".join(parts), CANONICAL_TITLE_MAX_BYTES)
+        if (
+            candidate
+            and _normalize_rejected_title_key(candidate) not in rejected_norm
+            and is_meaningful_original_title(candidate)
+        ):
+            return candidate
+    return None
+
+
+def extract_title_candidate_from_pdf_text(
+    text: str,
+    *,
+    rejected_titles: Iterable[str] = (),
+    source_url: str = "",
+) -> str | None:
     """Extract a conservative work-title candidate from the opening text of a PDF."""
     rejected_norm = {
         _normalize_rejected_title_key(value)
@@ -2245,50 +2504,30 @@ def extract_title_candidate_from_pdf_text(text: str, *, rejected_titles: Iterabl
         if _normalize_rejected_title_key(value)
     }
 
-    for page_text in str(text or '').split('\x0c'):
-        cert_candidate = extract_certificate_title_from_pdf_text(page_text)
-        if (
-            cert_candidate
-            and _normalize_rejected_title_key(cert_candidate) not in rejected_norm
-        ):
-            return cert_candidate
+    url_slug = extract_title_candidate_from_pdf_url(source_url) if source_url else None
+    if url_slug and _normalize_rejected_title_key(url_slug) in rejected_norm:
+        url_slug = None
 
-        raw_lines = [re.sub(r'\s+', ' ', line).strip() for line in page_text.splitlines()]
-        lines = [line for line in raw_lines if line]
-        if not lines:
-            continue
-
-        skip_heading_continuation = False
-        for idx, line in enumerate(lines[:30]):
-            if is_numbered_section_heading_title(line):
-                skip_heading_continuation = True
-                continue
-            if skip_heading_continuation:
-                if line[:1].islower():
-                    continue
-                skip_heading_continuation = False
-            if _is_pdf_title_noise_line(line):
-                continue
-            if _normalize_rejected_title_key(line) in rejected_norm:
-                continue
-            parts = [line]
-            for next_line in lines[idx + 1 : idx + 3]:
-                if _is_pdf_title_noise_line(next_line):
-                    break
-                if _normalize_rejected_title_key(next_line) in rejected_norm:
-                    break
-                if len(" ".join(parts)) + 1 + len(next_line) > CANONICAL_TITLE_MAX_BYTES:
-                    break
-                if parts[-1].endswith(('.', '?', '!')) or next_line.startswith(('•', '-', '–', '“', '"')):
-                    break
-                parts.append(next_line)
-            candidate = sanitize_filename_component(" ".join(parts), CANONICAL_TITLE_MAX_BYTES)
+    pages = str(text or '').split('\x0c')
+    if pages:
+        first_page_candidate = _extract_title_candidate_from_single_page(pages[0], rejected_norm)
+        if first_page_candidate:
             if (
-                candidate
-                and _normalize_rejected_title_key(candidate) not in rejected_norm
-                and is_meaningful_original_title(candidate)
+                url_slug
+                and any(ch.isalpha() for ch in first_page_candidate)
+                and first_page_candidate == first_page_candidate.upper()
             ):
-                return candidate
+                slug_base = _url_slug_base_for_text_match(url_slug)
+                if slug_base and slug_base in _normalize_rejected_title_key(text):
+                    return url_slug
+            return first_page_candidate
+        if url_slug:
+            return url_slug
+
+    for page_text in pages[1:]:
+        candidate = _extract_title_candidate_from_single_page(page_text, rejected_norm)
+        if candidate:
+            return candidate
     return None
 
 
@@ -2360,6 +2599,7 @@ def _get_cached_pdf_title(
     *,
     rejected_key: list[str],
     allow_pdf_metadata: bool,
+    source_url: str = "",
     stat_result: os.stat_result | None = None,
 ) -> tuple[bool, tuple[str | None, str]]:
     """Return (hit, (candidate_title, source)) when cached entry matches file metadata and options."""
@@ -2376,6 +2616,7 @@ def _get_cached_pdf_title(
         or entry.get("mtime_ns") != getattr(stat, "st_mtime_ns", None)
         or entry.get("allow_pdf_metadata") is not bool(allow_pdf_metadata)
         or entry.get("rejected_titles") != rejected_key
+        or entry.get("source_url", "") != str(source_url or "")
     ):
         return False, (None, "")
     title = entry.get("title")
@@ -2394,12 +2635,14 @@ def _store_cached_pdf_title(
     rejected_key: list[str],
     title: str | None,
     source: str,
+    source_url: str = "",
 ) -> None:
     pdf_title_cache[cache_key] = {
         "size": stat.st_size,
         "mtime_ns": stat.st_mtime_ns,
         "allow_pdf_metadata": bool(allow_pdf_metadata),
         "rejected_titles": list(rejected_key),
+        "source_url": str(source_url or ""),
         "title": title,
         "source": source,
     }
@@ -2410,6 +2653,7 @@ def extract_title_candidate_from_pdf(
     *,
     rejected_titles: Iterable[str] = (),
     allow_pdf_metadata: bool = True,
+    source_url: str = "",
     pdftotext_bin: str | None | object = _PDF_BIN_UNSET,
     pdfinfo_bin: str | None | object = _PDF_BIN_UNSET,
     pdf_title_cache: dict[str, dict] | None = None,
@@ -2433,6 +2677,7 @@ def extract_title_candidate_from_pdf(
             pdf_title_cache,
             rejected_key=rejected_key,
             allow_pdf_metadata=allow_pdf_metadata,
+            source_url=source_url,
             stat_result=stat_result,
         )
         if hit:
@@ -2466,6 +2711,7 @@ def extract_title_candidate_from_pdf(
                             rejected_key=rejected_key,
                             title=None,
                             source="screen_share_manual_review",
+                            source_url=source_url,
                         )
                     return None, "screen_share_manual_review"
         except Exception as exc:
@@ -2507,6 +2753,7 @@ def extract_title_candidate_from_pdf(
                                         rejected_key=rejected_key,
                                         title=cleaned,
                                         source="pdf_metadata",
+                                        source_url=source_url,
                                     )
                                 return cleaned, "pdf_metadata"
             except Exception as exc:
@@ -2518,9 +2765,14 @@ def extract_title_candidate_from_pdf(
         candidate = extract_title_candidate_from_pdf_text(
             pdf_text,
             rejected_titles=rejected_titles,
+            source_url=source_url,
         )
         if candidate:
             result = (candidate, "pdf_first_page")
+    if not result[0] and source_url:
+        url_slug = extract_title_candidate_from_pdf_url(source_url)
+        if url_slug and _normalize_rejected_title_key(url_slug) not in rejected_norm:
+            result = (url_slug, "url_pdf_slug")
 
     if pdf_title_cache is not None and stat_result is not None and cacheable:
         _store_cached_pdf_title(
@@ -2531,6 +2783,7 @@ def extract_title_candidate_from_pdf(
             rejected_key=rejected_key,
             title=result[0],
             source=result[1],
+            source_url=source_url,
         )
 
     return result
@@ -2576,69 +2829,96 @@ def plan_institutional_title_repairs(
         chosen_title = ""
         chosen_source = ""
         chosen_att_key = ""
+        source_url = str(parent_data.get('url') or old_title or '').strip() if bad_reason == "domain_or_url" else ""
 
-        for att in parent_attachments:
-            att_key = att.get('key') or att.get('data', {}).get('key') or ""
-            raw_name = os.path.basename(
-                get_filename_from_item(att) or att.get('data', {}).get('title') or ''
-            )
-            stem = Path(canonical_duplicate_filename(raw_name)).stem.strip() if raw_name else ""
-            if stem and should_preserve_original_title_over_parent(parent_item, stem):
-                chosen_title = stem
-                chosen_source = "attachment_filename"
-                chosen_att_key = att_key
-                break
-
-        if not chosen_title and include_pdf_fallback:
-            allow_pdf_metadata = bad_reason != "section_heading"
-            rejected_key = _normalize_rejected_title_keys(rejected_titles) if pdf_title_cache is not None else []
+        if bad_reason == "pdf_title_prefix":
+            stripped = strip_pdf_title_prefix(old_title)
+            if stripped and is_meaningful_original_title(stripped):
+                chosen_title = stripped
+                chosen_source = "strip_pdf_prefix"
+                if parent_attachments:
+                    chosen_att_key = (
+                        parent_attachments[0].get('key')
+                        or parent_attachments[0].get('data', {}).get('key')
+                        or ""
+                    )
+        else:
             for att in parent_attachments:
                 att_key = att.get('key') or att.get('data', {}).get('key') or ""
-                att_data = att.get('data', {})
-                local_path = None
-                if att_data.get('linkMode') == 'linked_file':
-                    local_path = get_attachment_file_path(att)
-                elif att_key:
-                    key_dir = resolve_local_storage_key_dir(att_key)
-                    local_path = get_latest_pdf_path(key_dir) if key_dir else None
-                if not local_path or not os.path.exists(local_path):
-                    continue
-                if extract_title_candidate_from_pdf is _EXTRACT_PDF_TITLE_IMPL:
-                    if pdf_title_cache is not None:
-                        hit, (candidate, source) = _get_cached_pdf_title(
-                            local_path,
-                            pdf_title_cache,
-                            rejected_key=rejected_key,
-                            allow_pdf_metadata=allow_pdf_metadata,
-                        )
+                raw_name = os.path.basename(
+                    get_filename_from_item(att) or att.get('data', {}).get('title') or ''
+                )
+                stem = Path(canonical_duplicate_filename(raw_name)).stem.strip() if raw_name else ""
+                if stem and should_preserve_original_title_over_parent(parent_item, stem):
+                    chosen_title = stem
+                    chosen_source = "attachment_filename"
+                    chosen_att_key = att_key
+                    break
+
+            if not chosen_title and include_pdf_fallback:
+                allow_pdf_metadata = bad_reason != "section_heading"
+                rejected_key = _normalize_rejected_title_keys(rejected_titles) if pdf_title_cache is not None else []
+                for att in parent_attachments:
+                    att_key = att.get('key') or att.get('data', {}).get('key') or ""
+                    att_data = att.get('data', {})
+                    local_path = None
+                    if att_data.get('linkMode') == 'linked_file':
+                        local_path = get_attachment_file_path(att)
+                    elif att_key:
+                        key_dir = resolve_local_storage_key_dir(att_key)
+                        local_path = get_latest_pdf_path(key_dir) if key_dir else None
+                    if not local_path or not os.path.exists(local_path):
+                        continue
+                    if extract_title_candidate_from_pdf is _EXTRACT_PDF_TITLE_IMPL:
+                        if pdf_title_cache is not None:
+                            hit, (candidate, source) = _get_cached_pdf_title(
+                                local_path,
+                                pdf_title_cache,
+                                rejected_key=rejected_key,
+                                allow_pdf_metadata=allow_pdf_metadata,
+                                source_url=source_url,
+                            )
+                        else:
+                            hit, candidate, source = False, None, ""
+                        if not hit:
+                            if not pdftotext_resolved:
+                                pdftotext_bin = shutil.which("pdftotext")
+                                pdftotext_resolved = True
+                            if allow_pdf_metadata and not pdfinfo_resolved:
+                                pdfinfo_bin = shutil.which("pdfinfo")
+                                pdfinfo_resolved = True
+                            candidate, source = extract_title_candidate_from_pdf(
+                                local_path,
+                                rejected_titles=rejected_titles,
+                                allow_pdf_metadata=allow_pdf_metadata,
+                                source_url=source_url,
+                                pdftotext_bin=pdftotext_bin,
+                                pdfinfo_bin=pdfinfo_bin,
+                                pdf_title_cache=pdf_title_cache,
+                            )
                     else:
-                        hit, candidate, source = False, None, ""
-                    if not hit:
-                        if not pdftotext_resolved:
-                            pdftotext_bin = shutil.which("pdftotext")
-                            pdftotext_resolved = True
-                        if allow_pdf_metadata and not pdfinfo_resolved:
-                            pdfinfo_bin = shutil.which("pdfinfo")
-                            pdfinfo_resolved = True
                         candidate, source = extract_title_candidate_from_pdf(
                             local_path,
                             rejected_titles=rejected_titles,
                             allow_pdf_metadata=allow_pdf_metadata,
-                            pdftotext_bin=pdftotext_bin,
-                            pdfinfo_bin=pdfinfo_bin,
-                            pdf_title_cache=pdf_title_cache,
                         )
-                else:
-                    candidate, source = extract_title_candidate_from_pdf(
-                        local_path,
-                        rejected_titles=rejected_titles,
-                        allow_pdf_metadata=allow_pdf_metadata,
-                    )
-                if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
-                    chosen_title = candidate
-                    chosen_source = source
-                    chosen_att_key = att_key
-                    break
+                    if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
+                        chosen_title = candidate
+                        chosen_source = source
+                        chosen_att_key = att_key
+                        break
+
+            if not chosen_title and source_url:
+                slug_candidate = extract_title_candidate_from_pdf_url(source_url)
+                if slug_candidate and should_preserve_original_title_over_parent(parent_item, slug_candidate):
+                    chosen_title = slug_candidate
+                    chosen_source = "url_pdf_slug"
+                    if parent_attachments:
+                        chosen_att_key = (
+                            parent_attachments[0].get('key')
+                            or parent_attachments[0].get('data', {}).get('key')
+                            or ""
+                        )
 
         if chosen_title:
             repairs.append(
@@ -2756,11 +3036,1135 @@ def repair_institutional_parent_titles(
     return applied
 
 
+_PORTUGUESE_MONTHS = {
+    "jan": "01",
+    "janeiro": "01",
+    "fev": "02",
+    "fevereiro": "02",
+    "mar": "03",
+    "marco": "03",
+    "abr": "04",
+    "abril": "04",
+    "mai": "05",
+    "maio": "05",
+    "jun": "06",
+    "junho": "06",
+    "jul": "07",
+    "julho": "07",
+    "ago": "08",
+    "agosto": "08",
+    "set": "09",
+    "setembro": "09",
+    "out": "10",
+    "outubro": "10",
+    "nov": "11",
+    "novembro": "11",
+    "dez": "12",
+    "dezembro": "12",
+}
+_PORTUGUESE_TITLE_LOWER_WORDS = frozenset({
+    "a",
+    "as",
+    "o",
+    "os",
+    "de",
+    "da",
+    "das",
+    "do",
+    "dos",
+    "e",
+    "em",
+    "na",
+    "nas",
+    "no",
+    "nos",
+    "para",
+    "por",
+    "com",
+    "sem",
+    "um",
+    "uma",
+    "ao",
+    "aos",
+    "à",
+    "às",
+    "ou",
+})
+_CATALOG_CARD_COMPACT_CUE_RE = re.compile(
+    r"(?:fichacatalograf[il1]ca|dadosinternacionaisdecatalogacao|"
+    r"catalogacaonapublicacao|catalogacaonafonte|cipbrasil)"
+)
+_CATALOG_CARD_STOP_LINE_RE = re.compile(
+    r"^(?:[ií]ndices?\s+para\s+cat[aá]logo|reservados\s+todos|todos\s+os\s+direitos|"
+    r"impresso\s+no\s+brasil|copyright\b|©|\u00a9|sac\b|rua\b|av\.?\b|avenida\b|"
+    r"tel\.?:|fone:|cep\b|fax:|e-?mail:|www\.|http|harpercollins\s+brasil\s+[eé])",
+    re.IGNORECASE,
+)
+_CATALOG_CARD_PREAMBLE_SKIP_RE = re.compile(
+    r"^(?:ficha\s+catalogr[aá]f[il1]ca|dados\s+internacionais|cip[\s-]+bras[ií]l|"
+    r"cat[ao]loga[cç][aã]o[\s-]+na[\s-]+(?:fonte|publica[cç][aã]o)|"
+    r"sindicato\s+nacional|c[aâ]mara\s+brasileira|\(?\s*preparada\s+pelo|"
+    r"\(?\s*benitez|\(?\s*biblioteca\b|\(?\s*cataloga[cç][aã]o|"
+    r"elaborada\s+por|respons[aá]vel\s*:|\d+[\s.-]*ed\.?$|reimpress[aã]o)",
+    re.IGNORECASE,
+)
+_CATALOG_CARD_ISSN_RE = re.compile(r"\bISSN\b\s*[:–—-]?\s*(\d{4}\s*[-–—]\s*\d{3}[\dXx])", re.IGNORECASE)
+_CATALOG_CARD_ISBN_RE = re.compile(
+    r"\bISBN\b\s*[:–—-]?\s*(97[89][-\s]?\d{1,5}[-\s]?\d{1,7}[-\s]?\d{1,7}[-\s]?[\dXx]"
+    r"|\d{1,5}[-\s]?\d{1,7}[-\s]?\d{1,7}[-\s]?[\dXx])",
+    re.IGNORECASE,
+)
+_CATALOG_CARD_CLASS_RE = re.compile(r"\b(?:CDD|CDU)\s*[:–—;.-]?\s*\d", re.IGNORECASE)
+_CATALOG_CARD_CRB_RE = re.compile(r"\bCRB\b", re.IGNORECASE)
+_CATALOG_CARD_CUTTER_RE = re.compile(r"^\s*([A-Z]\d{2,4}[a-z]{0,2})\s*$")
+_CATALOG_CARD_CUTTER_PREFIX_RE = re.compile(r"^[A-Z]\d{2,4}[a-z]{0,2}\s+")
+_CATALOG_CARD_IMPRINT_RE = re.compile(
+    r"([A-ZÀ-Ý][A-Za-zÀ-ÿ\s'’-]{2,36}(?:,\s*[A-Z]{2})?)\s*:\s*"
+    r"([^\n,;/:]{2,70}?)\s*,\s*(?:([A-Za-zçÇ]{3,9})\.?\s*)?((?:19|20)\d{2})\b"
+)
+_CATALOG_CARD_IMPRINT_COMMA_RE = re.compile(
+    r"([A-ZÀ-Ý][A-Za-zÀ-ÿ\s'’-]{2,30}(?:,\s*[A-Z]{2})?)\s*,\s*"
+    r"([A-ZÀ-Ý][A-Za-zÀ-ÿ.\s'’&-]{2,45}?)\s*,\s*((?:19|20)\d{2})\b(?!\s*[–—-]\s*\d{4})"
+)
+_CATALOG_CARD_PLACEHOLDER_RE = re.compile(r"^\[?\s*s\.?\s*[nl]\.?\s*\]?\.?$", re.IGNORECASE)
+_CATALOG_CARD_SLASH_SEP_RE = re.compile(r"(?:\s/\s|\s/\s*$|\s*\|\s*)")
+_CATALOG_CARD_LIBRARIAN_LINE_RE = re.compile(
+    r"^(?:elabora(?:[cç][aã]o\s*:|d[ao]\s+(?:por|pel[ao]s?)\b)|biblioteca\b|escola\s+de\s+enfermagem\b)",
+    re.IGNORECASE,
+)
+_CATALOG_CARD_GENERIC_PROCEEDINGS_RE = re.compile(
+    r"^(?:livro\s+de\s+resumos|anais|caderno\s+de\s+resumos|resumos)$",
+    re.IGNORECASE,
+)
+_CATALOG_CARD_THESIS_RE = re.compile(
+    r"\b(Disserta[cç][aã]o|Tese|Monografia|Trabalho\s+de\s+Conclus[aã]o\s+de\s+Curso)\s*"
+    r"\(([^)]{2,80})\)\s*[–—-]\s*([^\n]+)",
+    re.IGNORECASE,
+)
+_CATALOG_CARD_DATE_MONTH_YEAR_RE = re.compile(
+    r"\b(jan|janeiro|fev|fevereiro|mar|mar[cç]o|abr|abril|mai|maio|jun|junho|"
+    r"jul|julho|ago|agosto|set|setembro|out|outubro|nov|novembro|dez|dezembro)"
+    r"\.?\s*(?:de\s+)?((?:19|20)\d{2})\b",
+    re.IGNORECASE,
+)
+_CATALOG_CARD_PAGES_RE = re.compile(r"\b(\d{2,4})\s*(?:p\.|f\.)(?=\s|$|[;,])")
+_CATALOG_CARD_EDITION_RE = re.compile(r"\b(\d{1,2})\.\s*ed\b", re.IGNORECASE)
+_CATALOG_CARD_ISSUE_RE = re.compile(r"\bn(?:[º°]|\.?)\s*(\d{1,4})\b", re.IGNORECASE)
+_CATALOG_CARD_VOLUME_RE = re.compile(r"\b(?:vol\.?|v\.)\s*(\d{1,4})\b", re.IGNORECASE)
+_CATALOG_CARD_AUTHOR_HEADING_RE = re.compile(
+    r"^([A-ZÀ-Ý][A-Za-zÀ-ÿ'’-]+(?:\s+(?:de|da|do|das|dos|e)\s+[A-ZÀ-Ý][A-Za-zÀ-ÿ'’-]+)?),\s+"
+    r"([A-ZÀ-Ý][A-Za-zÀ-ÿ.\s'’-]{1,50}?(?:\s+(?:dos|das|de|da|do))?)"
+    r"(?:\s*,\s*\d{4}\s*[–—-]\s*(?:\d{4})?)?"
+    r"(?:\s+et\s+al\.?)?"
+    r"(?:\s*\(\s*(?:Org|Orgs|Coord|Coords|Ed|Eds)\.?\s*\))?"
+    r"\.?$"
+)
+_CATALOG_CARD_AUTHOR_TRAILING_PARTICLE_RE = _CATALOG_CARD_AUTHOR_HEADING_RE
+_CATALOG_CARD_TRACING_ITEM_RE = re.compile(
+    r"\b(?:I|II|III|IV|V|VI|VII|VIII|IX|X)\.\s+"
+    r"([A-ZÀ-Ý][^.;]{2,80}?)(?=\.\s*(?:[IVX]+\.|\d|$|CDD|CDU|\n)|$)"
+)
+_CATALOG_CARD_TRACING_SKIP_RE = re.compile(
+    r"^(?:t[ií]tulo|s[eé]rie|orientador|co[\s-]?orientador|disserta[cç][aã]o|tese|"
+    r"monografia|brasil|psicologia|educa[cç][aã]o|ci[eê]ncias|hist[oó]ria|filosofia|"
+    r"sociologia|economia|direito|escola\s+de|programa\s+de|universidade\s+federal\s+de)",
+    re.IGNORECASE,
+)
+
+
+def _compact_norm(text: str) -> str:
+    """Normalize text by stripping accents, lowercasing, and removing whitespace."""
+    return re.sub(r"\s+", "", normalize_title_for_header_check(text))
+
+
+def _smart_portuguese_title_case(value: str) -> str:
+    """Convert ALL-CAPS Portuguese titles to readable title case while leaving mixed-case text intact."""
+    cleaned = re.sub(r"\s+", " ", str(value or "")).strip()
+    if not cleaned:
+        return ""
+    letters = [ch for ch in cleaned if ch.isalpha()]
+    if not letters or sum(1 for ch in letters if ch.isupper()) / len(letters) < 0.85:
+        return cleaned
+    words = cleaned.split(" ")
+    out: list[str] = []
+    for idx, word in enumerate(words):
+        if len(word) <= 4 and word.isupper() and word in {"DSM", "SUS", "CFP", "CRB", "ABNT", "NBR", "UNEB", "UFBA", "USP", "PUC", "ISSN", "ISBN", "II", "III", "IV", "VI"}:
+            out.append(word)
+            continue
+        lower = word.lower()
+        if idx > 0 and not out[-1].endswith((":", "-", "–", "—", ".")) and lower in _PORTUGUESE_TITLE_LOWER_WORDS:
+            out.append(lower)
+        else:
+            out.append(lower[:1].upper() + lower[1:])
+    return " ".join(out)
+
+
+def _clean_catalog_isbn(raw: str) -> str:
+    cleaned = re.sub(r"[^0-9Xx-]", "", str(raw or "")).strip("-")
+    digits = re.sub(r"[^0-9Xx]", "", cleaned)
+    if len(digits) not in (10, 13):
+        return ""
+    return cleaned.upper()
+
+
+def _clean_catalog_issn(raw: str) -> str:
+    digits = re.sub(r"[^0-9Xx]", "", str(raw or "")).upper()
+    if len(digits) != 8:
+        return ""
+    return f"{digits[:4]}-{digits[4:]}"
+
+
+def _parse_catalog_date(text: str, imprint_year: str = "", imprint_month: str = "") -> str:
+    if imprint_year:
+        if imprint_month:
+            m_norm = normalize_title_for_header_check(imprint_month).rstrip(".")
+            mm = _PORTUGUESE_MONTHS.get(m_norm) or _PORTUGUESE_MONTHS.get(m_norm[:3])
+            if mm:
+                return f"{imprint_year}-{mm}"
+        return imprint_year
+    m_my = _CATALOG_CARD_DATE_MONTH_YEAR_RE.search(text)
+    if m_my:
+        m_norm = normalize_title_for_header_check(m_my.group(1)).rstrip(".")
+        mm = _PORTUGUESE_MONTHS.get(m_norm) or _PORTUGUESE_MONTHS.get(m_norm[:3])
+        if mm:
+            return f"{m_my.group(2)}-{mm}"
+    m_yr = re.search(r"\b((?:19|20)\d{2})\b", text)
+    return m_yr.group(1) if m_yr else ""
+
+
+def _parse_catalog_person_or_org(raw_name: str, creator_type: str = "author") -> dict | None:
+    cleaned = re.sub(r"\s+", " ", str(raw_name or "")).strip(" .;:,–—-[]")
+    if not cleaned or len(cleaned) < 4 or len(cleaned) > 95:
+        return None
+    if _CATALOG_CARD_TRACING_SKIP_RE.match(cleaned):
+        return None
+    m_person = _CATALOG_CARD_AUTHOR_TRAILING_PARTICLE_RE.match(cleaned) or _CATALOG_CARD_AUTHOR_HEADING_RE.match(cleaned)
+    if m_person:
+        last_name = re.sub(r"\s+", " ", m_person.group(1)).strip(" ,.")
+        if last_name.isupper() and len(last_name) > 2:
+            last_name = _smart_portuguese_title_case(last_name)
+        first_name = re.sub(r"\s+", " ", m_person.group(2)).strip(" ,.")
+        first_name = re.sub(r"\s+et\s+al\.?$", "", first_name, flags=re.IGNORECASE).strip(" ,.")
+        first_name = re.sub(r"\s*\(\s*(?:Org|Orgs|Coord|Coords|Ed|Eds)\.?\s*\)$", "", first_name, flags=re.IGNORECASE).strip(" ,.")
+        eff_type = creator_type
+        if re.search(r"\(\s*(?:Org|Orgs|Coord|Coords|Ed|Eds)\.?\s*\)", cleaned, re.IGNORECASE):
+            eff_type = "editor"
+        creator = {"creatorType": eff_type, "firstName": first_name, "lastName": last_name}
+        if is_garbage_scraped_creator(creator):
+            return None
+        return creator
+    if re.search(r"\b(?:conselho|funda[cç][aã]o|minist[eé]rio|secretaria|instituto|c[ií]rculo|associa[cç][aã]o|sociedade|comiss[aã]o)\b", cleaned, re.IGNORECASE):
+        if len(cleaned.split()) <= 8:
+            return {"creatorType": creator_type, "name": cleaned}
+    return None
+
+
+def _is_catalog_card_page(page_text: str) -> bool:
+    """Return True when page_text contains a structured AACR2/CIP ficha catalográfica block."""
+    raw = str(page_text or "")
+    if len(raw.strip()) < 60:
+        return False
+    if not _CATALOG_CARD_COMPACT_CUE_RE.search(_compact_norm(raw)):
+        return False
+    markers = 0
+    if _CATALOG_CARD_CLASS_RE.search(raw):
+        markers += 1
+    if _CATALOG_CARD_CRB_RE.search(raw):
+        markers += 1
+    if _CATALOG_CARD_ISBN_RE.search(raw) or _CATALOG_CARD_ISSN_RE.search(raw):
+        markers += 1
+    if re.search(
+        r"(?ms)^\s*1\.\s+[A-ZÀ-Ý].{0,400}(?:I\.\s+(?:T[ií]tulo|[A-ZÀ-Ý])|\bper[ií]odicos?\b|\b2\.\s+[A-ZÀ-Ý])",
+        raw,
+    ):
+        markers += 1
+    collapsed_raw = re.sub(r"\s+", " ", raw)
+    if (
+        _CATALOG_CARD_IMPRINT_RE.search(collapsed_raw)
+        or _CATALOG_CARD_IMPRINT_COMMA_RE.search(collapsed_raw)
+        or _CATALOG_CARD_THESIS_RE.search(collapsed_raw)
+        or (_CATALOG_CARD_ISSN_RE.search(collapsed_raw) and _CATALOG_CARD_ISSUE_RE.search(collapsed_raw))
+    ):
+        markers += 1
+    if re.search(r"(?m)^\s*[A-Z]\d{2,4}[a-z]{0,2}\s*$", raw):
+        markers += 1
+    return markers >= 2
+
+
+def _isolate_catalog_card_block(page_text: str) -> str:
+    """Slice out the CIP card region from a verso/copyright page."""
+    raw_lines = [line.rstrip() for line in str(page_text or "").splitlines()]
+    cue_idx = -1
+    cue_is_footer = False
+    for idx, line in enumerate(raw_lines):
+        compact = _compact_norm(line)
+        if not compact:
+            continue
+        if _CATALOG_CARD_COMPACT_CUE_RE.search(compact):
+            cue_idx = idx
+            norm = normalize_title_for_header_check(line)
+            if "elaborada por" in norm or _CATALOG_CARD_CRB_RE.search(line) or idx >= len(raw_lines) * 0.65:
+                cue_is_footer = True
+            break
+
+    if cue_idx < 0:
+        return page_text
+
+    trailing_meaningful = [
+        ln.strip()
+        for ln in raw_lines[cue_idx + 1 :]
+        if ln.strip() and not _CATALOG_CARD_STOP_LINE_RE.match(ln.strip())
+    ]
+    cue_norm = normalize_title_for_header_check(raw_lines[cue_idx])
+    cue_is_footer = bool(
+        "elaborada por" in cue_norm
+        or "elaboracao:" in cue_norm
+        or _CATALOG_CARD_CRB_RE.search(raw_lines[cue_idx])
+        or re.match(r"^cataloga[cç][aã]o\s+na\s+(?:publica[cç][aã]o|fonte)\s*:", cue_norm)
+        or len(trailing_meaningful) < 2
+    )
+
+    if not cue_is_footer:
+        selected: list[str] = []
+        for line in raw_lines[cue_idx + 1 :]:
+            stripped = line.strip()
+            if stripped and _CATALOG_CARD_STOP_LINE_RE.match(stripped):
+                break
+            selected.append(line)
+        block = "\n".join(selected).strip()
+        if block:
+            return block
+
+    # Bottom CIP footer: scan upward to Cutter code or start of card entries, skipping publisher boilerplate.
+    start_idx = 0
+    for idx in range(cue_idx - 1, -1, -1):
+        stripped = raw_lines[idx].strip()
+        if not stripped:
+            continue
+        norm = normalize_title_for_header_check(stripped)
+        if _CATALOG_CARD_STOP_LINE_RE.match(stripped) or re.match(
+            r"^(?:capa|revis[aã]o|gerente|coordenador(?:a)?|editora[cç][aã]o|desenvolvimento|"
+            r"prepara[cç][aã]o|leitura\s+final|unidade\s+s[aã]o|[eé]\s+proibida|projeto\s+gr[aá]fico|"
+            r"idealiza[cç][aã]o|impress[aã]o|diagrama[cç][aã]o|supervis[aã]o|endere[cç]o|"
+            r"colaboraram|formas\s+ou\s+por|web\s+e\s+outros|caixa\s+postal)\b",
+            norm,
+        ):
+            start_idx = idx + 1
+            break
+    selected = [
+        line for line in raw_lines[start_idx:cue_idx]
+        if line.strip() and not _CATALOG_CARD_STOP_LINE_RE.match(line.strip())
+    ]
+    block = "\n".join(selected).strip()
+    return block or page_text
+
+
+def _is_catalog_author_or_heading_line(line: str) -> bool:
+    """Return True when line looks like an AACR2 personal author heading."""
+    cleaned = re.sub(r"\s+", " ", str(line or "")).strip()
+    if not cleaned or "/" in cleaned or ":" in cleaned or _CATALOG_CARD_ISSN_RE.search(cleaned):
+        return False
+    return bool(_CATALOG_CARD_AUTHOR_TRAILING_PARTICLE_RE.match(cleaned) or _CATALOG_CARD_AUTHOR_HEADING_RE.match(cleaned))
+
+
+def _strip_catalog_preamble_lines(block: str) -> list[str]:
+    """Return meaningful non-empty lines from a CIP block with header/librarian/Cutter noise removed."""
+    cleaned_lines: list[str] = []
+    started = False
+    in_paren_preamble = False
+    for raw_line in block.splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line:
+            continue
+        if in_paren_preamble:
+            if ")" in line:
+                in_paren_preamble = False
+            continue
+        if not started:
+            compact = _compact_norm(line)
+            if _CATALOG_CARD_COMPACT_CUE_RE.search(compact) and len(line) < 95:
+                continue
+            if _CATALOG_CARD_PREAMBLE_SKIP_RE.match(line):
+                continue
+            if re.match(r"^\d[\d\s.-]*$", line):
+                continue
+            if _CATALOG_CARD_LIBRARIAN_LINE_RE.match(line):
+                continue
+            if _CATALOG_CARD_CRB_RE.search(line):
+                continue
+            if line.startswith("("):
+                if ")" not in line:
+                    in_paren_preamble = True
+                continue
+            if _CATALOG_CARD_CUTTER_RE.match(line):
+                continue
+            started = True
+        elif _CATALOG_CARD_COMPACT_CUE_RE.search(_compact_norm(line)) and len(line) < 95:
+            if len(cleaned_lines) <= 2:
+                continue
+        if started and len(cleaned_lines) <= 2 and (
+            _CATALOG_CARD_LIBRARIAN_LINE_RE.match(line)
+            or _CATALOG_CARD_CRB_RE.search(line)
+        ):
+            continue
+        if re.match(r"^\d{1,2}\.\s*ed\.?$", line, re.IGNORECASE) and not cleaned_lines:
+            continue
+        cleaned_lines.append(line)
+
+    cutter_idx = -1
+    for idx, line in enumerate(cleaned_lines[:10]):
+        if _CATALOG_CARD_CUTTER_RE.match(line):
+            cutter_idx = idx
+            break
+    if cutter_idx >= 0:
+        if cutter_idx > 0 and _is_catalog_author_or_heading_line(cleaned_lines[cutter_idx - 1]):
+            cleaned_lines = [cleaned_lines[cutter_idx - 1]] + cleaned_lines[cutter_idx + 1 :]
+        else:
+            cleaned_lines = cleaned_lines[cutter_idx + 1 :]
+
+    lines: list[str] = []
+    for line in cleaned_lines:
+        if _CATALOG_CARD_CUTTER_RE.match(line):
+            continue
+        if not lines and re.match(r"^\d{1,2}\.\s*ed\.?$", line, re.IGNORECASE):
+            continue
+        cleaned = _CATALOG_CARD_CUTTER_PREFIX_RE.sub("", line).strip()
+        if cleaned:
+            lines.append(cleaned)
+    return lines
+
+
+def _extract_catalog_creators(block: str, entry_lines: list[str], *, item_type: str) -> list[dict]:
+    """Extract authors/editors from AACR2 heading, statement of responsibility, or tracings."""
+    creators: list[dict] = []
+    seen: set[str] = set()
+
+    def _add(creator: dict | None) -> None:
+        if not creator:
+            return
+        if item_type == "thesis" and creator.get("creatorType") not in ("author", "contributor"):
+            creator = dict(creator, creatorType="contributor")
+        key = _compact_norm(
+            creator.get("name") or f"{creator.get('firstName', '')} {creator.get('lastName', '')}"
+        )
+        if key and key not in seen:
+            seen.add(key)
+            creators.append(creator)
+
+    # 1. Classic AACR2 author heading on the first line (e.g. "May, Rollo." / "Basaglia, Ricardo.")
+    if entry_lines and item_type != "journalArticle":
+        first_line = entry_lines[0]
+        if "/" not in first_line and ":" not in first_line and not _CATALOG_CARD_ISSN_RE.search(first_line):
+            heading = _parse_catalog_person_or_org(first_line, "author")
+            if heading:
+                _add(heading)
+
+    # 2. If no heading author, look for "Organizadores" / "[editor, organização...]" in statement of responsibility.
+    collapsed = re.sub(r"\s+", " ", block)
+    if not creators and item_type != "journalArticle":
+        is_org_statement = bool(re.search(r"(?:organizad|organiza[cç][aã]o|\borg\.?\b|\beditor\b|coordena[cç][aã]o)", collapsed, re.IGNORECASE))
+        ctype = "editor" if (is_org_statement and item_type == "book") else "author"
+        # Use AACR2 tracings ("I. Sobrenome, Prenome.") when present — cleanest form in Brazilian CIP cards.
+        tracing_match = re.search(r"\b1\.\s+(.+)", collapsed)
+        if tracing_match:
+            tracing_tail = tracing_match.group(1)
+            for m_tr in _CATALOG_CARD_TRACING_ITEM_RE.finditer(tracing_tail):
+                raw_tr = m_tr.group(1).strip()
+                parsed = _parse_catalog_person_or_org(raw_tr, ctype)
+                if parsed and "name" in parsed:
+                    parsed["creatorType"] = "author"
+                if parsed:
+                    _add(parsed)
+        if not creators:
+            m_org_line = re.search(
+                r"\[\s*editor[^\]]*\]\s*([^.–—;/]{4,80})",
+                collapsed,
+                re.IGNORECASE,
+            )
+            if m_org_line:
+                _add(_parse_catalog_person_or_org(m_org_line.group(1), "author"))
+    return creators[:12]
+
+
+def _extract_catalog_title_text(entry_lines: list[str], *, item_type: str, creators: list[dict]) -> str:
+    """Extract main work title from the stripped lines of a CIP card."""
+    if not entry_lines:
+        return ""
+    start_idx = 0
+    if item_type != "journalArticle":
+        if _is_catalog_author_or_heading_line(entry_lines[0]):
+            start_idx = 1
+        elif creators:
+            first_norm = _compact_norm(entry_lines[0]).strip(".,;:")
+            c0 = creators[0]
+            c0_rev = _compact_norm(f"{c0.get('lastName', '')}, {c0.get('firstName', '')}").strip(".,;:")
+            c0_full = _compact_norm(c0.get("name") or f"{c0.get('firstName', '')} {c0.get('lastName', '')}").strip(".,;:")
+            if first_norm in (c0_rev, c0_full):
+                start_idx = 1
+
+        skipped_event_name = ""
+        if start_idx < len(entry_lines) - 1:
+            ln0 = entry_lines[start_idx]
+            has_slash_later = any(_CATALOG_CARD_SLASH_SEP_RE.search(ln) for ln in entry_lines[start_idx + 1 : start_idx + 6])
+            if has_slash_later and not _CATALOG_CARD_SLASH_SEP_RE.search(ln0):
+                if re.search(r"\(\s*\d+\.?\s*:\s*(?:19|20)\d{2}\b[^)]*\)\s*$", ln0):
+                    if re.search(r"\b(?:jornada|congresso|simp[oó]sio|semin[aá]rio|encontro|col[oó]quio|semana)\b", ln0, re.IGNORECASE):
+                        skipped_event_name = re.sub(r"\s*\([^)]*\)\s*$", "", ln0).strip(" .,:;-–—")
+                    start_idx += 1
+                elif re.search(r"\b(?:universidade|pontif[ií]cia|sistema\s+integrado\s+de|instituto|faculdade|conselho|minist[eé]rio|secretaria)\b", ln0, re.IGNORECASE):
+                    if ln0.rstrip().endswith("."):
+                        start_idx += 1
+                    elif start_idx + 1 < len(entry_lines) - 1 and len(entry_lines[start_idx + 1].split()) <= 3 and entry_lines[start_idx + 1].rstrip().endswith("."):
+                        start_idx += 2
+    else:
+        skipped_event_name = ""
+
+    buf: list[str] = []
+    for line in entry_lines[start_idx:start_idx + 6]:
+        if re.match(r"^(?:1\.|ISBN\b|ISSN\b|CDD\b|CDU\b|Editado\b|Tradu[cç][aã]o\s+de:|V[aá]rios\s+colaboradores|Bibliografia|Inclui\b|Orientador|Co[\s-]?orientador|Disserta[cç][aã]o|Tese|Semestral|Mensal|Trimestral|\d{2,4}\s*(?:p\.|f\.))", line, re.IGNORECASE):
+            break
+        buf.append(line)
+        if _CATALOG_CARD_SLASH_SEP_RE.search(line) or _CATALOG_CARD_IMPRINT_RE.search(line) or _CATALOG_CARD_IMPRINT_COMMA_RE.search(line):
+            break
+    joined = re.sub(r"\s+", " ", " ".join(buf)).strip()
+    if not joined:
+        return ""
+
+    if item_type == "journalArticle":
+        # e.g. "ESTUDOS DE PSICANÁLISE. Rio de Janeiro: Círculo Brasileiro de Psicanálise, n. 55, jul. 2021."
+        m_period = re.match(r"^([^.:]+?)\.\s+[A-ZÀ-Ý]", joined)
+        raw_title = m_period.group(1) if m_period else _CATALOG_CARD_SLASH_SEP_RE.split(joined, maxsplit=1)[0]
+        raw_title = re.sub(r"\s*[-–—]\s*$", "", raw_title).strip(" .,:;-–—")
+        return _smart_portuguese_title_case(raw_title)
+
+    # For book / thesis: split before AACR2 statement of responsibility (' / ' or OCR '|'), preserving 'e/ou'
+    joined = _CATALOG_CARD_SLASH_SEP_RE.split(joined, maxsplit=1)[0]
+    joined = re.sub(r"\.\s*[–—-]\s*(?:\d+\.\s*ed\.?\s*[–—-]\s*)?(?:19|20)\d{2}.*$", "", joined)
+    joined = re.sub(r"\[\s*recurso\s+eletr[oô]nico\s*\]", "", joined, flags=re.IGNORECASE)
+    joined = re.sub(r"\s*:\s*", ": ", joined)
+    joined = re.sub(r"\s+", " ", joined).strip(" .,:;-–—")
+    title = _smart_portuguese_title_case(joined)
+    if skipped_event_name and _CATALOG_CARD_GENERIC_PROCEEDINGS_RE.match(title):
+        title = f"{title} - {skipped_event_name}"
+    return title
+
+
+def extract_catalog_card_metadata_from_text(page_text: str) -> dict | None:
+    """Extract structured Zotero metadata from a single page containing a ficha catalográfica."""
+    if not _is_catalog_card_page(page_text):
+        return None
+    block = _isolate_catalog_card_block(page_text)
+    collapsed = re.sub(r"\s+", " ", block).strip()
+    entry_lines = _strip_catalog_preamble_lines(block)
+    if not entry_lines:
+        return None
+
+    m_issn = _CATALOG_CARD_ISSN_RE.search(collapsed)
+    issn = _clean_catalog_issn(m_issn.group(1)) if m_issn else ""
+    m_isbn = _CATALOG_CARD_ISBN_RE.search(collapsed)
+    isbn = _clean_catalog_isbn(m_isbn.group(1)) if m_isbn else ""
+    m_thesis = _CATALOG_CARD_THESIS_RE.search(block)
+    m_issue = _CATALOG_CARD_ISSUE_RE.search(collapsed)
+    m_vol = _CATALOG_CARD_VOLUME_RE.search(collapsed)
+    m_pages = _CATALOG_CARD_PAGES_RE.search(collapsed)
+    m_ed = _CATALOG_CARD_EDITION_RE.search(collapsed)
+
+    periodical_cue = bool(
+        issn and (
+            not isbn
+            or re.search(r"\b(?:peri[oó]dicos?|semestral|mensal|bimestral|trimestral|anual)\b", collapsed, re.IGNORECASE)
+            or m_issue
+        )
+    )
+    if periodical_cue:
+        item_type = "journalArticle"
+    elif m_thesis:
+        item_type = "thesis"
+    else:
+        item_type = "book"
+
+    imprint_lines = entry_lines[1:] if (item_type != "journalArticle" and entry_lines and _is_catalog_author_or_heading_line(entry_lines[0])) else entry_lines
+    imprint_scope = re.sub(r"\s+", " ", " ".join(imprint_lines)).strip() or collapsed
+
+    place = ""
+    publisher = ""
+    imprint_year = ""
+    imprint_month = ""
+    m_imp = _CATALOG_CARD_IMPRINT_RE.search(imprint_scope)
+    if not m_imp:
+        m_imp = re.search(
+            r"([A-ZÀ-Ý][A-Za-zÀ-ÿ\s'’-]{2,36}(?:,\s*[A-Z]{2})?)\s*:\s*"
+            r"([^\n,;/:]{2,70}?)\s*,\s*(?:n(?:[º°]|\.?)\s*\d+\s*,\s*)?"
+            r"(?:([A-Za-zçÇ]{3,9})\.?\s*)?((?:19|20)\d{2})\b",
+            imprint_scope,
+        )
+    if m_imp:
+        place = re.sub(r"\s+", " ", m_imp.group(1)).strip(" ,.;–—-")
+        publisher = re.sub(r"\s+", " ", m_imp.group(2)).strip(" ,.;–—-")
+        imprint_month = (m_imp.group(3) or "").strip()
+        imprint_year = (m_imp.group(4) or "").strip()
+    else:
+        m_imp2 = _CATALOG_CARD_IMPRINT_COMMA_RE.search(imprint_scope)
+        if m_imp2:
+            place = re.sub(r"\s+", " ", m_imp2.group(1)).strip(" ,.;–—-")
+            publisher = re.sub(r"\s+", " ", m_imp2.group(2)).strip(" ,.;–—-")
+            imprint_year = (m_imp2.group(3) or "").strip()
+
+    if place and (len(place.split()) > 5 or re.search(r"\b(?:ISBN|ISSN|CDD|CDU|tradu[cç][aã]o|orientador)\b", place, re.IGNORECASE)):
+        place = ""
+        publisher = ""
+        imprint_year = ""
+        imprint_month = ""
+    if place and _CATALOG_CARD_PLACEHOLDER_RE.match(place):
+        place = ""
+    if publisher and _CATALOG_CARD_PLACEHOLDER_RE.match(publisher):
+        publisher = ""
+
+    date_val = _parse_catalog_date(imprint_scope, imprint_year=imprint_year, imprint_month=imprint_month)
+    creators = _extract_catalog_creators(block, entry_lines, item_type=item_type)
+    base_title = _extract_catalog_title_text(entry_lines, item_type=item_type, creators=creators)
+    if (
+        not base_title
+        or len(base_title) < 4
+        or not is_meaningful_original_title(base_title)
+        or is_numbered_section_heading_title(base_title)
+    ):
+        return None
+
+    meta: dict = {
+        "itemType": item_type,
+        "title": base_title,
+        "libraryCatalog": "Ficha Catalográfica",
+    }
+    if creators:
+        meta["creators"] = creators
+    if place:
+        meta["place"] = place
+    if date_val:
+        meta["date"] = date_val
+    if issn:
+        meta["ISSN"] = issn
+    if isbn and item_type != "journalArticle":
+        meta["ISBN"] = isbn
+
+    if item_type == "journalArticle":
+        meta["publicationTitle"] = base_title
+        if publisher:
+            meta["publisher"] = publisher
+        if m_issue:
+            meta["issue"] = m_issue.group(1)
+            meta["title"] = f"{base_title}, n. {m_issue.group(1)}"
+        elif m_vol:
+            meta["volume"] = m_vol.group(1)
+            meta["title"] = f"{base_title}, v. {m_vol.group(1)}"
+        if m_pages:
+            meta["pages"] = m_pages.group(1)
+    elif item_type == "thesis":
+        kind = m_thesis.group(1).strip()
+        degree = re.sub(r"\s+", " ", m_thesis.group(2)).strip()
+        univ = re.sub(r"\s+", " ", m_thesis.group(3)).strip(" .;,")
+        meta["thesisType"] = f"{kind} ({degree})"
+        if univ:
+            meta["university"] = univ
+        if m_pages:
+            meta["numPages"] = m_pages.group(1)
+    else:
+        if publisher:
+            meta["publisher"] = publisher
+        if m_ed:
+            meta["edition"] = m_ed.group(1)
+        if m_pages:
+            meta["numPages"] = m_pages.group(1)
+
+    evidence_fields = sum(
+        1
+        for field in ("creators", "publisher", "university", "place", "date", "ISBN", "ISSN", "issue", "numPages", "pages")
+        if meta.get(field)
+    )
+    if evidence_fields < 2:
+        return None
+    return meta
+
+
+def extract_journal_issue_metadata_from_pdf_text(text: str, *, page_count: int = 0) -> dict | None:
+    """Extract metadata for a full journal issue PDF (30+ pages) with ISSN, issue/volume, and year in pages 1-4."""
+    if page_count < 30:
+        return None
+    pages = str(text or "").split("\x0c")[:4]
+    head_text = "\n".join(pages)
+    if not head_text.strip():
+        return None
+    m_issn = _CATALOG_CARD_ISSN_RE.search(head_text)
+    if not m_issn:
+        return None
+    issn = _clean_catalog_issn(m_issn.group(1))
+    if not issn:
+        return None
+    m_issue = _CATALOG_CARD_ISSUE_RE.search(head_text)
+    m_vol = _CATALOG_CARD_VOLUME_RE.search(head_text)
+    if not (m_issue or m_vol):
+        return None
+    date_val = _parse_catalog_date(head_text)
+    if not date_val:
+        return None
+
+    journal_title = ""
+    for page in pages[:3]:
+        lines = [re.sub(r"\s+", " ", ln).strip() for ln in page.splitlines() if ln.strip()]
+        for idx, ln in enumerate(lines[:12]):
+            if _CATALOG_CARD_ISSN_RE.search(ln) or re.match(r"^(?:n(?:[º°]|\.?)|vol\.?|v\.|p\.)", ln, re.IGNORECASE):
+                continue
+            if _is_pdf_title_noise_line(ln):
+                continue
+            parts = [ln]
+            if idx + 1 < len(lines) and len(ln.split()) <= 3:
+                nxt = lines[idx + 1]
+                if not _CATALOG_CARD_ISSN_RE.search(nxt) and not _is_pdf_title_noise_line(nxt) and not re.match(r"^(?:n(?:[º°]|\.?)|vol\.?|v\.|p\.|publica[cç][aã]o\b)", nxt, re.IGNORECASE):
+                    parts.append(nxt)
+            cleaned = _smart_portuguese_title_case(" ".join(parts).strip(" .,:;-–—"))
+            if is_meaningful_original_title(cleaned) and not is_numbered_section_heading_title(cleaned):
+                journal_title = cleaned
+                break
+        if journal_title:
+            break
+    if not journal_title:
+        return None
+
+    meta: dict = {
+        "itemType": "journalArticle",
+        "publicationTitle": journal_title,
+        "title": (
+            f"{journal_title}, n. {m_issue.group(1)}"
+            if m_issue
+            else f"{journal_title}, v. {m_vol.group(1)}"
+        ),
+        "date": date_val,
+        "ISSN": issn,
+        "libraryCatalog": "Zotero Sync (ISSN)",
+    }
+    if m_issue:
+        meta["issue"] = m_issue.group(1)
+    if m_vol:
+        meta["volume"] = m_vol.group(1)
+    return meta
+
+
+def is_fallback_unenriched_parent(parent_item: dict | None) -> bool:
+    """Return True when parent_item is an unenriched fallback document with no catalog metadata or creators."""
+    if not parent_item or has_strong_bibliographic_metadata(parent_item):
+        return False
+    data = parent_item.get("data", parent_item)
+    if data.get("itemType") != "document":
+        return False
+    if str(data.get("libraryCatalog") or "").strip():
+        return False
+    if data.get("creators"):
+        return False
+    for field in ("date", "publisher", "ISBN", "ISSN"):
+        if str(data.get(field) or "").strip():
+            return False
+    return True
+
+
+def apply_catalog_metadata_to_item_data(item_data: dict, metadata: dict) -> dict:
+    """Convert item_data cleanly to the target itemType and apply extracted catalog-card metadata."""
+    base = sanitize_zotero_update_payload(dict(item_data or {}))
+    target_type = str(metadata.get("itemType") or base.get("itemType") or "document").strip()
+    allowed_fields = ZOTERO_COMMON_UPDATE_FIELDS | ZOTERO_ITEM_TYPE_EXTRA_FIELDS.get(
+        target_type,
+        ZOTERO_ITEM_TYPE_EXTRA_FIELDS["document"],
+    )
+    payload = {k: v for k, v in base.items() if k in allowed_fields}
+    payload["itemType"] = target_type
+
+    for field, value in metadata.items():
+        if field == "itemType" or value in (None, "", []):
+            continue
+        if field == "creators":
+            normalized_creators: list[dict] = []
+            for creator in value:
+                if not isinstance(creator, dict):
+                    continue
+                c = dict(creator)
+                if target_type == "thesis" and c.get("creatorType") not in ("author", "contributor"):
+                    c["creatorType"] = "contributor"
+                normalized_creators.append(c)
+            if normalized_creators:
+                payload["creators"] = normalized_creators
+            continue
+        if field in allowed_fields:
+            payload[field] = value
+    return payload
+
+
+def load_catalog_card_cache(path: str | None = None) -> dict[str, dict]:
+    """Load versioned ficha catalográfica / journal-ISSN extraction cache."""
+    target = path or CATALOG_CARD_CACHE_FILE
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict) or payload.get("version") != CATALOG_CARD_CACHE_VERSION:
+        return {}
+    entries = payload.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    return {
+        k: v for k, v in entries.items()
+        if isinstance(k, str) and isinstance(v, dict)
+    }
+
+
+def save_catalog_card_cache(cache: dict[str, dict], path: str | None = None) -> None:
+    """Persist versioned catalog-card extraction cache atomically."""
+    target = path or CATALOG_CARD_CACHE_FILE
+    parent_dir = os.path.dirname(target)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = f"{target}.tmp.{os.getpid()}"
+    payload = {
+        "version": CATALOG_CARD_CACHE_VERSION,
+        "entries": dict(cache or {}),
+    }
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        os.replace(tmp_path, target)
+    except OSError as exc:
+        logging.warning("[FICHA-CAT] Falha ao salvar cache em '%s': %s", target, exc)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def _get_cached_catalog_card(
+    pdf_path: str,
+    catalog_cache: dict[str, dict],
+    *,
+    stat_result: os.stat_result | None = None,
+) -> tuple[bool, tuple[dict | None, str]]:
+    cache_key = _normalize_cache_path(pdf_path)
+    entry = catalog_cache.get(cache_key)
+    if not isinstance(entry, dict):
+        return False, (None, "")
+    try:
+        stat = stat_result or os.stat(cache_key)
+    except OSError:
+        return False, (None, "")
+    if entry.get("size") != stat.st_size or entry.get("mtime_ns") != getattr(stat, "st_mtime_ns", None):
+        return False, (None, "")
+    meta = entry.get("metadata")
+    source = entry.get("source")
+    if (meta is not None and not isinstance(meta, dict)) or not isinstance(source, str):
+        return False, (None, "")
+    return True, (dict(meta) if isinstance(meta, dict) else None, source)
+
+
+def _store_cached_catalog_card(
+    catalog_cache: dict[str, dict],
+    cache_key: str,
+    stat: os.stat_result,
+    *,
+    metadata: dict | None,
+    source: str,
+) -> None:
+    catalog_cache[cache_key] = {
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "metadata": dict(metadata) if isinstance(metadata, dict) else None,
+        "source": source,
+    }
+
+
+def extract_catalog_card_metadata_from_pdf(
+    pdf_path: str,
+    *,
+    pdftotext_bin: str | None | object = _PDF_BIN_UNSET,
+    pdfinfo_bin: str | None | object = _PDF_BIN_UNSET,
+    catalog_cache: dict[str, dict] | None = None,
+) -> tuple[dict | None, str]:
+    """Return (metadata_dict, source) from a PDF's ficha catalográfica (p1-8) or full journal-issue ISSN front matter."""
+    if not pdf_path or not os.path.exists(pdf_path):
+        return None, ""
+    cache_key = ""
+    stat_result: os.stat_result | None = None
+    if catalog_cache is not None:
+        cache_key = _normalize_cache_path(pdf_path)
+        try:
+            stat_result = os.stat(cache_key)
+        except OSError:
+            return None, ""
+        hit, cached = _get_cached_catalog_card(pdf_path, catalog_cache, stat_result=stat_result)
+        if hit:
+            return cached
+
+    if pdftotext_bin is _PDF_BIN_UNSET:
+        pdftotext_bin = shutil.which("pdftotext")
+    if not pdftotext_bin:
+        return None, ""
+
+    pdf_text = ""
+    try:
+        extracted = subprocess.run(
+            [pdftotext_bin, "-f", "1", "-l", "8", pdf_path, "-"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if extracted.returncode == 0:
+            pdf_text = extracted.stdout
+    except Exception as exc:
+        logging.debug("[FICHA-CAT] pdftotext falhou em '%s': %s", pdf_path, exc)
+        return None, ""
+
+    found_meta: dict | None = None
+    found_source = ""
+    if pdf_text:
+        for page in pdf_text.split("\x0c"):
+            candidate = extract_catalog_card_metadata_from_text(page)
+            if candidate:
+                found_meta = candidate
+                found_source = "ficha_catalografica"
+                break
+
+        if not found_meta and _CATALOG_CARD_ISSN_RE.search("\n".join(pdf_text.split("\x0c")[:4])):
+            if pdfinfo_bin is _PDF_BIN_UNSET:
+                pdfinfo_bin = shutil.which("pdfinfo")
+            page_count = 0
+            if pdfinfo_bin:
+                try:
+                    info = subprocess.run(
+                        [pdfinfo_bin, pdf_path],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    if info.returncode == 0:
+                        pm = re.search(r"Pages:\s*(\d+)", info.stdout)
+                        if pm:
+                            page_count = int(pm.group(1))
+                except Exception as exc:
+                    logging.debug("[FICHA-CAT] pdfinfo falhou em '%s': %s", pdf_path, exc)
+            journal_meta = extract_journal_issue_metadata_from_pdf_text(pdf_text, page_count=page_count)
+            if journal_meta:
+                found_meta = journal_meta
+                found_source = "journal_issn"
+
+    if catalog_cache is not None and stat_result is not None:
+        _store_cached_catalog_card(
+            catalog_cache,
+            cache_key,
+            stat_result,
+            metadata=found_meta,
+            source=found_source,
+        )
+    return found_meta, found_source
+
+
+def plan_catalog_card_enrichments(
+    attachments: list[dict],
+    parent_items_by_key: dict[str, dict],
+    *,
+    dismissed_parent_keys: Iterable[str] = (),
+    catalog_cache: dict[str, dict] | None = None,
+) -> list[dict]:
+    """Plan retroactive metadata enrichment for unenriched fallback documents with ficha catalográfica or journal ISSN."""
+    dismissed_set = set(dismissed_parent_keys or ())
+    attachments_by_parent: dict[str, list[dict]] = {}
+    for item in attachments:
+        data = item.get("data", {})
+        parent_key = data.get("parentItem")
+        if parent_key and attachment_is_pdf(item):
+            attachments_by_parent.setdefault(parent_key, []).append(item)
+
+    pdftotext_resolved = False
+    pdftotext_bin: str | None = None
+    pdfinfo_resolved = False
+    pdfinfo_bin: str | None = None
+
+    plans: list[dict] = []
+    for parent_key, parent_item in parent_items_by_key.items():
+        if parent_key in dismissed_set or not is_fallback_unenriched_parent(parent_item):
+            continue
+        parent_attachments = attachments_by_parent.get(parent_key, [])
+        if not parent_attachments:
+            continue
+        old_title = str(parent_item.get("data", parent_item).get("title") or "").strip()
+        for att in parent_attachments:
+            att_key = att.get("key") or att.get("data", {}).get("key") or ""
+            att_data = att.get("data", {})
+            local_path = None
+            if att_data.get("linkMode") == "linked_file":
+                local_path = get_attachment_file_path(att)
+            elif att_key:
+                key_dir = resolve_local_storage_key_dir(att_key)
+                local_path = get_latest_pdf_path(key_dir) if key_dir else None
+            if not local_path or not os.path.exists(local_path):
+                continue
+            if catalog_cache is not None:
+                hit, (meta, source) = _get_cached_catalog_card(local_path, catalog_cache)
+            else:
+                hit, meta, source = False, None, ""
+            if not hit:
+                if not pdftotext_resolved:
+                    pdftotext_bin = shutil.which("pdftotext")
+                    pdftotext_resolved = True
+                if not pdfinfo_resolved:
+                    pdfinfo_bin = shutil.which("pdfinfo")
+                    pdfinfo_resolved = True
+                meta, source = extract_catalog_card_metadata_from_pdf(
+                    local_path,
+                    pdftotext_bin=pdftotext_bin,
+                    pdfinfo_bin=pdfinfo_bin,
+                    catalog_cache=catalog_cache,
+                )
+            if meta:
+                plans.append(
+                    {
+                        "parent_key": parent_key,
+                        "attachment_key": att_key,
+                        "old_title": old_title,
+                        "new_title": meta.get("title") or old_title,
+                        "itemType": meta.get("itemType") or "book",
+                        "source": source,
+                        "metadata": meta,
+                    }
+                )
+                break
+    return plans
+
+
+def enrich_fallback_parents_from_catalog_card(
+    zot: zotero.Zotero | None,
+    attachments: list[dict],
+    parent_items_by_key: dict[str, dict],
+    stats: dict,
+    *,
+    apply: bool = True,
+    dismissed_parent_keys: Iterable[str] = (),
+    catalog_cache: dict[str, dict] | None = None,
+    catalog_cache_path: str | None = None,
+) -> list[dict]:
+    """Enrich unenriched fallback parents using ficha catalográfica (all types) or journal-issue ISSN."""
+    stats.setdefault("enriched_catalog_card_items", 0)
+    cache_before = dict(catalog_cache) if catalog_cache is not None else None
+    planned = plan_catalog_card_enrichments(
+        attachments,
+        parent_items_by_key,
+        dismissed_parent_keys=dismissed_parent_keys,
+        catalog_cache=catalog_cache,
+    )
+    if catalog_cache is not None and catalog_cache != cache_before:
+        save_catalog_card_cache(catalog_cache, path=catalog_cache_path)
+    if not planned or not apply or zot is None:
+        return planned
+
+    pending: list[dict] = []
+    for entry in planned:
+        parent_key = entry["parent_key"]
+        parent_item = parent_items_by_key.get(parent_key)
+        if not parent_item:
+            continue
+        payload = apply_catalog_metadata_to_item_data(
+            parent_item.get("data", parent_item),
+            entry["metadata"],
+        )
+        pending.append(
+            {
+                "key": parent_key,
+                "payload": payload,
+                "plan_entry": entry,
+                "parent_item": parent_item,
+            }
+        )
+    if not pending:
+        return []
+
+    def _rebuild_catalog_on_conflict(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
+        fresh_data = dict(fresh_item.get("data") or fresh_item)
+        if fresh_data.get("deleted") or not is_fallback_unenriched_parent(fresh_item):
+            return False
+        return apply_catalog_metadata_to_item_data(fresh_data, batch_entry["plan_entry"]["metadata"])
+
+    batch_result = update_zotero_items_batch(
+        zot,
+        pending,
+        rebuild_on_conflict=_rebuild_catalog_on_conflict,
+    )
+    applied: list[dict] = []
+    for item_entry in pending:
+        parent_key = item_entry["key"]
+        plan_entry = item_entry["plan_entry"]
+        parent_item = item_entry["parent_item"]
+        confirmed_info = batch_result["confirmed"].get(parent_key)
+        if confirmed_info is None:
+            exc = batch_result["failed"].get(parent_key)
+            logging.warning("[FICHA-CAT] Falha ao enriquecer %s: %s", parent_key, exc)
+            continue
+        updated_data = dict(confirmed_info["data"])
+        if confirmed_info["version"] is not None:
+            updated_data["version"] = confirmed_info["version"]
+            if "version" in parent_item:
+                parent_item["version"] = confirmed_info["version"]
+        parent_item["data"] = updated_data
+        stats["enriched_catalog_card_items"] += 1
+        applied.append(plan_entry)
+        logging.info(
+            "[FICHA-CAT] Metadados preenchidos em %s (%s/%s): '%s' -> '%s'.",
+            parent_key,
+            plan_entry["source"],
+            plan_entry["itemType"],
+            plan_entry["old_title"],
+            plan_entry["new_title"],
+        )
+    return applied
+
+
 def _item_has_tag(item: dict | None, tag_name: str) -> bool:
     if not item or not tag_name:
         return False
     tags = item.get('data', item).get('tags') or []
     return any(isinstance(tag, dict) and tag.get('tag') == tag_name for tag in tags)
+
+
+def _make_tag_conflict_rebuilder(
+    tag_name: str,
+    *,
+    remove: bool = False,
+) -> Callable[[dict, dict], dict | None | bool]:
+    def _rebuild(_batch_entry: dict, fresh_item: dict) -> dict | None | bool:
+        fresh_data = dict(fresh_item.get("data") or fresh_item)
+        if fresh_data.get("deleted"):
+            return False
+        fresh_tags = list(fresh_data.get("tags") or [])
+        if remove:
+            kept = [
+                tag for tag in fresh_tags
+                if not (isinstance(tag, dict) and tag.get("tag") == tag_name)
+            ]
+            if len(kept) == len(fresh_tags):
+                return None
+            fresh_data["tags"] = kept
+            return fresh_data
+        if any(isinstance(tag, dict) and tag.get("tag") == tag_name for tag in fresh_tags):
+            return None
+        fresh_tags.append({"tag": tag_name})
+        fresh_data["tags"] = fresh_tags
+        return fresh_data
+
+    return _rebuild
+
+
+def _propagate_confirmed_version(item: dict, target_data: dict, confirmed_version: object) -> None:
+    if confirmed_version is not None:
+        target_data["version"] = confirmed_version
+        if "version" in item:
+            item["version"] = confirmed_version
 
 
 def _apply_single_item_tag(zot: zotero.Zotero | None, parent_item: dict, tag_name: str) -> bool:
@@ -3020,18 +4424,11 @@ def sync_title_review_tags(
         )
 
     if pending_add:
-        def _rebuild_add_tag(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
-            fresh_data = dict(fresh_item.get("data") or fresh_item)
-            if fresh_data.get("deleted"):
-                return False
-            fresh_tags = list(fresh_data.get("tags") or [])
-            if any(isinstance(t, dict) and t.get("tag") == tag_name for t in fresh_tags):
-                return None
-            fresh_tags.append({"tag": tag_name})
-            fresh_data["tags"] = fresh_tags
-            return fresh_data
-
-        add_result = update_zotero_items_batch(zot, pending_add, rebuild_on_conflict=_rebuild_add_tag)
+        add_result = update_zotero_items_batch(
+            zot,
+            pending_add,
+            rebuild_on_conflict=_make_tag_conflict_rebuilder(tag_name),
+        )
         for item_entry in pending_add:
             parent_key = item_entry["key"]
             confirmed_info = add_result["confirmed"].get(parent_key)
@@ -3040,10 +4437,7 @@ def sync_title_review_tags(
                 logging.warning("[TITULO-REVISAO] Falha ao aplicar tag em %s: %s", parent_key, exc)
                 continue
             updated_data = dict(confirmed_info["data"])
-            if confirmed_info["version"] is not None:
-                updated_data["version"] = confirmed_info["version"]
-                if "version" in item_entry["parent_item"]:
-                    item_entry["parent_item"]["version"] = confirmed_info["version"]
+            _propagate_confirmed_version(item_entry["parent_item"], updated_data, confirmed_info["version"])
             item_entry["parent_item"]['data'] = updated_data
             state["tagged"][parent_key] = item_entry["norm_title"]
             state["dismissed"].pop(parent_key, None)
@@ -3070,21 +4464,11 @@ def sync_title_review_tags(
         )
 
     if pending_remove:
-        def _rebuild_remove_tag(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
-            fresh_data = dict(fresh_item.get("data") or fresh_item)
-            if fresh_data.get("deleted"):
-                return False
-            fresh_tags = list(fresh_data.get("tags") or [])
-            kept = [
-                tag for tag in fresh_tags
-                if not (isinstance(tag, dict) and tag.get("tag") == tag_name)
-            ]
-            if len(kept) == len(fresh_tags):
-                return None
-            fresh_data["tags"] = kept
-            return fresh_data
-
-        remove_result = update_zotero_items_batch(zot, pending_remove, rebuild_on_conflict=_rebuild_remove_tag)
+        remove_result = update_zotero_items_batch(
+            zot,
+            pending_remove,
+            rebuild_on_conflict=_make_tag_conflict_rebuilder(tag_name, remove=True),
+        )
         for item_entry in pending_remove:
             parent_key = item_entry["key"]
             confirmed_info = remove_result["confirmed"].get(parent_key)
@@ -3093,10 +4477,7 @@ def sync_title_review_tags(
                 logging.warning("[TITULO-REVISAO] Falha ao remover tag obsoleta em %s: %s", parent_key, exc)
                 continue
             updated_data = dict(confirmed_info["data"])
-            if confirmed_info["version"] is not None:
-                updated_data["version"] = confirmed_info["version"]
-                if "version" in item_entry["parent_item"]:
-                    item_entry["parent_item"]["version"] = confirmed_info["version"]
+            _propagate_confirmed_version(item_entry["parent_item"], updated_data, confirmed_info["version"])
             item_entry["parent_item"]['data'] = updated_data
             state["tagged"].pop(parent_key, None)
             state["dismissed"].pop(parent_key, None)
@@ -3942,24 +5323,10 @@ def clear_stale_review_duplicate_tags(
     if not pending:
         return
 
-    def _rebuild_tags_on_conflict(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
-        fresh_data = dict(fresh_item.get("data") or fresh_item)
-        if fresh_data.get("deleted"):
-            return False
-        fresh_tags = list(fresh_data.get("tags") or [])
-        kept = [
-            tag for tag in fresh_tags
-            if not (isinstance(tag, dict) and tag.get("tag") == tag_name)
-        ]
-        if len(kept) == len(fresh_tags):
-            return None
-        fresh_data["tags"] = kept
-        return fresh_data
-
     batch_result = update_zotero_items_batch(
         zot,
         pending,
-        rebuild_on_conflict=_rebuild_tags_on_conflict,
+        rebuild_on_conflict=_make_tag_conflict_rebuilder(tag_name, remove=True),
     )
 
     for item_entry in pending:
@@ -3973,10 +5340,7 @@ def clear_stale_review_duplicate_tags(
         if item_obj is not None and mutate_items:
             target_data = item_obj.setdefault("data", {})
             target_data["tags"] = list(confirmed_info["data"].get("tags", item_entry["kept_tags"]))
-            if confirmed_info["version"] is not None:
-                target_data["version"] = confirmed_info["version"]
-                if "version" in item_obj:
-                    item_obj["version"] = confirmed_info["version"]
+            _propagate_confirmed_version(item_obj, target_data, confirmed_info["version"])
         stats['review_tags_removed'] += 1
         logging.info("[TAG] Item %s deixou de bater como duplicado; tag '%s' removida.", item_key, tag_name)
 
@@ -6028,10 +7392,34 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
 
 
 _ENV_API_KEY_DISALLOWED_RE = re.compile(r'[\s\x00-\x1f\x7f$`"\'\\;&|<>(){}\[\]*?~!#]')
+_ENV_MOUNT_UNIT_ALLOWED_RE = re.compile(r"^[A-Za-z0-9@._:-]+$")
 
 
 def _sanitize_env_value(value: str) -> str:
     return value.replace("\r", "").replace("\n", "").strip()
+
+
+def _validate_mount_unit(mount_unit: str) -> str:
+    """Validate an optional systemd unit name for ZOTERO_MOUNT_UNIT."""
+    if "\r" in mount_unit or "\n" in mount_unit:
+        raise ValueError("Invalid ZOTERO_MOUNT_UNIT: must not contain newlines.")
+    clean = _sanitize_env_value(mount_unit)
+    if clean and not _ENV_MOUNT_UNIT_ALLOWED_RE.fullmatch(clean):
+        raise ValueError(
+            "Invalid ZOTERO_MOUNT_UNIT: must be a valid systemd unit name "
+            "(letters, digits, @, ., _, :, -)."
+        )
+    return clean
+
+
+def _escape_env_quoted_value(value: str) -> str:
+    return (
+        _sanitize_env_value(value)
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+    )
 
 
 def write_zotero_env_file(
@@ -6040,66 +7428,115 @@ def write_zotero_env_file(
     api_key: str,
     target_folder: str,
     library_type: str = "user",
+    *,
+    mount_unit: str | None = None,
+    storage_dir: str | None = None,
+    profile_root: str | None = None,
+    preserve_existing: bool = True,
 ) -> Path:
-    """Escreve o arquivo zotero_sync.env com permissões restritas (0o700 dir / 0o600 arquivo)."""
+    """Write zotero_sync.env with restricted permissions (0o700 dir / 0o600 file).
+
+    Preserves unrelated user-added keys and comments when updating an existing file.
+    """
     if "\r" in library_id or "\n" in library_id:
-        raise ValueError("ZOTERO_LIBRARY_ID inválido: deve conter apenas dígitos.")
+        raise ValueError("Invalid ZOTERO_LIBRARY_ID: must contain digits only.")
     clean_lib_id = _sanitize_env_value(library_id)
     if not re.fullmatch(r"[0-9]+", clean_lib_id):
-        raise ValueError("ZOTERO_LIBRARY_ID inválido: deve conter apenas dígitos.")
+        raise ValueError("Invalid ZOTERO_LIBRARY_ID: must contain digits only.")
 
     if "\r" in library_type or "\n" in library_type:
-        raise ValueError("ZOTERO_LIBRARY_TYPE inválido: deve ser 'user' ou 'group'.")
+        raise ValueError("Invalid ZOTERO_LIBRARY_TYPE: must be 'user' or 'group'.")
     clean_lib_type = _sanitize_env_value(library_type) or "user"
     if clean_lib_type not in {"user", "group"}:
-        raise ValueError("ZOTERO_LIBRARY_TYPE inválido: deve ser 'user' ou 'group'.")
+        raise ValueError("Invalid ZOTERO_LIBRARY_TYPE: must be 'user' or 'group'.")
 
     if "\r" in api_key or "\n" in api_key:
         raise ValueError(
-            "ZOTERO_API_KEY inválida: não pode conter quebras de linha, espaços ou metacaracteres de shell."
+            "Invalid ZOTERO_API_KEY: must not contain newlines, spaces, or shell metacharacters."
         )
     clean_api_key = _sanitize_env_value(api_key)
     if not clean_api_key or _ENV_API_KEY_DISALLOWED_RE.search(clean_api_key):
         raise ValueError(
-            "ZOTERO_API_KEY inválida: não pode conter espaços ou metacaracteres de shell."
+            "Invalid ZOTERO_API_KEY: must not contain spaces or shell metacharacters."
         )
 
-    clean_target = (
-        _sanitize_env_value(target_folder)
-        .replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("$", "\\$")
-        .replace("`", "\\`")
-    )
+    clean_mount_unit: str | None = None
+    if mount_unit is not None:
+        clean_mount_unit = _validate_mount_unit(mount_unit)
 
-    env_content = (
-        f"ZOTERO_LIBRARY_ID={clean_lib_id}\n"
-        f"ZOTERO_LIBRARY_TYPE={clean_lib_type}\n"
-        f"ZOTERO_API_KEY={clean_api_key}\n"
-        f'ZOTERO_SYNC_TARGET_FOLDER="{clean_target}"\n'
-    )
+    clean_target = _escape_env_quoted_value(target_folder)
+
+    updates: dict[str, str] = {
+        "ZOTERO_LIBRARY_ID": clean_lib_id,
+        "ZOTERO_LIBRARY_TYPE": clean_lib_type,
+        "ZOTERO_API_KEY": clean_api_key,
+        "ZOTERO_SYNC_TARGET_FOLDER": f'"{clean_target}"',
+    }
+    if clean_mount_unit is not None:
+        updates["ZOTERO_MOUNT_UNIT"] = clean_mount_unit
+    elif not (preserve_existing and env_file.is_file()):
+        updates["ZOTERO_MOUNT_UNIT"] = ""
+
+    if storage_dir is not None:
+        clean_storage = _sanitize_env_value(storage_dir)
+        updates["ZOTERO_STORAGE_DIR"] = (
+            f'"{_escape_env_quoted_value(clean_storage)}"' if clean_storage else ""
+        )
+    if profile_root is not None:
+        clean_profile = _sanitize_env_value(profile_root)
+        updates["ZOTERO_PROFILE_ROOT"] = (
+            f'"{_escape_env_quoted_value(clean_profile)}"' if clean_profile else ""
+        )
+
+    output_lines: list[str] = []
+    seen_keys: set[str] = set()
+    if preserve_existing and env_file.is_file():
+        try:
+            existing_lines = env_file.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            existing_lines = []
+        for raw_line in existing_lines:
+            stripped = raw_line.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                key, _, _ = stripped.partition("=")
+                key = key.strip()
+                if key in updates:
+                    if key not in seen_keys:
+                        output_lines.append(f"{key}={updates[key]}")
+                        seen_keys.add(key)
+                    continue
+                if key == "ZOTERO_MOUNT_UNIT":
+                    seen_keys.add(key)
+            output_lines.append(raw_line)
+
+    for key, formatted_val in updates.items():
+        if key not in seen_keys:
+            output_lines.append(f"{key}={formatted_val}")
+            seen_keys.add(key)
+
+    env_content = "\n".join(output_lines) + "\n"
     write_secret_env_file(env_file, env_content, restrict_parent_dir=True)
     return env_file
 
 
 def _is_interactive_stdin() -> bool:
-    """Retorna True quando sys.stdin é um TTY interativo."""
+    """Return True when sys.stdin is an interactive TTY."""
     return sys.stdin is not None and bool(getattr(sys.stdin, "isatty", lambda: False)())
 
 
 def _redact_secret(text: str, secret: str) -> str:
-    """Remove qualquer ocorrência literal do segredo antes de exibir mensagens de erro."""
+    """Remove any literal occurrence of the secret before displaying error messages."""
     if secret and secret in text:
         return text.replace(secret, "***")
     return text
 
 
 def _prompt_yes_no(prompt: str, *, default: bool = False) -> bool:
-    """Solicita confirmação sim/não no terminal."""
+    """Prompt for a yes/no confirmation in the terminal."""
     answer = _sanitize_env_value(input(prompt)).lower()
     if not answer:
         return default
-    return answer in ("s", "sim", "y", "yes")
+    return answer in ("y", "yes", "s", "sim")
 
 
 def _resolve_config_env_values(
@@ -6107,12 +7544,12 @@ def _resolve_config_env_values(
     home_dir: Path | None = None,
     cwd: Path | None = None,
 ) -> tuple[dict[str, str], Path | None]:
-    """Resolve variáveis de configuração usando a mesma precedência de load_config().
+    """Resolve configuration variables using the same precedence as load_config().
 
-    Precedência (sem mutar os.environ):
-    1. Se ZOTERO_ENV_FILE estiver definido, ele sobrescreve valores do ambiente.
-    2. Caso contrário, ~/.config/zotero_sync_webdav/zotero_sync.env sobrescreve o ambiente,
-       e o .env local do projeto preenche apenas chaves ainda ausentes.
+    Precedence (without mutating os.environ):
+    1. If ZOTERO_ENV_FILE is set, it overrides environment values.
+    2. Otherwise, ~/.config/zotero_sync_webdav/zotero_sync.env overrides environment values,
+       and the project-local .env fills only keys that are still missing.
     """
     home = Path(home_dir) if home_dir is not None else Path.home()
     working_dir = Path(cwd) if cwd is not None else Path.cwd()
@@ -6124,6 +7561,9 @@ def _resolve_config_env_values(
         "ZOTERO_LIBRARY_TYPE",
         "ZOTERO_API_KEY",
         "ZOTERO_SYNC_TARGET_FOLDER",
+        "ZOTERO_MOUNT_UNIT",
+        "ZOTERO_STORAGE_DIR",
+        "ZOTERO_PROFILE_ROOT",
     )
     values: dict[str, str] = {}
     for key in env_keys:
@@ -6173,12 +7613,12 @@ def _validate_zotero_credentials(
     library_type: str,
     api_key: str,
 ) -> tuple[bool, str]:
-    """Valida credenciais via pyzotero.zotero.Zotero.key_info() sem expor a chave."""
+    """Validate credentials via pyzotero.zotero.Zotero.key_info() without exposing the key."""
     clean_lib_id = _sanitize_env_value(library_id)
     clean_lib_type = _sanitize_env_value(library_type) or "user"
     clean_api_key = _sanitize_env_value(api_key)
     if not clean_lib_id or not clean_api_key:
-        return False, "ZOTERO_LIBRARY_ID ou ZOTERO_API_KEY vazios"
+        return False, "ZOTERO_LIBRARY_ID or ZOTERO_API_KEY is empty"
     try:
         from pyzotero import zotero as _z
 
@@ -6197,12 +7637,14 @@ def _validate_zotero_credentials(
 def _prompt_and_validate_bootstrap_credentials(
     *,
     env_file: Path,
-    default_target_folder: str,
+    default_target_folder: str = "",
     default_library_type: str = "user",
+    existing_values: dict[str, str] | None = None,
     can_validate_api: bool = True,
 ) -> tuple[bool, bool, dict[str, str]]:
-    """Prompt for, validate via Zotero API, and save credentials to env_file with inline retry.
+    """Prompt for, validate via Zotero API, and save settings to env_file with inline retry.
 
+    Pre-fills existing values as defaults so pressing Enter keeps unchanged fields.
     Returns (saved_ok, api_validated, saved_values).
     """
     if not _is_interactive_stdin():
@@ -6215,26 +7657,67 @@ def _prompt_and_validate_bootstrap_credentials(
         print(i18n.t("bootstrap.creds.pyzotero_missing"))
         return False, False, {}
 
-    clean_lib_type = _sanitize_env_value(default_library_type) or "user"
+    existing = existing_values or {}
+    default_lib_id = _sanitize_env_value(existing.get("ZOTERO_LIBRARY_ID", ""))
+    default_api_key = _sanitize_env_value(existing.get("ZOTERO_API_KEY", ""))
+    default_target = _sanitize_env_value(
+        default_target_folder or existing.get("ZOTERO_SYNC_TARGET_FOLDER", "")
+    )
+    default_mount_unit = _sanitize_env_value(existing.get("ZOTERO_MOUNT_UNIT", ""))
+    clean_lib_type = _sanitize_env_value(
+        existing.get("ZOTERO_LIBRARY_TYPE", default_library_type)
+    ) or "user"
+
     while True:
         try:
-            lib_id = _sanitize_env_value(input(i18n.t("bootstrap.creds.lib_id_prompt")))
+            lib_prompt = (
+                i18n.t("bootstrap.creds.lib_id_prompt_default", default=default_lib_id)
+                if default_lib_id
+                else i18n.t("bootstrap.creds.lib_id_prompt")
+            )
+            entered_lib_id = _sanitize_env_value(input(lib_prompt))
+            lib_id = entered_lib_id or default_lib_id
             if not lib_id:
                 print(i18n.t("bootstrap.creds.lib_id_required"))
                 if not _prompt_yes_no(i18n.t("bootstrap.creds.retry_prompt"), default=False):
                     return False, False, {}
                 continue
 
-            api_key = _sanitize_env_value(_prompt_secret(i18n.t("bootstrap.creds.api_key_prompt")))
+            api_prompt = (
+                i18n.t("bootstrap.creds.api_key_prompt_default")
+                if default_api_key
+                else i18n.t("bootstrap.creds.api_key_prompt")
+            )
+            entered_api_key = _sanitize_env_value(_prompt_secret(api_prompt))
+            api_key = entered_api_key or default_api_key
             if not api_key:
                 print(i18n.t("bootstrap.creds.api_key_required"))
                 if not _prompt_yes_no(i18n.t("bootstrap.creds.retry_prompt"), default=False):
                     return False, False, {}
                 continue
 
-            target = _sanitize_env_value(
-                input(i18n.t("bootstrap.creds.target_prompt", default=default_target_folder))
-            ) or default_target_folder
+            target_prompt = (
+                i18n.t("bootstrap.creds.target_prompt_default", default=default_target)
+                if default_target
+                else i18n.t("bootstrap.creds.target_prompt")
+            )
+            entered_target = _sanitize_env_value(input(target_prompt))
+            target = entered_target or default_target
+            if not target:
+                print(i18n.t("bootstrap.creds.target_required"))
+                if not _prompt_yes_no(i18n.t("bootstrap.creds.retry_prompt"), default=False):
+                    return False, False, {}
+                continue
+
+            mount_display = default_mount_unit or "none"
+            mount_prompt = i18n.t("bootstrap.creds.mount_prompt", default=mount_display)
+            entered_mount = _sanitize_env_value(input(mount_prompt))
+            if entered_mount.lower() in ("none", "-"):
+                mount_unit = ""
+            elif entered_mount:
+                mount_unit = entered_mount
+            else:
+                mount_unit = default_mount_unit
 
             ok, err_msg = _validate_zotero_credentials(lib_id, clean_lib_type, api_key)
             if ok:
@@ -6245,6 +7728,8 @@ def _prompt_and_validate_bootstrap_credentials(
                         api_key=api_key,
                         target_folder=target,
                         library_type=clean_lib_type,
+                        mount_unit=mount_unit,
+                        preserve_existing=True,
                     )
                 except ValueError as exc:
                     print(f"  ✗ {_redact_secret(str(exc), api_key)}")
@@ -6261,6 +7746,7 @@ def _prompt_and_validate_bootstrap_credentials(
                         "ZOTERO_LIBRARY_TYPE": clean_lib_type,
                         "ZOTERO_API_KEY": api_key,
                         "ZOTERO_SYNC_TARGET_FOLDER": target,
+                        "ZOTERO_MOUNT_UNIT": mount_unit,
                     },
                 )
 
@@ -6315,13 +7801,24 @@ def render_launcher_script(source_script: Path, python_bin: str) -> str:
     )
 
 
-def render_sync_service_unit(launcher_path: Path, bin_dir: Path) -> str:
-    """Gera o unit systemd zotero-sync.service aguardando rclone-google-drive.service."""
+def render_sync_service_unit(
+    launcher_path: Path,
+    bin_dir: Path,
+    mount_unit: str = "",
+) -> str:
+    """Render the zotero-sync.service user unit, wiring an optional mount unit when set."""
+    clean_mount = _validate_mount_unit(mount_unit) if mount_unit else ""
+    after_targets = (
+        f"network-online.target {clean_mount}" if clean_mount else "network-online.target"
+    )
+    wants_targets = (
+        f"network-online.target {clean_mount}" if clean_mount else "network-online.target"
+    )
     return (
         "[Unit]\n"
         "Description=Zotero WebDAV Sync (Python)\n"
-        "After=network-online.target rclone-google-drive.service\n"
-        "Wants=network-online.target rclone-google-drive.service\n"
+        f"After={after_targets}\n"
+        f"Wants={wants_targets}\n"
         "\n"
         "[Service]\n"
         "Type=oneshot\n"
@@ -6337,10 +7834,10 @@ def render_sync_service_unit(launcher_path: Path, bin_dir: Path) -> str:
 
 
 def render_sync_timer_unit() -> str:
-    """Gera o unit systemd zotero-sync.timer (execução a cada 2 horas)."""
+    """Render the zotero-sync.timer user unit (runs every 2 hours)."""
     return (
         "[Unit]\n"
-        "Description=Timer para Sincronização do Zotero a cada 2 horas\n"
+        "Description=Zotero Sync Timer (every 2 hours)\n"
         "\n"
         "[Timer]\n"
         "OnCalendar=*-*-* 0/2:00:00\n"
@@ -6353,10 +7850,10 @@ def render_sync_timer_unit() -> str:
 
 
 def render_watch_service_unit(launcher_path: Path, bin_dir: Path) -> str:
-    """Gera o unit systemd zotero-sync-watch.service."""
+    """Render the zotero-sync-watch.service user unit."""
     return (
         "[Unit]\n"
-        "Description=Watcher para abertura do Zotero\n"
+        "Description=Zotero Desktop open watcher\n"
         "After=graphical-session.target\n"
         "Wants=graphical-session.target\n"
         "\n"
@@ -6378,11 +7875,20 @@ def generate_autostart_units(
     home_dir: Path | None = None,
     source_script: Path | None = None,
     python_bin: str | None = None,
+    mount_unit: str | None = None,
 ) -> dict[str, Path]:
-    """Gera launcher e units systemd de usuário em Python puro, sem copiar o script principal."""
+    """Generate the launcher script and user systemd units without copying the main script."""
     home = Path(home_dir) if home_dir is not None else Path.home()
     resolved_script = Path(source_script).resolve() if source_script is not None else Path(__file__).resolve()
     resolved_python = python_bin or sys.executable or shutil.which("python3") or "python3"
+
+    if mount_unit is None:
+        env_file = home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+        resolved_mount_unit = _sanitize_env_value(
+            _parse_env_file_values(env_file).get("ZOTERO_MOUNT_UNIT", "")
+        )
+    else:
+        resolved_mount_unit = _sanitize_env_value(mount_unit)
 
     bin_dir = home / ".local" / "bin"
     systemd_dir = home / ".config" / "systemd" / "user"
@@ -6398,7 +7904,7 @@ def generate_autostart_units(
 
     sync_service_path = systemd_dir / "zotero-sync.service"
     sync_service_path.write_text(
-        render_sync_service_unit(launcher_path, bin_dir),
+        render_sync_service_unit(launcher_path, bin_dir, mount_unit=resolved_mount_unit),
         encoding="utf-8",
     )
 
@@ -6423,7 +7929,7 @@ def generate_autostart_units(
 
 
 def _query_systemd_user_unit(subcommand: str, unit: str) -> str:
-    """Consulta o estado de uma unidade systemd --user, retornando stdout limpo ou vazio."""
+    """Query a systemd --user unit state, returning stripped stdout or empty string."""
     try:
         result = subprocess.run(
             ["systemctl", "--user", subcommand, unit],
@@ -6436,6 +7942,50 @@ def _query_systemd_user_unit(subcommand: str, unit: str) -> str:
     return (result.stdout or "").strip()
 
 
+_SYSTEMD_UNAVAILABLE_HINTS = (
+    "failed to connect to bus",
+    "system has not been booted with systemd",
+    "no medium found",
+    "cannot connect to bus",
+    "dbus_session_bus_address",
+)
+
+
+def _is_systemd_unavailable_stderr(stderr_text: str) -> bool:
+    lowered = (stderr_text or "").lower()
+    return any(hint in lowered for hint in _SYSTEMD_UNAVAILABLE_HINTS)
+
+
+def _check_systemd_user_available() -> tuple[bool, str]:
+    """Return (available, reason) for systemd --user on the current host."""
+    if sys.platform != "linux":
+        return False, f"systemd --user is not available on {sys.platform}"
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "show-environment"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return False, "systemctl command not found"
+    if result.returncode != 0:
+        stderr = (getattr(result, "stderr", "") or "").strip()
+        if _is_systemd_unavailable_stderr(stderr):
+            return False, stderr or "systemd --user session is unavailable"
+        return False, stderr or f"systemctl --user exited with code {result.returncode}"
+    return True, ""
+
+
+def _print_manual_scheduling_guidance(script_path: Path) -> None:
+    """Print clear English instructions for manual or scheduled sync without systemd."""
+    print("  Manual and scheduled execution options:")
+    print(f"    - Run sync manually: python3 {script_path} sync")
+    print(f"    - Linux/macOS cron (every 2 hours): 0 */2 * * * python3 {script_path} sync")
+    print("    - macOS: create a LaunchAgent plist under ~/Library/LaunchAgents/")
+    print("    - Windows: schedule a task in Task Scheduler running python3 zotero_sync_webdav.py sync")
+
+
 def run_setup_autostart_mode(
     extra_args: list[str] | None = None,
     *,
@@ -6444,10 +7994,10 @@ def run_setup_autostart_mode(
     source_script: Path | None = None,
     python_bin: str | None = None,
 ) -> int:
-    """Configura launcher e unidades systemd de usuário em Python puro.
+    """Configure launcher and user systemd units in pure Python.
 
-    Retorna código de saída inteiro (0 em sucesso, != 0 em erro) sem lançar SystemExit,
-    permitindo chamada direta pelo `run_bootstrap` e pelo subcomando `setup-autostart`.
+    Returns an integer exit code (0 on success, != 0 on error) without raising SystemExit,
+    allowing direct invocation from `run_bootstrap` and the `setup-autostart` subcommand.
     """
     args_list = list(extra_args or [])
     unknown_args = [arg for arg in args_list if arg != "--dry-run"]
@@ -6472,9 +8022,9 @@ def run_setup_autostart_mode(
         return 1
 
     env_file = home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
-    default_drive_path = home / "Google Drive" / "zoterodb"
 
     existing_values = _parse_env_file_values(env_file)
+    mount_unit = _sanitize_env_value(existing_values.get("ZOTERO_MOUNT_UNIT", ""))
     if env_file.is_file():
         try:
             os.chmod(env_file.parent, 0o700)
@@ -6493,28 +8043,50 @@ def run_setup_autostart_mode(
         lib_type = _sanitize_env_value(resolved_values.get("ZOTERO_LIBRARY_TYPE", "user")) or "user"
         api_key = _sanitize_env_value(resolved_values.get("ZOTERO_API_KEY", ""))
         target_folder = _sanitize_env_value(resolved_values.get("ZOTERO_SYNC_TARGET_FOLDER", ""))
+        mount_unit = _sanitize_env_value(resolved_values.get("ZOTERO_MOUNT_UNIT", ""))
+        storage_dir = _sanitize_env_value(resolved_values.get("ZOTERO_STORAGE_DIR", ""))
+        profile_root = _sanitize_env_value(resolved_values.get("ZOTERO_PROFILE_ROOT", ""))
 
         needs_prompt = not lib_id or not api_key or not target_folder
         if needs_prompt and not _is_interactive_stdin():
-            if not lib_id or not api_key:
-                print(
-                    i18n.t("setup.error.non_interactive", env_file=env_file),
-                    file=sys.stderr,
+            missing_fields = [
+                name
+                for name, val in (
+                    ("ZOTERO_LIBRARY_ID", lib_id),
+                    ("ZOTERO_API_KEY", api_key),
+                    ("ZOTERO_SYNC_TARGET_FOLDER", target_folder),
                 )
-                return 1
-            if not target_folder:
-                target_folder = str(default_drive_path)
-        elif needs_prompt:
+                if not val
+            ]
+            print(
+                i18n.t("setup.error.non_interactive", fields=", ".join(missing_fields), env_file=env_file),
+                file=sys.stderr,
+            )
+            return 1
+        if needs_prompt:
             try:
                 if not lib_id:
                     lib_id = _sanitize_env_value(input(i18n.t("setup.prompt.lib_id")))
+                if not lib_id:
+                    print(i18n.t("setup.error.lib_id_required"), file=sys.stderr)
+                    return 1
                 if not api_key:
                     api_key = _sanitize_env_value(_prompt_secret(i18n.t("setup.prompt.api_key")))
+                if not api_key:
+                    print(i18n.t("setup.error.api_key_required"), file=sys.stderr)
+                    return 1
                 if not target_folder:
-                    entered_target = _sanitize_env_value(
-                        input(i18n.t("setup.prompt.target_folder", default=default_drive_path))
+                    target_folder = _sanitize_env_value(
+                        input(i18n.t("setup.prompt.target_folder"))
                     )
-                    target_folder = entered_target or str(default_drive_path)
+                if not target_folder:
+                    print(i18n.t("setup.error.target_required"), file=sys.stderr)
+                    return 1
+                if not mount_unit:
+                    entered_mount = _sanitize_env_value(
+                        input(i18n.t("setup.prompt.mount_unit"))
+                    )
+                    mount_unit = "" if entered_mount.lower() in ("none", "-") else entered_mount
             except (EOFError, KeyboardInterrupt):
                 print(i18n.t("setup.error.input_interrupted"), file=sys.stderr)
                 return 1
@@ -6525,6 +8097,9 @@ def run_setup_autostart_mode(
         if not api_key:
             print(i18n.t("setup.error.api_key_required"), file=sys.stderr)
             return 1
+        if not target_folder:
+            print(i18n.t("setup.error.target_required"), file=sys.stderr)
+            return 1
 
         if not dry_run:
             try:
@@ -6534,6 +8109,10 @@ def run_setup_autostart_mode(
                     api_key=api_key,
                     target_folder=target_folder,
                     library_type=lib_type,
+                    mount_unit=mount_unit,
+                    storage_dir=storage_dir or None,
+                    profile_root=profile_root or None,
+                    preserve_existing=True,
                 )
             except ValueError as exc:
                 print(i18n.t("setup.error.generic", error=exc), file=sys.stderr)
@@ -6544,10 +8123,19 @@ def run_setup_autostart_mode(
         return 0
 
     stage_desktop_recognizer_assets(home_dir=home)
+
+    if sys.platform != "linux":
+        print(
+            f"Skipping systemd installation: systemd --user is not available on {sys.platform}."
+        )
+        _print_manual_scheduling_guidance(resolved_script)
+        return 0
+
     generated = generate_autostart_units(
         home_dir=home,
         source_script=resolved_script,
         python_bin=python_bin,
+        mount_unit=mount_unit,
     )
 
     systemctl_commands = [
@@ -6556,13 +8144,19 @@ def run_setup_autostart_mode(
         ["systemctl", "--user", "enable", "--now", "zotero-sync.timer"],
         ["systemctl", "--user", "enable", "--now", "zotero-sync-watch.service"],
     ]
-    for cmd in systemctl_commands:
+    for idx, cmd in enumerate(systemctl_commands):
         try:
             res = subprocess.run(cmd, check=False)
         except FileNotFoundError:
-            print(i18n.t("setup.error.systemctl_missing"), file=sys.stderr)
-            return 1
+            print(i18n.t("setup.skip_systemd_missing_systemctl"))
+            _print_manual_scheduling_guidance(resolved_script)
+            return 0
         if res.returncode != 0:
+            stderr = (getattr(res, "stderr", "") or "").strip()
+            if idx == 0 and _is_systemd_unavailable_stderr(stderr):
+                print(i18n.t("setup.skip_systemd_unavailable"))
+                _print_manual_scheduling_guidance(resolved_script)
+                return 0
             print(i18n.t("setup.error.systemctl_failed", cmd=" ".join(cmd), code=res.returncode), file=sys.stderr)
             return res.returncode
 
@@ -8456,8 +10050,13 @@ def reconcile_post_recognition_institutional_title(
     parent_data = dict(parent_item.get('data', parent_item))
     previous_title = str(parent_data.get('title') or '').strip()
 
+    source_url = str(parent_data.get('url') or previous_title or '').strip() if bad_reason == "domain_or_url" else ""
     replacement_title = ""
-    if should_preserve_original_title_over_parent(parent_item, original_title):
+    if bad_reason == "pdf_title_prefix":
+        stripped = strip_pdf_title_prefix(previous_title)
+        if stripped and is_meaningful_original_title(stripped):
+            replacement_title = stripped
+    elif should_preserve_original_title_over_parent(parent_item, original_title):
         replacement_title = original_title
     elif attachment_key:
         if attachment_item is None:
@@ -8479,13 +10078,23 @@ def reconcile_post_recognition_institutional_title(
                     + ([previous_title] if previous_title else [])
                     + ([original_title] if original_title else [])
                 )
+                extract_kwargs: dict[str, Any] = {
+                    "rejected_titles": rejected_titles,
+                    "allow_pdf_metadata": (bad_reason != "section_heading"),
+                }
+                if extract_title_candidate_from_pdf is _EXTRACT_PDF_TITLE_IMPL:
+                    extract_kwargs["source_url"] = source_url
                 candidate, _source = extract_title_candidate_from_pdf(
                     local_path,
-                    rejected_titles=rejected_titles,
-                    allow_pdf_metadata=(bad_reason != "section_heading"),
+                    **extract_kwargs,
                 )
                 if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
                     replacement_title = candidate
+
+    if not replacement_title and source_url:
+        slug_candidate = extract_title_candidate_from_pdf_url(source_url)
+        if slug_candidate and should_preserve_original_title_over_parent(parent_item, slug_candidate):
+            replacement_title = slug_candidate
 
     if not replacement_title:
         reason = classify_bad_parent_title_reason(parent_item)
@@ -8640,11 +10249,14 @@ def _reconcile_post_recognition_titles_batch(
         original_title = Path(canonical_duplicate_filename(os.path.basename(original_filename))).stem.strip()
         parent_data = dict(parent_item.get('data', parent_item))
         previous_title = str(parent_data.get('title') or '').strip()
-        replacement_title = (
-            original_title
-            if should_preserve_original_title_over_parent(parent_item, original_title)
-            else ""
-        )
+        source_url = str(parent_data.get('url') or previous_title or '').strip() if bad_reason == "domain_or_url" else ""
+        if bad_reason == "pdf_title_prefix":
+            stripped = strip_pdf_title_prefix(previous_title)
+            replacement_title = stripped if stripped and is_meaningful_original_title(stripped) else ""
+        elif should_preserve_original_title_over_parent(parent_item, original_title):
+            replacement_title = original_title
+        else:
+            replacement_title = ""
         bad_entries.append(
             {
                 "attachment_key": entry["attachment_key"],
@@ -8654,6 +10266,7 @@ def _reconcile_post_recognition_titles_batch(
                 "parent_item": parent_item,
                 "bad_reason": bad_reason,
                 "previous_title": previous_title,
+                "source_url": source_url,
                 "replacement_title": replacement_title,
             }
         )
@@ -8692,13 +10305,23 @@ def _reconcile_post_recognition_titles_batch(
                     + ([entry["previous_title"]] if entry["previous_title"] else [])
                     + ([entry["original_title"]] if entry["original_title"] else [])
                 )
+                extract_kwargs: dict[str, Any] = {
+                    "rejected_titles": rejected_titles,
+                    "allow_pdf_metadata": (entry["bad_reason"] != "section_heading"),
+                }
+                if extract_title_candidate_from_pdf is _EXTRACT_PDF_TITLE_IMPL:
+                    extract_kwargs["source_url"] = entry["source_url"]
                 candidate, _source = extract_title_candidate_from_pdf(
                     local_path,
-                    rejected_titles=rejected_titles,
-                    allow_pdf_metadata=(entry["bad_reason"] != "section_heading"),
+                    **extract_kwargs,
                 )
                 if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
                     replacement_title = candidate
+
+        if not replacement_title and entry.get("source_url"):
+            slug_candidate = extract_title_candidate_from_pdf_url(entry["source_url"])
+            if slug_candidate and should_preserve_original_title_over_parent(parent_item, slug_candidate):
+                replacement_title = slug_candidate
 
         if replacement_title:
             parent_data = dict(parent_item.get('data', parent_item))
@@ -8849,6 +10472,65 @@ def _reconcile_post_recognition_titles_batch(
     return len(confirmed_repairs)
 
 
+def _enrich_fallback_parents_from_catalog_card_batch(
+    zot: zotero.Zotero,
+    fallback_entries: list[dict],
+) -> int:
+    """Enriquece pais fallback recém-criados usando ficha catalográfica ou ISSN de edição de revista."""
+    if not fallback_entries:
+        return 0
+    parent_items_by_key = _fetch_zotero_items_by_keys(
+        zot,
+        (entry["parent_key"] for entry in fallback_entries),
+        log_prefix="[FICHA-CAT]",
+        item_label="item pai fallback",
+    )
+    attachment_items_by_key = _fetch_zotero_items_by_keys(
+        zot,
+        (entry["attachment_key"] for entry in fallback_entries if entry.get("attachment_key")),
+        log_prefix="[FICHA-CAT]",
+        item_label="anexo fallback",
+    )
+    attachments = list(attachment_items_by_key.values())
+    if not attachments:
+        return 0
+    stats: dict = {}
+    catalog_cache = load_catalog_card_cache()
+    applied = enrich_fallback_parents_from_catalog_card(
+        zot,
+        attachments,
+        parent_items_by_key,
+        stats,
+        apply=True,
+        catalog_cache=catalog_cache,
+    )
+    if not applied:
+        return 0
+    rename_candidates: list[dict] = []
+    for entry in applied:
+        att_key = entry.get("attachment_key") or ""
+        parent_key = entry["parent_key"]
+        att_item = attachment_items_by_key.get(att_key)
+        parent_item = parent_items_by_key.get(parent_key)
+        if not att_item or not parent_item:
+            continue
+        desired_name = canonical_parent_pdf_filename(parent_item)
+        current_name = os.path.basename(get_filename_from_item(att_item) or "")
+        if desired_name and current_name != desired_name:
+            rename_candidates.append(
+                {
+                    "key": att_key,
+                    "parent_key": parent_key,
+                    "item": att_item,
+                    "current_name": current_name,
+                    "desired_name": desired_name,
+                }
+            )
+    if rename_candidates:
+        _flush_attachment_filename_renames_batch(zot, rename_candidates)
+    return len(applied)
+
+
 def recognize_standalone_pdf_attachments(
     attachments: list[dict],
     stats: dict,
@@ -8893,14 +10575,16 @@ def recognize_standalone_pdf_attachments(
     restored_count = 0
     if zot is not None:
         recognized_entries: list[dict] = []
+        fallback_entries: list[dict] = []
         for created in payload.get("createdParents") or []:
-            if not isinstance(created, dict) or created.get("source") != "recognized":
+            if not isinstance(created, dict):
                 continue
+            source = created.get("source")
             att_key = str(created.get("attachmentKey") or "").strip()
             par_key = str(created.get("parentKey") or "").strip()
             par_title = str(created.get("parentTitle") or "").strip()
             orig_name = original_name_by_key.get(att_key, "")
-            if att_key and par_key and orig_name:
+            if source == "recognized" and att_key and par_key and orig_name:
                 recognized_entries.append(
                     {
                         "attachment_key": att_key,
@@ -8909,8 +10593,17 @@ def recognize_standalone_pdf_attachments(
                         "recognized_parent_title": par_title,
                     }
                 )
+            elif source == "fallback" and att_key and par_key:
+                fallback_entries.append(
+                    {
+                        "attachment_key": att_key,
+                        "parent_key": par_key,
+                    }
+                )
         if recognized_entries:
             restored_count = _reconcile_post_recognition_titles_batch(zot, recognized_entries)
+        if fallback_entries:
+            restored_count += _enrich_fallback_parents_from_catalog_card_batch(zot, fallback_entries)
 
     processed = int(payload.get("processed", 0) or 0)
     skipped = int(payload.get("skipped", 0) or 0)
@@ -8927,6 +10620,215 @@ def recognize_standalone_pdf_attachments(
         restored_count,
     )
     return processed > 0 or fallback_parents > 0 or restored_count > 0
+
+
+def is_rerecognizable_fallback_parent(
+    parent_item: dict | None,
+    parent_attachments: list[dict] | None = None,
+) -> bool:
+    """Return True when parent_item is a bare fallback document eligible for post-OCR re-recognition."""
+    if not parent_item:
+        return False
+    data = parent_item.get('data', parent_item)
+    if str(data.get('itemType') or '').strip() != 'document':
+        return False
+    if has_strong_bibliographic_metadata(parent_item):
+        return False
+    if data.get('creators'):
+        return False
+    if str(data.get('date') or '').strip():
+        return False
+    if parent_attachments is not None and len(parent_attachments) != 1:
+        return False
+    return True
+
+
+def re_evaluate_updated_content_metadata(
+    zot: zotero.Zotero,
+    updated_attachment_keys: Sequence[str],
+    all_attachments: list[dict],
+    parent_items_by_key: dict[str, dict],
+    stats: dict,
+    *,
+    dismissed_parent_keys: Iterable[str] = (),
+    drive_info_by_att_key: dict[str, tuple[str, str]] | None = None,
+    drive_scan: Any = None,
+    pdf_title_cache: dict[str, dict] | None = None,
+    catalog_card_cache: dict[str, dict] | None = None,
+) -> bool:
+    """Re-evaluate metadata for PDF attachments whose file content changed (e.g. after OCR)."""
+    unique_keys: list[str] = []
+    seen_keys: set[str] = set()
+    for raw_key in updated_attachment_keys:
+        key = str(raw_key or "").strip()
+        if key and key not in seen_keys:
+            seen_keys.add(key)
+            unique_keys.append(key)
+    if not unique_keys:
+        return False
+
+    att_by_key = build_item_by_key(all_attachments)
+    atts_by_parent: dict[str, list[dict]] = {}
+    for att in all_attachments:
+        pkey = att.get('data', {}).get('parentItem')
+        if pkey:
+            atts_by_parent.setdefault(pkey, []).append(att)
+
+    working_parents = dict(parent_items_by_key)
+    changed = False
+
+    # Phase 1: Desktop plugin re-recognition for bare fallback document parents (non-fatal if closed).
+    rerec_keys: list[str] = []
+    original_name_by_key: dict[str, str] = {}
+    for att_key in unique_keys:
+        att = att_by_key.get(att_key)
+        if not att or not attachment_is_pdf(att):
+            continue
+        att_data = att.get('data', {})
+        parent_key = str(att_data.get('parentItem') or '').strip()
+        if not parent_key:
+            continue
+        parent_item = working_parents.get(parent_key)
+        if is_rerecognizable_fallback_parent(parent_item, atts_by_parent.get(parent_key, [])):
+            rerec_keys.append(att_key)
+            orig_name = os.path.basename(get_filename_from_item(att) or att_data.get('title') or '')
+            if orig_name:
+                original_name_by_key[att_key] = orig_name
+
+    if rerec_keys and ensure_desktop_recognizer_available(stats):
+        status, payload = request_local_json(
+            ZOTERO_DESKTOP_RECOGNIZER_RECOGNIZE_URL,
+            payload={"itemKeys": rerec_keys, "reRecognize": True},
+            timeout_seconds=ZOTERO_DESKTOP_RECOGNIZE_TIMEOUT_SECONDS,
+        )
+        if status == 200 and isinstance(payload, dict):
+            rerecognized_entries: list[dict] = []
+            affected_att_keys: list[str] = []
+            affected_parent_keys: list[str] = []
+            for created in payload.get("createdParents") or []:
+                if not isinstance(created, dict) or created.get("source") != "rerecognized":
+                    continue
+                att_key = str(created.get("attachmentKey") or "").strip()
+                par_key = str(created.get("parentKey") or "").strip()
+                par_title = str(created.get("parentTitle") or "").strip()
+                if not att_key or not par_key:
+                    continue
+                affected_att_keys.append(att_key)
+                affected_parent_keys.append(par_key)
+                orig_name = original_name_by_key.get(att_key, "")
+                if orig_name:
+                    rerecognized_entries.append(
+                        {
+                            "attachment_key": att_key,
+                            "parent_key": par_key,
+                            "original_filename": orig_name,
+                            "recognized_parent_title": par_title,
+                        }
+                    )
+            if rerecognized_entries:
+                _reconcile_post_recognition_titles_batch(zot, rerecognized_entries)
+            if affected_att_keys:
+                refreshed_atts = _fetch_zotero_items_by_keys(
+                    zot,
+                    affected_att_keys,
+                    log_prefix="[OCR-META]",
+                    item_label="anexo",
+                )
+                att_by_key.update(refreshed_atts)
+            if affected_parent_keys:
+                refreshed_parents = _fetch_zotero_items_by_keys(
+                    zot,
+                    affected_parent_keys,
+                    log_prefix="[OCR-META]",
+                    item_label="item pai",
+                )
+                working_parents.update(refreshed_parents)
+                parent_items_by_key.update(refreshed_parents)
+            if affected_att_keys or affected_parent_keys:
+                changed = True
+                logging.info(
+                    "[OCR-META] Re-reconhecimento desktop concluído para %d PDF(s) atualizado(s).",
+                    len(affected_att_keys or affected_parent_keys),
+                )
+        else:
+            logging.warning("[OCR-META] Falha ao acionar re-reconhecimento desktop: %s", payload)
+
+    # Phase 2: Python-side title repair + catalog card / ISSN enrichment (works even when Desktop is closed).
+    target_attachments: list[dict] = []
+    target_parents: dict[str, dict] = {}
+    for att_key in unique_keys:
+        att = att_by_key.get(att_key)
+        if not att or not attachment_is_pdf(att):
+            continue
+        target_attachments.append(att)
+        parent_key = str(att.get('data', {}).get('parentItem') or '').strip()
+        if parent_key and parent_key in working_parents:
+            target_parents[parent_key] = working_parents[parent_key]
+
+    if not target_attachments or not target_parents:
+        return changed
+
+    active_pdf_cache = pdf_title_cache if pdf_title_cache is not None else load_pdf_title_cache()
+    active_catalog_cache = catalog_card_cache if catalog_card_cache is not None else load_catalog_card_cache()
+
+    repaired = repair_institutional_parent_titles(
+        zot,
+        target_attachments,
+        target_parents,
+        stats,
+        apply=True,
+        include_pdf_fallback=True,
+        dismissed_parent_keys=dismissed_parent_keys,
+        pdf_title_cache=active_pdf_cache,
+    )
+    enriched = enrich_fallback_parents_from_catalog_card(
+        zot,
+        target_attachments,
+        target_parents,
+        stats,
+        apply=True,
+        dismissed_parent_keys=dismissed_parent_keys,
+        catalog_cache=active_catalog_cache,
+    )
+    if repaired or enriched:
+        changed = True
+        parent_items_by_key.update(target_parents)
+
+    repaired_keys = (
+        {entry["parent_key"] for entry in repaired}
+        | {entry["parent_key"] for entry in enriched}
+    )
+    sync_title_review_tags(
+        zot,
+        target_attachments,
+        target_parents,
+        stats,
+        repaired_parent_keys=repaired_keys,
+        apply=True,
+    )
+
+    if changed:
+        enforce_attachment_metadata_filenames(
+            zot,
+            target_attachments,
+            target_parents,
+            stats,
+            dismissed_parent_keys=dismissed_parent_keys,
+        )
+        if drive_info_by_att_key:
+            for att in target_attachments:
+                att_key = str(att.get('key') or att.get('data', {}).get('key') or '').strip()
+                drive_entry = drive_info_by_att_key.get(att_key)
+                if not drive_entry:
+                    continue
+                drive_path, drive_hash = drive_entry
+                new_filename = os.path.basename(get_filename_from_item(att) or '')
+                if new_filename and drive_path and os.path.basename(drive_path) != new_filename:
+                    new_drive_path = enforce_drive_canonical_name(drive_path, new_filename, drive_hash, stats)
+                    if new_drive_path != drive_path and drive_scan is not None:
+                        drive_scan.invalidate()
+
+    return changed
 
 
 def build_item_by_key(items: list[dict]) -> dict[str, dict]:
@@ -13087,8 +14989,146 @@ def run_obsidian_setup_mode(args: argparse.Namespace) -> None:
         )
 
 
-def _check_bootstrap_target_folder(drive_path: Path) -> tuple[bool, str]:
-    """Check whether the Drive target folder exists and is readable."""
+RCLONE_SERVICE_TEMPLATE_FILE = SCRIPT_DIR / "templates" / "rclone-google-drive.service.example"
+RCLONE_DEFAULT_REMOTE = "Google Drive:"
+RCLONE_DEFAULT_MOUNT_DIR = "%h/Google Drive"
+
+
+def render_rclone_service_unit(
+    remote_name: str = RCLONE_DEFAULT_REMOTE,
+    mount_dir: str = RCLONE_DEFAULT_MOUNT_DIR,
+    template_path: Path | None = None,
+) -> str:
+    """Render rclone-google-drive.service from the checked-in template."""
+    source_path = Path(template_path) if template_path is not None else RCLONE_SERVICE_TEMPLATE_FILE
+    if not source_path.is_file():
+        raise FileNotFoundError(f"rclone systemd template not found: {source_path}")
+
+    clean_remote = _sanitize_env_value(remote_name) or RCLONE_DEFAULT_REMOTE
+    if ":" not in clean_remote:
+        clean_remote = f"{clean_remote}:"
+    clean_mount = _sanitize_env_value(mount_dir) or RCLONE_DEFAULT_MOUNT_DIR
+    if '"' in clean_remote or '"' in clean_mount:
+        raise ValueError("Remote name and mount path must not contain double quotes.")
+
+    template_text = source_path.read_text(encoding="utf-8")
+    rendered = template_text.replace(f'"{RCLONE_DEFAULT_REMOTE}"', f'"{clean_remote}"')
+    rendered = rendered.replace(f'"{RCLONE_DEFAULT_MOUNT_DIR}"', f'"{clean_mount}"')
+    return rendered
+
+
+def _print_rclone_manual_instructions(template_path: Path) -> None:
+    """Print exact manual steps for configuring rclone-google-drive.service."""
+    print()
+    print("  Para configurar:")
+    print("    1. rclone config  (criar remote 'Google Drive:')")
+    print(
+        f"    2. mkdir -p ~/.config/systemd/user && cp {template_path} "
+        "~/.config/systemd/user/rclone-google-drive.service"
+    )
+    print("    3. systemctl --user daemon-reload && systemctl --user enable --now rclone-google-drive.service")
+
+
+def _offer_rclone_service_install(
+    home_dir: Path,
+    template_path: Path | None = None,
+) -> bool:
+    """Offer to install ~/.config/systemd/user/rclone-google-drive.service from the template.
+
+    Never overwrites an existing unit file without explicit user confirmation,
+    and never blocks when stdin is non-interactive.
+    """
+    source_template = Path(template_path) if template_path is not None else RCLONE_SERVICE_TEMPLATE_FILE
+    service_file = home_dir / ".config" / "systemd" / "user" / "rclone-google-drive.service"
+
+    if service_file.is_file():
+        print(f"  ℹ Unidade já existe: {service_file} (mantida sem sobrescrever)")
+        print("    Para ativar: systemctl --user enable --now rclone-google-drive.service")
+        return False
+
+    if not _is_interactive_stdin():
+        _print_rclone_manual_instructions(source_template)
+        return False
+
+    try:
+        wants_install = _prompt_yes_no(
+            "  Instalar ~/.config/systemd/user/rclone-google-drive.service a partir do template? [s/N]: ",
+            default=False,
+        )
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+    if not wants_install:
+        _print_rclone_manual_instructions(source_template)
+        return False
+
+    try:
+        remote_input = (
+            _sanitize_env_value(input(f"    Remote rclone [{RCLONE_DEFAULT_REMOTE}]: "))
+            or RCLONE_DEFAULT_REMOTE
+        )
+        mount_input = (
+            _sanitize_env_value(input(f"    Pasta de mount [{RCLONE_DEFAULT_MOUNT_DIR}]: "))
+            or RCLONE_DEFAULT_MOUNT_DIR
+        )
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+    try:
+        rendered = render_rclone_service_unit(
+            remote_name=remote_input,
+            mount_dir=mount_input,
+            template_path=source_template,
+        )
+        service_file.parent.mkdir(parents=True, exist_ok=True)
+        service_file.write_text(rendered, encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        print(f"  ✗ Falha ao criar {service_file}: {exc}")
+        return False
+
+    print(f"  ✔ Unidade criada a partir do template: {service_file}")
+    subprocess.run(
+        ["systemctl", "--user", "daemon-reload"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    print("    1. Configure o remote se ainda não existir: rclone config")
+    print("    2. Ative o mount: systemctl --user enable --now rclone-google-drive.service")
+    return True
+
+
+def _report_bootstrap_plugin_status(script_path: Path, timeout_seconds: int = 2) -> bool:
+    """Check Zotero Desktop recognizer plugin health via plugin-ping and print guidance."""
+    xpi_path = script_path.parent / "zotero-sync-recognizer.xpi"
+    status, _payload = request_local_json(
+        ZOTERO_DESKTOP_RECOGNIZER_PING_URL,
+        timeout_seconds=timeout_seconds,
+    )
+    if status == 200:
+        print("  ✔ Plugin Zotero Desktop (zotero-sync-recognizer.xpi): ativo e autenticado (HTTP 200)")
+        return True
+    if status == 401:
+        print("  ⚠ Plugin Zotero Desktop respondeu HTTP 401 (falha de autenticação).")
+        print(
+            f"    Reinicie o Zotero Desktop para recarregar {PLUGIN_AUTH_TOKEN_FILE} "
+            f"e verifique com: python3 {script_path.name} plugin-ping"
+        )
+        return False
+    print("  ℹ Plugin Zotero Desktop (zotero-sync-recognizer.xpi): não alcançável no momento.")
+    print(
+        f"    Para instalar no Zotero Desktop: Tools -> Plugins -> Install Plugin From File... ({xpi_path})"
+    )
+    print(f"    Depois, com o Zotero aberto, verifique com: python3 {script_path.name} plugin-ping")
+    return False
+
+
+def _check_bootstrap_target_folder(drive_path: Path | None) -> tuple[bool, str]:
+    """Check whether the configured sync target folder exists and is readable."""
+    if drive_path is None or not str(drive_path).strip():
+        return False, i18n.t("bootstrap.drive.folder_not_configured")
     if not drive_path.is_dir():
         return False, i18n.t("bootstrap.drive.folder_not_found", path=drive_path)
     if not os.access(drive_path, os.R_OK):
@@ -13096,19 +15136,21 @@ def _check_bootstrap_target_folder(drive_path: Path) -> tuple[bool, str]:
     return True, ""
 
 
-def run_bootstrap() -> int:
-    """Configure a new Linux PC for automatic Zotero synchronization."""
+def run_bootstrap(*, reconfigure: bool = False) -> int:
+    """Configure Zotero Sync interactively and idempotently."""
     import importlib
 
     script_path = Path(__file__).resolve()
     home_dir = Path.home()
     config_dir = home_dir / ".config" / "zotero_sync_webdav"
     env_file = config_dir / "zotero_sync.env"
-    default_drive_path = home_dir / "Google Drive" / "zoterodb"
     env_values, active_env_source = _resolve_config_env_values(home_dir=home_dir)
     configured_lib_type = _sanitize_env_value(env_values.get("ZOTERO_LIBRARY_TYPE", "user")) or "user"
     configured_target_raw = _sanitize_env_value(env_values.get("ZOTERO_SYNC_TARGET_FOLDER", ""))
-    drive_path = Path(resolve_target_folder(configured_target_raw)) if configured_target_raw else default_drive_path
+    configured_mount_unit = _sanitize_env_value(env_values.get("ZOTERO_MOUNT_UNIT", ""))
+    drive_path: Path | None = (
+        Path(resolve_target_folder(configured_target_raw)) if configured_target_raw else None
+    )
 
     print("=" * 60)
     print(i18n.t("bootstrap.banner"))
@@ -13120,9 +15162,11 @@ def run_bootstrap() -> int:
     print("-" * 40)
     sys_deps = {
         "python3": i18n.t("bootstrap.system.desc.python3"),
-        "rclone": i18n.t("bootstrap.system.desc.rclone"),
         "pdftotext": i18n.t("bootstrap.system.desc.pdftotext"),
         "zotero": i18n.t("bootstrap.system.desc.zotero"),
+    }
+    optional_sys_deps = {
+        "rclone": i18n.t("bootstrap.system.desc.rclone"),
     }
     missing_sys = []
     for cmd, desc in sys_deps.items():
@@ -13132,10 +15176,16 @@ def run_bootstrap() -> int:
         else:
             print(i18n.t("bootstrap.system.not_found", cmd=cmd, desc=desc))
             missing_sys.append(cmd)
+    for cmd, desc in optional_sys_deps.items():
+        found = shutil.which(cmd)
+        if found:
+            print(i18n.t("bootstrap.system.optional_found", cmd=cmd, path=found))
+        else:
+            print(i18n.t("bootstrap.system.optional_not_found", cmd=cmd, desc=desc))
     if missing_sys:
         print()
         print(i18n.t("bootstrap.system.install_header"))
-        apt_map = {"pdftotext": "poppler-utils", "rclone": "rclone"}
+        apt_map = {"pdftotext": "poppler-utils"}
         apt_pkgs = [apt_map.get(m, m) for m in missing_sys if m != "zotero"]
         if apt_pkgs:
             print(f"    sudo apt install {' '.join(apt_pkgs)}")
@@ -13162,24 +15212,37 @@ def run_bootstrap() -> int:
         print(f"    pip install {' '.join(missing_py)}")
     print()
 
-    # --- Step 3: rclone mount ---
+    systemd_available, systemd_reason = _check_systemd_user_available()
+
+    def _check_mount_unit(unit_name: str) -> bool:
+        if not unit_name:
+            print(i18n.t("bootstrap.drive.mount_not_configured"))
+            return True
+        if not systemd_available:
+            print(i18n.t("bootstrap.drive.mount_skipped", unit=unit_name, reason=systemd_reason))
+            return True
+        active = _query_systemd_user_unit("is-active", unit_name) == "active"
+        if active:
+            print(i18n.t("bootstrap.drive.mount_active", unit=unit_name))
+            return True
+        print(i18n.t("bootstrap.drive.mount_inactive", unit=unit_name))
+        print(i18n.t("bootstrap.drive.mount_start_hint", unit=unit_name))
+        return False
+
+    # --- Step 3: Target folder and optional mount unit ---
     print(i18n.t("bootstrap.section.drive"))
     print("-" * 40)
-    rclone_active = _query_systemd_user_unit("is-active", "rclone-google-drive.service") == "active"
-    if rclone_active:
-        print(i18n.t("bootstrap.drive.service_active"))
+    mount_ok = _check_mount_unit(configured_mount_unit)
+    if drive_path is not None:
+        target_folder_ok, target_folder_err = _check_bootstrap_target_folder(drive_path)
+        if target_folder_ok:
+            print(i18n.t("bootstrap.drive.folder_ok", path=drive_path))
+        else:
+            print(f"  ✗ {target_folder_err}")
     else:
-        print(i18n.t("bootstrap.drive.service_inactive"))
-        print()
-        print(i18n.t("bootstrap.drive.configure_header"))
-        print(i18n.t("bootstrap.drive.configure_step1"))
-        print(i18n.t("bootstrap.drive.configure_step2"))
-        print(i18n.t("bootstrap.drive.configure_step3"))
-    target_folder_ok, target_folder_err = _check_bootstrap_target_folder(drive_path)
-    if target_folder_ok:
-        print(i18n.t("bootstrap.drive.folder_ok", path=drive_path))
-    else:
-        print(f"  ✗ {target_folder_err}")
+        target_folder_ok = False
+        target_folder_err = i18n.t("bootstrap.drive.folder_not_configured")
+        print(i18n.t("bootstrap.drive.folder_not_set_yet"))
     print()
 
     # --- Step 4: .env / credentials ---
@@ -13188,7 +15251,8 @@ def run_bootstrap() -> int:
     env_ok = False
     api_ok = False
     validated_in_step4 = False
-    if active_env_source is not None:
+    config_updated = False
+    if active_env_source is not None and not reconfigure:
         if active_env_source == env_file:
             print(f"  ✔ {env_file}")
         elif active_env_source == Path.cwd() / ".env":
@@ -13197,23 +15261,33 @@ def run_bootstrap() -> int:
             print(f"  ✔ {active_env_source}")
         env_ok = True
     else:
-        print(i18n.t("bootstrap.creds.env_not_found"))
-        print()
-        if _is_interactive_stdin():
-            print(i18n.t("bootstrap.creds.creating_interactive"))
+        if active_env_source is None:
+            print(i18n.t("bootstrap.creds.env_not_found"))
+            print()
+            if _is_interactive_stdin():
+                print(i18n.t("bootstrap.creds.creating_interactive"))
+        else:
+            print(i18n.t("bootstrap.creds.reconfiguring", path=env_file))
         saved_ok, validated_ok, new_values = _prompt_and_validate_bootstrap_credentials(
             env_file=env_file,
-            default_target_folder=str(drive_path),
+            default_target_folder=str(drive_path) if drive_path is not None else "",
             default_library_type=configured_lib_type,
+            existing_values=env_values,
             can_validate_api="pyzotero" not in missing_py,
         )
         if saved_ok:
             env_ok = True
             api_ok = validated_ok
             validated_in_step4 = validated_ok
+            config_updated = True
             env_values.update(new_values)
             active_env_source = env_file
             configured_lib_type = new_values.get("ZOTERO_LIBRARY_TYPE", configured_lib_type)
+            if "ZOTERO_MOUNT_UNIT" in new_values:
+                new_mount_unit = _sanitize_env_value(new_values["ZOTERO_MOUNT_UNIT"])
+                if new_mount_unit != configured_mount_unit:
+                    configured_mount_unit = new_mount_unit
+                    mount_ok = _check_mount_unit(configured_mount_unit)
             if new_values.get("ZOTERO_SYNC_TARGET_FOLDER"):
                 updated_drive_path = Path(resolve_target_folder(new_values["ZOTERO_SYNC_TARGET_FOLDER"]))
                 if updated_drive_path != drive_path:
@@ -13261,15 +15335,22 @@ def run_bootstrap() -> int:
                 if wants_repair:
                     saved_ok, validated_ok, new_values = _prompt_and_validate_bootstrap_credentials(
                         env_file=env_file,
-                        default_target_folder=str(drive_path),
+                        default_target_folder=str(drive_path) if drive_path is not None else "",
                         default_library_type=_lib_type,
+                        existing_values=env_values,
                         can_validate_api=True,
                     )
                     if saved_ok and validated_ok:
                         api_ok = True
                         env_ok = True
+                        config_updated = True
                         env_values.update(new_values)
                         active_env_source = env_file
+                        if "ZOTERO_MOUNT_UNIT" in new_values:
+                            new_mount_unit = _sanitize_env_value(new_values["ZOTERO_MOUNT_UNIT"])
+                            if new_mount_unit != configured_mount_unit:
+                                configured_mount_unit = new_mount_unit
+                                mount_ok = _check_mount_unit(configured_mount_unit)
                         if new_values.get("ZOTERO_SYNC_TARGET_FOLDER"):
                             updated_drive_path = Path(
                                 resolve_target_folder(new_values["ZOTERO_SYNC_TARGET_FOLDER"])
@@ -13296,54 +15377,66 @@ def run_bootstrap() -> int:
         print(i18n.t("bootstrap.status.api_skipped"))
     print()
 
-    drive_ok = rclone_active and target_folder_ok
+    drive_ok = mount_ok and target_folder_ok
 
     # --- Step 6: Install systemd services ---
     print(i18n.t("bootstrap.section.systemd"))
     print("-" * 40)
-    timer_active = _query_systemd_user_unit("is-active", "zotero-sync.timer") == "active"
-    if timer_active:
-        print(i18n.t("bootstrap.systemd.timer_active"))
+    autostart_ok = False
+    if not systemd_available:
+        print(i18n.t("bootstrap.systemd.skip_unavailable", reason=systemd_reason))
+        _print_manual_scheduling_guidance(script_path)
+        autostart_ok = True
     else:
-        print(i18n.t("bootstrap.systemd.timer_inactive"))
-    watcher_ok = _query_systemd_user_unit("is-enabled", "zotero-sync-watch.service") == "enabled"
-    if watcher_ok:
-        print(i18n.t("bootstrap.systemd.watcher_enabled"))
-    else:
-        print(i18n.t("bootstrap.systemd.watcher_missing"))
-
-    if not target_folder_ok:
-        print()
-        print(i18n.t("bootstrap.systemd.target_unavailable", path=drive_path))
-        print(i18n.t("bootstrap.systemd.mount_and_retry"))
-        print(f"    python3 {script_path.name} bootstrap")
-    elif not timer_active or not watcher_ok:
-        print()
-        if api_ok and drive_ok and not missing_py:
-            print(i18n.t("bootstrap.systemd.installing"))
-            setup_rc = run_setup_autostart_mode([])
-            if setup_rc != 0:
-                print(i18n.t("bootstrap.systemd.install_failed", code=setup_rc))
-            timer_active = _query_systemd_user_unit("is-active", "zotero-sync.timer") == "active"
-            watcher_ok = _query_systemd_user_unit("is-enabled", "zotero-sync-watch.service") == "enabled"
-            print(
-                i18n.t("bootstrap.systemd.timer_active")
-                if timer_active
-                else i18n.t("bootstrap.systemd.timer_inactive_after")
-            )
-            print(
-                i18n.t("bootstrap.systemd.watcher_enabled")
-                if watcher_ok
-                else i18n.t("bootstrap.systemd.watcher_disabled_after")
-            )
-        elif not drive_ok:
-            print(i18n.t("bootstrap.systemd.skip_rclone_inactive"))
-            print(i18n.t("bootstrap.systemd.enable_mount_hint"))
-            print("    systemctl --user enable --now rclone-google-drive.service")
-            print(f"    python3 {script_path.name} bootstrap")
+        timer_active = _query_systemd_user_unit("is-active", "zotero-sync.timer") == "active"
+        if timer_active:
+            print(i18n.t("bootstrap.systemd.timer_active"))
         else:
-            print(i18n.t("bootstrap.systemd.resolve_previous"))
-            print(f"    python3 {script_path.name} setup-autostart")
+            print(i18n.t("bootstrap.systemd.timer_inactive"))
+        watcher_ok = _query_systemd_user_unit("is-enabled", "zotero-sync-watch.service") == "enabled"
+        if watcher_ok:
+            print(i18n.t("bootstrap.systemd.watcher_enabled"))
+        else:
+            print(i18n.t("bootstrap.systemd.watcher_missing"))
+
+        if not target_folder_ok:
+            print()
+            print(i18n.t("bootstrap.systemd.target_unavailable", path=drive_path or "unset"))
+            print(i18n.t("bootstrap.systemd.mount_and_retry"))
+            print(f"    python3 {script_path.name} bootstrap")
+        elif not timer_active or not watcher_ok or (reconfigure and config_updated):
+            print()
+            if api_ok and drive_ok and not missing_py:
+                print(i18n.t("bootstrap.systemd.installing"))
+                setup_rc = run_setup_autostart_mode([])
+                if setup_rc != 0:
+                    print(i18n.t("bootstrap.systemd.install_failed", code=setup_rc))
+                timer_active = _query_systemd_user_unit("is-active", "zotero-sync.timer") == "active"
+                watcher_ok = _query_systemd_user_unit("is-enabled", "zotero-sync-watch.service") == "enabled"
+                print(
+                    i18n.t("bootstrap.systemd.timer_active")
+                    if timer_active
+                    else i18n.t("bootstrap.systemd.timer_inactive_after")
+                )
+                print(
+                    i18n.t("bootstrap.systemd.watcher_enabled")
+                    if watcher_ok
+                    else i18n.t("bootstrap.systemd.watcher_disabled_after")
+                )
+            elif not drive_ok:
+                print(i18n.t("bootstrap.systemd.skip_mount_inactive", unit=configured_mount_unit))
+                if configured_mount_unit:
+                    print(i18n.t("bootstrap.systemd.enable_mount_hint"))
+                    print(f"    systemctl --user enable --now {configured_mount_unit}")
+                print(f"    python3 {script_path.name} bootstrap")
+            else:
+                print(i18n.t("bootstrap.systemd.resolve_previous"))
+                print(f"    python3 {script_path.name} setup-autostart")
+        autostart_ok = timer_active and watcher_ok
+    print()
+    print("Plugin Zotero Desktop (zotero-sync-recognizer.xpi)")
+    print("-" * 40)
+    _report_bootstrap_plugin_status(script_path)
     print()
 
     # --- Summary ---
@@ -13354,8 +15447,7 @@ def run_bootstrap() -> int:
         and drive_ok
         and env_ok
         and api_ok
-        and timer_active
-        and watcher_ok
+        and autostart_ok
     )
     if all_ok:
         print(i18n.t("bootstrap.status.all_ok"))
@@ -13367,7 +15459,21 @@ def run_bootstrap() -> int:
     else:
         print(i18n.t("bootstrap.status.pending_items"))
         if not drive_ok:
-            print(i18n.t("bootstrap.status.pending_mount_hint", path=drive_path))
+            if configured_mount_unit and not mount_ok:
+                print(
+                    i18n.t(
+                        "bootstrap.status.pending_mount_unit_hint",
+                        unit=configured_mount_unit,
+                        path=drive_path or "ZOTERO_SYNC_TARGET_FOLDER",
+                    )
+                )
+            else:
+                print(
+                    i18n.t(
+                        "bootstrap.status.pending_folder_hint",
+                        path=drive_path or "ZOTERO_SYNC_TARGET_FOLDER",
+                    )
+                )
     print("=" * 60)
     return 0 if all_ok else 1
 def add_dry_run_apply_flags(
@@ -13590,10 +15696,15 @@ def build_cli_parser() -> argparse.ArgumentParser:
         apply_help=i18n.t('cli.cmd.repair_titles.apply'),
     )
 
-    subparsers.add_parser(
+    bootstrap_parser = subparsers.add_parser(
         'bootstrap',
         parents=[lang_parent],
         help=i18n.t('cli.cmd.bootstrap.help'),
+    )
+    bootstrap_parser.add_argument(
+        '--reconfigure',
+        action='store_true',
+        help=i18n.t('cli.cmd.bootstrap.reconfigure'),
     )
 
     subparsers.add_parser(
@@ -14289,6 +16400,19 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
     if repaired_titles:
         snapshot_dirty = True
 
+    catalog_card_cache = load_catalog_card_cache()
+    enriched_catalog_items = enrich_fallback_parents_from_catalog_card(
+        zot,
+        all_attachments,
+        parent_items_by_key,
+        stats,
+        apply=True,
+        dismissed_parent_keys=dismissed_title_keys,
+        catalog_cache=catalog_card_cache,
+    )
+    if enriched_catalog_items:
+        snapshot_dirty = True
+
     title_reviews = sync_title_review_tags(
         zot,
         all_attachments,
@@ -14431,12 +16555,12 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
 
         if not probe_pdf_content_read(files_to_process[0]):
             logging.error(
-                "[PROBE] Sincronização abortada: o mount não conseguiu ler conteúdo do primeiro PDF. "
-                "Verifique o rclone/Koofr antes de tentar adicionar ou comparar anexos.",
+                "[PROBE] Sync aborted: failed to read content from the first PDF in the target folder. "
+                "Check your storage provider, mount, or folder permissions before adding or comparing attachments.",
             )
             raise SyncAbortError(
-                "O mount não conseguiu ler o conteúdo do primeiro PDF.",
-                stage="Falha ao ler conteúdo do mount",
+                "Failed to read content from the first PDF in the target folder.",
+                stage="Failed to read target folder/mount content",
             )
 
         # 4. Processar cada PDF da pasta WebDAV
@@ -14468,6 +16592,8 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         except (OSError, ValueError, RuntimeError):
             resolved_local_copy_dir = ""
 
+        updated_content_attachment_keys: list[str] = []
+        updated_content_drive_info: dict[str, tuple[str, str]] = {}
         _tqdm = _require_tqdm()
         for index, file_path in enumerate(_tqdm(files_to_process, desc="Verificando arquivos locais"), start=1):
             stats['processed'] += 1
@@ -14627,6 +16753,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                             stats['local_copies'] += 1
                             stats['updated_content'] += 1
                             post_pass1_mutated = True
+                            updated_content_attachment_keys.append(zotero_key)
                             logging.info("[CASO 2] Storage local atualizado: '%s'.", local_file)
                         except Exception as exc:
                             logging.warning("[CASO 2] Falha ao atualizar storage local de '%s': %s", file_name, exc)
@@ -14640,6 +16767,8 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                             zotero_key,
                             drive_scan=drive_scan,
                         )
+                        if zotero_key in updated_content_attachment_keys:
+                            updated_content_drive_info[zotero_key] = (file_path, webdav_hash)
                         stats['skipped'] += 1
                         continue
 
@@ -15080,6 +17209,39 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                 logging.error("[ERRO] Exceção ao importar '%s' via Zotero Desktop: %s", file_name, e)
 
 
+
+        if updated_content_attachment_keys:
+            updated_meta_changed = re_evaluate_updated_content_metadata(
+                zot,
+                updated_content_attachment_keys,
+                all_attachments,
+                parent_items_by_key,
+                stats,
+                dismissed_parent_keys=dismissed_title_keys,
+                drive_info_by_att_key=updated_content_drive_info,
+                drive_scan=drive_scan,
+            )
+            if updated_meta_changed:
+                post_pass1_mutated = True
+                (
+                    all_attachments,
+                    existing_filenames,
+                    existing_filenames_aggressive,
+                ) = collect_all_attachments(zot, stats, refresh=True, read_only=True)
+                stats['zotero_unique_filenames'] = len(existing_filenames)
+                bibliographic_items = collect_all_bibliographic_items(
+                    zot,
+                    stats,
+                    refresh=True,
+                    read_only=True,
+                )
+                parent_items_by_key = build_item_by_key(bibliographic_items)
+                expected_path_index, expected_path_aggressive_index = build_expected_attachment_path_indexes(
+                    all_attachments,
+                    parent_items_by_key,
+                    collection_by_key,
+                )
+                snapshot_dirty = False
 
         publish_sync_status(
             stats,
@@ -15585,7 +17747,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in ('repair-titles', 'reparar-titulos'):
             return run_repair_titles_mode(dry_run=resolve_cli_dry_run(args))
         if args.command == 'bootstrap':
-            return run_bootstrap()
+            return run_bootstrap(reconfigure=getattr(args, 'reconfigure', False))
         if args.command == 'watch-zotero':
             run_zotero_open_watch()
             return
@@ -15629,16 +17791,26 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
         dismissed_parent_keys=dismissed_title_keys,
         pdf_title_cache=pdf_title_cache,
     )
+    catalog_card_cache = load_catalog_card_cache()
+    catalog_enrichments = enrich_fallback_parents_from_catalog_card(
+        zot,
+        all_attachments,
+        parent_items_by_key,
+        stats,
+        apply=not dry_run,
+        dismissed_parent_keys=dismissed_title_keys,
+        catalog_cache=catalog_card_cache,
+    )
     manual_reviews = sync_title_review_tags(
         zot,
         all_attachments,
         parent_items_by_key,
         stats,
-        repaired_parent_keys={entry["parent_key"] for entry in planned},
+        repaired_parent_keys={entry["parent_key"] for entry in planned} | {entry["parent_key"] for entry in catalog_enrichments},
         apply=not dry_run,
     )
 
-    if not planned and not manual_reviews:
+    if not planned and not catalog_enrichments and not manual_reviews:
         print(i18n.t("repair.none_found"))
         return 0
 
@@ -15649,6 +17821,21 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
             print(
                 f"  - {entry['parent_key']} ({entry['source']}): "
                 f"'{entry['old_title']}' -> '{entry['new_title']}'"
+            )
+    if catalog_enrichments:
+        print(f"Enriquecimento por ficha catalográfica / ISSN [{mode_label}]: {len(catalog_enrichments)} item(ns)")
+        for entry in catalog_enrichments:
+            meta = entry.get("metadata") or {}
+            details = []
+            if meta.get("creators"):
+                details.append("creators=" + str(len(meta["creators"])))
+            for f in ("publisher", "university", "place", "date", "ISBN", "ISSN", "issue", "edition", "numPages", "pages"):
+                if meta.get(f):
+                    details.append(f"{f}={meta[f]}")
+            detail_str = ", ".join(details)
+            print(
+                f"  - {entry['parent_key']} ({entry['source']} -> {entry['itemType']}): "
+                f"'{entry['old_title']}' -> '{entry['new_title']}' [{detail_str}]"
             )
     if manual_reviews:
         print(

@@ -70,7 +70,7 @@ class DesktopNotificationTests(unittest.TestCase):
         )
 
     def test_completion_notification_runs_log_opener_after_popup_action(self):
-        log_path = "/home/lucas/.cache/zotero_sync_webdav/logs/zotero_sync_today.log"
+        log_path = "/tmp/zotero_sync_test/.cache/zotero_sync_webdav/logs/zotero_sync_today.log"
         stats = {"added": 3, "skipped": 1, "errors": 0}
 
         with patch.object(

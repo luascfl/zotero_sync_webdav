@@ -68,9 +68,10 @@ class SetupAutostartLauncherTests(unittest.TestCase):
             )
             self.assertEqual(syntax_check.returncode, 0, syntax_check.stderr)
 
-            # zotero-sync.service waits for rclone-google-drive.service and checks target folder
+            # zotero-sync.service defaults to network-online.target only and checks target folder
             sync_service_text = sync_service_path.read_text(encoding="utf-8")
-            self.assertIn("rclone-google-drive.service", sync_service_text)
+            self.assertIn("After=network-online.target\n", sync_service_text)
+            self.assertIn("Wants=network-online.target\n", sync_service_text)
             self.assertIn("ZOTERO_SYNC_TARGET_FOLDER", sync_service_text)
             self.assertIn(f"ExecStart={launcher_path}", sync_service_text)
             for legacy_token in ("webdav-koofr", "gio", "secret-tool"):
@@ -89,7 +90,7 @@ class SetupAutostartLauncherTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp)
             env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
-            drive_dir = fake_home / "Google Drive" / "zoterodb"
+            drive_dir = fake_home / "sync_folder"
             zsync.write_zotero_env_file(
                 env_file=env_file,
                 library_id="987654",
@@ -136,7 +137,7 @@ class SetupAutostartLauncherTests(unittest.TestCase):
                 env_file=env_file,
                 library_id="987654",
                 api_key="secret-token",
-                target_folder=str(fake_home / "Google Drive" / "zoterodb"),
+                target_folder=str(fake_home / "sync_folder"),
             )
 
             with (
@@ -220,7 +221,7 @@ class SetupAutostartLauncherTests(unittest.TestCase):
     def test_env_serialization_round_trips_special_characters(self):
         with tempfile.TemporaryDirectory() as tmp:
             env_file = Path(tmp) / "zotero_sync.env"
-            target_folder = '/tmp/Google Drive/O\'Brien "docs" $HOME `id` \\path\\sub'
+            target_folder = '/tmp/My Sync Drive/O\'Brien "docs" $HOME `id` \\path\\sub'
 
             zsync.write_zotero_env_file(
                 env_file=env_file,
@@ -339,7 +340,7 @@ class SetupAutostartLauncherTests(unittest.TestCase):
                 env_file=env_file,
                 library_id="987654",
                 api_key="secret-token",
-                target_folder=str(fake_home / "Google Drive" / "zoterodb"),
+                target_folder=str(fake_home / "sync_folder"),
             )
 
             # Reject unknown flag directly before any file or systemd mutations
@@ -381,6 +382,164 @@ class SetupAutostartLauncherTests(unittest.TestCase):
                     mock_stage.assert_not_called()
                     mock_gen.assert_not_called()
                     mock_run.assert_not_called()
+
+    def test_render_sync_service_unit_wires_optional_mount_unit_only_when_set(self):
+        launcher = Path("/tmp/fake/.local/bin/run_zotero_sync.sh")
+        bin_dir = Path("/tmp/fake/.local/bin")
+
+        without_mount = zsync.render_sync_service_unit(launcher, bin_dir)
+        self.assertIn("After=network-online.target\n", without_mount)
+        self.assertIn("Wants=network-online.target\n", without_mount)
+
+        with_mount = zsync.render_sync_service_unit(launcher, bin_dir, mount_unit="my-cloud.service")
+        self.assertIn("After=network-online.target my-cloud.service\n", with_mount)
+        self.assertIn("Wants=network-online.target my-cloud.service\n", with_mount)
+
+        with self.assertRaises(ValueError):
+            zsync.render_sync_service_unit(launcher, bin_dir, mount_unit="bad unit; id")
+
+    def test_write_zotero_env_file_preserves_unrelated_keys_and_comments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "zotero_sync.env"
+            env_file.write_text(
+                "# User custom configuration\n"
+                "ZOTERO_LIBRARY_ID=111\n"
+                "ZOTERO_API_KEY=old-key\n"
+                'ZOTERO_SYNC_TARGET_FOLDER="/old/folder"\n'
+                "ZOTERO_LOG_RETENTION_DAYS=30\n"
+                'CUSTOM_USER_VAR="keep-me"\n',
+                encoding="utf-8",
+            )
+
+            zsync.write_zotero_env_file(
+                env_file=env_file,
+                library_id="222",
+                api_key="new-key",
+                target_folder="/new/folder",
+                library_type="user",
+                mount_unit="nextcloud-mount.service",
+                preserve_existing=True,
+            )
+
+            self.assertEqual(stat.S_IMODE(os.stat(env_file).st_mode), 0o600)
+            text = env_file.read_text(encoding="utf-8")
+            self.assertIn("# User custom configuration", text)
+            self.assertIn("ZOTERO_LOG_RETENTION_DAYS=30", text)
+            self.assertIn('CUSTOM_USER_VAR="keep-me"', text)
+            self.assertIn("ZOTERO_LIBRARY_ID=222", text)
+            self.assertIn("ZOTERO_API_KEY=new-key", text)
+            self.assertIn('ZOTERO_SYNC_TARGET_FOLDER="/new/folder"', text)
+            self.assertIn("ZOTERO_MOUNT_UNIT=nextcloud-mount.service", text)
+
+    def test_run_setup_autostart_mode_skips_systemd_gracefully_when_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            zsync.write_zotero_env_file(
+                env_file=env_file,
+                library_id="987654",
+                api_key="secret-token",
+                target_folder=str(fake_home / "sync_folder"),
+            )
+
+            out = io.StringIO()
+            with (
+                patch.object(zsync, "stage_desktop_recognizer_assets"),
+                patch.object(zsync.sys, "platform", "darwin"),
+                contextlib.redirect_stdout(out),
+            ):
+                rc = zsync.run_setup_autostart_mode([], home_dir=fake_home)
+            self.assertEqual(rc, 0)
+            self.assertIn("Skipping systemd installation", out.getvalue())
+            self.assertIn("LaunchAgent", out.getvalue())
+
+            out_missing = io.StringIO()
+            with (
+                patch.object(zsync, "stage_desktop_recognizer_assets"),
+                patch.object(zsync.sys, "platform", "linux"),
+                patch.object(zsync.subprocess, "run", side_effect=FileNotFoundError("systemctl")),
+                contextlib.redirect_stdout(out_missing),
+            ):
+                rc = zsync.run_setup_autostart_mode([], home_dir=fake_home)
+            self.assertEqual(rc, 0)
+            self.assertIn("Skipping systemd installation", out_missing.getvalue())
+            self.assertIn("Manual and scheduled execution options", out_missing.getvalue())
+
+    def test_os_aware_default_zotero_paths_and_runtime_env_overrides(self):
+        fake_home = Path("/tmp/synthetic-home")
+        self.assertEqual(
+            zsync.resolve_default_zotero_storage_dir("linux", fake_home),
+            str(fake_home / "Zotero" / "storage"),
+        )
+        self.assertEqual(
+            zsync.resolve_default_zotero_storage_dir("darwin", fake_home),
+            str(fake_home / "Zotero" / "storage"),
+        )
+        self.assertEqual(
+            zsync.resolve_default_zotero_storage_dir("win32", fake_home),
+            str(fake_home / "Zotero" / "storage"),
+        )
+
+        self.assertEqual(
+            zsync.resolve_default_zotero_profile_root("linux", fake_home),
+            fake_home / ".zotero" / "zotero",
+        )
+        self.assertEqual(
+            zsync.resolve_default_zotero_profile_root("darwin", fake_home),
+            fake_home / "Library" / "Application Support" / "Zotero",
+        )
+        self.assertEqual(
+            zsync.resolve_default_zotero_profile_root(
+                "win32", fake_home, env={"APPDATA": "/tmp/win-appdata"}
+            ),
+            Path("/tmp/win-appdata") / "Zotero" / "Zotero",
+        )
+        self.assertEqual(
+            zsync.resolve_default_zotero_profile_root("win32", fake_home, env={}),
+            fake_home / "AppData" / "Roaming" / "Zotero" / "Zotero",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_storage = str(Path(tmp) / "custom_storage")
+            custom_profile = str(Path(tmp) / "custom_profiles")
+            env_file = Path(tmp) / "override.env"
+            env_file.write_text(
+                "ZOTERO_LIBRARY_ID=123456\n"
+                "ZOTERO_API_KEY=test-key\n"
+                f'ZOTERO_SYNC_TARGET_FOLDER="{tmp}"\n'
+                f'ZOTERO_STORAGE_DIR="{custom_storage}"\n'
+                f'ZOTERO_PROFILE_ROOT="{custom_profile}"\n',
+                encoding="utf-8",
+            )
+            orig_state = (
+                zsync.LIBRARY_ID,
+                zsync.LIBRARY_TYPE,
+                zsync.API_KEY,
+                zsync.TARGET_FOLDER_RAW,
+                zsync.TARGET_FOLDER,
+                zsync.LOCAL_COPY_DIR,
+                zsync.ZOTERO_PROFILE_ROOT,
+                zsync.ZOTERO_MOUNT_UNIT,
+                zsync._config_loaded,
+            )
+            try:
+                zsync._config_loaded = False
+                with patch.dict(os.environ, {"ZOTERO_ENV_FILE": str(env_file)}, clear=False):
+                    zsync.load_config()
+                    self.assertEqual(zsync.LOCAL_COPY_DIR, custom_storage)
+                    self.assertEqual(zsync.ZOTERO_PROFILE_ROOT, Path(custom_profile))
+            finally:
+                (
+                    zsync.LIBRARY_ID,
+                    zsync.LIBRARY_TYPE,
+                    zsync.API_KEY,
+                    zsync.TARGET_FOLDER_RAW,
+                    zsync.TARGET_FOLDER,
+                    zsync.LOCAL_COPY_DIR,
+                    zsync.ZOTERO_PROFILE_ROOT,
+                    zsync.ZOTERO_MOUNT_UNIT,
+                    zsync._config_loaded,
+                ) = orig_state
 
 
 if __name__ == "__main__":

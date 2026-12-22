@@ -27,16 +27,16 @@ class ZoteroWatchModeTests(unittest.TestCase):
 
     def test_zotero_process_detection_ignores_headless_and_child_processes(self):
         self.assertFalse(zsync.is_zotero_desktop_process(
-            "/home/lucas/Apps/zotero-beta/zotero-bin -app app.ini --headless"
+            "/opt/zotero/zotero-bin -app app.ini --headless"
         ))
         self.assertFalse(zsync.is_zotero_desktop_process(
-            "/home/lucas/Apps/zotero-beta/zotero-bin -contentproc -parentPid 9930"
+            "/opt/zotero/zotero-bin -contentproc -parentPid 9930"
         ))
         self.assertFalse(zsync.is_zotero_desktop_process(
             "python3 zotero_sync_webdav.py watch-zotero"
         ))
         self.assertTrue(zsync.is_zotero_desktop_process(
-            "/home/lucas/Apps/zotero-beta/zotero-bin -app app.ini"
+            "/opt/zotero/zotero-bin -app app.ini"
         ))
 
     def test_run_open_zotero_sync_loop_only_notifies_on_first_iteration_and_stops_when_zotero_closes(self):
@@ -162,7 +162,7 @@ class ZoteroWatchModeTests(unittest.TestCase):
                 env_file=env_file,
                 library_id="123456",
                 api_key="test-key",
-                target_folder=str(fake_home / "Google Drive" / "zoterodb"),
+                target_folder=str(fake_home / "sync_folder"),
             )
 
             with (
