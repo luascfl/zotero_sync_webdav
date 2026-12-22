@@ -5312,6 +5312,99 @@ class BibliographicMatchingTests(unittest.TestCase):
         self.assertIn("PDFs sem OCR: 3", body)
         self.assertIn(zsync.NO_OCR_TAG, body)
 
+    def test_shared_cache_helpers_atomic_write_error_cleanup_and_warning_prefixes(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cases = [
+                (
+                    zsync.save_pdf_title_cache,
+                    {"/tmp/a.pdf": {"size": 1}},
+                    os.path.join(temp_dir, "sub1", "title_cache.json"),
+                    "[TITULO-REPARO]",
+                ),
+                (
+                    zsync.save_ocr_status_cache,
+                    {"/tmp/a.pdf": {"size": 1, "has_ocr": True}},
+                    os.path.join(temp_dir, "sub2", "ocr_cache.json"),
+                    "[OCR-AUDIT]",
+                ),
+                (
+                    zsync.save_catalog_card_cache,
+                    {"/tmp/a.pdf": {"size": 1, "metadata": None, "source": ""}},
+                    os.path.join(temp_dir, "sub3", "catalog_cache.json"),
+                    "[FICHA-CAT]",
+                ),
+                (
+                    zsync.save_title_review_state,
+                    {"tagged": {"K1": "t"}, "dismissed": {}},
+                    os.path.join(temp_dir, "sub4", "review_state.json"),
+                    "[TITULO-REVISAO]",
+                ),
+            ]
+            for saver, payload, target, prefix in cases:
+                tmp_path = f"{target}.tmp.{os.getpid()}"
+                with (
+                    unittest.mock.patch.object(zsync.os, "replace", side_effect=OSError("disk full")),
+                    self.assertLogs(level="WARNING") as captured,
+                ):
+                    saver(payload, path=target)
+                self.assertFalse(os.path.exists(tmp_path))
+                self.assertFalse(os.path.exists(target))
+                self.assertTrue(any(prefix in msg and "disk full" in msg for msg in captured.output))
+
+    def test_load_versioned_json_cache_rejects_bool_version_and_filters_entries(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bool_ver_path = Path(temp_dir) / "bool_ver.json"
+            bool_ver_path.write_text(
+                json.dumps({"version": True, "entries": {"/tmp/a.pdf": {"has_ocr": True}}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(zsync.load_ocr_status_cache(str(bool_ver_path)), {})
+
+            mixed_entries_path = Path(temp_dir) / "mixed.json"
+            mixed_entries_path.write_text(
+                json.dumps({
+                    "version": zsync.OCR_STATUS_CACHE_VERSION,
+                    "entries": {
+                        "/tmp/valid.pdf": {"size": 10, "mtime_ns": 1, "has_ocr": True},
+                        "/tmp/invalid.pdf": "not-a-dict",
+                    },
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                zsync.load_ocr_status_cache(str(mixed_entries_path)),
+                {"/tmp/valid.pdf": {"size": 10, "mtime_ns": 1, "has_ocr": True}},
+            )
+
+    def test_stat_cache_entry_helpers_and_catalog_metadata_shallow_copy(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "sample.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4 sample")
+            file_stat = os.stat(pdf_path)
+
+            cache: dict[str, dict] = {}
+            original_meta = {"title": "Livro Teste"}
+            zsync._store_cached_catalog_card(
+                cache,
+                str(pdf_path),
+                file_stat,
+                metadata=original_meta,
+                source="catalog_card",
+            )
+            original_meta["title"] = "Mutated"
+
+            hit, (cached_meta, source) = zsync._get_cached_catalog_card(str(pdf_path), cache)
+            self.assertTrue(hit)
+            self.assertEqual(source, "catalog_card")
+            self.assertEqual(cached_meta, {"title": "Livro Teste"})
+            cached_meta["title"] = "MutatedAgain"
+            hit2, (cached_meta2, _) = zsync._get_cached_catalog_card(str(pdf_path), cache)
+            self.assertTrue(hit2)
+            self.assertEqual(cached_meta2, {"title": "Livro Teste"})
+
+            pdf_path.write_bytes(b"%PDF-1.4 sample resized")
+            self.assertIsNone(zsync._get_stat_matched_cache_entry(str(pdf_path), cache))
+
 
 if __name__ == "__main__":
     unittest.main()

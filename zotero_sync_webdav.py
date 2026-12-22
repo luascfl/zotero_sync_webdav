@@ -2606,9 +2606,28 @@ def _normalize_rejected_title_keys(rejected_titles: Iterable[str]) -> list[str]:
     )
 
 
-def load_pdf_title_cache(path: str | None = None) -> dict[str, dict]:
-    """Load versioned PDF title extraction cache from disk."""
-    target = path or PDF_TITLE_CACHE_FILE
+def _write_json_atomic(target: str, payload: Any, *, error_message: str) -> None:
+    """Persist JSON payload atomically via a PID-suffixed temp file."""
+    parent_dir = os.path.dirname(target)
+    tmp_path = f"{target}.tmp.{os.getpid()}"
+    try:
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        os.replace(tmp_path, target)
+    except OSError as exc:
+        logging.warning(error_message, target, exc)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def _load_versioned_json_cache(path: str | None, *, default_path: str, version: int) -> dict[str, dict]:
+    """Load a versioned JSON cache mapping string keys to dict entries."""
+    target = path or default_path
     try:
         with open(target, "r", encoding="utf-8") as fh:
             payload = json.load(fh)
@@ -2616,92 +2635,74 @@ def load_pdf_title_cache(path: str | None = None) -> dict[str, dict]:
         return {}
     if not isinstance(payload, dict):
         return {}
-    if payload.get("version") != PDF_TITLE_CACHE_VERSION:
+    raw_version = payload.get("version")
+    if isinstance(raw_version, bool) or not isinstance(raw_version, int) or raw_version != version:
         return {}
     entries = payload.get("entries")
     if not isinstance(entries, dict):
         return {}
-    return {
-        k: v
-        for k, v in entries.items()
-        if isinstance(k, str) and isinstance(v, dict)
-    }
+    return {k: v for k, v in entries.items() if isinstance(k, str) and isinstance(v, dict)}
 
 
-def save_pdf_title_cache(
-    cache: dict[str, dict],
-    path: str | None = None,
+def _save_versioned_json_cache(
+    cache: dict[str, dict], path: str | None, *, default_path: str, version: int, error_message: str,
 ) -> None:
-    """Persist versioned PDF title extraction cache atomically."""
-    target = path or PDF_TITLE_CACHE_FILE
-    parent_dir = os.path.dirname(target)
-    if parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
-    tmp_path = f"{target}.tmp.{os.getpid()}"
-    payload = {
-        "version": PDF_TITLE_CACHE_VERSION,
-        "entries": dict(cache or {}),
-    }
+    """Persist a versioned JSON cache atomically."""
+    _write_json_atomic(
+        path or default_path,
+        {"version": version, "entries": dict(cache or {})},
+        error_message=error_message,
+    )
+
+
+def _get_stat_matched_cache_entry(
+    file_path: str, cache: dict[str, dict], *, stat_result: os.stat_result | None = None,
+) -> dict | None:
+    """Return cached entry when file_path exists in cache and matches size and mtime_ns."""
+    cache_key = _normalize_cache_path(file_path)
+    entry = cache.get(cache_key)
+    if not isinstance(entry, dict):
+        return None
     try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
-        os.replace(tmp_path, target)
-    except OSError as exc:
-        logging.warning("[TITULO-REPARO] Falha ao salvar cache de títulos de PDF em '%s': %s", target, exc)
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except OSError:
-            pass
+        file_stat = stat_result or os.stat(cache_key)
+    except OSError:
+        return None
+    if entry.get("size") != file_stat.st_size or entry.get("mtime_ns") != getattr(file_stat, "st_mtime_ns", None):
+        return None
+    return entry
+
+
+def _store_stat_cache_entry(
+    cache: dict[str, dict], cache_key: str, file_stat: os.stat_result, **fields: Any,
+) -> None:
+    """Store a cache entry annotated with file size and mtime_ns metadata."""
+    cache[_normalize_cache_path(cache_key)] = {"size": file_stat.st_size, "mtime_ns": file_stat.st_mtime_ns, **fields}
+
+
+def load_pdf_title_cache(path: str | None = None) -> dict[str, dict]:
+    """Load versioned PDF title extraction cache from disk."""
+    return _load_versioned_json_cache(path, default_path=PDF_TITLE_CACHE_FILE, version=PDF_TITLE_CACHE_VERSION)
+
+
+def save_pdf_title_cache(cache: dict[str, dict], path: str | None = None) -> None:
+    """Persist versioned PDF title extraction cache atomically."""
+    _save_versioned_json_cache(
+        cache, path, default_path=PDF_TITLE_CACHE_FILE, version=PDF_TITLE_CACHE_VERSION,
+        error_message="[TITULO-REPARO] Falha ao salvar cache de títulos de PDF em '%s': %s",
+    )
 
 
 def load_ocr_status_cache(path: str | None = None) -> dict[str, dict]:
     """Load versioned PDF OCR status cache from disk."""
-    target = path or OCR_STATUS_CACHE_FILE
-    try:
-        with open(target, "r", encoding="utf-8") as fh:
-            payload = json.load(fh)
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(payload, dict):
-        return {}
-    if payload.get("version") != OCR_STATUS_CACHE_VERSION:
-        return {}
-    entries = payload.get("entries")
-    if not isinstance(entries, dict):
-        return {}
-    return {
-        k: v
-        for k, v in entries.items()
-        if isinstance(k, str) and isinstance(v, dict)
-    }
+    return _load_versioned_json_cache(path, default_path=OCR_STATUS_CACHE_FILE, version=OCR_STATUS_CACHE_VERSION)
 
 
-def save_ocr_status_cache(
-    cache: dict[str, dict],
-    path: str | None = None,
-) -> None:
+def save_ocr_status_cache(cache: dict[str, dict], path: str | None = None) -> None:
     """Persist versioned PDF OCR status cache atomically."""
-    target = path or OCR_STATUS_CACHE_FILE
-    parent_dir = os.path.dirname(target)
-    if parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
-    tmp_path = f"{target}.tmp.{os.getpid()}"
-    payload = {
-        "version": OCR_STATUS_CACHE_VERSION,
-        "entries": dict(cache or {}),
-    }
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
-        os.replace(tmp_path, target)
-    except OSError as exc:
-        logging.warning("[OCR-AUDIT] Falha ao salvar cache de OCR em '%s': %s", target, exc)
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except OSError:
-            pass
+    _save_versioned_json_cache(
+        cache, path, default_path=OCR_STATUS_CACHE_FILE, version=OCR_STATUS_CACHE_VERSION,
+        error_message="[OCR-AUDIT] Falha ao salvar cache de OCR em '%s': %s",
+    )
 
 
 def _get_cached_ocr_status(
@@ -2711,18 +2712,8 @@ def _get_cached_ocr_status(
     stat_result: os.stat_result | None = None,
 ) -> tuple[bool, bool | None]:
     """Return (hit, has_ocr) when cached entry matches file size and mtime_ns."""
-    cache_key = _normalize_cache_path(pdf_path)
-    entry = ocr_cache.get(cache_key)
-    if not isinstance(entry, dict):
-        return False, None
-    try:
-        stat = stat_result or os.stat(cache_key)
-    except OSError:
-        return False, None
-    if (
-        entry.get("size") != stat.st_size
-        or entry.get("mtime_ns") != getattr(stat, "st_mtime_ns", None)
-    ):
+    entry = _get_stat_matched_cache_entry(pdf_path, ocr_cache, stat_result=stat_result)
+    if entry is None:
         return False, None
     has_ocr = entry.get("has_ocr")
     if not isinstance(has_ocr, bool):
@@ -2736,11 +2727,7 @@ def _store_cached_ocr_status(
     stat: os.stat_result,
     has_ocr: bool,
 ) -> None:
-    ocr_cache[cache_key] = {
-        "size": stat.st_size,
-        "mtime_ns": stat.st_mtime_ns,
-        "has_ocr": bool(has_ocr),
-    }
+    _store_stat_cache_entry(ocr_cache, cache_key, stat, has_ocr=bool(has_ocr))
 
 
 def text_has_usable_ocr(text: str, *, min_words: int = NO_OCR_MIN_WORDS) -> bool:
@@ -2825,18 +2812,11 @@ def _get_cached_pdf_title(
     stat_result: os.stat_result | None = None,
 ) -> tuple[bool, tuple[str | None, str]]:
     """Return (hit, (candidate_title, source)) when cached entry matches file metadata and options."""
-    cache_key = _normalize_cache_path(pdf_path)
-    entry = pdf_title_cache.get(cache_key)
-    if not isinstance(entry, dict):
-        return False, (None, "")
-    try:
-        stat = stat_result or os.stat(cache_key)
-    except OSError:
+    entry = _get_stat_matched_cache_entry(pdf_path, pdf_title_cache, stat_result=stat_result)
+    if entry is None:
         return False, (None, "")
     if (
-        entry.get("size") != stat.st_size
-        or entry.get("mtime_ns") != getattr(stat, "st_mtime_ns", None)
-        or entry.get("allow_pdf_metadata") is not bool(allow_pdf_metadata)
+        entry.get("allow_pdf_metadata") is not bool(allow_pdf_metadata)
         or entry.get("rejected_titles") != rejected_key
         or entry.get("source_url", "") != str(source_url or "")
     ):
@@ -2859,15 +2839,16 @@ def _store_cached_pdf_title(
     source: str,
     source_url: str = "",
 ) -> None:
-    pdf_title_cache[cache_key] = {
-        "size": stat.st_size,
-        "mtime_ns": stat.st_mtime_ns,
-        "allow_pdf_metadata": bool(allow_pdf_metadata),
-        "rejected_titles": list(rejected_key),
-        "source_url": str(source_url or ""),
-        "title": title,
-        "source": source,
-    }
+    _store_stat_cache_entry(
+        pdf_title_cache,
+        cache_key,
+        stat,
+        allow_pdf_metadata=bool(allow_pdf_metadata),
+        rejected_titles=list(rejected_key),
+        source_url=str(source_url or ""),
+        title=title,
+        source=source,
+    )
 
 
 def extract_title_candidate_from_pdf(
@@ -4021,45 +4002,15 @@ def apply_catalog_metadata_to_item_data(item_data: dict, metadata: dict) -> dict
 
 def load_catalog_card_cache(path: str | None = None) -> dict[str, dict]:
     """Load versioned ficha catalográfica / journal-ISSN extraction cache."""
-    target = path or CATALOG_CARD_CACHE_FILE
-    try:
-        with open(target, "r", encoding="utf-8") as fh:
-            payload = json.load(fh)
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(payload, dict) or payload.get("version") != CATALOG_CARD_CACHE_VERSION:
-        return {}
-    entries = payload.get("entries")
-    if not isinstance(entries, dict):
-        return {}
-    return {
-        k: v for k, v in entries.items()
-        if isinstance(k, str) and isinstance(v, dict)
-    }
+    return _load_versioned_json_cache(path, default_path=CATALOG_CARD_CACHE_FILE, version=CATALOG_CARD_CACHE_VERSION)
 
 
 def save_catalog_card_cache(cache: dict[str, dict], path: str | None = None) -> None:
     """Persist versioned catalog-card extraction cache atomically."""
-    target = path or CATALOG_CARD_CACHE_FILE
-    parent_dir = os.path.dirname(target)
-    if parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
-    tmp_path = f"{target}.tmp.{os.getpid()}"
-    payload = {
-        "version": CATALOG_CARD_CACHE_VERSION,
-        "entries": dict(cache or {}),
-    }
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
-        os.replace(tmp_path, target)
-    except OSError as exc:
-        logging.warning("[FICHA-CAT] Falha ao salvar cache em '%s': %s", target, exc)
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except OSError:
-            pass
+    _save_versioned_json_cache(
+        cache, path, default_path=CATALOG_CARD_CACHE_FILE, version=CATALOG_CARD_CACHE_VERSION,
+        error_message="[FICHA-CAT] Falha ao salvar cache em '%s': %s",
+    )
 
 
 def _get_cached_catalog_card(
@@ -4068,15 +4019,8 @@ def _get_cached_catalog_card(
     *,
     stat_result: os.stat_result | None = None,
 ) -> tuple[bool, tuple[dict | None, str]]:
-    cache_key = _normalize_cache_path(pdf_path)
-    entry = catalog_cache.get(cache_key)
-    if not isinstance(entry, dict):
-        return False, (None, "")
-    try:
-        stat = stat_result or os.stat(cache_key)
-    except OSError:
-        return False, (None, "")
-    if entry.get("size") != stat.st_size or entry.get("mtime_ns") != getattr(stat, "st_mtime_ns", None):
+    entry = _get_stat_matched_cache_entry(pdf_path, catalog_cache, stat_result=stat_result)
+    if entry is None:
         return False, (None, "")
     meta = entry.get("metadata")
     source = entry.get("source")
@@ -4093,12 +4037,13 @@ def _store_cached_catalog_card(
     metadata: dict | None,
     source: str,
 ) -> None:
-    catalog_cache[cache_key] = {
-        "size": stat.st_size,
-        "mtime_ns": stat.st_mtime_ns,
-        "metadata": dict(metadata) if isinstance(metadata, dict) else None,
-        "source": source,
-    }
+    _store_stat_cache_entry(
+        catalog_cache,
+        cache_key,
+        stat,
+        metadata=dict(metadata) if isinstance(metadata, dict) else None,
+        source=source,
+    )
 
 
 def extract_catalog_card_metadata_from_pdf(
@@ -4441,25 +4386,15 @@ def save_title_review_state(
 ) -> None:
     """Persist manual title review tag/dismissal state atomically."""
     target = path or TITLE_REVIEW_STATE_FILE
-    parent_dir = os.path.dirname(target)
-    if parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
-    tmp_path = f"{target}.tmp.{os.getpid()}"
     payload = {
         "tagged": dict(state.get("tagged") or {}),
         "dismissed": dict(state.get("dismissed") or {}),
     }
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
-        os.replace(tmp_path, target)
-    except OSError as exc:
-        logging.warning("[TITULO-REVISAO] Falha ao salvar estado em '%s': %s", target, exc)
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except OSError:
-            pass
+    _write_json_atomic(
+        target,
+        payload,
+        error_message="[TITULO-REVISAO] Falha ao salvar estado em '%s': %s",
+    )
 
 
 def reconcile_title_review_dismissals(
