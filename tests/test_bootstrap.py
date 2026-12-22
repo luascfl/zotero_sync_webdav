@@ -687,7 +687,7 @@ class BootstrapTests(unittest.TestCase):
             output = self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
-                inputs=["5551234", ""],
+                inputs=["n", "5551234", ""],
                 api_key="secret-key",
                 rclone_state="inactive",
             )
@@ -826,6 +826,136 @@ class BootstrapTests(unittest.TestCase):
             self.assertIn("pyzotero", proc.stderr)
             self.assertIn("pip install -r requirements.txt", proc.stderr)
             self.assertNotIn("Traceback", proc.stderr)
+
+    def test_bootstrap_installs_rclone_unit_from_template_when_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            (fake_home / "Google Drive" / "zoterodb").mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=[
+                    "s",        # install rclone-google-drive.service from template
+                    "",         # default remote ("Google Drive:")
+                    "",         # default mount path ("%h/Google Drive")
+                    "5551234",  # library id
+                    "",         # default target folder
+                ],
+                api_key="secret-key",
+                rclone_state="inactive",
+            )
+
+            service_file = (
+                fake_home / ".config" / "systemd" / "user" / "rclone-google-drive.service"
+            )
+            self.assertTrue(service_file.is_file())
+            unit_text = service_file.read_text(encoding="utf-8")
+            self.assertIn('rclone mount "Google Drive:" "%h/Google Drive"', unit_text)
+            self.assertIn("Unidade criada a partir do template", output)
+
+    def test_bootstrap_does_not_overwrite_existing_rclone_unit_or_env_on_rerun(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            drive_dir = fake_home / "Google Drive" / "zoterodb"
+            drive_dir.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            zsync.write_zotero_env_file(
+                env_file=env_file,
+                library_id="5551234",
+                api_key="existing-secret-key",
+                target_folder=str(drive_dir),
+            )
+            original_env = env_file.read_text(encoding="utf-8")
+
+            service_file = (
+                fake_home / ".config" / "systemd" / "user" / "rclone-google-drive.service"
+            )
+            service_file.parent.mkdir(parents=True, exist_ok=True)
+            custom_unit = "[Unit]\nDescription=Custom Existing Rclone Unit\n"
+            service_file.write_text(custom_unit, encoding="utf-8")
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=AssertionError("input() must not be called when existing files are preserved"),
+                api_key="existing-secret-key",
+                rclone_state="inactive",
+            )
+
+            self._last_input_mock.assert_not_called()
+            self.assertEqual(service_file.read_text(encoding="utf-8"), custom_unit)
+            self.assertEqual(env_file.read_text(encoding="utf-8"), original_env)
+            self.assertIn("mantida sem sobrescrever", output)
+
+    def test_bootstrap_non_interactive_reports_template_commands_without_prompting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            (fake_home / "Google Drive" / "zoterodb").mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=AssertionError("input() must not be called in non-interactive mode"),
+                is_tty=False,
+                rclone_state="inactive",
+            )
+
+            self.assertEqual(self._last_rc, 1)
+            self._last_input_mock.assert_not_called()
+            self.assertIn("rclone-google-drive.service.example", output)
+            self.assertIn("systemctl --user enable --now rclone-google-drive.service", output)
+
+    def test_bootstrap_reports_plugin_ping_active_and_guidance_when_unreachable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            (fake_home / "Google Drive" / "zoterodb").mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            with patch.object(
+                zsync,
+                "request_local_json",
+                return_value=(200, {"plugin": "zotero-sync-recognizer"}),
+            ):
+                output_ok = self._run_bootstrap_isolated(
+                    fake_home=fake_home,
+                    fake_cwd=fake_cwd,
+                    inputs=["5551234", ""],
+                    api_key="secret-key",
+                    rclone_state="active",
+                )
+            self.assertEqual(self._last_rc, 0)
+            self.assertIn("ativo e autenticado (HTTP 200)", output_ok)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            (fake_home / "Google Drive" / "zoterodb").mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            with patch.object(
+                zsync,
+                "request_local_json",
+                return_value=(None, {"error": "Connection refused"}),
+            ):
+                output_missing = self._run_bootstrap_isolated(
+                    fake_home=fake_home,
+                    fake_cwd=fake_cwd,
+                    inputs=["5551234", ""],
+                    api_key="secret-key",
+                    rclone_state="active",
+                )
+            self.assertEqual(self._last_rc, 0)
+            self.assertIn("zotero-sync-recognizer.xpi", output_missing)
+            self.assertIn("plugin-ping", output_missing)
 
 
 if __name__ == "__main__":
