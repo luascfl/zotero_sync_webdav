@@ -13103,6 +13103,142 @@ def run_obsidian_setup_mode(args: argparse.Namespace) -> None:
         )
 
 
+RCLONE_SERVICE_TEMPLATE_FILE = SCRIPT_DIR / "templates" / "rclone-google-drive.service.example"
+RCLONE_DEFAULT_REMOTE = "Google Drive:"
+RCLONE_DEFAULT_MOUNT_DIR = "%h/Google Drive"
+
+
+def render_rclone_service_unit(
+    remote_name: str = RCLONE_DEFAULT_REMOTE,
+    mount_dir: str = RCLONE_DEFAULT_MOUNT_DIR,
+    template_path: Path | None = None,
+) -> str:
+    """Render rclone-google-drive.service from the checked-in template."""
+    source_path = Path(template_path) if template_path is not None else RCLONE_SERVICE_TEMPLATE_FILE
+    if not source_path.is_file():
+        raise FileNotFoundError(f"rclone systemd template not found: {source_path}")
+
+    clean_remote = _sanitize_env_value(remote_name) or RCLONE_DEFAULT_REMOTE
+    if ":" not in clean_remote:
+        clean_remote = f"{clean_remote}:"
+    clean_mount = _sanitize_env_value(mount_dir) or RCLONE_DEFAULT_MOUNT_DIR
+    if '"' in clean_remote or '"' in clean_mount:
+        raise ValueError("Remote name and mount path must not contain double quotes.")
+
+    template_text = source_path.read_text(encoding="utf-8")
+    rendered = template_text.replace(f'"{RCLONE_DEFAULT_REMOTE}"', f'"{clean_remote}"')
+    rendered = rendered.replace(f'"{RCLONE_DEFAULT_MOUNT_DIR}"', f'"{clean_mount}"')
+    return rendered
+
+
+def _print_rclone_manual_instructions(template_path: Path) -> None:
+    """Print exact manual steps for configuring rclone-google-drive.service."""
+    print()
+    print("  Para configurar:")
+    print("    1. rclone config  (criar remote 'Google Drive:')")
+    print(
+        f"    2. mkdir -p ~/.config/systemd/user && cp {template_path} "
+        "~/.config/systemd/user/rclone-google-drive.service"
+    )
+    print("    3. systemctl --user daemon-reload && systemctl --user enable --now rclone-google-drive.service")
+
+
+def _offer_rclone_service_install(
+    home_dir: Path,
+    template_path: Path | None = None,
+) -> bool:
+    """Offer to install ~/.config/systemd/user/rclone-google-drive.service from the template.
+
+    Never overwrites an existing unit file without explicit user confirmation,
+    and never blocks when stdin is non-interactive.
+    """
+    source_template = Path(template_path) if template_path is not None else RCLONE_SERVICE_TEMPLATE_FILE
+    service_file = home_dir / ".config" / "systemd" / "user" / "rclone-google-drive.service"
+
+    if service_file.is_file():
+        print(f"  ℹ Unidade já existe: {service_file} (mantida sem sobrescrever)")
+        print("    Para ativar: systemctl --user enable --now rclone-google-drive.service")
+        return False
+
+    if not _is_interactive_stdin():
+        _print_rclone_manual_instructions(source_template)
+        return False
+
+    try:
+        wants_install = _prompt_yes_no(
+            "  Instalar ~/.config/systemd/user/rclone-google-drive.service a partir do template? [s/N]: ",
+            default=False,
+        )
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+    if not wants_install:
+        _print_rclone_manual_instructions(source_template)
+        return False
+
+    try:
+        remote_input = (
+            _sanitize_env_value(input(f"    Remote rclone [{RCLONE_DEFAULT_REMOTE}]: "))
+            or RCLONE_DEFAULT_REMOTE
+        )
+        mount_input = (
+            _sanitize_env_value(input(f"    Pasta de mount [{RCLONE_DEFAULT_MOUNT_DIR}]: "))
+            or RCLONE_DEFAULT_MOUNT_DIR
+        )
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+    try:
+        rendered = render_rclone_service_unit(
+            remote_name=remote_input,
+            mount_dir=mount_input,
+            template_path=source_template,
+        )
+        service_file.parent.mkdir(parents=True, exist_ok=True)
+        service_file.write_text(rendered, encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        print(f"  ✗ Falha ao criar {service_file}: {exc}")
+        return False
+
+    print(f"  ✔ Unidade criada a partir do template: {service_file}")
+    subprocess.run(
+        ["systemctl", "--user", "daemon-reload"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    print("    1. Configure o remote se ainda não existir: rclone config")
+    print("    2. Ative o mount: systemctl --user enable --now rclone-google-drive.service")
+    return True
+
+
+def _report_bootstrap_plugin_status(script_path: Path, timeout_seconds: int = 2) -> bool:
+    """Check Zotero Desktop recognizer plugin health via plugin-ping and print guidance."""
+    xpi_path = script_path.parent / "zotero-sync-recognizer.xpi"
+    status, _payload = request_local_json(
+        ZOTERO_DESKTOP_RECOGNIZER_PING_URL,
+        timeout_seconds=timeout_seconds,
+    )
+    if status == 200:
+        print("  ✔ Plugin Zotero Desktop (zotero-sync-recognizer.xpi): ativo e autenticado (HTTP 200)")
+        return True
+    if status == 401:
+        print("  ⚠ Plugin Zotero Desktop respondeu HTTP 401 (falha de autenticação).")
+        print(
+            f"    Reinicie o Zotero Desktop para recarregar {PLUGIN_AUTH_TOKEN_FILE} "
+            f"e verifique com: python3 {script_path.name} plugin-ping"
+        )
+        return False
+    print("  ℹ Plugin Zotero Desktop (zotero-sync-recognizer.xpi): não alcançável no momento.")
+    print(
+        f"    Para instalar no Zotero Desktop: Tools -> Plugins -> Install Plugin From File... ({xpi_path})"
+    )
+    print(f"    Depois, com o Zotero aberto, verifique com: python3 {script_path.name} plugin-ping")
+    return False
+
+
 def _check_bootstrap_target_folder(drive_path: Path) -> tuple[bool, str]:
     """Verifica se a pasta alvo do Drive existe e tem permissão de leitura."""
     if not drive_path.is_dir():
@@ -13186,11 +13322,8 @@ def run_bootstrap() -> int:
         print("  ✔ rclone-google-drive.service: active")
     else:
         print("  ✗ rclone-google-drive.service: não encontrado ou inativo")
-        print()
-        print("  Para configurar:")
-        print("    1. rclone config  (criar remote 'Google Drive:')")
-        print("    2. Criar ~/.config/systemd/user/rclone-google-drive.service")
-        print("    3. systemctl --user enable --now rclone-google-drive.service")
+        if _offer_rclone_service_install(home_dir=home_dir):
+            rclone_active = _query_systemd_user_unit("is-active", "rclone-google-drive.service") == "active"
     target_folder_ok, target_folder_err = _check_bootstrap_target_folder(drive_path)
     if target_folder_ok:
         print(f"  ✔ Pasta do drive: {drive_path}")
@@ -13362,6 +13495,10 @@ def run_bootstrap() -> int:
         else:
             print("  Resolva os passos anteriores e rode:")
             print(f"    python3 {script_path.name} setup-autostart")
+    print()
+    print("Plugin Zotero Desktop (zotero-sync-recognizer.xpi)")
+    print("-" * 40)
+    _report_bootstrap_plugin_status(script_path)
     print()
 
     # --- Summary ---

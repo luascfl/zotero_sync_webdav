@@ -129,7 +129,7 @@ class CredentialPermissionsTests(unittest.TestCase):
                         patch.object(Path, "home", return_value=home_dir),
                         patch.object(zsync, "PROJECT_ENV_FILE", work_dir / ".env"),
                         patch.object(zsync.sys, "stdin", fake_tty),
-                        patch("builtins.input", side_effect=["123456", str(drive_dir)]),
+                        patch("builtins.input", side_effect=["n", "123456", str(drive_dir)]),
                         patch.object(
                             zsync.getpass,
                             "getpass",
