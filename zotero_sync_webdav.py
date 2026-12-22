@@ -5485,10 +5485,6 @@ def execute_empty_drive_folders_cleanup(
 def run_duplicate_cleanup_mode(execute: bool) -> None:
     dry_run = not execute
     mode_label = '🔍 DRY-RUN (simulação)' if dry_run else '⚠️  MODO REAL (aplicar alterações)'
-    print(f"\n{'═'*60}")
-    print(f'  REMOÇÃO DE DUPLICATAS ZOTERO  —  {mode_label}')
-    print(f'  library_id={LIBRARY_ID}, type={LIBRARY_TYPE}')
-    print(f"{'═'*60}\n")
 
     print('🔗 Conectando ao Zotero...')
     try:
@@ -5496,6 +5492,11 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
         print('✅ Conexão OK.\n')
     except Exception as exc:
         raise SystemExit(f'❌ Falha na conexão: {exc}')
+
+    print(f"\n{'═'*60}")
+    print(f'  REMOÇÃO DE DUPLICATAS ZOTERO  —  {mode_label}')
+    print(f'  library_id={LIBRARY_ID}, type={LIBRARY_TYPE}')
+    print(f"{'═'*60}\n")
 
     print('📥 Buscando todos os anexos...')
     attachments, _, _ = collect_all_attachments(
@@ -5602,15 +5603,29 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
                 '  ℹ️  Os anexos confirmados serão movidos para a lixeira do Zotero '
                 '(recuperável pela interface do Zotero).'
             )
-            confirm = input(
-                "  Digite 'sim' para mover estes anexos para a lixeira do Zotero: "
-            ).strip().lower()
-            if confirm in ('sim', 's', 'yes', 'y'):
-                print()
-                deleted_ok, deleted_err = delete_attachment_keys(client, keys_to_delete, dry_run=False)
-            else:
+            if not _is_interactive_stdin():
                 attachments_cancelled = True
-                print('  Remoção de anexos cancelada pelo usuário; nenhum anexo foi movido.')
+                print(
+                    '  Terminal não interativo; remoção de anexos cancelada e nenhum anexo foi movido.'
+                )
+            else:
+                try:
+                    confirm = input(
+                        "  Digite 'sim' para mover estes anexos para a lixeira do Zotero: "
+                    ).strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    attachments_cancelled = True
+                    print(
+                        '  Entrada interrompida; remoção de anexos cancelada e nenhum anexo foi movido.'
+                    )
+                else:
+                    if confirm in ('sim', 's', 'yes', 'y'):
+                        print()
+                        deleted_ok, deleted_err = delete_attachment_keys(client, keys_to_delete, dry_run=False)
+                    else:
+                        attachments_cancelled = True
+                        print('  Remoção de anexos cancelada pelo usuário; nenhum anexo foi movido.')
 
     print(f"\n{'═'*60}")
     if dry_run:
@@ -5644,22 +5659,40 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
             for path in candidate_paths:
                 print(f'    - {path}')
             print(
-                '  ⚠️  ATENÇÃO: esta ação remove as pastas do Drive de forma PERMANENTE '
-                '(shutil.rmtree) e NÃO é recuperável pela lixeira do Zotero.'
+                '  ⚠️  ATENÇÃO: esta ação apaga as pastas do disco/Drive de forma PERMANENTE '
+                'e NÃO é recuperável pela lixeira do Zotero.'
             )
-            confirm_folders = input(
-                "  Digite 'sim' para remover permanentemente estas pastas do Drive: "
-            ).strip().lower()
-            if confirm_folders in ('sim', 's', 'yes', 'y'):
-                print()
-                folders_removed, folders_skipped = execute_empty_drive_folders_cleanup(
-                    folder_plan, dry_run=False,
-                )
-            else:
+            if not _is_interactive_stdin():
                 folders_cancelled = True
                 folders_removed = 0
                 folders_skipped = int(folder_plan['skipped']) + len(candidate_paths)
-                print('  Remoção de pastas do Drive cancelada pelo usuário; nenhuma pasta foi removida.')
+                print(
+                    '  Terminal não interativo; remoção de pastas do Drive cancelada e nenhuma pasta foi removida.'
+                )
+            else:
+                try:
+                    confirm_folders = input(
+                        "  Digite 'sim' para remover permanentemente estas pastas do Drive: "
+                    ).strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    folders_cancelled = True
+                    folders_removed = 0
+                    folders_skipped = int(folder_plan['skipped']) + len(candidate_paths)
+                    print(
+                        '  Entrada interrompida; remoção de pastas do Drive cancelada e nenhuma pasta foi removida.'
+                    )
+                else:
+                    if confirm_folders in ('sim', 's', 'yes', 'y'):
+                        print()
+                        folders_removed, folders_skipped = execute_empty_drive_folders_cleanup(
+                            folder_plan, dry_run=False,
+                        )
+                    else:
+                        folders_cancelled = True
+                        folders_removed = 0
+                        folders_skipped = int(folder_plan['skipped']) + len(candidate_paths)
+                        print('  Remoção de pastas do Drive cancelada pelo usuário; nenhuma pasta foi removida.')
     else:
         folders_removed = 0
         folders_skipped = int(folder_plan['skipped'])
@@ -6094,6 +6127,7 @@ def _query_systemd_user_unit(subcommand: str, unit: str) -> str:
 def run_setup_autostart_mode(
     extra_args: list[str] | None = None,
     *,
+    dry_run: bool = False,
     home_dir: Path | None = None,
     source_script: Path | None = None,
     python_bin: str | None = None,
@@ -6103,12 +6137,22 @@ def run_setup_autostart_mode(
     Retorna código de saída inteiro (0 em sucesso, != 0 em erro) sem lançar SystemExit,
     permitindo chamada direta pelo `run_bootstrap` e pelo subcomando `setup-autostart`.
     """
+    args_list = list(extra_args or [])
+    unknown_args = [arg for arg in args_list if arg != "--dry-run"]
+    if unknown_args:
+        unknown_display = " ".join(unknown_args)
+        print(
+            f"Erro: argumento(s) desconhecido(s) para setup-autostart: {unknown_display}. "
+            "Use --dry-run para simular sem aplicar alterações.",
+            file=sys.stderr,
+        )
+        return 2
+
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         print("Erro: Execute este comando como usuário normal, não como root.", file=sys.stderr)
         return 1
 
-    args_list = list(extra_args or [])
-    dry_run = "--dry-run" in args_list
+    dry_run = bool(dry_run or ("--dry-run" in args_list))
 
     home = Path(home_dir) if home_dir is not None else Path.home()
     resolved_script = Path(source_script).resolve() if source_script is not None else Path(__file__).resolve()
@@ -12692,9 +12736,9 @@ def build_cli_parser() -> argparse.ArgumentParser:
         help='Executa o configurador de autostart integrado',
     )
     setup_parser.add_argument(
-        'setup_args',
-        nargs=argparse.REMAINDER,
-        help='Argumentos extras repassados ao configurador embutido',
+        '--dry-run',
+        action='store_true',
+        help='Simula a configuração sem criar arquivos nem alterar serviços systemd',
     )
     subparsers.add_parser(
         'build-xpi',
@@ -14525,7 +14569,7 @@ def main(argv: list[str] | None = None) -> int:
         run_events_mode(args.codigo, args.run, args.dias, args.limite)
         return 0
     if args.command == 'setup-autostart':
-        rc = run_setup_autostart_mode(args.setup_args)
+        rc = run_setup_autostart_mode(dry_run=args.dry_run)
         if rc:
             raise SystemExit(rc)
         return 0
