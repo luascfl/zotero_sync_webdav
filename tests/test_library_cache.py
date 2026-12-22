@@ -745,7 +745,7 @@ class ViewMemoizationAndFlagsTests(LibraryCacheTestCase):
             return original_collect(*args, **kwargs)
 
         with patch.object(zsync, "load_config"), \
-                patch.object(zsync, "check_environment_requirements", return_value=[]), \
+                patch.object(zsync, "check_environment_requirements", return_value=None), \
                 patch.object(zsync, "connect_zotero_client", return_value=library), \
                 patch.object(zsync, "get_library_cache", return_value=cache), \
                 patch.object(zsync, "collect_all_attachments", side_effect=spy_collect), \

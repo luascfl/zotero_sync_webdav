@@ -388,6 +388,10 @@ WEB_CACHE_TAG = "zotero-sync:web-cache"
 WEB_CACHE_SOURCE_EXTRA_PREFIX = "Zotero Sync Web Cache source attachment: "
 
 HASH_CACHE: dict[str, dict] = {}
+_DEFAULT_HASH_CACHE = HASH_CACHE
+_HASH_CACHE_LOADED = False
+_HASH_CACHE_DIRTY = False
+_HASH_CACHE_ATEXIT_REGISTERED = False
 # Processo que o sync iniciou apenas quando o Zotero Desktop estava fechado.
 # Precisa existir também quando o Desktop já estava aberto: a importação decide
 # se pede reconhecimento automático com base neste sentinela.
@@ -944,23 +948,8 @@ def prepare_daily_log_file() -> str | None:
     return log_path
 
 
-LOG_FILE_PATH = prepare_daily_log_file()
-
-handlers: list[logging.Handler] = [logging.StreamHandler()]
-if LOG_FILE_PATH:
-    try:
-        file_handler = logging.FileHandler(LOG_FILE_PATH, encoding="utf-8")
-        handlers.append(file_handler)
-    except OSError as exc:
-        print(f"[LOG] Não foi possível anexar handler de arquivo: {exc}")
-for _handler in handlers:
-    _handler.addFilter(_RunIdFilter())
-
-logging.basicConfig(
-    level=logging.DEBUG if DEBUG_DETAILED else logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(run_id)s - %(message)s',
-    handlers=handlers,
-)
+LOG_FILE_PATH: str | None = None
+_RUNTIME_LOGGING_CONFIGURED = False
 
 # Transporte HTTP gera dezenas de linhas por chamada; só entra com ZOTERO_HTTP_DEBUG=1.
 NOISY_TRANSPORT_LOGGERS = ("httpcore", "httpx", "hpack")
@@ -972,12 +961,40 @@ def configure_transport_logging() -> None:
         logging.getLogger(name).setLevel(level)
 
 
-configure_transport_logging()
+def configure_runtime_logging(enable_file_log: bool = True) -> str | None:
+    """Configura logging de console e, opcionalmente, o arquivo de log diário em runtime."""
+    global LOG_FILE_PATH, _RUNTIME_LOGGING_CONFIGURED
 
-if LOG_FILE_PATH:
-    logging.info("Log diário: %s", LOG_FILE_PATH)
-else:
-    logging.info("Log diário indisponível (falha ao criar arquivo).")
+    log_path = prepare_daily_log_file() if enable_file_log else None
+    LOG_FILE_PATH = log_path
+
+    root_logger = logging.getLogger()
+    if not root_logger.handlers:
+        handlers: list[logging.Handler] = [logging.StreamHandler()]
+        if log_path:
+            try:
+                file_handler = logging.FileHandler(log_path, encoding="utf-8")
+                handlers.append(file_handler)
+            except OSError as exc:
+                print(f"[LOG] Não foi possível anexar handler de arquivo: {exc}")
+        for handler in handlers:
+            handler.addFilter(_RunIdFilter())
+
+        logging.basicConfig(
+            level=logging.DEBUG if DEBUG_DETAILED else logging.INFO,
+            format='%(asctime)s - %(levelname)s - %(run_id)s - %(message)s',
+            handlers=handlers,
+        )
+
+    configure_transport_logging()
+    _RUNTIME_LOGGING_CONFIGURED = True
+
+    if enable_file_log:
+        if log_path:
+            logging.info("Log diário: %s", log_path)
+        else:
+            logging.info("Log diário indisponível (falha ao criar arquivo).")
+    return log_path
 
 
 def send_desktop_notification_action(
@@ -1436,6 +1453,8 @@ def finalize_execution(
                 fh.write(f"--- Execução finalizada: {datetime.now().isoformat()} ---\n")
         except OSError as exc:
             logging.warning("[LOG] Não foi possível gravar o resumo no log diário: %s", exc)
+
+    flush_hash_cache_if_dirty()
 
     if notify_completion and (
         notify_when_idle or has_noteworthy_sync_activity(stats, outcome=resolved_outcome)
@@ -6549,18 +6568,81 @@ def load_hash_cache() -> dict[str, dict]:
 
 
 def save_hash_cache(cache: dict[str, dict]) -> None:
-    """Persiste o cache de hashes em disco."""
+    """Persiste o cache de hashes em disco de forma atômica."""
+    global _HASH_CACHE_DIRTY
+    tmp_path: str | None = None
     try:
-        os.makedirs(CACHE_DIR, exist_ok=True)
+        cache_dir = os.path.dirname(CACHE_FILE) or CACHE_DIR
+        os.makedirs(cache_dir, exist_ok=True)
         payload = {
             "version": CACHE_VERSION,
             "updated": datetime.now(UTC).isoformat(),
             "entries": cache,
         }
-        with open(CACHE_FILE, "w", encoding="utf-8") as fh:
+        fd, tmp_path = tempfile.mkstemp(
+            dir=cache_dir,
+            prefix=f".{os.path.basename(CACHE_FILE)}.",
+            suffix=".tmp",
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=True, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, CACHE_FILE)
+        tmp_path = None
+        if cache is HASH_CACHE:
+            _HASH_CACHE_DIRTY = False
     except Exception as exc:
         logging.warning("[CACHE] Falha ao salvar cache: %s", exc)
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def ensure_hash_cache_loaded() -> dict[str, dict]:
+    """Carrega HASH_CACHE do disco sob demanda e registra flush condicional no atexit."""
+    global _HASH_CACHE_LOADED, _HASH_CACHE_ATEXIT_REGISTERED
+    if HASH_CACHE is not _DEFAULT_HASH_CACHE:
+        return HASH_CACHE
+    if not _HASH_CACHE_LOADED:
+        loaded = load_hash_cache()
+        if loaded:
+            for key, value in loaded.items():
+                HASH_CACHE.setdefault(key, value)
+        _HASH_CACHE_LOADED = True
+    if not _HASH_CACHE_ATEXIT_REGISTERED:
+        atexit.register(flush_hash_cache_if_dirty)
+        _HASH_CACHE_ATEXIT_REGISTERED = True
+    return HASH_CACHE
+
+
+def _mark_hash_cache_dirty(cache: dict[str, dict]) -> None:
+    """Marca o HASH_CACHE global como sujo quando modificado."""
+    global _HASH_CACHE_DIRTY
+    if cache is HASH_CACHE:
+        _HASH_CACHE_DIRTY = True
+
+
+def _ensure_loaded_before_global_mutation(cache: dict[str, dict]) -> None:
+    """Carrega o cache do disco antes de mutar o HASH_CACHE global vazio e ainda não carregado."""
+    if (
+        cache is HASH_CACHE
+        and HASH_CACHE is _DEFAULT_HASH_CACHE
+        and not _HASH_CACHE_LOADED
+        and not HASH_CACHE
+    ):
+        ensure_hash_cache_loaded()
+
+
+def flush_hash_cache_if_dirty() -> bool:
+    """Persiste HASH_CACHE em disco somente quando houve alterações."""
+    if not _HASH_CACHE_DIRTY:
+        return False
+    save_hash_cache(HASH_CACHE)
+    return not _HASH_CACHE_DIRTY
 
 
 def hash_quarantine_expired(entry: dict, now: float | None = None) -> bool:
@@ -6634,7 +6716,10 @@ def set_cached_hash(
         entry["quarantined_at"] = quarantined_at
     if timeout_count:
         entry["timeout_count"] = timeout_count
-    cache[abspath] = entry
+    _ensure_loaded_before_global_mutation(cache)
+    if cache.get(abspath) != entry:
+        cache[abspath] = entry
+        _mark_hash_cache_dirty(cache)
 
 
 def rename_cache_entry(cache: dict[str, dict], old_path: str, new_path: str) -> None:
@@ -6643,14 +6728,18 @@ def rename_cache_entry(cache: dict[str, dict], old_path: str, new_path: str) -> 
     new_abs = _normalize_cache_path(new_path)
     if old_abs == new_abs:
         return
+    _ensure_loaded_before_global_mutation(cache)
     entry = cache.pop(old_abs, None)
     if entry:
         cache[new_abs] = entry
+        _mark_hash_cache_dirty(cache)
 
 
 def remove_cache_entry(cache: dict[str, dict], path: str) -> None:
     """Remove uma entrada do cache quando um arquivo deixa de existir."""
-    cache.pop(_normalize_cache_path(path), None)
+    _ensure_loaded_before_global_mutation(cache)
+    if cache.pop(_normalize_cache_path(path), None) is not None:
+        _mark_hash_cache_dirty(cache)
 
 
 def record_duplicate_action(entry: dict) -> bool:
@@ -6921,7 +7010,7 @@ def compute_sha256(
     stat_result: os.stat_result | None = None,
 ) -> str | None:
     """Calcula o hash SHA-256 do arquivo fornecido com suporte a cache e timeout."""
-    cache_ref = cache if cache is not None else HASH_CACHE
+    cache_ref = cache if cache is not None else ensure_hash_cache_loaded()
     abspath = _normalize_cache_path(path)
     if stat_result is not None:
         stat = stat_result
@@ -7012,10 +7101,6 @@ def compute_sha256(
     if cache_ref is not None:
         set_cached_hash(abspath, file_hash, cache_ref, stat)
     return file_hash
-
-
-HASH_CACHE.update(load_hash_cache())
-atexit.register(save_hash_cache, HASH_CACHE)
 
 
 def _resolve_direct_local_pdf(
@@ -11878,11 +11963,14 @@ def _remove_empty_tree(path: str) -> bool:
 
 def rename_cache_prefix(cache: dict[str, dict], old_dir: str, new_dir: str) -> int:
     """Move no cache de hash todas as entradas de uma pasta renomeada, sem rehashear."""
+    _ensure_loaded_before_global_mutation(cache)
     old_prefix = _normalize_cache_path(old_dir).rstrip(os.sep) + os.sep
     new_prefix = _normalize_cache_path(new_dir).rstrip(os.sep) + os.sep
     moved = [key for key in cache if key.startswith(old_prefix)]
-    for key in moved:
-        cache[new_prefix + key[len(old_prefix):]] = cache.pop(key)
+    if moved:
+        for key in moved:
+            cache[new_prefix + key[len(old_prefix):]] = cache.pop(key)
+        _mark_hash_cache_dirty(cache)
     return len(moved)
 
 
@@ -15187,9 +15275,32 @@ def run_open_zotero_sync_loop(interval_seconds: int) -> None:
         time.sleep(interval_seconds)
 
 
+OPERATIONAL_CLI_COMMANDS = frozenset({
+    None,
+    'sync',
+    'diagnostico',
+    'remove-duplicatas',
+    'duplicatas-relatorio',
+    'biblioteca-relatorio',
+    'setup-autostart',
+    'obsidian-verify',
+    'obsidian-export',
+    'obsidian-apply',
+    'obsidian-mirror',
+    'obsidian-setup',
+    'recover-orphans',
+    'reparar-titulos',
+    'bootstrap',
+    'watch-zotero',
+})
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_cli_parser()
     args = parser.parse_args(argv)
+
+    if args.command in OPERATIONAL_CLI_COMMANDS:
+        configure_runtime_logging(enable_file_log=True)
 
     if args.command in (None, 'sync'):
         run_sync_mode()
@@ -15253,15 +15364,14 @@ def main(argv: list[str] | None = None) -> int:
         return
     parser.error(f'Comando não suportado: {args.command}')
 
-    parser.error(f'Comando não suportado: {args.command}')
-
 
 def run_repair_titles_mode(dry_run: bool = True) -> int:
     """Detecta e repara retroativamente títulos institucionais/colofões, vazios ou iguais ao autor na biblioteca Zotero."""
     load_config()
-    missing = check_environment_requirements(require_target=False)
-    if missing:
-        print(f"❌ Variáveis obrigatórias ausentes: {', '.join(missing)}")
+    try:
+        check_environment_requirements(require_target=False)
+    except RuntimeError as exc:
+        print(f"❌ {exc}")
         return 1
 
     zot = connect_zotero_client(require_target=False)
