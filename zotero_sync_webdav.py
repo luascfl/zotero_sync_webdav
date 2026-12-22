@@ -55,7 +55,7 @@ import getpass
 import hashlib
 import heapq
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -9105,38 +9105,41 @@ def upload_web_cache_attachment(
     ).upload()
 
 
-def resolve_web_cache_upload_workers(workers: int | None = None) -> int:
-    """Resolve e limita a concorrência de uploads do web cache entre 1 e 8 workers."""
+def _resolve_clamped_workers(
+    workers: int | None,
+    env_var: str,
+    default: int,
+    min_workers: int,
+    max_workers: int,
+) -> int:
+    """Resolve e limita a contagem de workers com fallback de variável de ambiente."""
     if workers is None:
-        raw_env = os.environ.get("ZOTERO_WEB_CACHE_UPLOAD_WORKERS", "").strip()
-        if raw_env:
-            effective = get_env_int(
-                "ZOTERO_WEB_CACHE_UPLOAD_WORKERS",
-                WEB_CACHE_UPLOAD_WORKERS,
-            )
-        else:
-            effective = WEB_CACHE_UPLOAD_WORKERS
+        raw_env = os.environ.get(env_var, "").strip()
+        effective = get_env_int(env_var, default) if raw_env else default
     else:
         effective = workers
-    return max(WEB_CACHE_UPLOAD_WORKERS_MIN, min(WEB_CACHE_UPLOAD_WORKERS_MAX, effective))
+    return max(min_workers, min(max_workers, effective))
+
+
+def resolve_web_cache_upload_workers(workers: int | None = None) -> int:
+    """Resolve e limita a concorrência de uploads do web cache entre 1 e 8 workers."""
+    return _resolve_clamped_workers(
+        workers,
+        env_var="ZOTERO_WEB_CACHE_UPLOAD_WORKERS",
+        default=WEB_CACHE_UPLOAD_WORKERS,
+        min_workers=WEB_CACHE_UPLOAD_WORKERS_MIN,
+        max_workers=WEB_CACHE_UPLOAD_WORKERS_MAX,
+    )
 
 
 def resolve_materialize_download_workers(workers: int | None = None) -> int:
     """Resolve e limita a concorrência de downloads de materialização entre 1 e 8 workers."""
-    if workers is None:
-        raw_env = os.environ.get("ZOTERO_MATERIALIZE_DOWNLOAD_WORKERS", "").strip()
-        if raw_env:
-            effective = get_env_int(
-                "ZOTERO_MATERIALIZE_DOWNLOAD_WORKERS",
-                MATERIALIZE_DOWNLOAD_WORKERS,
-            )
-        else:
-            effective = MATERIALIZE_DOWNLOAD_WORKERS
-    else:
-        effective = workers
-    return max(
-        MATERIALIZE_DOWNLOAD_WORKERS_MIN,
-        min(MATERIALIZE_DOWNLOAD_WORKERS_MAX, effective),
+    return _resolve_clamped_workers(
+        workers,
+        env_var="ZOTERO_MATERIALIZE_DOWNLOAD_WORKERS",
+        default=MATERIALIZE_DOWNLOAD_WORKERS,
+        min_workers=MATERIALIZE_DOWNLOAD_WORKERS_MIN,
+        max_workers=MATERIALIZE_DOWNLOAD_WORKERS_MAX,
     )
 
 
@@ -9250,6 +9253,43 @@ def _close_zotero_client(zot: zotero.Zotero) -> None:
             close_fn()
         except Exception:
             pass
+
+
+def _run_with_zotero_worker_pool(
+    items: Sequence[Any],
+    *,
+    max_workers: int,
+    client_factory: Callable[[], Any],
+    task_fn: Callable[[Any, Any], Any],
+) -> Iterable[Any]:
+    """Executa tarefas em paralelo com um cliente Zotero por thread e teardown garantido."""
+    if not items:
+        return
+    thread_local = threading.local()
+    worker_clients: list[Any] = []
+    clients_lock = threading.Lock()
+
+    def _get_worker_client() -> Any:
+        client = getattr(thread_local, "zot", None)
+        if client is None:
+            client = client_factory()
+            thread_local.zot = client
+            with clients_lock:
+                worker_clients.append(client)
+        return client
+
+    def _run_item(item: Any) -> Any:
+        return task_fn(_get_worker_client(), item)
+
+    pool_size = min(max_workers, len(items))
+    try:
+        with ThreadPoolExecutor(max_workers=pool_size) as executor:
+            futures = [executor.submit(_run_item, item) for item in items]
+            for future in as_completed(futures):
+                yield future.result()
+    finally:
+        for client in worker_clients:
+            _close_zotero_client(client)
 
 
 def _chunked(items: list, size: int):
@@ -9534,64 +9574,36 @@ def reconcile_zotero_web_cache(
         except Exception as exc:
             return candidate, parent_key, parent_item, exc
 
+    def _record_upload_outcome(
+        candidate: dict,
+        parent_key: str,
+        parent_item: dict | None,
+        exc: Exception | None,
+    ) -> None:
+        if exc is None:
+            stats["web_cache_uploaded"] += 1
+        else:
+            stats["web_cache_errors"] += 1
+            logging.error(
+                "[WEB-CACHE] Falha ao copiar anexo %s para o cache: %s",
+                candidate["source_attachment_key"],
+                exc,
+            )
+            failed_parents.append((parent_key, parent_item))
+
     if worker_count <= 1 or len(created_parents) <= 1:
         for candidate, parent_key, parent_item in created_parents:
-            _, failed_key, failed_item, exc = _upload_one(
-                cache_zot, candidate, parent_key, parent_item
+            _record_upload_outcome(
+                *_upload_one(cache_zot, candidate, parent_key, parent_item)
             )
-            if exc is None:
-                stats["web_cache_uploaded"] += 1
-            else:
-                stats["web_cache_errors"] += 1
-                logging.error(
-                    "[WEB-CACHE] Falha ao copiar anexo %s para o cache: %s",
-                    candidate["source_attachment_key"],
-                    exc,
-                )
-                failed_parents.append((failed_key, failed_item))
     else:
-        thread_local = threading.local()
-        worker_clients: list[zotero.Zotero] = []
-        clients_lock = threading.Lock()
-
-        def _get_worker_client() -> zotero.Zotero:
-            client = getattr(thread_local, "zot", None)
-            if client is None:
-                client = _create_web_cache_client(backoff_gate)
-                thread_local.zot = client
-                with clients_lock:
-                    worker_clients.append(client)
-            return client
-
-        def _worker_task(
-            candidate: dict,
-            parent_key: str,
-            parent_item: dict | None,
-        ) -> tuple[dict, str, dict | None, Exception | None]:
-            return _upload_one(_get_worker_client(), candidate, parent_key, parent_item)
-
-        pool_size = min(worker_count, len(created_parents))
-        try:
-            with ThreadPoolExecutor(max_workers=pool_size) as executor:
-                futures = [
-                    executor.submit(_worker_task, candidate, parent_key, parent_item)
-                    for candidate, parent_key, parent_item in created_parents
-                ]
-                for future in as_completed(futures):
-                    candidate, parent_key, parent_item, exc = future.result()
-                    if exc is None:
-                        stats["web_cache_uploaded"] += 1
-                    else:
-                        stats["web_cache_errors"] += 1
-                        logging.error(
-                            "[WEB-CACHE] Falha ao copiar anexo %s para o cache: %s",
-                            candidate["source_attachment_key"],
-                            exc,
-                        )
-                        failed_parents.append((parent_key, parent_item))
-        finally:
-            for client in worker_clients:
-                _close_zotero_client(client)
+        for outcome in _run_with_zotero_worker_pool(
+            created_parents,
+            max_workers=worker_count,
+            client_factory=lambda: _create_web_cache_client(backoff_gate),
+            task_fn=lambda worker_zot, entry: _upload_one(worker_zot, *entry),
+        ):
+            _record_upload_outcome(*outcome)
 
     if failed_parents:
         parents_to_delete: list[dict] = []
@@ -9850,26 +9862,13 @@ def materialize_zotero_attachments_to_drive(
 
     if effective_workers > 1 and len(planned_downloads) > 1 and effective_factory is not None:
         active_backoff_gate = backoff_gate if backoff_gate is not None else WebCacheBackoffGate()
-        thread_local = threading.local()
-        worker_clients: list[zotero.Zotero] = []
-        clients_lock = threading.Lock()
-
-        def _get_worker_client() -> zotero.Zotero:
-            client = getattr(thread_local, "zot", None)
-            if client is None:
-                client = effective_factory(active_backoff_gate)
-                thread_local.zot = client
-                with clients_lock:
-                    worker_clients.append(client)
-            return client
 
         def _worker_download(
-            key: str,
-            item: dict,
-            filename: str,
+            worker_zot: zotero.Zotero,
+            entry: tuple[str, dict, str],
         ) -> tuple[str, str | None]:
+            key, item, filename = entry
             try:
-                worker_zot = _get_worker_client()
                 downloaded = _download_zotero_attachment_to_local_file(
                     worker_zot,
                     item,
@@ -9881,19 +9880,13 @@ def materialize_zotero_attachments_to_drive(
                 logging.warning("[ZOT->DRIVE] Falha ao baixar anexo %s do Zotero: %s", key, exc)
                 return key, None
 
-        pool_size = min(effective_workers, len(planned_downloads))
-        try:
-            with ThreadPoolExecutor(max_workers=pool_size) as executor:
-                futures = [
-                    executor.submit(_worker_download, key, item, filename)
-                    for key, item, filename in planned_downloads
-                ]
-                for future in as_completed(futures):
-                    dl_key, dl_path = future.result()
-                    prefetched_downloads[dl_key] = dl_path
-        finally:
-            for client in worker_clients:
-                _close_zotero_client(client)
+        for dl_key, dl_path in _run_with_zotero_worker_pool(
+            planned_downloads,
+            max_workers=effective_workers,
+            client_factory=lambda: effective_factory(active_backoff_gate),
+            task_fn=_worker_download,
+        ):
+            prefetched_downloads[dl_key] = dl_path
 
     # Fase 2: commit determinístico na thread principal em ordem original
     seen_keys: set[str] = set()
