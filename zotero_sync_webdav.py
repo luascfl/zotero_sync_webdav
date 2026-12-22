@@ -429,9 +429,15 @@ QUARANTINE_RETENTION_DAYS = 30
 
 REVIEW_DUPLICATE_TAG = "zotero-sync: revisar duplicata"
 REVIEW_TITLE_TAG = "zotero-sync: revisar titulo"
+NO_OCR_TAG = "zotero-sync: sem ocr"
 TITLE_REVIEW_STATE_FILE = os.path.join(CACHE_DIR, "title_review_state.json")
 PDF_TITLE_CACHE_FILE = os.path.join(CACHE_DIR, "pdf_title_cache.json")
 PDF_TITLE_CACHE_VERSION = 2
+OCR_STATUS_CACHE_FILE = os.path.join(CACHE_DIR, "ocr_status_cache.json")
+OCR_STATUS_CACHE_VERSION = 1
+NO_OCR_MIN_WORDS = 10
+OCR_SCAN_WORKERS = 4
+OCR_PDFTOTEXT_TIMEOUT_SECONDS = 5
 CATALOG_CARD_CACHE_FILE = os.path.join(CACHE_DIR, "catalog_card_cache.json")
 CATALOG_CARD_CACHE_VERSION = 4
 ZOTERO_COMMON_UPDATE_FIELDS = frozenset({
@@ -1513,6 +1519,8 @@ def has_noteworthy_sync_activity(
         "review_tags_applied",
         "title_review_tags_applied",
         "repaired_institutional_titles",
+        "no_ocr_tags_applied",
+        "no_ocr_tags_removed",
         "blocked_duplicate_risk",
         "auto_duplicate_cleanup_skipped",
     )
@@ -1562,6 +1570,12 @@ def build_completion_notification_body(
         body += (
             f"\nRevisar títulos: {title_review_count}. "
             f"Abra o Zotero e pesquise a tag '{REVIEW_TITLE_TAG}'."
+        )
+    no_ocr_count = int(stats.get('no_ocr_pdfs', 0) or 0)
+    if no_ocr_count > 0:
+        body += (
+            f"\nPDFs sem OCR: {no_ocr_count}. "
+            f"Abra o Zotero e pesquise a tag '{NO_OCR_TAG}'."
         )
     if is_failed:
         error_detail = resolved_outcome.error_message or stats.get("last_error")
@@ -2628,6 +2642,166 @@ def save_pdf_title_cache(
                 os.remove(tmp_path)
         except OSError:
             pass
+
+
+def load_ocr_status_cache(path: str | None = None) -> dict[str, dict]:
+    """Load versioned PDF OCR status cache from disk."""
+    target = path or OCR_STATUS_CACHE_FILE
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    if payload.get("version") != OCR_STATUS_CACHE_VERSION:
+        return {}
+    entries = payload.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    return {
+        k: v
+        for k, v in entries.items()
+        if isinstance(k, str) and isinstance(v, dict)
+    }
+
+
+def save_ocr_status_cache(
+    cache: dict[str, dict],
+    path: str | None = None,
+) -> None:
+    """Persist versioned PDF OCR status cache atomically."""
+    target = path or OCR_STATUS_CACHE_FILE
+    parent_dir = os.path.dirname(target)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = f"{target}.tmp.{os.getpid()}"
+    payload = {
+        "version": OCR_STATUS_CACHE_VERSION,
+        "entries": dict(cache or {}),
+    }
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        os.replace(tmp_path, target)
+    except OSError as exc:
+        logging.warning("[OCR-AUDIT] Falha ao salvar cache de OCR em '%s': %s", target, exc)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def _get_cached_ocr_status(
+    pdf_path: str,
+    ocr_cache: dict[str, dict],
+    *,
+    stat_result: os.stat_result | None = None,
+) -> tuple[bool, bool | None]:
+    """Return (hit, has_ocr) when cached entry matches file size and mtime_ns."""
+    cache_key = _normalize_cache_path(pdf_path)
+    entry = ocr_cache.get(cache_key)
+    if not isinstance(entry, dict):
+        return False, None
+    try:
+        stat = stat_result or os.stat(cache_key)
+    except OSError:
+        return False, None
+    if (
+        entry.get("size") != stat.st_size
+        or entry.get("mtime_ns") != getattr(stat, "st_mtime_ns", None)
+    ):
+        return False, None
+    has_ocr = entry.get("has_ocr")
+    if not isinstance(has_ocr, bool):
+        return False, None
+    return True, has_ocr
+
+
+def _store_cached_ocr_status(
+    ocr_cache: dict[str, dict],
+    cache_key: str,
+    stat: os.stat_result,
+    has_ocr: bool,
+) -> None:
+    ocr_cache[cache_key] = {
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "has_ocr": bool(has_ocr),
+    }
+
+
+def text_has_usable_ocr(text: str, *, min_words: int = NO_OCR_MIN_WORDS) -> bool:
+    """Return True when extracted PDF text contains at least min_words alphabetic words."""
+    words = re.findall(r'[A-Za-z\u00C0-\u024F]{3,}', str(text or ''))
+    return len(words) >= min_words
+
+
+def pdf_has_ocr_text(
+    pdf_path: str,
+    *,
+    pdftotext_bin: str | None | object = _PDF_BIN_UNSET,
+    ocr_cache: dict[str, dict] | None = None,
+) -> bool | None:
+    """Return True if PDF has usable OCR/text, False if not, or None if unreadable."""
+    if not pdf_path or not os.path.exists(pdf_path):
+        return None
+
+    cache_key = ""
+    stat_result: os.stat_result | None = None
+    if ocr_cache is not None:
+        cache_key = _normalize_cache_path(pdf_path)
+        try:
+            stat_result = os.stat(cache_key)
+        except OSError:
+            return None
+        hit, cached_val = _get_cached_ocr_status(cache_key, ocr_cache, stat_result=stat_result)
+        if hit:
+            return cached_val
+
+    resolved_pdftotext = (
+        shutil.which("pdftotext") if pdftotext_bin is _PDF_BIN_UNSET else pdftotext_bin
+    )
+    if not resolved_pdftotext:
+        return None
+
+    try:
+        first = subprocess.run(
+            [resolved_pdftotext, "-f", "1", "-l", "5", pdf_path, "-"],
+            capture_output=True,
+            text=True,
+            timeout=OCR_PDFTOTEXT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except Exception as exc:
+        logging.debug("[OCR-AUDIT] pdftotext (p1-5) falhou em '%s': %s", pdf_path, exc)
+        return None
+
+    if first.returncode != 0:
+        return None
+
+    has_ocr = text_has_usable_ocr(first.stdout)
+    if not has_ocr:
+        try:
+            second = subprocess.run(
+                [resolved_pdftotext, "-f", "6", "-l", "15", pdf_path, "-"],
+                capture_output=True,
+                text=True,
+                timeout=OCR_PDFTOTEXT_TIMEOUT_SECONDS,
+                check=False,
+            )
+            if second.returncode == 0 and text_has_usable_ocr(second.stdout):
+                has_ocr = True
+        except subprocess.TimeoutExpired:
+            logging.debug("[OCR-AUDIT] pdftotext (p6-15) timeout em '%s'", pdf_path)
+            return None
+        except Exception as exc:
+            logging.debug("[OCR-AUDIT] pdftotext (p6-15) falhou em '%s': %s", pdf_path, exc)
+
+    if ocr_cache is not None and stat_result is not None:
+        _store_cached_ocr_status(ocr_cache, cache_key, stat_result, has_ocr)
+    return has_ocr
 
 
 def _get_cached_pdf_title(
@@ -4525,6 +4699,233 @@ def sync_title_review_tags(
         save_title_review_state(state, state_path)
 
     return reviews
+
+
+def sync_no_ocr_tags(
+    zot: zotero.Zotero | None,
+    attachments: list[dict],
+    parent_items_by_key: dict[str, dict],
+    stats: dict,
+    *,
+    apply: bool = True,
+    tag_name: str = NO_OCR_TAG,
+    ocr_cache: dict[str, dict] | None = None,
+    ocr_cache_path: str | None = None,
+    pdftotext_bin: str | None | object = _PDF_BIN_UNSET,
+    key_to_path: dict[str, str] | None = None,
+) -> list[dict]:
+    """Detect local PDFs without usable OCR/text and maintain NO_OCR_TAG in Zotero."""
+    stats.setdefault('no_ocr_pdfs', 0)
+    stats.setdefault('no_ocr_tags_applied', 0)
+    stats.setdefault('no_ocr_tags_removed', 0)
+
+    resolved_pdftotext = (
+        shutil.which("pdftotext") if pdftotext_bin is _PDF_BIN_UNSET else pdftotext_bin
+    )
+    if not resolved_pdftotext:
+        logging.warning("[OCR-AUDIT] pdftotext não encontrado; verificação de OCR ignorada.")
+        return []
+
+    cache = ocr_cache if ocr_cache is not None else load_ocr_status_cache(ocr_cache_path)
+    cache_before = dict(cache)
+    cache_dirty = False
+
+    att_by_key = build_item_by_key(attachments)
+    results_by_att_key: dict[str, tuple[str, str, bool | None]] = {}
+    uncached: list[tuple[str, str, str, str, os.stat_result]] = []
+    try:
+        resolved_local_copy_dir = str(Path(LOCAL_COPY_DIR).expanduser().resolve()) if LOCAL_COPY_DIR else ""
+    except (OSError, ValueError, RuntimeError):
+        resolved_local_copy_dir = ""
+
+    for att in attachments:
+        if not attachment_is_pdf(att):
+            continue
+        att_data = att.get('data', {})
+        att_key = str(att.get('key') or att_data.get('key') or '').strip()
+        if not att_key:
+            continue
+        local_path = None
+        stat_result: os.stat_result | None = None
+        if att_data.get('linkMode') == 'linked_file':
+            local_path = get_attachment_file_path(att)
+        else:
+            mapped_path = key_to_path.get(att_key) if key_to_path is not None else None
+            if mapped_path:
+                try:
+                    mapped_stat = os.stat(mapped_path)
+                    if stat.S_ISREG(mapped_stat.st_mode):
+                        local_path = mapped_path
+                        stat_result = mapped_stat
+                except OSError:
+                    local_path = None
+            if not local_path:
+                expected_name = get_filename_from_item(att)
+                if resolved_local_copy_dir and expected_name:
+                    direct_path, direct_stat = _resolve_direct_local_pdf(
+                        resolved_local_copy_dir,
+                        att_key,
+                        expected_name,
+                    )
+                    if direct_path and direct_stat is not None:
+                        local_path = direct_path
+                        stat_result = direct_stat
+            if not local_path:
+                key_dir = resolve_local_storage_key_dir(att_key)
+                local_path = get_latest_pdf_path(key_dir) if key_dir else None
+        if not local_path:
+            continue
+
+        norm_path = _normalize_cache_path(local_path)
+        if stat_result is None:
+            try:
+                stat_result = os.stat(norm_path)
+            except OSError:
+                continue
+        if not stat.S_ISREG(stat_result.st_mode):
+            continue
+
+        parent_key = str(att_data.get('parentItem') or '').strip()
+        target_key = parent_key if (parent_key and parent_key in parent_items_by_key) else att_key
+        filename = os.path.basename(get_filename_from_item(att) or local_path)
+
+        hit, cached_val = _get_cached_ocr_status(norm_path, cache, stat_result=stat_result)
+        if hit:
+            results_by_att_key[att_key] = (target_key, filename, cached_val)
+        else:
+            uncached.append((att_key, target_key, filename, norm_path, stat_result))
+
+    if uncached:
+        def _probe_entry(entry: tuple[str, str, str, str, os.stat_result]) -> bool | None:
+            return pdf_has_ocr_text(entry[3], pdftotext_bin=resolved_pdftotext)
+
+        with ThreadPoolExecutor(max_workers=OCR_SCAN_WORKERS) as executor:
+            probed_values = list(executor.map(_probe_entry, uncached))
+
+        for (att_key, target_key, filename, norm_path, stat_result), has_ocr in zip(uncached, probed_values):
+            if has_ocr is not None:
+                _store_cached_ocr_status(cache, norm_path, stat_result, has_ocr)
+                cache_dirty = True
+            results_by_att_key[att_key] = (target_key, filename, has_ocr)
+
+    if cache_dirty and cache != cache_before:
+        save_ocr_status_cache(cache, path=ocr_cache_path)
+
+    no_ocr_entries: list[dict] = []
+    no_ocr_target_keys: set[str] = set()
+    inspected_target_keys: set[str] = set()
+
+    for att_key, (target_key, filename, has_ocr) in results_by_att_key.items():
+        if has_ocr is None:
+            continue
+        inspected_target_keys.add(target_key)
+        if has_ocr is False:
+            no_ocr_target_keys.add(target_key)
+            no_ocr_entries.append(
+                {
+                    "attachment_key": att_key,
+                    "target_key": target_key,
+                    "filename": filename,
+                }
+            )
+
+    stats['no_ocr_pdfs'] = len(no_ocr_entries)
+
+    if not apply or zot is None:
+        logging.info(
+            "[OCR-AUDIT] PDFs sem OCR: %d | tags aplicadas: +%d | removidas: -%d.",
+            stats['no_ocr_pdfs'],
+            stats['no_ocr_tags_applied'],
+            stats['no_ocr_tags_removed'],
+        )
+        return no_ocr_entries
+
+    target_items_by_key: dict[str, dict] = {}
+    for key in no_ocr_target_keys | inspected_target_keys:
+        if key in parent_items_by_key:
+            target_items_by_key[key] = parent_items_by_key[key]
+        elif key in att_by_key:
+            target_items_by_key[key] = att_by_key[key]
+
+    pending_add: list[dict] = []
+    for target_key in sorted(no_ocr_target_keys):
+        target_item = target_items_by_key.get(target_key)
+        if not target_item or _item_has_tag(target_item, tag_name):
+            continue
+        item_data = dict(target_item.get('data', target_item))
+        tags = list(item_data.get('tags') or [])
+        tags.append({"tag": tag_name})
+        item_data['tags'] = tags
+        pending_add.append(
+            {
+                "key": target_key,
+                "payload": item_data,
+                "target_item": target_item,
+            }
+        )
+
+    if pending_add:
+        add_result = update_zotero_items_batch(
+            zot,
+            pending_add,
+            rebuild_on_conflict=_make_tag_conflict_rebuilder(tag_name),
+        )
+        for item_entry in pending_add:
+            target_key = item_entry["key"]
+            confirmed_info = add_result["confirmed"].get(target_key)
+            if confirmed_info is None:
+                exc = add_result["failed"].get(target_key)
+                logging.warning("[OCR-AUDIT] Falha ao aplicar tag em %s: %s", target_key, exc)
+                continue
+            updated_data = dict(confirmed_info["data"])
+            _propagate_confirmed_version(item_entry["target_item"], updated_data, confirmed_info["version"])
+            item_entry["target_item"]['data'] = updated_data
+            stats['no_ocr_tags_applied'] += 1
+
+    pending_remove: list[dict] = []
+    for target_key in sorted(inspected_target_keys - no_ocr_target_keys):
+        target_item = target_items_by_key.get(target_key)
+        if not target_item or not _item_has_tag(target_item, tag_name):
+            continue
+        item_data = dict(target_item.get('data', target_item))
+        kept_tags = [
+            tag for tag in (item_data.get('tags') or [])
+            if not (isinstance(tag, dict) and tag.get('tag') == tag_name)
+        ]
+        item_data['tags'] = kept_tags
+        pending_remove.append(
+            {
+                "key": target_key,
+                "payload": item_data,
+                "target_item": target_item,
+            }
+        )
+
+    if pending_remove:
+        remove_result = update_zotero_items_batch(
+            zot,
+            pending_remove,
+            rebuild_on_conflict=_make_tag_conflict_rebuilder(tag_name, remove=True),
+        )
+        for item_entry in pending_remove:
+            target_key = item_entry["key"]
+            confirmed_info = remove_result["confirmed"].get(target_key)
+            if confirmed_info is None:
+                exc = remove_result["failed"].get(target_key)
+                logging.warning("[OCR-AUDIT] Falha ao remover tag obsoleta em %s: %s", target_key, exc)
+                continue
+            updated_data = dict(confirmed_info["data"])
+            _propagate_confirmed_version(item_entry["target_item"], updated_data, confirmed_info["version"])
+            item_entry["target_item"]['data'] = updated_data
+            stats['no_ocr_tags_removed'] += 1
+
+    logging.info(
+        "[OCR-AUDIT] PDFs sem OCR: %d | tags aplicadas: +%d | removidas: -%d.",
+        stats['no_ocr_pdfs'],
+        stats['no_ocr_tags_applied'],
+        stats['no_ocr_tags_removed'],
+    )
+    return no_ocr_entries
 
 
 def canonical_standalone_attachment_filename(item: dict) -> str | None:
@@ -16130,6 +16531,9 @@ def run_sync_mode(notification_policy: dict | None = None):
         'title_review_tags_applied': 0,
         'title_review_tags_removed': 0,
         'title_review_items': [],
+        'no_ocr_pdfs': 0,
+        'no_ocr_tags_applied': 0,
+        'no_ocr_tags_removed': 0,
         'normalized_standalone_attachments': 0,
         'desktop_plugin_updates': 0,
         'desktop_recognition_requested': 0,
@@ -17211,6 +17615,27 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         publish_sync_status(
             stats,
             "running",
+            "Verificando PDFs sem OCR",
+            phase="ocr_audit",
+            phase_progress=build_phase_progress(
+                "indeterminate",
+                label="Verificando PDFs sem OCR...",
+            ),
+        )
+        sync_no_ocr_tags(
+            zot,
+            all_attachments,
+            parent_items_by_key,
+            stats,
+            apply=True,
+            key_to_path=key_to_path,
+        )
+        if stats.get('no_ocr_tags_applied', 0) or stats.get('no_ocr_tags_removed', 0):
+            snapshot_dirty = True
+
+        publish_sync_status(
+            stats,
+            "running",
             "Limpando duplicatas bibliográficas",
             phase="bibliographic_cleanup",
             phase_progress=build_phase_progress(
@@ -17522,6 +17947,8 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
 │ Etiquetas de revisão: +{stats['review_tags_applied']:<9} -{stats['review_tags_removed']:<10} │
 │ Títulos p/ revisão manual: {stats['title_review_needed']:<21} │
 │ Tags revisão título: +{stats['title_review_tags_applied']:<8} -{stats['title_review_tags_removed']:<10} │
+│ PDFs sem OCR: {stats['no_ocr_pdfs']:<38} │
+│ Tags sem OCR: +{stats['no_ocr_tags_applied']:<15} -{stats['no_ocr_tags_removed']:<10} │
 │ 🛑 Bloqueios anti-duplicata: {stats['blocked_duplicate_risk']:<18} │
 │ 🧾 Grupos duplicados bib.: {stats['bibliographic_duplicate_groups']:<20} │
 │ 🧹 Duplicatas Zotero remov.: {stats['auto_removed_bibliographic_duplicates']:<17} │
