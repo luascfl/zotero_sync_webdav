@@ -2259,6 +2259,22 @@ class StatusWindowAccessibilityTests(unittest.TestCase):
                     cssText.includes('.status-btn:active:not(:disabled):not([aria-disabled="true"])'),
                     "getStatusWindowStyles() must exclude aria-disabled from :active"
                 );
+                assert(
+                    /\\.status-btn:focus-visible\\s*\\{[^}]*outline:\\s*2px solid AccentColor;[^}]*outline-offset:\\s*2px;/s.test(cssText),
+                    "getStatusWindowStyles() must define .status-btn:focus-visible with separated AccentColor outline"
+                );
+                assert(
+                    /\\.status-btn\\.is-highlighted:hover:not\\(:disabled\\):not\\(\\[aria-disabled="true"\\]\\)\\s*\\{[^}]*background-color:\\s*color-mix\\(in srgb, AccentColor 88%, CanvasText 12%\\);[^}]*border-color:\\s*color-mix\\(in srgb, AccentColor 88%, CanvasText 12%\\);/s.test(cssText),
+                    "getStatusWindowStyles() must define .status-btn.is-highlighted:hover with AccentColor/CanvasText mix"
+                );
+                assert(
+                    /\\.status-btn\\.is-highlighted:active:not\\(:disabled\\):not\\(\\[aria-disabled="true"\\]\\)\\s*\\{[^}]*background-color:\\s*color-mix\\(in srgb, AccentColor 78%, CanvasText 22%\\);[^}]*border-color:\\s*color-mix\\(in srgb, AccentColor 78%, CanvasText 22%\\);/s.test(cssText),
+                    "getStatusWindowStyles() must define .status-btn.is-highlighted:active with AccentColor/CanvasText mix"
+                );
+                assert(
+                    /@media \\(forced-colors: active\\)\\s*\\{[\\s\\S]*\\.status-btn:focus-visible\\s*\\{[^}]*outline:\\s*2px solid Highlight;[^}]*outline-offset:\\s*2px;/s.test(cssText),
+                    "getStatusWindowStyles() must define forced-colors .status-btn:focus-visible with Highlight outline"
+                );
 
                 // 2. Progress bar accessible name (WCAG 4.1.2 / ARIA16).
                 assert.strictEqual(statusState.progressLabel.id, "zotero-sync-progress-label");
@@ -2512,7 +2528,7 @@ class StatusWindowReflowTests(unittest.TestCase):
 
             function parseCssBlocks(cssText) {
                 const blocks = {};
-                const blockRe = /([^{}]+)\{([^{}]+)\}/g;
+                const blockRe = /([^{}]+)\\{([^{}]+)\\}/g;
                 let match;
                 while ((match = blockRe.exec(String(cssText || ""))) !== null) {
                     const selector = match[1].trim();
@@ -3510,3 +3526,148 @@ class StatusWindowPollingOptimizationTests(unittest.TestCase):
                 0,
                 f"Polling optimization test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
             )
+
+    def test_highlighted_button_hover_active_and_focus_contrast(self):
+        script = textwrap.dedent(
+            """
+            const fs = require("fs");
+            const vm = require("vm");
+            const code = fs.readFileSync(process.argv[1], "utf8");
+            const sandbox = {
+                console,
+                Map,
+                Date,
+                Number,
+                Math,
+            };
+            vm.runInNewContext(code, sandbox, { filename: process.argv[1] });
+            process.stdout.write(sandbox.getStatusWindowStyles());
+            """
+        )
+        proc = subprocess.run(
+            ["node", "-e", script, str(PLUGIN_BOOTSTRAP_PATH)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        css_text = proc.stdout
+
+        def parse_hex(hex_color):
+            hex_color = hex_color.lstrip("#")
+            return tuple(int(hex_color[i : i + 2], 16) for i in (0, 2, 4))
+
+        def mix_srgb(color_a, weight_a_pct, color_b, weight_b_pct):
+            total = weight_a_pct + weight_b_pct
+            wa = weight_a_pct / total
+            wb = weight_b_pct / total
+            return tuple(a * wa + b * wb for a, b in zip(color_a, color_b))
+
+        def relative_luminance(rgb):
+            def linearize(channel):
+                s = channel / 255.0
+                return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+
+            r, g, b = (linearize(c) for c in rgb)
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+        def contrast_ratio(rgb1, rgb2):
+            l1 = relative_luminance(rgb1)
+            l2 = relative_luminance(rgb2)
+            lighter, darker = max(l1, l2), min(l1, l2)
+            return (lighter + 0.05) / (darker + 0.05)
+
+        hover_match = re.search(
+            r'\.status-btn\.is-highlighted:hover:not\(:disabled\):not\(\[aria-disabled="true"\]\)\s*\{[^}]*'
+            r"background-color:\s*color-mix\(in srgb,\s*AccentColor\s+(\d+(?:\.\d+)?)%,\s*CanvasText\s+(\d+(?:\.\d+)?)%\);",
+            css_text,
+            re.S,
+        )
+        active_match = re.search(
+            r'\.status-btn\.is-highlighted:active:not\(:disabled\):not\(\[aria-disabled="true"\]\)\s*\{[^}]*'
+            r"background-color:\s*color-mix\(in srgb,\s*AccentColor\s+(\d+(?:\.\d+)?)%,\s*CanvasText\s+(\d+(?:\.\d+)?)%\);",
+            css_text,
+            re.S,
+        )
+        footer_match = re.search(
+            r"\.status-footer\s*\{[^}]*"
+            r"background-color:\s*color-mix\(in srgb,\s*CanvasText\s+(\d+(?:\.\d+)?)%,\s*Canvas\);",
+            css_text,
+            re.S,
+        )
+        self.assertIsNotNone(hover_match, "Missing highlighted :hover color-mix rule")
+        self.assertIsNotNone(active_match, "Missing highlighted :active color-mix rule")
+        self.assertIsNotNone(footer_match, "Missing .status-footer background color-mix rule")
+
+        hover_accent_pct, hover_text_pct = float(hover_match.group(1)), float(hover_match.group(2))
+        active_accent_pct, active_text_pct = float(active_match.group(1)), float(active_match.group(2))
+        footer_text_pct = float(footer_match.group(1))
+        footer_canvas_pct = 100.0 - footer_text_pct
+
+        themes = [
+            {
+                "name": "Light Firefox Adwaita",
+                "Canvas": "#ffffff",
+                "CanvasText": "#15141a",
+                "AccentColor": "#0060df",
+                "AccentColorText": "#ffffff",
+            },
+            {
+                "name": "Light Classic Windows",
+                "Canvas": "#ffffff",
+                "CanvasText": "#000000",
+                "AccentColor": "#0060df",
+                "AccentColorText": "#ffffff",
+            },
+            {
+                "name": "Dark Firefox Adwaita",
+                "Canvas": "#1c1b22",
+                "CanvasText": "#fbfbfe",
+                "AccentColor": "#00ddff",
+                "AccentColorText": "#15141a",
+            },
+            {
+                "name": "Dark Firefox Blue Accent",
+                "Canvas": "#23222b",
+                "CanvasText": "#fbfbfe",
+                "AccentColor": "#73a7f3",
+                "AccentColorText": "#15141a",
+            },
+        ]
+
+        for theme in themes:
+            canvas = parse_hex(theme["Canvas"])
+            canvas_text = parse_hex(theme["CanvasText"])
+            accent = parse_hex(theme["AccentColor"])
+            accent_text = parse_hex(theme["AccentColorText"])
+
+            rest_ratio = contrast_ratio(accent, accent_text)
+            hover_bg = mix_srgb(accent, hover_accent_pct, canvas_text, hover_text_pct)
+            active_bg = mix_srgb(accent, active_accent_pct, canvas_text, active_text_pct)
+            hover_ratio = contrast_ratio(hover_bg, accent_text)
+            active_ratio = contrast_ratio(active_bg, accent_text)
+
+            footer_bg = mix_srgb(canvas_text, footer_text_pct, canvas, footer_canvas_pct)
+            focus_outline_ratio = contrast_ratio(accent, footer_bg)
+
+            self.assertGreaterEqual(
+                rest_ratio,
+                4.5,
+                f"{theme['name']} rest contrast {rest_ratio:.2f}:1 below 4.5:1",
+            )
+            self.assertGreaterEqual(
+                hover_ratio,
+                4.5,
+                f"{theme['name']} hover contrast {hover_ratio:.2f}:1 below 4.5:1",
+            )
+            self.assertGreaterEqual(
+                active_ratio,
+                4.5,
+                f"{theme['name']} active contrast {active_ratio:.2f}:1 below 4.5:1",
+            )
+            self.assertGreaterEqual(
+                focus_outline_ratio,
+                3.0,
+                f"{theme['name']} focus outline contrast {focus_outline_ratio:.2f}:1 below 3.0:1",
+            )
+
