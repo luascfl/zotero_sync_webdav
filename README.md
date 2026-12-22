@@ -217,6 +217,31 @@ ZOTERO_FOLDER_SYNC_DRY_RUN=1 python3 zotero_sync_webdav.py sync
 
 ---
 
+### Onboarding and Path Overrides (English)
+
+Run interactive onboarding on any Linux, macOS, or Windows host:
+
+```bash
+python3 zotero_sync_webdav.py bootstrap
+python3 zotero_sync_webdav.py bootstrap --reconfigure  # update settings while keeping unchanged fields
+```
+
+Supported optional environment variables in `~/.config/zotero_sync_webdav/zotero_sync.env` (or the shell environment):
+
+- `ZOTERO_MOUNT_UNIT`: Optional Linux `systemd --user` mount unit (e.g. `my-drive.service`). Leave empty for local folders, Dropbox, Syncthing, Nextcloud, or manually mounted drives. When unset, `zotero-sync.service` only depends on `network-online.target`.
+- `ZOTERO_STORAGE_DIR`: Overrides the local Zotero attachment storage directory (defaults to `~/Zotero/storage`).
+- `ZOTERO_PROFILE_ROOT`: Overrides the Zotero Desktop profile root (defaults automatically to `~/.zotero/zotero` on Linux, `~/Library/Application Support/Zotero` on macOS, and `%APPDATA%\Zotero\Zotero` on Windows).
+
+### One-Time Upgrade Note: Zotero Desktop Plugin ID
+
+The bundled Zotero Desktop recognizer plugin now uses the project-owned ID `zotero-sync-recognizer@luascfl.github.io` instead of the legacy placeholder ID. If you previously installed an earlier version of the XPI in your Zotero Desktop profile:
+
+1. Open Zotero Desktop -> **Tools** -> **Add-ons** and remove the old **Zotero Sync Recognizer** add-on (or remove the old `zotero-sync-recognizer*.xpi` file from your Zotero profile's `extensions/` directory).
+2. Run `python3 zotero_sync_webdav.py setup-autostart` (or install `zotero-sync-recognizer.xpi` from this repository).
+3. Restart Zotero Desktop so the new `zotero-sync-recognizer@luascfl.github.io` extension loads cleanly.
+
+---
+
 ## Environment Variables
 
 Configuration is loaded in the following precedence order:

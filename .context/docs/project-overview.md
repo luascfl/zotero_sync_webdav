@@ -12,7 +12,7 @@ status: filled
 `zotero_sync_webdav` automates a Linux Zotero workflow where PDFs live in a mounted WebDAV folder and need to stay aligned with Zotero attachments and local Zotero storage. The codebase is script-based, not a product suite. The main value is unattended synchronization with clear diagnostics when something is unsafe or broken.
 
 ## Quick facts
-- Root: `/home/lucas/Downloads/zotero_sync_webdav`
+- Root: `<repo-root>`
 - Language: Python, 2 active script files observed.
 - Runtime target: Linux with a mounted WebDAV directory.
 - Primary external dependency: `pyzotero` for the Zotero API.

@@ -29,3 +29,4 @@ gcp-oauth.keys.json
 graphify-out/
 .context/workflow/ralph/
 .context/workflow/archive/
+.context/workflow/actions.jsonl

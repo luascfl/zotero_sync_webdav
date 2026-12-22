@@ -250,10 +250,77 @@ MATERIALIZE_DOWNLOAD_WORKERS_MIN = 1
 MATERIALIZE_DOWNLOAD_WORKERS_MAX = 8
 MATERIALIZE_DOWNLOAD_WORKERS = MATERIALIZE_DOWNLOAD_WORKERS_DEFAULT
 
+ZOTERO_MOUNT_UNIT = ""
+
 _config_loaded = False
+
+
+def resolve_default_zotero_storage_dir(
+    platform_name: str | None = None,
+    home_dir: os.PathLike[str] | str | None = None,
+) -> str:
+    """Return the OS-standard default Zotero storage directory."""
+    home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    # Zotero defaults to ~/Zotero/storage across Linux, macOS, and Windows.
+    return str(home / "Zotero" / "storage")
+
+
+def resolve_default_zotero_profile_root(
+    platform_name: str | None = None,
+    home_dir: os.PathLike[str] | str | None = None,
+    env: dict[str, str] | None = None,
+) -> Path:
+    """Return the OS-standard default Zotero profile root directory."""
+    plat = (platform_name or sys.platform).lower()
+    home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    if plat == "darwin":
+        return home / "Library" / "Application Support" / "Zotero"
+    if plat.startswith("win"):
+        env_map = env if env is not None else os.environ
+        appdata = (env_map.get("APPDATA") or "").strip()
+        if appdata:
+            return Path(appdata) / "Zotero" / "Zotero"
+        return home / "AppData" / "Roaming" / "Zotero" / "Zotero"
+    return home / ".zotero" / "zotero"
+
+
+def resolve_zotero_storage_dir(
+    raw_override: str | None = None,
+    *,
+    platform_name: str | None = None,
+    home_dir: os.PathLike[str] | str | None = None,
+) -> str:
+    """Resolve LOCAL_COPY_DIR honoring ZOTERO_STORAGE_DIR when set."""
+    clean = (raw_override or "").strip()
+    if clean:
+        return os.path.expanduser(clean)
+    return resolve_default_zotero_storage_dir(
+        platform_name=platform_name,
+        home_dir=home_dir,
+    )
+
+
+def resolve_zotero_profile_root(
+    raw_override: str | None = None,
+    *,
+    platform_name: str | None = None,
+    home_dir: os.PathLike[str] | str | None = None,
+    env: dict[str, str] | None = None,
+) -> Path:
+    """Resolve ZOTERO_PROFILE_ROOT honoring the ZOTERO_PROFILE_ROOT env var when set."""
+    clean = (raw_override or "").strip()
+    if clean:
+        return Path(os.path.expanduser(clean))
+    return resolve_default_zotero_profile_root(
+        platform_name=platform_name,
+        home_dir=home_dir,
+        env=env,
+    )
+
 
 def load_config() -> None:
     global LIBRARY_ID, LIBRARY_TYPE, API_KEY, TARGET_FOLDER_RAW, TARGET_FOLDER
+    global LOCAL_COPY_DIR, ZOTERO_PROFILE_ROOT, ZOTERO_MOUNT_UNIT
     global WEB_CACHE_GROUP_ID, WEB_CACHE_BUDGET_BYTES, WEB_CACHE_UPLOAD_WORKERS
     global MATERIALIZE_DOWNLOAD_WORKERS, _config_loaded
     if _config_loaded:
@@ -271,6 +338,9 @@ def load_config() -> None:
     API_KEY = os.environ.get("ZOTERO_API_KEY", "")
     TARGET_FOLDER_RAW = os.environ.get("ZOTERO_SYNC_TARGET_FOLDER", "")
     TARGET_FOLDER = resolve_target_folder(TARGET_FOLDER_RAW)
+    LOCAL_COPY_DIR = resolve_zotero_storage_dir(os.environ.get("ZOTERO_STORAGE_DIR"))
+    ZOTERO_PROFILE_ROOT = resolve_zotero_profile_root(os.environ.get("ZOTERO_PROFILE_ROOT"))
+    ZOTERO_MOUNT_UNIT = os.environ.get("ZOTERO_MOUNT_UNIT", "").replace("\r", "").replace("\n", "").strip()
     WEB_CACHE_GROUP_ID = os.environ.get("ZOTERO_WEB_CACHE_GROUP_ID", "").strip()
     WEB_CACHE_BUDGET_BYTES = get_env_int(
         "ZOTERO_WEB_CACHE_BUDGET_MIB",
@@ -342,11 +412,10 @@ def resolve_target_folder(raw_path: str | None) -> str:
 TARGET_FOLDER = resolve_target_folder(TARGET_FOLDER_RAW)
 
 
-# Pasta onde o Zotero Desktop espera encontrar os anexos importados.
-# Esta cópia local em ~/Zotero/storage é necessária para o workflow prático do projeto:
-# sem ela, o script perde a referência de conteúdo usada para comparar hashes,
-# reconstruir anexos locais ausentes e decidir renomeações entre drive e Zotero.
-LOCAL_COPY_DIR = os.path.join(os.path.expanduser("~"), "Zotero", "storage")
+# Local Zotero attachment storage directory (override via ZOTERO_STORAGE_DIR).
+# Required so sync can compare content hashes, restore missing local copies,
+# and reconcile renames between the target folder and Zotero.
+LOCAL_COPY_DIR = resolve_zotero_storage_dir(os.environ.get("ZOTERO_STORAGE_DIR"))
 
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "zotero_sync_webdav")
 CACHE_FILE = os.path.join(CACHE_DIR, "hash_cache.json")
@@ -571,7 +640,7 @@ PYZOTERO_UPLOAD_TIMEOUT_SECONDS = get_env_int(
     PYZOTERO_UPLOAD_TIMEOUT_SECONDS_DEFAULT,
 )
 
-ZOTERO_PROFILE_ROOT = Path.home() / ".zotero" / "zotero"
+ZOTERO_PROFILE_ROOT = resolve_zotero_profile_root(os.environ.get("ZOTERO_PROFILE_ROOT"))
 ZOTERO_DESKTOP_BINARY = resolve_zotero_desktop_binary(
     os.environ.get("ZOTERO_DESKTOP_BINARY"),
     shutil.which("zotero"),
@@ -580,7 +649,7 @@ ZOTERO_DESKTOP_CONNECTOR_URL = os.environ.get(
     "ZOTERO_DESKTOP_CONNECTOR_URL",
     "http://127.0.0.1:23119",
 ).rstrip("/")
-ZOTERO_DESKTOP_RECOGNIZER_PLUGIN_ID = "zotero-sync-recognizer@example.com"
+ZOTERO_DESKTOP_RECOGNIZER_PLUGIN_ID = "zotero-sync-recognizer@luascfl.github.io"
 ZOTERO_DESKTOP_RECOGNIZER_PLUGIN_DIR = resolve_desktop_recognizer_plugin_dir(
     SCRIPT_DIR,
     configured_dir=os.environ.get("ZOTERO_DESKTOP_RECOGNIZER_PLUGIN_DIR"),
@@ -707,14 +776,14 @@ def probe_pdf_content_read(
 ERROR_CATALOG: dict[str, dict] = {
     "ZSW-HASH-001": {
         "severity": "error",
-        "title": "Timeout ao calcular o SHA-256 de um PDF",
-        "cause": "A leitura do arquivo pelo mount do rclone passou do limite. A primeira vez é pendência: "
-                 "pode ser um tropeço do mount, e a leitura seguinte sai do cache do rclone. Vira erro quando "
-                 "o mesmo arquivo estoura de novo depois da quarentena. O limite dobra a cada falha do mesmo "
-                 "arquivo, até ZOTERO_HASH_TIMEOUT_MAX_SECONDS, então a repetição indica um problema real de leitura.",
-        "action": "Se for a primeira vez, nada a fazer: o arquivo é tentado de novo com mais tempo. Se virou erro, "
-                  "confira o mount (systemctl --user status rclone-google-drive) e leia o arquivo à mão com "
-                  "sha256sum para ver quanto demora.",
+        "title": "Timeout while computing PDF SHA-256 hash",
+        "cause": "Reading the file from the configured sync target folder timed out. The first occurrence is "
+                 "recorded as pending in case of a transient mount or I/O stall; it becomes an error if the "
+                 "same file times out again after quarantine. The timeout doubles on each retry up to "
+                 "ZOTERO_HASH_TIMEOUT_MAX_SECONDS.",
+        "action": "On the first occurrence, wait for the next retry with a longer timeout. If it became an error, "
+                  "verify your sync folder or storage mount health (and ZOTERO_MOUNT_UNIT if configured) and test "
+                  "reading the file manually with sha256sum.",
     },
     "ZSW-HASH-002": {
         "severity": "pending",
@@ -744,10 +813,10 @@ ERROR_CATALOG: dict[str, dict] = {
     },
     "ZSW-SYS-002": {
         "severity": "error",
-        "title": "Pré-requisito do sync indisponível",
-        "cause": "O preflight falhou: configuração ausente, pasta do drive fora do ar ou storage local sem escrita.",
-        "action": "Leia a mensagem do preflight no log. Se o drive estiver desmontado, "
-                  "systemctl --user restart rclone-google-drive.",
+        "title": "Sync prerequisite unavailable",
+        "cause": "Preflight failed: missing configuration, unavailable target folder, or non-writable local Zotero storage.",
+        "action": "Check the preflight error in the log. Verify ZOTERO_SYNC_TARGET_FOLDER is mounted and readable "
+                  "(restart your configured ZOTERO_MOUNT_UNIT service if applicable) and retry.",
     },
     "ZSW-SYS-003": {
         "severity": "warning",
@@ -763,9 +832,11 @@ ERROR_CATALOG: dict[str, dict] = {
     },
     "ZSW-FOLD-003": {
         "severity": "error",
-        "title": "Drive parece desmontado: sync de pastas bloqueado",
-        "cause": "Nenhuma pasta do livro-razão existe no drive. Agir agora apagaria coleções à toa.",
-        "action": "Monte o drive (systemctl --user restart rclone-google-drive) e rode de novo.",
+        "title": "Target folder appears unmounted or empty: folder sync blocked",
+        "cause": "None of the previously tracked collection folders exist in the sync target folder. Proceeding "
+                 "would risk deleting Zotero collections unintentionally.",
+        "action": "Verify that ZOTERO_SYNC_TARGET_FOLDER is mounted and accessible (restart your configured "
+                  "ZOTERO_MOUNT_UNIT service if applicable), then run sync again.",
     },
     "ZSW-COLL-001": {
         "severity": "pending",
@@ -7203,10 +7274,34 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
 
 
 _ENV_API_KEY_DISALLOWED_RE = re.compile(r'[\s\x00-\x1f\x7f$`"\'\\;&|<>(){}\[\]*?~!#]')
+_ENV_MOUNT_UNIT_ALLOWED_RE = re.compile(r"^[A-Za-z0-9@._:-]+$")
 
 
 def _sanitize_env_value(value: str) -> str:
     return value.replace("\r", "").replace("\n", "").strip()
+
+
+def _validate_mount_unit(mount_unit: str) -> str:
+    """Validate an optional systemd unit name for ZOTERO_MOUNT_UNIT."""
+    if "\r" in mount_unit or "\n" in mount_unit:
+        raise ValueError("Invalid ZOTERO_MOUNT_UNIT: must not contain newlines.")
+    clean = _sanitize_env_value(mount_unit)
+    if clean and not _ENV_MOUNT_UNIT_ALLOWED_RE.fullmatch(clean):
+        raise ValueError(
+            "Invalid ZOTERO_MOUNT_UNIT: must be a valid systemd unit name "
+            "(letters, digits, @, ., _, :, -)."
+        )
+    return clean
+
+
+def _escape_env_quoted_value(value: str) -> str:
+    return (
+        _sanitize_env_value(value)
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+    )
 
 
 def write_zotero_env_file(
@@ -7215,66 +7310,115 @@ def write_zotero_env_file(
     api_key: str,
     target_folder: str,
     library_type: str = "user",
+    *,
+    mount_unit: str | None = None,
+    storage_dir: str | None = None,
+    profile_root: str | None = None,
+    preserve_existing: bool = True,
 ) -> Path:
-    """Escreve o arquivo zotero_sync.env com permissões restritas (0o700 dir / 0o600 arquivo)."""
+    """Write zotero_sync.env with restricted permissions (0o700 dir / 0o600 file).
+
+    Preserves unrelated user-added keys and comments when updating an existing file.
+    """
     if "\r" in library_id or "\n" in library_id:
-        raise ValueError("ZOTERO_LIBRARY_ID inválido: deve conter apenas dígitos.")
+        raise ValueError("Invalid ZOTERO_LIBRARY_ID: must contain digits only.")
     clean_lib_id = _sanitize_env_value(library_id)
     if not re.fullmatch(r"[0-9]+", clean_lib_id):
-        raise ValueError("ZOTERO_LIBRARY_ID inválido: deve conter apenas dígitos.")
+        raise ValueError("Invalid ZOTERO_LIBRARY_ID: must contain digits only.")
 
     if "\r" in library_type or "\n" in library_type:
-        raise ValueError("ZOTERO_LIBRARY_TYPE inválido: deve ser 'user' ou 'group'.")
+        raise ValueError("Invalid ZOTERO_LIBRARY_TYPE: must be 'user' or 'group'.")
     clean_lib_type = _sanitize_env_value(library_type) or "user"
     if clean_lib_type not in {"user", "group"}:
-        raise ValueError("ZOTERO_LIBRARY_TYPE inválido: deve ser 'user' ou 'group'.")
+        raise ValueError("Invalid ZOTERO_LIBRARY_TYPE: must be 'user' or 'group'.")
 
     if "\r" in api_key or "\n" in api_key:
         raise ValueError(
-            "ZOTERO_API_KEY inválida: não pode conter quebras de linha, espaços ou metacaracteres de shell."
+            "Invalid ZOTERO_API_KEY: must not contain newlines, spaces, or shell metacharacters."
         )
     clean_api_key = _sanitize_env_value(api_key)
     if not clean_api_key or _ENV_API_KEY_DISALLOWED_RE.search(clean_api_key):
         raise ValueError(
-            "ZOTERO_API_KEY inválida: não pode conter espaços ou metacaracteres de shell."
+            "Invalid ZOTERO_API_KEY: must not contain spaces or shell metacharacters."
         )
 
-    clean_target = (
-        _sanitize_env_value(target_folder)
-        .replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("$", "\\$")
-        .replace("`", "\\`")
-    )
+    clean_mount_unit: str | None = None
+    if mount_unit is not None:
+        clean_mount_unit = _validate_mount_unit(mount_unit)
 
-    env_content = (
-        f"ZOTERO_LIBRARY_ID={clean_lib_id}\n"
-        f"ZOTERO_LIBRARY_TYPE={clean_lib_type}\n"
-        f"ZOTERO_API_KEY={clean_api_key}\n"
-        f'ZOTERO_SYNC_TARGET_FOLDER="{clean_target}"\n'
-    )
+    clean_target = _escape_env_quoted_value(target_folder)
+
+    updates: dict[str, str] = {
+        "ZOTERO_LIBRARY_ID": clean_lib_id,
+        "ZOTERO_LIBRARY_TYPE": clean_lib_type,
+        "ZOTERO_API_KEY": clean_api_key,
+        "ZOTERO_SYNC_TARGET_FOLDER": f'"{clean_target}"',
+    }
+    if clean_mount_unit is not None:
+        updates["ZOTERO_MOUNT_UNIT"] = clean_mount_unit
+    elif not (preserve_existing and env_file.is_file()):
+        updates["ZOTERO_MOUNT_UNIT"] = ""
+
+    if storage_dir is not None:
+        clean_storage = _sanitize_env_value(storage_dir)
+        updates["ZOTERO_STORAGE_DIR"] = (
+            f'"{_escape_env_quoted_value(clean_storage)}"' if clean_storage else ""
+        )
+    if profile_root is not None:
+        clean_profile = _sanitize_env_value(profile_root)
+        updates["ZOTERO_PROFILE_ROOT"] = (
+            f'"{_escape_env_quoted_value(clean_profile)}"' if clean_profile else ""
+        )
+
+    output_lines: list[str] = []
+    seen_keys: set[str] = set()
+    if preserve_existing and env_file.is_file():
+        try:
+            existing_lines = env_file.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            existing_lines = []
+        for raw_line in existing_lines:
+            stripped = raw_line.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                key, _, _ = stripped.partition("=")
+                key = key.strip()
+                if key in updates:
+                    if key not in seen_keys:
+                        output_lines.append(f"{key}={updates[key]}")
+                        seen_keys.add(key)
+                    continue
+                if key == "ZOTERO_MOUNT_UNIT":
+                    seen_keys.add(key)
+            output_lines.append(raw_line)
+
+    for key, formatted_val in updates.items():
+        if key not in seen_keys:
+            output_lines.append(f"{key}={formatted_val}")
+            seen_keys.add(key)
+
+    env_content = "\n".join(output_lines) + "\n"
     write_secret_env_file(env_file, env_content, restrict_parent_dir=True)
     return env_file
 
 
 def _is_interactive_stdin() -> bool:
-    """Retorna True quando sys.stdin é um TTY interativo."""
+    """Return True when sys.stdin is an interactive TTY."""
     return sys.stdin is not None and bool(getattr(sys.stdin, "isatty", lambda: False)())
 
 
 def _redact_secret(text: str, secret: str) -> str:
-    """Remove qualquer ocorrência literal do segredo antes de exibir mensagens de erro."""
+    """Remove any literal occurrence of the secret before displaying error messages."""
     if secret and secret in text:
         return text.replace(secret, "***")
     return text
 
 
 def _prompt_yes_no(prompt: str, *, default: bool = False) -> bool:
-    """Solicita confirmação sim/não no terminal."""
+    """Prompt for a yes/no confirmation in the terminal."""
     answer = _sanitize_env_value(input(prompt)).lower()
     if not answer:
         return default
-    return answer in ("s", "sim", "y", "yes")
+    return answer in ("y", "yes", "s", "sim")
 
 
 def _resolve_config_env_values(
@@ -7282,12 +7426,12 @@ def _resolve_config_env_values(
     home_dir: Path | None = None,
     cwd: Path | None = None,
 ) -> tuple[dict[str, str], Path | None]:
-    """Resolve variáveis de configuração usando a mesma precedência de load_config().
+    """Resolve configuration variables using the same precedence as load_config().
 
-    Precedência (sem mutar os.environ):
-    1. Se ZOTERO_ENV_FILE estiver definido, ele sobrescreve valores do ambiente.
-    2. Caso contrário, ~/.config/zotero_sync_webdav/zotero_sync.env sobrescreve o ambiente,
-       e o .env local do projeto preenche apenas chaves ainda ausentes.
+    Precedence (without mutating os.environ):
+    1. If ZOTERO_ENV_FILE is set, it overrides environment values.
+    2. Otherwise, ~/.config/zotero_sync_webdav/zotero_sync.env overrides environment values,
+       and the project-local .env fills only keys that are still missing.
     """
     home = Path(home_dir) if home_dir is not None else Path.home()
     working_dir = Path(cwd) if cwd is not None else Path.cwd()
@@ -7299,6 +7443,9 @@ def _resolve_config_env_values(
         "ZOTERO_LIBRARY_TYPE",
         "ZOTERO_API_KEY",
         "ZOTERO_SYNC_TARGET_FOLDER",
+        "ZOTERO_MOUNT_UNIT",
+        "ZOTERO_STORAGE_DIR",
+        "ZOTERO_PROFILE_ROOT",
     )
     values: dict[str, str] = {}
     for key in env_keys:
@@ -7348,12 +7495,12 @@ def _validate_zotero_credentials(
     library_type: str,
     api_key: str,
 ) -> tuple[bool, str]:
-    """Valida credenciais via pyzotero.zotero.Zotero.key_info() sem expor a chave."""
+    """Validate credentials via pyzotero.zotero.Zotero.key_info() without exposing the key."""
     clean_lib_id = _sanitize_env_value(library_id)
     clean_lib_type = _sanitize_env_value(library_type) or "user"
     clean_api_key = _sanitize_env_value(api_key)
     if not clean_lib_id or not clean_api_key:
-        return False, "ZOTERO_LIBRARY_ID ou ZOTERO_API_KEY vazios"
+        return False, "ZOTERO_LIBRARY_ID or ZOTERO_API_KEY is empty"
     try:
         from pyzotero import zotero as _z
 
@@ -7372,44 +7519,89 @@ def _validate_zotero_credentials(
 def _prompt_and_validate_bootstrap_credentials(
     *,
     env_file: Path,
-    default_target_folder: str,
+    default_target_folder: str = "",
     default_library_type: str = "user",
+    existing_values: dict[str, str] | None = None,
     can_validate_api: bool = True,
 ) -> tuple[bool, bool, dict[str, str]]:
-    """Solicita, valida via API Zotero e salva credenciais em env_file com retry inline.
+    """Prompt for, validate via Zotero API, and save settings to env_file with inline retry.
 
-    Retorna (saved_ok, api_validated, saved_values).
+    Pre-fills existing values as defaults so pressing Enter keeps unchanged fields.
+    Returns (saved_ok, api_validated, saved_values).
     """
     if not _is_interactive_stdin():
-        print("  ✗ Terminal não interativo: não é possível solicitar credenciais.")
-        print("    Crie ou edite o arquivo manualmente e rode bootstrap novamente:")
+        print("  ✗ Non-interactive terminal: cannot prompt for credentials.")
+        print("    Create or edit the configuration file manually and re-run bootstrap:")
         print(f"    {env_file}")
         return False, False, {}
 
     if not can_validate_api:
-        print("  ✗ pyzotero não está instalado; instale as dependências Python antes de validar credenciais.")
+        print("  ✗ pyzotero is not installed; install Python dependencies before validating credentials.")
         return False, False, {}
 
-    clean_lib_type = _sanitize_env_value(default_library_type) or "user"
+    existing = existing_values or {}
+    default_lib_id = _sanitize_env_value(existing.get("ZOTERO_LIBRARY_ID", ""))
+    default_api_key = _sanitize_env_value(existing.get("ZOTERO_API_KEY", ""))
+    default_target = _sanitize_env_value(
+        default_target_folder or existing.get("ZOTERO_SYNC_TARGET_FOLDER", "")
+    )
+    default_mount_unit = _sanitize_env_value(existing.get("ZOTERO_MOUNT_UNIT", ""))
+    clean_lib_type = _sanitize_env_value(
+        existing.get("ZOTERO_LIBRARY_TYPE", default_library_type)
+    ) or "user"
+
     while True:
         try:
-            lib_id = _sanitize_env_value(input("    ZOTERO_LIBRARY_ID (número): "))
+            lib_prompt = (
+                f"    ZOTERO_LIBRARY_ID [{default_lib_id}]: "
+                if default_lib_id
+                else "    ZOTERO_LIBRARY_ID (numeric): "
+            )
+            entered_lib_id = _sanitize_env_value(input(lib_prompt))
+            lib_id = entered_lib_id or default_lib_id
             if not lib_id:
-                print("  ✗ ZOTERO_LIBRARY_ID é obrigatório.")
-                if not _prompt_yes_no("  Tentar novamente? [s/N]: ", default=False):
+                print("  ✗ ZOTERO_LIBRARY_ID is required.")
+                if not _prompt_yes_no("  Try again? [y/N]: ", default=False):
                     return False, False, {}
                 continue
 
-            api_key = _sanitize_env_value(_prompt_secret("    ZOTERO_API_KEY: "))
+            api_prompt = (
+                "    ZOTERO_API_KEY [press Enter to keep existing]: "
+                if default_api_key
+                else "    ZOTERO_API_KEY: "
+            )
+            entered_api_key = _sanitize_env_value(_prompt_secret(api_prompt))
+            api_key = entered_api_key or default_api_key
             if not api_key:
-                print("  ✗ ZOTERO_API_KEY é obrigatória.")
-                if not _prompt_yes_no("  Tentar novamente? [s/N]: ", default=False):
+                print("  ✗ ZOTERO_API_KEY is required.")
+                if not _prompt_yes_no("  Try again? [y/N]: ", default=False):
                     return False, False, {}
                 continue
 
-            target = _sanitize_env_value(
-                input(f"    Pasta de sync [{default_target_folder}]: ")
-            ) or default_target_folder
+            target_prompt = (
+                f"    Sync target folder [{default_target}]: "
+                if default_target
+                else "    Sync target folder (local, WebDAV, or cloud mount path): "
+            )
+            entered_target = _sanitize_env_value(input(target_prompt))
+            target = entered_target or default_target
+            if not target:
+                print("  ✗ ZOTERO_SYNC_TARGET_FOLDER is required.")
+                if not _prompt_yes_no("  Try again? [y/N]: ", default=False):
+                    return False, False, {}
+                continue
+
+            mount_display = default_mount_unit or "none"
+            mount_prompt = (
+                f"    Optional systemd mount unit (e.g. my-drive.service) [{mount_display}]: "
+            )
+            entered_mount = _sanitize_env_value(input(mount_prompt))
+            if entered_mount.lower() in ("none", "-"):
+                mount_unit = ""
+            elif entered_mount:
+                mount_unit = entered_mount
+            else:
+                mount_unit = default_mount_unit
 
             ok, err_msg = _validate_zotero_credentials(lib_id, clean_lib_type, api_key)
             if ok:
@@ -7420,14 +7612,16 @@ def _prompt_and_validate_bootstrap_credentials(
                         api_key=api_key,
                         target_folder=target,
                         library_type=clean_lib_type,
+                        mount_unit=mount_unit,
+                        preserve_existing=True,
                     )
                 except ValueError as exc:
                     print(f"  ✗ {_redact_secret(str(exc), api_key)}")
-                    print("    Nenhum arquivo de configuração foi gravado ou alterado.")
-                    if not _prompt_yes_no("  Tentar novamente? [s/N]: ", default=False):
+                    print("    No configuration file was written or modified.")
+                    if not _prompt_yes_no("  Try again? [y/N]: ", default=False):
                         return False, False, {}
                     continue
-                print(f"  ✔ Credenciais validadas e salvas em {env_file}")
+                print(f"  ✔ Credentials validated and saved to {env_file}")
                 return (
                     True,
                     True,
@@ -7436,16 +7630,17 @@ def _prompt_and_validate_bootstrap_credentials(
                         "ZOTERO_LIBRARY_TYPE": clean_lib_type,
                         "ZOTERO_API_KEY": api_key,
                         "ZOTERO_SYNC_TARGET_FOLDER": target,
+                        "ZOTERO_MOUNT_UNIT": mount_unit,
                     },
                 )
 
-            print(f"  ✗ Falha na validação das credenciais: {err_msg}")
-            print("    Nenhum arquivo de configuração foi gravado ou alterado.")
-            if not _prompt_yes_no("  Tentar novamente? [s/N]: ", default=False):
+            print(f"  ✗ Credential validation failed: {err_msg}")
+            print("    No configuration file was written or modified.")
+            if not _prompt_yes_no("  Try again? [y/N]: ", default=False):
                 return False, False, {}
         except (EOFError, KeyboardInterrupt):
             print()
-            print("  ✗ Entrada interrompida. Crie ou edite manualmente:")
+            print("  ✗ Input interrupted. Create or edit the configuration file manually:")
             print(f"    {env_file}")
             return False, False, {}
 
@@ -7490,13 +7685,24 @@ def render_launcher_script(source_script: Path, python_bin: str) -> str:
     )
 
 
-def render_sync_service_unit(launcher_path: Path, bin_dir: Path) -> str:
-    """Gera o unit systemd zotero-sync.service aguardando rclone-google-drive.service."""
+def render_sync_service_unit(
+    launcher_path: Path,
+    bin_dir: Path,
+    mount_unit: str = "",
+) -> str:
+    """Render the zotero-sync.service user unit, wiring an optional mount unit when set."""
+    clean_mount = _validate_mount_unit(mount_unit) if mount_unit else ""
+    after_targets = (
+        f"network-online.target {clean_mount}" if clean_mount else "network-online.target"
+    )
+    wants_targets = (
+        f"network-online.target {clean_mount}" if clean_mount else "network-online.target"
+    )
     return (
         "[Unit]\n"
         "Description=Zotero WebDAV Sync (Python)\n"
-        "After=network-online.target rclone-google-drive.service\n"
-        "Wants=network-online.target rclone-google-drive.service\n"
+        f"After={after_targets}\n"
+        f"Wants={wants_targets}\n"
         "\n"
         "[Service]\n"
         "Type=oneshot\n"
@@ -7512,10 +7718,10 @@ def render_sync_service_unit(launcher_path: Path, bin_dir: Path) -> str:
 
 
 def render_sync_timer_unit() -> str:
-    """Gera o unit systemd zotero-sync.timer (execução a cada 2 horas)."""
+    """Render the zotero-sync.timer user unit (runs every 2 hours)."""
     return (
         "[Unit]\n"
-        "Description=Timer para Sincronização do Zotero a cada 2 horas\n"
+        "Description=Zotero Sync Timer (every 2 hours)\n"
         "\n"
         "[Timer]\n"
         "OnCalendar=*-*-* 0/2:00:00\n"
@@ -7528,10 +7734,10 @@ def render_sync_timer_unit() -> str:
 
 
 def render_watch_service_unit(launcher_path: Path, bin_dir: Path) -> str:
-    """Gera o unit systemd zotero-sync-watch.service."""
+    """Render the zotero-sync-watch.service user unit."""
     return (
         "[Unit]\n"
-        "Description=Watcher para abertura do Zotero\n"
+        "Description=Zotero Desktop open watcher\n"
         "After=graphical-session.target\n"
         "Wants=graphical-session.target\n"
         "\n"
@@ -7553,11 +7759,20 @@ def generate_autostart_units(
     home_dir: Path | None = None,
     source_script: Path | None = None,
     python_bin: str | None = None,
+    mount_unit: str | None = None,
 ) -> dict[str, Path]:
-    """Gera launcher e units systemd de usuário em Python puro, sem copiar o script principal."""
+    """Generate the launcher script and user systemd units without copying the main script."""
     home = Path(home_dir) if home_dir is not None else Path.home()
     resolved_script = Path(source_script).resolve() if source_script is not None else Path(__file__).resolve()
     resolved_python = python_bin or sys.executable or shutil.which("python3") or "python3"
+
+    if mount_unit is None:
+        env_file = home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+        resolved_mount_unit = _sanitize_env_value(
+            _parse_env_file_values(env_file).get("ZOTERO_MOUNT_UNIT", "")
+        )
+    else:
+        resolved_mount_unit = _sanitize_env_value(mount_unit)
 
     bin_dir = home / ".local" / "bin"
     systemd_dir = home / ".config" / "systemd" / "user"
@@ -7573,7 +7788,7 @@ def generate_autostart_units(
 
     sync_service_path = systemd_dir / "zotero-sync.service"
     sync_service_path.write_text(
-        render_sync_service_unit(launcher_path, bin_dir),
+        render_sync_service_unit(launcher_path, bin_dir, mount_unit=resolved_mount_unit),
         encoding="utf-8",
     )
 
@@ -7598,7 +7813,7 @@ def generate_autostart_units(
 
 
 def _query_systemd_user_unit(subcommand: str, unit: str) -> str:
-    """Consulta o estado de uma unidade systemd --user, retornando stdout limpo ou vazio."""
+    """Query a systemd --user unit state, returning stripped stdout or empty string."""
     try:
         result = subprocess.run(
             ["systemctl", "--user", subcommand, unit],
@@ -7611,6 +7826,50 @@ def _query_systemd_user_unit(subcommand: str, unit: str) -> str:
     return (result.stdout or "").strip()
 
 
+_SYSTEMD_UNAVAILABLE_HINTS = (
+    "failed to connect to bus",
+    "system has not been booted with systemd",
+    "no medium found",
+    "cannot connect to bus",
+    "dbus_session_bus_address",
+)
+
+
+def _is_systemd_unavailable_stderr(stderr_text: str) -> bool:
+    lowered = (stderr_text or "").lower()
+    return any(hint in lowered for hint in _SYSTEMD_UNAVAILABLE_HINTS)
+
+
+def _check_systemd_user_available() -> tuple[bool, str]:
+    """Return (available, reason) for systemd --user on the current host."""
+    if sys.platform != "linux":
+        return False, f"systemd --user is not available on {sys.platform}"
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "show-environment"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return False, "systemctl command not found"
+    if result.returncode != 0:
+        stderr = (getattr(result, "stderr", "") or "").strip()
+        if _is_systemd_unavailable_stderr(stderr):
+            return False, stderr or "systemd --user session is unavailable"
+        return False, stderr or f"systemctl --user exited with code {result.returncode}"
+    return True, ""
+
+
+def _print_manual_scheduling_guidance(script_path: Path) -> None:
+    """Print clear English instructions for manual or scheduled sync without systemd."""
+    print("  Manual and scheduled execution options:")
+    print(f"    - Run sync manually: python3 {script_path} sync")
+    print(f"    - Linux/macOS cron (every 2 hours): 0 */2 * * * python3 {script_path} sync")
+    print("    - macOS: create a LaunchAgent plist under ~/Library/LaunchAgents/")
+    print("    - Windows: schedule a task in Task Scheduler running python3 zotero_sync_webdav.py sync")
+
+
 def run_setup_autostart_mode(
     extra_args: list[str] | None = None,
     *,
@@ -7619,24 +7878,24 @@ def run_setup_autostart_mode(
     source_script: Path | None = None,
     python_bin: str | None = None,
 ) -> int:
-    """Configura launcher e unidades systemd de usuário em Python puro.
+    """Configure launcher and user systemd units in pure Python.
 
-    Retorna código de saída inteiro (0 em sucesso, != 0 em erro) sem lançar SystemExit,
-    permitindo chamada direta pelo `run_bootstrap` e pelo subcomando `setup-autostart`.
+    Returns an integer exit code (0 on success, != 0 on error) without raising SystemExit,
+    allowing direct invocation from `run_bootstrap` and the `setup-autostart` subcommand.
     """
     args_list = list(extra_args or [])
     unknown_args = [arg for arg in args_list if arg != "--dry-run"]
     if unknown_args:
         unknown_display = " ".join(unknown_args)
         print(
-            f"Erro: argumento(s) desconhecido(s) para setup-autostart: {unknown_display}. "
-            "Use --dry-run para simular sem aplicar alterações.",
+            f"Error: unknown argument(s) for setup-autostart: {unknown_display}. "
+            "Use --dry-run to preview without applying changes.",
             file=sys.stderr,
         )
         return 2
 
     if hasattr(os, "geteuid") and os.geteuid() == 0:
-        print("Erro: Execute este comando como usuário normal, não como root.", file=sys.stderr)
+        print("Error: Run this command as a regular user, not as root.", file=sys.stderr)
         return 1
 
     dry_run = bool(dry_run or ("--dry-run" in args_list))
@@ -7644,13 +7903,13 @@ def run_setup_autostart_mode(
     home = Path(home_dir) if home_dir is not None else Path.home()
     resolved_script = Path(source_script).resolve() if source_script is not None else Path(__file__).resolve()
     if not resolved_script.is_file():
-        print(f"Erro: Arquivo Python não encontrado: {resolved_script}", file=sys.stderr)
+        print(f"Error: Python script not found: {resolved_script}", file=sys.stderr)
         return 1
 
     env_file = home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
-    default_drive_path = home / "Google Drive" / "zoterodb"
 
     existing_values = _parse_env_file_values(env_file)
+    mount_unit = _sanitize_env_value(existing_values.get("ZOTERO_MOUNT_UNIT", ""))
     if env_file.is_file():
         try:
             os.chmod(env_file.parent, 0o700)
@@ -7659,8 +7918,8 @@ def run_setup_autostart_mode(
             pass
         if not existing_values.get("ZOTERO_LIBRARY_ID"):
             print(
-                f"Erro: ZOTERO_LIBRARY_ID não definido em {env_file}. "
-                "Informe explicitamente o ID da biblioteca.",
+                f"Error: ZOTERO_LIBRARY_ID is not set in {env_file}. "
+                "Specify your Zotero library ID explicitly.",
                 file=sys.stderr,
             )
             return 1
@@ -7670,38 +7929,63 @@ def run_setup_autostart_mode(
         lib_type = _sanitize_env_value(resolved_values.get("ZOTERO_LIBRARY_TYPE", "user")) or "user"
         api_key = _sanitize_env_value(resolved_values.get("ZOTERO_API_KEY", ""))
         target_folder = _sanitize_env_value(resolved_values.get("ZOTERO_SYNC_TARGET_FOLDER", ""))
+        mount_unit = _sanitize_env_value(resolved_values.get("ZOTERO_MOUNT_UNIT", ""))
+        storage_dir = _sanitize_env_value(resolved_values.get("ZOTERO_STORAGE_DIR", ""))
+        profile_root = _sanitize_env_value(resolved_values.get("ZOTERO_PROFILE_ROOT", ""))
 
         needs_prompt = not lib_id or not api_key or not target_folder
         if needs_prompt and not _is_interactive_stdin():
-            if not lib_id or not api_key:
-                print(
-                    "Erro: Terminal não interativo e credenciais ausentes. "
-                    f"Defina ZOTERO_LIBRARY_ID e ZOTERO_API_KEY em {env_file} ou .env.",
-                    file=sys.stderr,
+            missing_fields = [
+                name
+                for name, val in (
+                    ("ZOTERO_LIBRARY_ID", lib_id),
+                    ("ZOTERO_API_KEY", api_key),
+                    ("ZOTERO_SYNC_TARGET_FOLDER", target_folder),
                 )
-                return 1
-            if not target_folder:
-                target_folder = str(default_drive_path)
-        elif needs_prompt:
+                if not val
+            ]
+            print(
+                f"Error: Non-interactive terminal and required settings are missing ({', '.join(missing_fields)}). "
+                f"Define them in {env_file} or .env before running setup-autostart.",
+                file=sys.stderr,
+            )
+            return 1
+        if needs_prompt:
             try:
                 if not lib_id:
-                    lib_id = _sanitize_env_value(input("ZOTERO_LIBRARY_ID (número): "))
+                    lib_id = _sanitize_env_value(input("ZOTERO_LIBRARY_ID (numeric): "))
+                if not lib_id:
+                    print("Error: ZOTERO_LIBRARY_ID is required.", file=sys.stderr)
+                    return 1
                 if not api_key:
                     api_key = _sanitize_env_value(_prompt_secret("ZOTERO_API_KEY: "))
+                if not api_key:
+                    print("Error: ZOTERO_API_KEY is required.", file=sys.stderr)
+                    return 1
                 if not target_folder:
-                    entered_target = _sanitize_env_value(
-                        input(f"Pasta de sync [{default_drive_path}]: ")
+                    target_folder = _sanitize_env_value(
+                        input("Sync target folder (local, WebDAV, or cloud mount path): ")
                     )
-                    target_folder = entered_target or str(default_drive_path)
+                if not target_folder:
+                    print("Error: ZOTERO_SYNC_TARGET_FOLDER is required.", file=sys.stderr)
+                    return 1
+                if not mount_unit:
+                    entered_mount = _sanitize_env_value(
+                        input("Optional systemd mount unit (e.g. my-drive.service) [none]: ")
+                    )
+                    mount_unit = "" if entered_mount.lower() in ("none", "-") else entered_mount
             except (EOFError, KeyboardInterrupt):
-                print("Erro: Entrada interrompida ao configurar credenciais.", file=sys.stderr)
+                print("Error: Input interrupted while configuring settings.", file=sys.stderr)
                 return 1
 
         if not lib_id:
-            print("Erro: ZOTERO_LIBRARY_ID é obrigatório.", file=sys.stderr)
+            print("Error: ZOTERO_LIBRARY_ID is required.", file=sys.stderr)
             return 1
         if not api_key:
-            print("Erro: ZOTERO_API_KEY é obrigatória.", file=sys.stderr)
+            print("Error: ZOTERO_API_KEY is required.", file=sys.stderr)
+            return 1
+        if not target_folder:
+            print("Error: ZOTERO_SYNC_TARGET_FOLDER is required.", file=sys.stderr)
             return 1
 
         if not dry_run:
@@ -7712,20 +7996,33 @@ def run_setup_autostart_mode(
                     api_key=api_key,
                     target_folder=target_folder,
                     library_type=lib_type,
+                    mount_unit=mount_unit,
+                    storage_dir=storage_dir or None,
+                    profile_root=profile_root or None,
+                    preserve_existing=True,
                 )
             except ValueError as exc:
-                print(f"Erro: {exc}", file=sys.stderr)
+                print(f"Error: {exc}", file=sys.stderr)
                 return 1
 
     if dry_run:
-        print("Simulação (--dry-run): nenhum arquivo ou serviço systemd foi alterado.")
+        print("Dry run (--dry-run): no files or systemd services were modified.")
         return 0
 
     stage_desktop_recognizer_assets(home_dir=home)
+
+    if sys.platform != "linux":
+        print(
+            f"Skipping systemd installation: systemd --user is not available on {sys.platform}."
+        )
+        _print_manual_scheduling_guidance(resolved_script)
+        return 0
+
     generated = generate_autostart_units(
         home_dir=home,
         source_script=resolved_script,
         python_bin=python_bin,
+        mount_unit=mount_unit,
     )
 
     systemctl_commands = [
@@ -7734,22 +8031,28 @@ def run_setup_autostart_mode(
         ["systemctl", "--user", "enable", "--now", "zotero-sync.timer"],
         ["systemctl", "--user", "enable", "--now", "zotero-sync-watch.service"],
     ]
-    for cmd in systemctl_commands:
+    for idx, cmd in enumerate(systemctl_commands):
         try:
             res = subprocess.run(cmd, check=False)
         except FileNotFoundError:
-            print("Erro: comando 'systemctl' não encontrado.", file=sys.stderr)
-            return 1
+            print("Skipping systemd installation: 'systemctl' command not found.")
+            _print_manual_scheduling_guidance(resolved_script)
+            return 0
         if res.returncode != 0:
-            print(f"Erro ao executar {' '.join(cmd)} (código {res.returncode}).", file=sys.stderr)
+            stderr = (getattr(res, "stderr", "") or "").strip()
+            if idx == 0 and _is_systemd_unavailable_stderr(stderr):
+                print("Skipping systemd installation: systemd --user session is unavailable.")
+                _print_manual_scheduling_guidance(resolved_script)
+                return 0
+            print(f"Error running {' '.join(cmd)} (exit code {res.returncode}).", file=sys.stderr)
             return res.returncode
 
     print()
-    print("Configuração concluída.")
-    print(f"  Script Python (sem cópia): {resolved_script}")
+    print("Setup complete.")
+    print(f"  Python script (no-copy): {resolved_script}")
     print(f"  Launcher: {generated['launcher']}")
-    print(f"  Arquivo de configuração: {env_file}")
-    print("  Serviços habilitados: zotero-sync.service, zotero-sync.timer e zotero-sync-watch.service")
+    print(f"  Configuration file: {env_file}")
+    print("  Enabled services: zotero-sync.service, zotero-sync.timer, and zotero-sync-watch.service")
     return 0
 
 
@@ -14466,28 +14769,32 @@ def _report_bootstrap_plugin_status(script_path: Path, timeout_seconds: int = 2)
     return False
 
 
-def _check_bootstrap_target_folder(drive_path: Path) -> tuple[bool, str]:
-    """Verifica se a pasta alvo do Drive existe e tem permissão de leitura."""
+def _check_bootstrap_target_folder(drive_path: Path | None) -> tuple[bool, str]:
+    """Check whether the configured sync target folder exists and is readable."""
+    if drive_path is None or not str(drive_path).strip():
+        return False, "Sync target folder (ZOTERO_SYNC_TARGET_FOLDER) is not configured"
     if not drive_path.is_dir():
-        return False, f"Pasta do drive não encontrada: {drive_path}"
+        return False, f"Target folder not found: {drive_path}"
     if not os.access(drive_path, os.R_OK):
-        return False, f"Pasta do drive sem permissão de leitura: {drive_path}"
+        return False, f"Target folder is not readable: {drive_path}"
     return True, ""
 
 
-def run_bootstrap() -> int:
-    """Configura um PC Linux novo para sync automático do Zotero."""
+def run_bootstrap(*, reconfigure: bool = False) -> int:
+    """Configure Zotero Sync interactively and idempotently."""
     import importlib
 
     script_path = Path(__file__).resolve()
     home_dir = Path.home()
     config_dir = home_dir / ".config" / "zotero_sync_webdav"
     env_file = config_dir / "zotero_sync.env"
-    default_drive_path = home_dir / "Google Drive" / "zoterodb"
     env_values, active_env_source = _resolve_config_env_values(home_dir=home_dir)
     configured_lib_type = _sanitize_env_value(env_values.get("ZOTERO_LIBRARY_TYPE", "user")) or "user"
     configured_target_raw = _sanitize_env_value(env_values.get("ZOTERO_SYNC_TARGET_FOLDER", ""))
-    drive_path = Path(resolve_target_folder(configured_target_raw)) if configured_target_raw else default_drive_path
+    configured_mount_unit = _sanitize_env_value(env_values.get("ZOTERO_MOUNT_UNIT", ""))
+    drive_path: Path | None = (
+        Path(resolve_target_folder(configured_target_raw)) if configured_target_raw else None
+    )
 
     print("=" * 60)
     print("  BOOTSTRAP — Zotero Sync WebDAV")
@@ -14495,13 +14802,15 @@ def run_bootstrap() -> int:
     print()
 
     # --- Step 1: System dependencies ---
-    print("1/6  Dependências do sistema")
+    print("1/6  System dependencies")
     print("-" * 40)
     sys_deps = {
-        "python3": "Runtime Python",
-        "rclone": "Mount do Google Drive",
-        "pdftotext": "Preview de conteúdo de PDFs (poppler-utils)",
+        "python3": "Python runtime",
+        "pdftotext": "PDF content preview (poppler-utils)",
         "zotero": "Zotero Desktop (headless import)",
+    }
+    optional_sys_deps = {
+        "rclone": "Optional cloud/WebDAV mount helper",
     }
     missing_sys = []
     for cmd, desc in sys_deps.items():
@@ -14509,22 +14818,28 @@ def run_bootstrap() -> int:
         if found:
             print(f"  ✔ {cmd}: {found}")
         else:
-            print(f"  ✗ {cmd}: NÃO ENCONTRADO — {desc}")
+            print(f"  ✗ {cmd}: NOT FOUND — {desc}")
             missing_sys.append(cmd)
+    for cmd, desc in optional_sys_deps.items():
+        found = shutil.which(cmd)
+        if found:
+            print(f"  ✔ {cmd}: {found} (optional)")
+        else:
+            print(f"  ℹ {cmd}: not installed ({desc})")
     if missing_sys:
         print()
-        print("  Instale as dependências ausentes:")
-        apt_map = {"pdftotext": "poppler-utils", "rclone": "rclone"}
+        print("  Install missing required dependencies:")
+        apt_map = {"pdftotext": "poppler-utils"}
         apt_pkgs = [apt_map.get(m, m) for m in missing_sys if m != "zotero"]
         if apt_pkgs:
             print(f"    sudo apt install {' '.join(apt_pkgs)}")
         if "zotero" in missing_sys:
             print("    Zotero: https://www.zotero.org/download/")
-            print("    Depois crie ~/.local/bin/zotero apontando para o binário")
+            print("    Then ensure 'zotero' is on your PATH (or set ZOTERO_DESKTOP_BINARY)")
     print()
 
     # --- Step 2: Python dependencies ---
-    print("2/6  Dependências Python")
+    print("2/6  Python dependencies")
     print("-" * 40)
     py_deps = ["pyzotero", "python-dotenv", "tqdm"]
     missing_py = []
@@ -14534,80 +14849,107 @@ def run_bootstrap() -> int:
             importlib.import_module(import_name)
             print(f"  ✔ {pkg}")
         except ImportError:
-            print(f"  ✗ {pkg}: NÃO INSTALADO")
+            print(f"  ✗ {pkg}: NOT INSTALLED")
             missing_py.append(pkg)
     if missing_py:
         print()
         print(f"    pip install {' '.join(missing_py)}")
     print()
 
-    # --- Step 3: rclone mount ---
-    print("3/6  Mount do Google Drive (rclone)")
+    systemd_available, systemd_reason = _check_systemd_user_available()
+
+    def _check_mount_unit(unit_name: str) -> bool:
+        if not unit_name:
+            print("  ℹ Optional mount unit: not configured (ZOTERO_MOUNT_UNIT is unset)")
+            return True
+        if not systemd_available:
+            print(f"  ℹ Optional mount unit ({unit_name}): skipped ({systemd_reason})")
+            return True
+        active = _query_systemd_user_unit("is-active", unit_name) == "active"
+        if active:
+            print(f"  ✔ {unit_name}: active")
+            return True
+        print(f"  ✗ {unit_name}: not found or inactive")
+        print(f"    Start it with: systemctl --user enable --now {unit_name}")
+        return False
+
+    # --- Step 3: Target folder and optional mount unit ---
+    print("3/6  Sync target folder and optional mount unit")
     print("-" * 40)
-    rclone_active = _query_systemd_user_unit("is-active", "rclone-google-drive.service") == "active"
-    if rclone_active:
-        print("  ✔ rclone-google-drive.service: active")
+    mount_ok = _check_mount_unit(configured_mount_unit)
+    if drive_path is not None:
+        target_folder_ok, target_folder_err = _check_bootstrap_target_folder(drive_path)
+        if target_folder_ok:
+            print(f"  ✔ Target folder: {drive_path}")
+        else:
+            print(f"  ✗ {target_folder_err}")
     else:
-        print("  ✗ rclone-google-drive.service: não encontrado ou inativo")
-        if _offer_rclone_service_install(home_dir=home_dir):
-            rclone_active = _query_systemd_user_unit("is-active", "rclone-google-drive.service") == "active"
-    target_folder_ok, target_folder_err = _check_bootstrap_target_folder(drive_path)
-    if target_folder_ok:
-        print(f"  ✔ Pasta do drive: {drive_path}")
-    else:
-        print(f"  ✗ {target_folder_err}")
+        target_folder_ok = False
+        target_folder_err = "Sync target folder (ZOTERO_SYNC_TARGET_FOLDER) is not configured"
+        print("  ℹ Target folder: not configured yet (will be prompted in step 4)")
     print()
 
     # --- Step 4: .env / credentials ---
-    print("4/6  Credenciais Zotero (.env)")
+    print("4/6  Zotero configuration (zotero_sync.env)")
     print("-" * 40)
     env_ok = False
     api_ok = False
     validated_in_step4 = False
-    if active_env_source is not None:
+    config_updated = False
+    if active_env_source is not None and not reconfigure:
         if active_env_source == env_file:
             print(f"  ✔ {env_file}")
         elif active_env_source == Path.cwd() / ".env":
-            print("  ✔ .env local (projeto)")
+            print("  ✔ local .env (project)")
         else:
             print(f"  ✔ {active_env_source}")
         env_ok = True
     else:
-        print("  ✗ Nenhum .env encontrado")
-        print()
-        if _is_interactive_stdin():
-            print("  Criando .env interativamente...")
+        if active_env_source is None:
+            print("  ✗ No configuration file found")
+            print()
+            if _is_interactive_stdin():
+                print("  Creating zotero_sync.env interactively...")
+        else:
+            print(f"  ℹ Reconfiguring {env_file} (press Enter to keep existing values)...")
         saved_ok, validated_ok, new_values = _prompt_and_validate_bootstrap_credentials(
             env_file=env_file,
-            default_target_folder=str(drive_path),
+            default_target_folder=str(drive_path) if drive_path is not None else "",
             default_library_type=configured_lib_type,
+            existing_values=env_values,
             can_validate_api="pyzotero" not in missing_py,
         )
         if saved_ok:
             env_ok = True
             api_ok = validated_ok
             validated_in_step4 = validated_ok
+            config_updated = True
             env_values.update(new_values)
             active_env_source = env_file
             configured_lib_type = new_values.get("ZOTERO_LIBRARY_TYPE", configured_lib_type)
+            if "ZOTERO_MOUNT_UNIT" in new_values:
+                new_mount_unit = _sanitize_env_value(new_values["ZOTERO_MOUNT_UNIT"])
+                if new_mount_unit != configured_mount_unit:
+                    configured_mount_unit = new_mount_unit
+                    mount_ok = _check_mount_unit(configured_mount_unit)
             if new_values.get("ZOTERO_SYNC_TARGET_FOLDER"):
                 updated_drive_path = Path(resolve_target_folder(new_values["ZOTERO_SYNC_TARGET_FOLDER"]))
                 if updated_drive_path != drive_path:
                     drive_path = updated_drive_path
                     target_folder_ok, target_folder_err = _check_bootstrap_target_folder(drive_path)
                     if target_folder_ok:
-                        print(f"  ✔ Pasta do drive: {drive_path}")
+                        print(f"  ✔ Target folder: {drive_path}")
                     else:
                         print(f"  ✗ {target_folder_err}")
     print()
 
     # --- Step 5: Validate Zotero API connection ---
-    print("5/6  Conexão com Zotero API")
+    print("5/6  Zotero API connection")
     print("-" * 40)
     if validated_in_step4 and api_ok:
         _lib = _sanitize_env_value(env_values.get("ZOTERO_LIBRARY_ID", ""))
         _lib_type = _sanitize_env_value(env_values.get("ZOTERO_LIBRARY_TYPE", configured_lib_type)) or "user"
-        print(f"  ✔ Conectado à biblioteca {_lib} ({_lib_type})")
+        print(f"  ✔ Connected to library {_lib} ({_lib_type})")
     elif env_ok and not missing_py:
         _lib = _sanitize_env_value(env_values.get("ZOTERO_LIBRARY_ID", ""))
         _lib_type = _sanitize_env_value(env_values.get("ZOTERO_LIBRARY_TYPE", configured_lib_type)) or "user"
@@ -14615,20 +14957,20 @@ def run_bootstrap() -> int:
         if _lib and _key:
             ok, err_msg = _validate_zotero_credentials(_lib, _lib_type, _key)
             if ok:
-                print(f"  ✔ Conectado à biblioteca {_lib} ({_lib_type})")
+                print(f"  ✔ Connected to library {_lib} ({_lib_type})")
                 api_ok = True
             else:
-                print(f"  ✗ Falha na conexão: {err_msg}")
+                print(f"  ✗ Connection failed: {err_msg}")
         else:
-            print("  ✗ ZOTERO_LIBRARY_ID ou ZOTERO_API_KEY vazios")
+            print("  ✗ ZOTERO_LIBRARY_ID or ZOTERO_API_KEY is empty")
 
         if not api_ok:
             broken_path = active_env_source or env_file
-            print(f"    Arquivo de configuração atual: {broken_path}")
+            print(f"    Current configuration file: {broken_path}")
             if _is_interactive_stdin():
                 try:
                     wants_repair = _prompt_yes_no(
-                        "  Deseja atualizar as credenciais agora? [s/N]: ",
+                        "  Would you like to update credentials now? [y/N]: ",
                         default=False,
                     )
                 except (EOFError, KeyboardInterrupt):
@@ -14637,15 +14979,22 @@ def run_bootstrap() -> int:
                 if wants_repair:
                     saved_ok, validated_ok, new_values = _prompt_and_validate_bootstrap_credentials(
                         env_file=env_file,
-                        default_target_folder=str(drive_path),
+                        default_target_folder=str(drive_path) if drive_path is not None else "",
                         default_library_type=_lib_type,
+                        existing_values=env_values,
                         can_validate_api=True,
                     )
                     if saved_ok and validated_ok:
                         api_ok = True
                         env_ok = True
+                        config_updated = True
                         env_values.update(new_values)
                         active_env_source = env_file
+                        if "ZOTERO_MOUNT_UNIT" in new_values:
+                            new_mount_unit = _sanitize_env_value(new_values["ZOTERO_MOUNT_UNIT"])
+                            if new_mount_unit != configured_mount_unit:
+                                configured_mount_unit = new_mount_unit
+                                mount_ok = _check_mount_unit(configured_mount_unit)
                         if new_values.get("ZOTERO_SYNC_TARGET_FOLDER"):
                             updated_drive_path = Path(
                                 resolve_target_folder(new_values["ZOTERO_SYNC_TARGET_FOLDER"])
@@ -14656,72 +15005,83 @@ def run_bootstrap() -> int:
                                     drive_path
                                 )
                                 if target_folder_ok:
-                                    print(f"  ✔ Pasta do drive: {drive_path}")
+                                    print(f"  ✔ Target folder: {drive_path}")
                                 else:
                                     print(f"  ✗ {target_folder_err}")
                         print(
-                            f"  ✔ Conectado à biblioteca {new_values['ZOTERO_LIBRARY_ID']} "
+                            f"  ✔ Connected to library {new_values['ZOTERO_LIBRARY_ID']} "
                             f"({new_values['ZOTERO_LIBRARY_TYPE']})"
                         )
             else:
                 print(
-                    f"    Edite {broken_path} com credenciais válidas e rode bootstrap novamente."
+                    f"    Edit {broken_path} with valid credentials and run bootstrap again."
                 )
     else:
-        print("  ⏭️  Pulando (dependências ou .env ausentes)")
+        print("  ⏭️  Skipping (missing dependencies or configuration)")
     print()
 
-    drive_ok = rclone_active and target_folder_ok
+    drive_ok = mount_ok and target_folder_ok
 
     # --- Step 6: Install systemd services ---
-    print("6/6  Serviços systemd (autostart)")
+    print("6/6  Autostart services (systemd --user)")
     print("-" * 40)
-    timer_active = _query_systemd_user_unit("is-active", "zotero-sync.timer") == "active"
-    if timer_active:
-        print("  ✔ zotero-sync.timer: active")
+    autostart_ok = False
+    if not systemd_available:
+        print(f"  ⏭️  Skipping systemd installation: {systemd_reason}.")
+        _print_manual_scheduling_guidance(script_path)
+        autostart_ok = True
     else:
-        print("  ✗ zotero-sync.timer: não instalado ou inativo")
-    watcher_ok = _query_systemd_user_unit("is-enabled", "zotero-sync-watch.service") == "enabled"
-    if watcher_ok:
-        print("  ✔ zotero-sync-watch.service: enabled")
-    else:
-        print("  ✗ zotero-sync-watch.service: não instalado")
-
-    if not target_folder_ok:
-        print()
-        print(
-            f"  ✗ Pasta alvo do Google Drive indisponível ({drive_path}); "
-            "zotero-sync.service falharia em ExecStartPre."
-        )
-        print("  Monte o Google Drive e rode novamente:")
-        print(f"    python3 {script_path.name} bootstrap")
-    elif not timer_active or not watcher_ok:
-        print()
-        if api_ok and drive_ok and not missing_py:
-            print("  Instalando serviços...")
-            setup_rc = run_setup_autostart_mode([])
-            if setup_rc != 0:
-                print(f"  ✗ Instalação dos serviços retornou código {setup_rc}")
-            timer_active = _query_systemd_user_unit("is-active", "zotero-sync.timer") == "active"
-            watcher_ok = _query_systemd_user_unit("is-enabled", "zotero-sync-watch.service") == "enabled"
-            print(
-                "  ✔ zotero-sync.timer: active"
-                if timer_active
-                else "  ✗ zotero-sync.timer: inativo após instalação"
-            )
-            print(
-                "  ✔ zotero-sync-watch.service: enabled"
-                if watcher_ok
-                else "  ✗ zotero-sync-watch.service: desabilitado após instalação"
-            )
-        elif not drive_ok:
-            print("  ⏭️  Pulando ativação do autostart: rclone-google-drive.service não está ativo.")
-            print("  Ative o mount do Google Drive e rode novamente:")
-            print("    systemctl --user enable --now rclone-google-drive.service")
-            print(f"    python3 {script_path.name} bootstrap")
+        timer_active = _query_systemd_user_unit("is-active", "zotero-sync.timer") == "active"
+        if timer_active:
+            print("  ✔ zotero-sync.timer: active")
         else:
-            print("  Resolva os passos anteriores e rode:")
-            print(f"    python3 {script_path.name} setup-autostart")
+            print("  ✗ zotero-sync.timer: not installed or inactive")
+        watcher_ok = _query_systemd_user_unit("is-enabled", "zotero-sync-watch.service") == "enabled"
+        if watcher_ok:
+            print("  ✔ zotero-sync-watch.service: enabled")
+        else:
+            print("  ✗ zotero-sync-watch.service: not installed")
+
+        if not target_folder_ok:
+            print()
+            print(
+                f"  ✗ Sync target folder is unavailable ({drive_path or 'unset'}); "
+                "zotero-sync.service would fail in ExecStartPre."
+            )
+            print("  Make sure the target folder exists and is readable, then run again:")
+            print(f"    python3 {script_path.name} bootstrap")
+        elif not timer_active or not watcher_ok or (reconfigure and config_updated):
+            print()
+            if api_ok and drive_ok and not missing_py:
+                print("  Installing services...")
+                setup_rc = run_setup_autostart_mode([])
+                if setup_rc != 0:
+                    print(f"  ✗ Service installation returned exit code {setup_rc}")
+                timer_active = _query_systemd_user_unit("is-active", "zotero-sync.timer") == "active"
+                watcher_ok = _query_systemd_user_unit("is-enabled", "zotero-sync-watch.service") == "enabled"
+                print(
+                    "  ✔ zotero-sync.timer: active"
+                    if timer_active
+                    else "  ✗ zotero-sync.timer: inactive after installation"
+                )
+                print(
+                    "  ✔ zotero-sync-watch.service: enabled"
+                    if watcher_ok
+                    else "  ✗ zotero-sync-watch.service: disabled after installation"
+                )
+            elif not drive_ok:
+                print(
+                    f"  ⏭️  Skipping autostart activation: configured mount unit "
+                    f"'{configured_mount_unit}' is not active."
+                )
+                if configured_mount_unit:
+                    print("  Enable the mount unit and run bootstrap again:")
+                    print(f"    systemctl --user enable --now {configured_mount_unit}")
+                print(f"    python3 {script_path.name} bootstrap")
+            else:
+                print("  Resolve the steps above and run:")
+                print(f"    python3 {script_path.name} setup-autostart")
+        autostart_ok = timer_active and watcher_ok
     print()
     print("Plugin Zotero Desktop (zotero-sync-recognizer.xpi)")
     print("-" * 40)
@@ -14736,23 +15096,28 @@ def run_bootstrap() -> int:
         and drive_ok
         and env_ok
         and api_ok
-        and timer_active
-        and watcher_ok
+        and autostart_ok
     )
     if all_ok:
-        print("  ✅ Tudo configurado! O Zotero sincroniza sozinho em segundo plano.")
+        print("  ✅ All configured! Zotero Sync is ready to run.")
         print()
-        print("  Para replicar num outro PC:")
+        print("  To replicate on another machine:")
         print("    1. git clone <repo>")
         print("    2. cd zotero_sync_webdav")
         print(f"    3. python3 {script_path.name} bootstrap")
     else:
-        print("  ⚠️  Há itens pendentes acima. Resolva e rode bootstrap novamente.")
+        print("  ⚠️  There are pending items above. Resolve them and run bootstrap again.")
         if not drive_ok:
-            print(
-                "  Monte o Google Drive (systemctl --user enable --now rclone-google-drive.service) "
-                f"e verifique a pasta {drive_path} antes de rodar bootstrap novamente."
-            )
+            if configured_mount_unit and not mount_ok:
+                print(
+                    f"  Start your configured mount unit (systemctl --user enable --now {configured_mount_unit}) "
+                    f"and verify {drive_path or 'ZOTERO_SYNC_TARGET_FOLDER'} before running bootstrap again."
+                )
+            else:
+                print(
+                    f"  Verify that your sync target folder ({drive_path or 'ZOTERO_SYNC_TARGET_FOLDER'}) "
+                    "exists and is readable before running bootstrap again."
+                )
     print("=" * 60)
     return 0 if all_ok else 1
 def add_dry_run_apply_flags(
@@ -14926,9 +15291,14 @@ def build_cli_parser() -> argparse.ArgumentParser:
         apply_help='Aplica de fato a restauração de títulos na API do Zotero',
     )
 
-    subparsers.add_parser(
+    bootstrap_parser = subparsers.add_parser(
         'bootstrap',
-        help='Configura um PC Linux novo: verifica dependências, cria .env, instala serviços systemd',
+        help='Interactive onboarding: check dependencies, configure zotero_sync.env, and set up autostart',
+    )
+    bootstrap_parser.add_argument(
+        '--reconfigure',
+        action='store_true',
+        help='Interactively update existing zotero_sync.env settings (press Enter to keep unchanged fields)',
     )
 
     subparsers.add_parser(
@@ -15774,12 +16144,12 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
 
         if not probe_pdf_content_read(files_to_process[0]):
             logging.error(
-                "[PROBE] Sincronização abortada: o mount não conseguiu ler conteúdo do primeiro PDF. "
-                "Verifique o rclone/Koofr antes de tentar adicionar ou comparar anexos.",
+                "[PROBE] Sync aborted: failed to read content from the first PDF in the target folder. "
+                "Check your storage provider, mount, or folder permissions before adding or comparing attachments.",
             )
             raise SyncAbortError(
-                "O mount não conseguiu ler o conteúdo do primeiro PDF.",
-                stage="Falha ao ler conteúdo do mount",
+                "Failed to read content from the first PDF in the target folder.",
+                stage="Failed to read target folder/mount content",
             )
 
         # 4. Processar cada PDF da pasta WebDAV
@@ -16904,7 +17274,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == 'reparar-titulos':
         return run_repair_titles_mode(dry_run=resolve_cli_dry_run(args))
     if args.command == 'bootstrap':
-        return run_bootstrap()
+        return run_bootstrap(reconfigure=getattr(args, 'reconfigure', False))
     if args.command == 'watch-zotero':
         run_zotero_open_watch()
         return
