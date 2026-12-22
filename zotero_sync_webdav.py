@@ -13364,25 +13364,30 @@ def materialize_zotero_attachments_to_drive(
                     resolved_target_root = None
         return resolved_target_root
 
-    # Fase 1: varredura em ordem original para coletar downloads ausentes (deduplicados por chave e caminho)
-    phase1_seen_keys: set[str] = set()
-    planned_rel_norms: set[str] = set()
-    planned_rel_aggressives: set[str] = set()
-    planned_downloads: list[tuple[str, dict, str]] = []
-    phase1_drive_paths: dict[str, str] = {}
+    resolved_drive_paths: dict[str, str] = {}
 
-    for item in attachments:
+    def resolve_attachment_target(
+        item: dict,
+        seen_keys: set[str],
+        *,
+        log_rejections: bool,
+    ) -> tuple[dict, str, str, str | None, str, str, str, str] | None:
         data = item.get('data', {})
         key = item.get('key')
-        if not key or key in phase1_seen_keys:
-            continue
-        phase1_seen_keys.add(key)
+        if not key or key in seen_keys:
+            return None
+        seen_keys.add(key)
         if not is_safe_zotero_key(key):
-            continue
+            if log_rejections:
+                logging.warning(
+                    "[PATH] Chave Zotero inválida rejeitada em materialize_zotero_attachments_to_drive: key=%r",
+                    key,
+                )
+            return None
 
         filename = get_filename_from_item(item)
         if not filename or not filename.lower().endswith('.pdf'):
-            continue
+            return None
         filename = os.path.basename(filename)
         metadata_filename = get_canonical_parent_pdf_filename(data.get('parentItem'))
         if metadata_filename:
@@ -13400,16 +13405,57 @@ def materialize_zotero_attachments_to_drive(
         if (rel_norm and rel_norm in drive_path_index) or (
             rel_aggressive and rel_aggressive in drive_path_aggressive_index
         ):
-            continue
+            return None
 
-        desired_drive_path = phase1_drive_paths.get(key) or resolve_confined_path(
+        desired_drive_path = resolved_drive_paths.get(key) or resolve_confined_path(
             TARGET_FOLDER,
             desired_relpath,
             resolved_base_root=get_resolved_target_root(),
         )
         if not desired_drive_path:
+            if log_rejections:
+                logging.warning(
+                    "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=%s relpath=%r",
+                    key,
+                    desired_relpath,
+                )
+            return None
+        resolved_drive_paths[key] = desired_drive_path
+        return (
+            data,
+            key,
+            filename,
+            metadata_filename,
+            desired_relpath,
+            rel_norm,
+            rel_aggressive,
+            desired_drive_path,
+        )
+
+    # Fase 1: varredura em ordem original para coletar downloads ausentes (deduplicados por chave e caminho)
+    phase1_seen_keys: set[str] = set()
+    planned_rel_norms: set[str] = set()
+    planned_rel_aggressives: set[str] = set()
+    planned_downloads: list[tuple[str, dict, str]] = []
+
+    for item in attachments:
+        resolved_target = resolve_attachment_target(
+            item,
+            phase1_seen_keys,
+            log_rejections=False,
+        )
+        if resolved_target is None:
             continue
-        phase1_drive_paths[key] = desired_drive_path
+        (
+            _data,
+            key,
+            filename,
+            _metadata_filename,
+            _desired_relpath,
+            rel_norm,
+            rel_aggressive,
+            _desired_drive_path,
+        ) = resolved_target
 
         if (rel_norm and rel_norm in planned_rel_norms) or (
             rel_aggressive and rel_aggressive in planned_rel_aggressives
@@ -13494,50 +13540,23 @@ def materialize_zotero_attachments_to_drive(
     sequential_downloads_done = 0
 
     for item in attachments:
-        data = item.get('data', {})
-        key = item.get('key')
-        if not key or key in seen_keys:
-            continue
-        seen_keys.add(key)
-        if not is_safe_zotero_key(key):
-            logging.warning(
-                "[PATH] Chave Zotero inválida rejeitada em materialize_zotero_attachments_to_drive: key=%r",
-                key,
-            )
-            continue
-
-        filename = get_filename_from_item(item)
-        if not filename or not filename.lower().endswith('.pdf'):
-            continue
-        filename = os.path.basename(filename)
-        metadata_filename = get_canonical_parent_pdf_filename(data.get('parentItem'))
-        if metadata_filename:
-            filename = metadata_filename
-
-        location = attachment_target_location(
+        resolved_target = resolve_attachment_target(
             item,
+            seen_keys,
+            log_rejections=True,
+        )
+        if resolved_target is None:
+            continue
+        (
+            data,
+            key,
             filename,
-            parent_items_by_key,
-            collection_by_key,
-        )
-        desired_relpath = location["relative_path"]
-        rel_norm = normalize_relative_path_key(desired_relpath)
-        rel_aggressive = normalize_relative_path_aggressive_key(desired_relpath)
-        if (rel_norm and rel_norm in drive_path_index) or (rel_aggressive and rel_aggressive in drive_path_aggressive_index):
-            continue
-
-        desired_drive_path = phase1_drive_paths.get(key) or resolve_confined_path(
-            TARGET_FOLDER,
+            metadata_filename,
             desired_relpath,
-            resolved_base_root=get_resolved_target_root(),
-        )
-        if not desired_drive_path:
-            logging.warning(
-                "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=%s relpath=%r",
-                key,
-                desired_relpath,
-            )
-            continue
+            rel_norm,
+            rel_aggressive,
+            desired_drive_path,
+        ) = resolved_target
 
         norm = normalize_filename(filename)
         norm_aggressive = normalize_aggressive(filename)
