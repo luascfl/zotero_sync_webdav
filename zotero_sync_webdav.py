@@ -430,6 +430,10 @@ QUARANTINE_RETENTION_DAYS = 30
 REVIEW_DUPLICATE_TAG = "zotero-sync: revisar duplicata"
 REVIEW_TITLE_TAG = "zotero-sync: revisar titulo"
 NO_OCR_TAG = "zotero-sync: sem ocr"
+DRIVE_OCR_SHORTCUT_FOLDER_NAME = "OCR"
+DRIVE_OCR_SHORTCUT_WORKERS = 4
+DRIVE_OCR_SHORTCUT_STATE_VERSION = 1
+DRIVE_OCR_SHORTCUT_STATE_FILE = os.path.join(CACHE_DIR, "drive_ocr_shortcuts_state.json")
 TITLE_REVIEW_STATE_FILE = os.path.join(CACHE_DIR, "title_review_state.json")
 PDF_TITLE_CACHE_FILE = os.path.join(CACHE_DIR, "pdf_title_cache.json")
 PDF_TITLE_CACHE_VERSION = 2
@@ -4935,6 +4939,541 @@ def sync_no_ocr_tags(
     return no_ocr_entries
 
 
+def _unescape_proc_mount_field(value: str) -> str:
+    """Decode octal escapes used in /proc/mounts fields (e.g. \\040 -> space)."""
+    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), value)
+
+
+def resolve_rclone_remote_for_path(
+    target_folder: str,
+    *,
+    mounts_text: str | None = None,
+    remote_override: str | None = None,
+) -> tuple[str, str] | None:
+    """Resolve (remote_name_with_colon, relative_subpath) for a folder on an rclone mount."""
+    override = (
+        remote_override
+        if remote_override is not None
+        else os.environ.get("ZOTERO_SYNC_RCLONE_REMOTE", "")
+    ).strip()
+    if override:
+        if ":" not in override:
+            logging.warning("[OCR-SHORTCUTS] ZOTERO_SYNC_RCLONE_REMOTE inválido: %r", override)
+            return None
+        remote_prefix, subpath = override.split(":", 1)
+        remote_prefix = remote_prefix.strip()
+        if not remote_prefix:
+            return None
+        return f"{remote_prefix}:", subpath.strip("/")
+
+    if not target_folder:
+        return None
+    candidates = {os.path.abspath(target_folder)}
+    try:
+        candidates.add(os.path.realpath(target_folder))
+    except OSError:
+        pass
+
+    if mounts_text is None:
+        try:
+            with open("/proc/mounts", "r", encoding="utf-8", errors="replace") as fh:
+                mounts_text = fh.read()
+        except OSError:
+            return None
+
+    best_match: tuple[int, str, str] | None = None
+    for line in mounts_text.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        source_raw, mountpoint_raw, fstype = parts[0], parts[1], parts[2]
+        if fstype != "fuse.rclone":
+            continue
+        source = _unescape_proc_mount_field(source_raw)
+        mountpoint = _unescape_proc_mount_field(mountpoint_raw).rstrip("/") or "/"
+        if ":" not in source:
+            continue
+        for cand in candidates:
+            if cand == mountpoint:
+                extra_rel = ""
+            elif mountpoint == "/":
+                extra_rel = cand.lstrip("/")
+            elif cand.startswith(mountpoint + "/"):
+                extra_rel = cand[len(mountpoint) + 1:]
+            else:
+                continue
+            remote_prefix, mount_subpath = source.split(":", 1)
+            remote_prefix = remote_prefix.strip()
+            if not remote_prefix:
+                continue
+            combined_parts = [
+                part for part in (mount_subpath.strip("/"), extra_rel.strip("/")) if part
+            ]
+            combined_rel = "/".join(combined_parts)
+            score = len(mountpoint)
+            if best_match is None or score > best_match[0]:
+                best_match = (score, f"{remote_prefix}:", combined_rel)
+    if best_match is None:
+        return None
+    return best_match[1], best_match[2]
+
+
+def load_drive_ocr_shortcut_state(path: str | None = None) -> dict[str, dict]:
+    """Load versioned state mapping Drive OCR shortcut filenames to their target relpaths."""
+    target = path or DRIVE_OCR_SHORTCUT_STATE_FILE
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    if payload.get("version") != DRIVE_OCR_SHORTCUT_STATE_VERSION:
+        return {}
+    shortcuts = payload.get("shortcuts")
+    if not isinstance(shortcuts, dict):
+        return {}
+    return {
+        k: v
+        for k, v in shortcuts.items()
+        if isinstance(k, str) and isinstance(v, dict)
+    }
+
+
+def save_drive_ocr_shortcut_state(
+    shortcuts: dict[str, dict],
+    path: str | None = None,
+) -> None:
+    """Persist versioned Drive OCR shortcut state atomically."""
+    target = path or DRIVE_OCR_SHORTCUT_STATE_FILE
+    parent_dir = os.path.dirname(target)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = f"{target}.tmp.{os.getpid()}"
+    payload = {
+        "version": DRIVE_OCR_SHORTCUT_STATE_VERSION,
+        "shortcuts": dict(shortcuts or {}),
+    }
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        os.replace(tmp_path, target)
+    except OSError as exc:
+        logging.warning("[OCR-SHORTCUTS] Falha ao salvar estado em '%s': %s", target, exc)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def build_drive_ocr_shortcut_plan(
+    no_ocr_entries: list[dict],
+    target_folder: str,
+    attachments: list[dict],
+    parent_items_by_key: dict[str, dict],
+    collection_by_key: dict[str, dict],
+    drive_paths: list[str],
+    *,
+    drive_indexes: tuple[dict, dict, dict, dict] | None = None,
+) -> dict[str, str]:
+    """Map desired shortcut filename -> POSIX relative path inside target_folder."""
+    if not no_ocr_entries or not drive_paths:
+        return {}
+    if drive_indexes is not None:
+        (
+            drive_name_index,
+            drive_aggressive_index,
+            drive_path_index,
+            drive_path_aggressive_index,
+        ) = drive_indexes
+    else:
+        (
+            drive_name_index,
+            drive_aggressive_index,
+            drive_path_index,
+            drive_path_aggressive_index,
+        ) = build_drive_name_path_indexes(target_folder, drive_paths)
+
+    att_by_key = build_item_by_key(attachments)
+    ocr_prefix = f"{DRIVE_OCR_SHORTCUT_FOLDER_NAME}/"
+    seen_relpaths: set[str] = set()
+    resolved_relpaths: list[str] = []
+
+    for entry in no_ocr_entries:
+        att_key = str(entry.get("attachment_key") or "").strip()
+        if not att_key:
+            continue
+        att = att_by_key.get(att_key)
+        if not att or not attachment_is_pdf(att):
+            continue
+        if (att.get("data") or {}).get("deleted"):
+            continue
+        filename = os.path.basename(get_filename_from_item(att) or entry.get("filename") or "")
+        if not filename:
+            continue
+        expected_loc = attachment_target_location(
+            att,
+            filename,
+            parent_items_by_key,
+            collection_by_key,
+        )
+        expected_rel = expected_loc.get("relative_path") or filename
+        matched_drive_path = (
+            drive_path_index.get(normalize_relative_path_key(expected_rel))
+            or drive_path_aggressive_index.get(normalize_relative_path_aggressive_key(expected_rel))
+            or drive_name_index.get(normalize_filename(filename))
+            or drive_aggressive_index.get(normalize_aggressive(filename))
+        )
+        if not matched_drive_path:
+            continue
+        relpath = relpath_from_root(target_folder, matched_drive_path).replace("\\", "/")
+        if (
+            not relpath
+            or relpath in {".", ".."}
+            or relpath.startswith("../")
+            or relpath == DRIVE_OCR_SHORTCUT_FOLDER_NAME
+            or relpath.startswith(ocr_prefix)
+        ):
+            continue
+        rel_key = normalize_relative_path_key(relpath)
+        if rel_key in seen_relpaths:
+            continue
+        seen_relpaths.add(rel_key)
+        resolved_relpaths.append(relpath)
+
+    if not resolved_relpaths:
+        return {}
+
+    by_base_folded: dict[str, list[str]] = {}
+    for relpath in sorted(resolved_relpaths, key=lambda p: p.casefold()):
+        base = os.path.basename(relpath)
+        by_base_folded.setdefault(base.casefold(), []).append(relpath)
+
+    plan: dict[str, str] = {}
+    used_names_folded: set[str] = set()
+    for base_group in by_base_folded.values():
+        if len(base_group) == 1:
+            relpath = base_group[0]
+            name = os.path.basename(relpath)
+            if name.casefold() not in used_names_folded:
+                plan[name] = relpath
+                used_names_folded.add(name.casefold())
+                continue
+        for relpath in base_group:
+            base = os.path.basename(relpath)
+            stem, ext = os.path.splitext(base)
+            parent_dir = os.path.dirname(relpath)
+            parent_label = parent_dir.replace("/", " - ").strip()
+            candidate = f"{stem} - {parent_label}{ext}" if parent_label else base
+            if candidate.casefold() in used_names_folded:
+                digest = hashlib.sha1(relpath.encode("utf-8", errors="ignore")).hexdigest()[:6]
+                candidate = f"{stem} - {parent_label} [{digest}]{ext}" if parent_label else f"{stem} [{digest}]{ext}"
+            plan[candidate] = relpath
+            used_names_folded.add(candidate.casefold())
+    return plan
+
+
+def _is_rclone_not_found_stderr(stderr_text: str) -> bool:
+    low = (stderr_text or "").lower()
+    return any(
+        token in low
+        for token in ("directory not found", "not found", "doesn't exist", "no such file")
+    )
+
+
+def sync_drive_no_ocr_shortcut_folder(
+    target_folder: str,
+    no_ocr_entries: list[dict],
+    attachments: list[dict],
+    parent_items_by_key: dict[str, dict],
+    collection_by_key: dict[str, dict],
+    drive_paths: list[str],
+    stats: dict,
+    *,
+    drive_indexes: tuple[dict, dict, dict, dict] | None = None,
+    rclone_bin: str | None | object = _PDF_BIN_UNSET,
+    mounts_text: str | None = None,
+    remote_override: str | None = None,
+    state_path: str | None = None,
+    run_cmd: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    max_workers: int = DRIVE_OCR_SHORTCUT_WORKERS,
+) -> dict:
+    """Maintain a Drive-only OCR/ folder containing real Drive shortcuts to PDFs without OCR."""
+    stats.setdefault("no_ocr_shortcuts_total", 0)
+    stats.setdefault("no_ocr_shortcuts_created", 0)
+    stats.setdefault("no_ocr_shortcuts_removed", 0)
+    stats.setdefault("no_ocr_folder_removed", 0)
+    stats.setdefault("no_ocr_shortcuts_errors", 0)
+
+    if not drive_paths:
+        logging.info("[OCR-SHORTCUTS] Varredura do drive vazia; pasta OCR mantida inalterada.")
+        return {"skipped": True, "reason": "empty_drive"}
+
+    remote_info = resolve_rclone_remote_for_path(
+        target_folder,
+        mounts_text=mounts_text,
+        remote_override=remote_override,
+    )
+    if remote_info is None:
+        logging.debug("[OCR-SHORTCUTS] Pasta alvo não está em mount rclone; atalhos OCR ignorados.")
+        return {"skipped": True, "reason": "not_rclone_mount"}
+
+    resolved_rclone = shutil.which("rclone") if rclone_bin is _PDF_BIN_UNSET else rclone_bin
+    if not resolved_rclone:
+        logging.warning("[OCR-SHORTCUTS] rclone não encontrado; pasta OCR não atualizada.")
+        return {"skipped": True, "reason": "missing_rclone"}
+
+    remote_name, base_rel = remote_info
+    ocr_rel = f"{base_rel}/{DRIVE_OCR_SHORTCUT_FOLDER_NAME}" if base_rel else DRIVE_OCR_SHORTCUT_FOLDER_NAME
+    ocr_remote_path = f"{remote_name}{ocr_rel}"
+    desired = build_drive_ocr_shortcut_plan(
+        no_ocr_entries,
+        target_folder,
+        attachments,
+        parent_items_by_key,
+        collection_by_key,
+        drive_paths,
+        drive_indexes=drive_indexes,
+    )
+
+    try:
+        ls_res = run_cmd(
+            [str(resolved_rclone), "lsjson", "--max-depth", "1", "--no-modtime", "--no-mimetype", ocr_remote_path],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logging.error("[OCR-SHORTCUTS] Falha ao listar '%s': %s", ocr_remote_path, exc)
+        stats["no_ocr_shortcuts_errors"] += 1
+        return {"skipped": False, "error": str(exc)}
+
+    folder_exists = True
+    existing_entries: list[dict] = []
+    if ls_res.returncode != 0:
+        if _is_rclone_not_found_stderr(ls_res.stderr):
+            folder_exists = False
+        else:
+            logging.error(
+                "[OCR-SHORTCUTS] Erro ao listar '%s' (rc=%s): %s",
+                ocr_remote_path,
+                ls_res.returncode,
+                (ls_res.stderr or "").strip(),
+            )
+            stats["no_ocr_shortcuts_errors"] += 1
+            return {"skipped": False, "error": (ls_res.stderr or "").strip()}
+    else:
+        try:
+            parsed = json.loads(ls_res.stdout or "[]")
+            if not isinstance(parsed, list):
+                raise ValueError("lsjson output is not a list")
+            existing_entries = [entry for entry in parsed if isinstance(entry, dict)]
+        except ValueError as exc:
+            logging.error("[OCR-SHORTCUTS] JSON inválido ao listar '%s': %s", ocr_remote_path, exc)
+            stats["no_ocr_shortcuts_errors"] += 1
+            return {"skipped": False, "error": str(exc)}
+
+    existing_shortcuts: dict[str, str] = {}
+    non_shortcut_entries: list[str] = []
+    for entry in existing_entries:
+        name = str(entry.get("Name") or "")
+        if not name:
+            continue
+        entry_id = str(entry.get("ID") or "")
+        if not entry.get("IsDir") and "\t" in entry_id:
+            existing_shortcuts[name] = entry_id
+        else:
+            non_shortcut_entries.append(name)
+
+    def _delete_shortcut(name: str) -> tuple[str, bool, str]:
+        try:
+            res = run_cmd(
+                [str(resolved_rclone), "deletefile", f"{ocr_remote_path}/{name}"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            if res.returncode == 0:
+                return name, True, ""
+            return name, False, (res.stderr or "").strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            return name, False, str(exc)
+
+    def _create_shortcut(item: tuple[str, str]) -> tuple[str, str, bool, str]:
+        name, relpath = item
+        src_remote_rel = f"{base_rel}/{relpath}" if base_rel else relpath
+        dst_remote_rel = f"{ocr_rel}/{name}"
+        try:
+            res = run_cmd(
+                [str(resolved_rclone), "backend", "shortcut", remote_name, src_remote_rel, dst_remote_rel],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            if res.returncode == 0:
+                return name, relpath, True, ""
+            return name, relpath, False, (res.stderr or "").strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            return name, relpath, False, str(exc)
+
+    workers = max(1, int(max_workers or 1))
+    cached_state = load_drive_ocr_shortcut_state(state_path)
+
+    if not desired:
+        stats["no_ocr_shortcuts_total"] = 0
+        if not folder_exists:
+            if cached_state:
+                save_drive_ocr_shortcut_state({}, path=state_path)
+            return {"skipped": False, "folder_removed": False, "created": 0, "removed": 0}
+        delete_errors = 0
+        removed_names: set[str] = set()
+        if existing_shortcuts:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                for name, ok, err in executor.map(_delete_shortcut, sorted(existing_shortcuts)):
+                    if ok:
+                        removed_names.add(name)
+                        stats["no_ocr_shortcuts_removed"] += 1
+                    else:
+                        delete_errors += 1
+                        stats["no_ocr_shortcuts_errors"] += 1
+                        logging.error("[OCR-SHORTCUTS] Falha ao remover atalho '%s': %s", name, err)
+        folder_removed = False
+        if non_shortcut_entries:
+            logging.warning(
+                "[OCR-SHORTCUTS] Pasta '%s' contém itens que não são atalhos (%s); pasta mantida.",
+                ocr_remote_path,
+                ", ".join(sorted(non_shortcut_entries)[:5]),
+            )
+        elif delete_errors == 0:
+            try:
+                rm_res = run_cmd(
+                    [str(resolved_rclone), "rmdir", ocr_remote_path],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=60,
+                )
+                if rm_res.returncode == 0:
+                    folder_removed = True
+                    stats["no_ocr_folder_removed"] = 1
+                    logging.info("[OCR-SHORTCUTS] Nenhum PDF sem OCR; pasta '%s' removida.", ocr_remote_path)
+                else:
+                    stats["no_ocr_shortcuts_errors"] += 1
+                    logging.error(
+                        "[OCR-SHORTCUTS] Falha ao remover pasta '%s': %s",
+                        ocr_remote_path,
+                        (rm_res.stderr or "").strip(),
+                    )
+            except (OSError, subprocess.SubprocessError) as exc:
+                stats["no_ocr_shortcuts_errors"] += 1
+                logging.error("[OCR-SHORTCUTS] Falha ao remover pasta '%s': %s", ocr_remote_path, exc)
+        remaining_state = {
+            name: meta
+            for name, meta in cached_state.items()
+            if name in existing_shortcuts and name not in removed_names
+        }
+        if folder_removed:
+            remaining_state = {}
+        if remaining_state != cached_state:
+            save_drive_ocr_shortcut_state(remaining_state, path=state_path)
+        return {
+            "skipped": False,
+            "folder_removed": folder_removed,
+            "created": 0,
+            "removed": len(removed_names),
+        }
+
+    to_remove = sorted(
+        name
+        for name in existing_shortcuts
+        if name not in desired
+        or (name in cached_state and cached_state[name].get("relpath") != desired[name])
+    )
+    removed_names: set[str] = set()
+    failed_remove_names: set[str] = set()
+    if to_remove:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for name, ok, err in executor.map(_delete_shortcut, to_remove):
+                if ok:
+                    removed_names.add(name)
+                    stats["no_ocr_shortcuts_removed"] += 1
+                else:
+                    failed_remove_names.add(name)
+                    stats["no_ocr_shortcuts_errors"] += 1
+                    logging.error("[OCR-SHORTCUTS] Falha ao remover atalho obsoleto '%s': %s", name, err)
+
+    to_create = [
+        (name, relpath)
+        for name, relpath in sorted(desired.items())
+        if name not in failed_remove_names and (name not in existing_shortcuts or name in removed_names)
+    ]
+    created_names: dict[str, str] = {}
+    if to_create:
+        if not folder_exists:
+            try:
+                mk_res = run_cmd(
+                    [str(resolved_rclone), "mkdir", ocr_remote_path],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=60,
+                )
+                if mk_res.returncode != 0:
+                    stats["no_ocr_shortcuts_errors"] += 1
+                    logging.error(
+                        "[OCR-SHORTCUTS] Falha ao criar pasta '%s': %s",
+                        ocr_remote_path,
+                        (mk_res.stderr or "").strip(),
+                    )
+                    return {"skipped": False, "error": (mk_res.stderr or "").strip()}
+                folder_exists = True
+            except (OSError, subprocess.SubprocessError) as exc:
+                stats["no_ocr_shortcuts_errors"] += 1
+                logging.error("[OCR-SHORTCUTS] Falha ao criar pasta '%s': %s", ocr_remote_path, exc)
+                return {"skipped": False, "error": str(exc)}
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for name, relpath, ok, err in executor.map(_create_shortcut, to_create):
+                if ok:
+                    created_names[name] = relpath
+                    stats["no_ocr_shortcuts_created"] += 1
+                else:
+                    stats["no_ocr_shortcuts_errors"] += 1
+                    logging.error("[OCR-SHORTCUTS] Falha ao criar atalho '%s' -> '%s': %s", name, relpath, err)
+
+    new_state: dict[str, dict] = {}
+    for name, relpath in desired.items():
+        if name in created_names:
+            new_state[name] = {"relpath": relpath}
+        elif name in existing_shortcuts and name not in removed_names and name not in failed_remove_names:
+            new_state[name] = {"relpath": relpath}
+    for name in failed_remove_names:
+        if name in cached_state:
+            new_state[name] = cached_state[name]
+    if new_state != cached_state:
+        save_drive_ocr_shortcut_state(new_state, path=state_path)
+
+    stats["no_ocr_shortcuts_total"] = len(new_state)
+    logging.info(
+        "[OCR-SHORTCUTS] Atalhos sem OCR em '%s': %d | criados: +%d | removidos: -%d | erros: %d.",
+        ocr_remote_path,
+        stats["no_ocr_shortcuts_total"],
+        stats["no_ocr_shortcuts_created"],
+        stats["no_ocr_shortcuts_removed"],
+        stats["no_ocr_shortcuts_errors"],
+    )
+    return {
+        "skipped": False,
+        "folder_removed": False,
+        "created": len(created_names),
+        "removed": len(removed_names),
+        "total": stats["no_ocr_shortcuts_total"],
+    }
+
+
 def canonical_standalone_attachment_filename(item: dict) -> str | None:
     """Remove marcadores de cópia de anexos PDF standalone sem inventar metadados."""
     data = item.get('data', {})
@@ -5867,6 +6406,14 @@ def _is_skipped_drive_dir(name: str) -> bool:
     return name.startswith('.') or name in {'__pycache__', 'trash'}
 
 
+def _is_managed_drive_ocr_dir(root_dir: str, current_dir: str, name: str) -> bool:
+    """Retorna True apenas para a pasta OCR gerenciada na raiz de TARGET_FOLDER."""
+    return (
+        name == DRIVE_OCR_SHORTCUT_FOLDER_NAME
+        and os.path.abspath(current_dir) == os.path.abspath(root_dir)
+    )
+
+
 def collect_all_pdfs(
     directory: str,
     stats: dict,
@@ -5879,7 +6426,11 @@ def collect_all_pdfs(
 
     try:
         for root, dirnames, filenames in os.walk(directory):
-            dirnames[:] = [name for name in dirnames if not _is_skipped_drive_dir(name)]
+            dirnames[:] = [
+                name for name in dirnames
+                if not _is_skipped_drive_dir(name)
+                and not _is_managed_drive_ocr_dir(directory, root, name)
+            ]
             for name in filenames:
                 if not name.lower().endswith('.pdf'):
                     continue
@@ -7388,7 +7939,7 @@ def find_empty_and_duplicate_drive_folders(
     if not os.path.isdir(target_folder):
         return [], []
 
-    protected_names = {'.obsidian', '.trash', '.git', '__pycache__'}
+    protected_names = {'.obsidian', '.trash', '.git', '__pycache__', DRIVE_OCR_SHORTCUT_FOLDER_NAME}
     entries: list[dict] = []
     for entry_name in os.listdir(target_folder):
         full_path = os.path.join(target_folder, entry_name)
@@ -15235,6 +15786,8 @@ def nonempty_directory_paths_from_files(root: str | Path, file_paths: list[str])
         parts = [part for part in relative_dir.split('/') if part]
         if any(_is_skipped_drive_dir(part) for part in parts):
             continue
+        if parts and parts[0] == DRIVE_OCR_SHORTCUT_FOLDER_NAME:
+            continue
         discovered.add(relative_dir)
     return sorted(discovered, key=lambda value: (value.count('/'), value.casefold()))
 
@@ -15246,7 +15799,11 @@ def collect_nonempty_directory_paths(root: str | Path) -> list[str]:
         return []
     discovered: set[str] = set()
     for current_root, dirnames, filenames in os.walk(root):
-        dirnames[:] = [name for name in dirnames if not _is_skipped_drive_dir(name)]
+        dirnames[:] = [
+            name for name in dirnames
+            if not _is_skipped_drive_dir(name)
+            and not _is_managed_drive_ocr_dir(root, current_root, name)
+        ]
         relative_dir = relpath_from_root(root, current_root)
         has_pdfs = any(name.lower().endswith('.pdf') for name in filenames)
         if has_pdfs and relative_dir != '.':
@@ -16803,7 +17360,11 @@ def preprocess_drive_duplicate_folders(
 
     try:
         for root, dirnames, filenames in os.walk(target_folder):
-            dirnames[:] = [name for name in dirnames if not _is_skipped_drive_dir(name)]
+            dirnames[:] = [
+                name for name in dirnames
+                if not _is_skipped_drive_dir(name)
+                and not _is_managed_drive_ocr_dir(target_folder, root, name)
+            ]
             walked_dirs.append((root, list(dirnames)))
             pdf_count = 0
             for name in filenames:
@@ -16993,6 +17554,11 @@ def run_sync_mode(notification_policy: dict | None = None):
         'no_ocr_pdfs': 0,
         'no_ocr_tags_applied': 0,
         'no_ocr_tags_removed': 0,
+        'no_ocr_shortcuts_total': 0,
+        'no_ocr_shortcuts_created': 0,
+        'no_ocr_shortcuts_removed': 0,
+        'no_ocr_folder_removed': 0,
+        'no_ocr_shortcuts_errors': 0,
         'drive_deleted_trashed_zotero': 0,
         'normalized_standalone_attachments': 0,
         'desktop_plugin_updates': 0,
@@ -18092,7 +18658,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                 label="Verificando PDFs sem OCR...",
             ),
         )
-        sync_no_ocr_tags(
+        no_ocr_entries = sync_no_ocr_tags(
             zot,
             all_attachments,
             parent_items_by_key,
@@ -18387,6 +18953,17 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         drive_indexes=final_drive_indexes,
         stat_lookup=drive_scan.stat_for,
     )
+    if shutil.which("pdftotext"):
+        sync_drive_no_ocr_shortcut_folder(
+            TARGET_FOLDER,
+            no_ocr_entries,
+            all_attachments,
+            parent_items_by_key,
+            collection_by_key,
+            final_drive_paths,
+            stats,
+            drive_indexes=final_drive_indexes,
+        )
 
     # 5. Relatório final
     total_verificados = stats['processed'] or stats['folder_checked_pdfs']
@@ -18471,6 +19048,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
 │ Tags revisão título: +{stats['title_review_tags_applied']:<8} -{stats['title_review_tags_removed']:<10} │
 │ PDFs sem OCR: {stats['no_ocr_pdfs']:<38} │
 │ Tags sem OCR: +{stats['no_ocr_tags_applied']:<15} -{stats['no_ocr_tags_removed']:<10} │
+│ Atalhos OCR Drive: {stats['no_ocr_shortcuts_total']:<5} (+{stats['no_ocr_shortcuts_created']:<4} -{stats['no_ocr_shortcuts_removed']:<4} err={stats['no_ocr_shortcuts_errors']:<3}) │
 │ Excluídos no drive -> lixeira: {stats['drive_deleted_trashed_zotero']:<21} │
 │ 🛑 Bloqueios anti-duplicata: {stats['blocked_duplicate_risk']:<18} │
 │ 🧾 Grupos duplicados bib.: {stats['bibliographic_duplicate_groups']:<20} │

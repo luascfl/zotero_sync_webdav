@@ -258,6 +258,7 @@ See `.env.example` for a ready-to-copy template containing all 27 runtime variab
 | `ZOTERO_LIBRARY_TYPE` | `user` | Library type: `user` or `group` |
 | `ZOTERO_API_KEY` | *(required)* | Zotero API key with read/write permissions |
 | `ZOTERO_SYNC_TARGET_FOLDER` | *(required for sync)* | Path to the mounted Google Drive sync folder / unified Obsidian vault (e.g. `~/Google Drive/zoterodb`) |
+| `ZOTERO_SYNC_RCLONE_REMOTE` | auto-detected from `/proc/mounts` | Optional explicit `rclone` remote path (e.g. `Google Drive:zoterodb`) for managing the Drive-only `OCR` shortcuts folder |
 | `ZOTERO_ENV_FILE` | *(unset)* | Explicit path to an `.env` file, overriding default config lookup |
 | `ZOTERO_DESKTOP_BINARY` | auto-detected (`PATH` or `~/.local/bin/zotero`) | Path to the Zotero Desktop executable |
 | `ZOTERO_DESKTOP_CONNECTOR_URL` | `http://127.0.0.1:23119` | Base URL for Zotero Desktop's local HTTP connector |
