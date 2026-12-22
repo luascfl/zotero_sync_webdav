@@ -14,6 +14,7 @@ var STATUS_STYLE_ID = "zotero-sync-status-style";
 var STATUS_TITLE_ID = "zotero-sync-status-title";
 var STATUS_PROGRESS_LABEL_ID = "zotero-sync-progress-label";
 var REVIEW_DUPLICATE_TAG = "zotero-sync: revisar duplicata";
+var REVIEW_TITLE_TAG = "zotero-sync: revisar titulo";
 var ATTENTION_METRIC_KEYS = [
 	"pending",
 	"pendingImports",
@@ -21,6 +22,7 @@ var ATTENTION_METRIC_KEYS = [
 	"duplicateBlocks",
 	"duplicateReview",
 	"duplicateGroups",
+	"titleReview",
 ];
 var VISUALLY_HIDDEN_STYLE = "position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); white-space: nowrap; border: 0;";
 var PLUGIN_AUTH_HEADER = "x-zotero-sync-token";
@@ -1242,7 +1244,7 @@ function hasAttentionCounts(counts) {
 	return ATTENTION_METRIC_KEYS.some((key) => Number(counts[key] || 0) > 0);
 }
 
-async function openDuplicateReviewInZotero() {
+async function openTaggedReviewInZotero(tagName) {
 	let mainWin = (typeof Zotero != "undefined" && Zotero && typeof Zotero.getMainWindow == "function")
 		? Zotero.getMainWindow()
 		: null;
@@ -1259,7 +1261,7 @@ async function openDuplicateReviewInZotero() {
 	try {
 		let search = new Zotero.Search();
 		search.libraryID = Zotero.Libraries.userLibraryID;
-		search.addCondition("tag", "is", REVIEW_DUPLICATE_TAG);
+		search.addCondition("tag", "is", tagName);
 		let foundIDs = await search.search();
 		let itemIDs = Array.isArray(foundIDs)
 			? foundIDs.filter((id) => id !== null && id !== undefined)
@@ -1281,6 +1283,68 @@ async function openDuplicateReviewInZotero() {
 	}
 }
 
+async function openDuplicateReviewInZotero() {
+	return openTaggedReviewInZotero(REVIEW_DUPLICATE_TAG);
+}
+
+async function openTitleReviewInZotero() {
+	return openTaggedReviewInZotero(REVIEW_TITLE_TAG);
+}
+
+async function handleTaggedReviewButtonClick(statusState, options) {
+	let busyKey = options.busyKey;
+	if (statusState[busyKey]) {
+		return;
+	}
+	statusState[busyKey] = true;
+	try {
+		let outcome = await openTaggedReviewInZotero(options.tagName);
+		let nowMs = Date.now();
+		if (!outcome.ok) {
+			let noticeSpec = outcome.reason == "not-found"
+				? {
+					tone: "warning",
+					title: options.notFoundTitle,
+					helper: "Nenhum item na biblioteca local possui a tag '" + options.tagName + "' no momento.",
+				}
+				: {
+					tone: "warning",
+					title: options.unavailableTitle,
+					helper: "A janela principal do Zotero não está disponível no momento. Tente novamente com a biblioteca aberta.",
+				};
+			showTransientNotice(
+				statusState,
+				noticeSpec,
+				options.triggerButton,
+				nowMs
+			);
+		}
+		else {
+			if (statusState.transientNotice) {
+				statusState.lastNoticeTriggerButton = null;
+				setTransientNotice(statusState, null);
+				if (statusState.lastSnapshot) {
+					renderStatusWindow(statusState, statusState.lastSnapshot, nowMs);
+				}
+				else {
+					clearAlertBoxWithoutSnapshot(statusState);
+				}
+			}
+			let selectedMessage = outcome.count == 1
+				? "1 item selecionado no Zotero para " + options.reviewPurpose + "."
+				: outcome.count + " itens selecionados no Zotero para " + options.reviewPurpose + ".";
+			statusState.lastPoliteAnnouncement = updateLiveRegion(
+				statusState.statusLiveRegion,
+				statusState.lastPoliteAnnouncement,
+				selectedMessage
+			);
+		}
+	}
+	finally {
+		statusState[busyKey] = false;
+	}
+}
+
 function buildCompletedWarningGuidance(counts) {
 	if (!hasAttentionCounts(counts)) {
 		return null;
@@ -1288,6 +1352,7 @@ function buildCompletedWarningGuidance(counts) {
 	let duplicateReview = Number(counts.duplicateReview || 0);
 	let duplicateBlocks = Number(counts.duplicateBlocks || 0);
 	let duplicateGroups = Number(counts.duplicateGroups || 0);
+	let titleReview = Number(counts.titleReview || 0);
 	let pendingImports = Number(counts.pendingImports || 0);
 	let pending = Number(counts.pending || 0);
 	let errors = Number(counts.errors || 0);
@@ -1316,6 +1381,13 @@ function buildCompletedWarningGuidance(counts) {
 				? "1 grupo bibliográfico duplicado detectado. Abra o log diário ou revise duplicatas no Zotero."
 				: duplicateGroups + " grupos bibliográficos duplicados detectados. Abra o log diário ou revise duplicatas no Zotero."
 		);
+	}
+
+	if (titleReview > 0) {
+		let titleText = titleReview == 1
+			? "1 item precisa de revisão de título"
+			: titleReview + " itens precisam de revisão de título";
+		parts.push(titleText + ". Clique em 'Revisar títulos' para selecionar esses itens no Zotero.");
 	}
 
 	if (pendingImports > 0) {
@@ -1945,6 +2017,7 @@ function buildStatusRenderKey(snapshot, stale, activeNotice) {
 		Number(counts.duplicateBlocks || 0),
 		Number(counts.duplicateReview || 0),
 		Number(counts.duplicateGroups || 0),
+		Number(counts.titleReview || 0),
 		Boolean(stale),
 		activeNotice ? activeNotice.tone : "",
 		activeNotice ? activeNotice.title : "",
@@ -2022,6 +2095,7 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	let duplicateBlocksCount = unavailable ? 0 : Number(counts.duplicateBlocks || 0);
 	let duplicateReviewCount = unavailable ? 0 : Number(counts.duplicateReview || 0);
 	let duplicateGroupsCount = unavailable ? 0 : Number(counts.duplicateGroups || 0);
+	let titleReviewCount = unavailable ? 0 : Number(counts.titleReview || 0);
 
 	statusState.summarySection.hidden = unavailable;
 	if (!unavailable) {
@@ -2041,6 +2115,8 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		setMetricTone(statusState.metrics.duplicateReview, duplicateReviewCount > 0 ? "warning" : null);
 		statusState.metrics.duplicateGroups.textContent = String(duplicateGroupsCount);
 		setMetricTone(statusState.metrics.duplicateGroups, duplicateGroupsCount > 0 ? "warning" : null);
+		statusState.metrics.titleReview.textContent = String(titleReviewCount);
+		setMetricTone(statusState.metrics.titleReview, titleReviewCount > 0 ? "warning" : null);
 	}
 
 	if (activeNotice) {
@@ -2106,15 +2182,23 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	statusState.readonlyNote.hidden = !unavailable;
 	statusState.updated.textContent = "Atualizado: " + formatTimestamp(snapshot.updatedAt || snapshot.completedAt);
 	let hasDuplicateReview = !unavailable && (duplicateReviewCount > 0 || duplicateBlocksCount > 0);
+	let hasTitleReview = !unavailable && titleReviewCount > 0;
 	let urgentLogPriority = stale || failed || Boolean(snapshot.lastError);
 	let highlightReviewDuplicates = !urgentLogPriority && hasDuplicateReview;
+	let highlightReviewTitles = !urgentLogPriority && !highlightReviewDuplicates && hasTitleReview;
 	let hasLogDirectedCompletedWarning = snapshot.state == "completed"
 		&& (errorsCount > 0 || pendingCount > 0 || duplicateGroupsCount > 0);
-	let highlightOpenLog = urgentLogPriority || (!highlightReviewDuplicates && hasLogDirectedCompletedWarning);
+	let highlightOpenLog = urgentLogPriority
+		|| (!highlightReviewDuplicates && !highlightReviewTitles && hasLogDirectedCompletedWarning);
 	if (statusState.reviewDuplicatesButton) {
 		statusState.reviewDuplicatesButton.hidden = !hasDuplicateReview;
 		statusState.reviewDuplicatesButton.disabled = false;
 		setButtonHighlighted(statusState.reviewDuplicatesButton, highlightReviewDuplicates);
+	}
+	if (statusState.reviewTitlesButton) {
+		statusState.reviewTitlesButton.hidden = !hasTitleReview;
+		statusState.reviewTitlesButton.disabled = false;
+		setButtonHighlighted(statusState.reviewTitlesButton, highlightReviewTitles);
 	}
 	if (statusState.openLogButton) {
 		statusState.openLogButton.disabled = false;
@@ -2340,6 +2424,7 @@ function buildStatusWindow(statusState) {
 		duplicateBlocks: appendStatusMetric(doc, rowSecondary, "Bloqueios de duplicata"),
 		duplicateReview: appendStatusMetric(doc, rowSecondary, "Revisões"),
 		duplicateGroups: appendStatusMetric(doc, rowSecondary, "Grupos duplicados"),
+		titleReview: appendStatusMetric(doc, rowSecondary, "Revisões de título"),
 	};
 
 	statusState.alertBox = appendStatusElement(doc, main, "div", "", "status-alert is-error");
@@ -2388,6 +2473,7 @@ function buildStatusWindow(statusState) {
 	statusState.transientNotice = null;
 	statusState.lastNoticeTriggerButton = null;
 	statusState.reviewingDuplicates = false;
+	statusState.reviewingTitles = false;
 	statusState.lastSnapshot = null;
 	statusState.lastRenderKey = null;
 	statusState.snapshotCache = { raw: null, snapshot: null };
@@ -2433,56 +2519,28 @@ function buildStatusWindow(statusState) {
 	statusState.reviewDuplicatesButton.type = "button";
 	statusState.reviewDuplicatesButton.hidden = true;
 	statusState.reviewDuplicatesButton.addEventListener("click", async () => {
-		if (statusState.reviewingDuplicates) {
-			return;
-		}
-		statusState.reviewingDuplicates = true;
-		try {
-			let outcome = await openDuplicateReviewInZotero();
-			let nowMs = Date.now();
-			if (!outcome.ok) {
-				let noticeSpec = outcome.reason == "not-found"
-					? {
-						tone: "warning",
-						title: "Nenhum item encontrado para revisão de duplicatas.",
-						helper: "Nenhum item na biblioteca local possui a tag '" + REVIEW_DUPLICATE_TAG + "' no momento.",
-					}
-					: {
-						tone: "warning",
-						title: "Não foi possível abrir a revisão de duplicatas no Zotero.",
-						helper: "A janela principal do Zotero não está disponível no momento. Tente novamente com a biblioteca aberta.",
-					};
-				showTransientNotice(
-					statusState,
-					noticeSpec,
-					statusState.reviewDuplicatesButton,
-					nowMs
-				);
-			}
-			else {
-				if (statusState.transientNotice) {
-					statusState.lastNoticeTriggerButton = null;
-					setTransientNotice(statusState, null);
-					if (statusState.lastSnapshot) {
-						renderStatusWindow(statusState, statusState.lastSnapshot, nowMs);
-					}
-					else {
-						clearAlertBoxWithoutSnapshot(statusState);
-					}
-				}
-				let selectedMessage = outcome.count == 1
-					? "1 item selecionado no Zotero para revisão de duplicatas."
-					: outcome.count + " itens selecionados no Zotero para revisão de duplicatas.";
-				statusState.lastPoliteAnnouncement = updateLiveRegion(
-					statusState.statusLiveRegion,
-					statusState.lastPoliteAnnouncement,
-					selectedMessage
-				);
-			}
-		}
-		finally {
-			statusState.reviewingDuplicates = false;
-		}
+		await handleTaggedReviewButtonClick(statusState, {
+			busyKey: "reviewingDuplicates",
+			tagName: REVIEW_DUPLICATE_TAG,
+			notFoundTitle: "Nenhum item encontrado para revisão de duplicatas.",
+			unavailableTitle: "Não foi possível abrir a revisão de duplicatas no Zotero.",
+			reviewPurpose: "revisão de duplicatas",
+			triggerButton: statusState.reviewDuplicatesButton,
+		});
+	});
+
+	statusState.reviewTitlesButton = appendStatusElement(doc, footerLeft, "button", "Revisar títulos", "status-btn");
+	statusState.reviewTitlesButton.type = "button";
+	statusState.reviewTitlesButton.hidden = true;
+	statusState.reviewTitlesButton.addEventListener("click", async () => {
+		await handleTaggedReviewButtonClick(statusState, {
+			busyKey: "reviewingTitles",
+			tagName: REVIEW_TITLE_TAG,
+			notFoundTitle: "Nenhum item encontrado para revisão de títulos.",
+			unavailableTitle: "Não foi possível abrir a revisão de títulos no Zotero.",
+			reviewPurpose: "revisão de títulos",
+			triggerButton: statusState.reviewTitlesButton,
+		});
 	});
 
 	statusState.refreshButton = appendStatusElement(doc, footerLeft, "button", STATUS_REFRESH_LABEL, "status-btn");
