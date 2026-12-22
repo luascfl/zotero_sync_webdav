@@ -374,6 +374,208 @@ class LocalStorageReconciliationTests(unittest.TestCase):
         mock_build_idx.assert_not_called()
         mock_build_unidx.assert_not_called()
 
+    def test_unindexed_local_storage_hashes_ignores_stale_directories(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage_dir = Path(temp_dir) / "storage"
+            fresh_dir = storage_dir / "FRESH001"
+            stale_dir = storage_dir / "STALE001"
+            fresh_dir.mkdir(parents=True)
+            stale_dir.mkdir(parents=True)
+            fresh_pdf = fresh_dir / "fresh.pdf"
+            stale_pdf = stale_dir / "stale.pdf"
+            fresh_pdf.write_bytes(b"%PDF-1.4 fresh import")
+            stale_pdf.write_bytes(b"%PDF-1.4 old web cache")
+            old_ts = zsync.time.time() - (48 * 3600)
+            os.utime(stale_pdf, (old_ts, old_ts))
+
+            with patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)):
+                hashes = zsync.build_unindexed_local_storage_hashes({})
+                fresh_hash = zsync.compute_sha256(str(fresh_pdf))
+                stale_hash = zsync.compute_sha256(str(stale_pdf))
+
+            self.assertIn(fresh_hash, hashes)
+            self.assertNotIn(stale_hash, hashes)
+
+    def test_update_fallback_parent_title_from_drive_rename(self):
+        updated = []
+
+        class FakeZot:
+            def update_item(self, payload):
+                updated.append(dict(payload))
+
+        bare_parent = {
+            "key": "PARFB001",
+            "version": 1,
+            "data": {
+                "key": "PARFB001",
+                "version": 1,
+                "itemType": "document",
+                "title": "old_scan",
+                "creators": [],
+                "date": "",
+            },
+        }
+        verified_parent = {
+            "key": "PARVER01",
+            "version": 1,
+            "data": {
+                "key": "PARVER01",
+                "version": 1,
+                "itemType": "book",
+                "title": "Verified Book",
+                "ISBN": "978-85-0000-001-1",
+            },
+        }
+        fake_zot = FakeZot()
+        self.assertTrue(
+            zsync._update_fallback_parent_title_from_drive_rename(
+                fake_zot,
+                bare_parent,
+                "Texto reorganizado da aula 3.pdf",
+            )
+        )
+        self.assertEqual(bare_parent["data"]["title"], "Texto reorganizado da aula 3")
+        self.assertEqual(len(updated), 1)
+        self.assertFalse(
+            zsync._update_fallback_parent_title_from_drive_rename(
+                fake_zot,
+                verified_parent,
+                "Outro nome.pdf",
+            )
+        )
+        self.assertFalse(
+            zsync._update_fallback_parent_title_from_drive_rename(
+                fake_zot,
+                bare_parent,
+                "scan001.pdf",
+            )
+        )
+
+    def test_plan_drive_deleted_zotero_trash_guards(self):
+        now = zsync.datetime(2026, 12, 22, 15, 0, 0, tzinfo=zsync.UTC)
+        ledger = {
+            "version": zsync.SYNCED_PDF_LEDGER_VERSION,
+            "updated_at": "2026-12-22T12:00:00+00:00",
+            "entries": {
+                "ATTDEL01": {"relative_path": "col/1.pdf", "filename": "1.pdf", "parent_key": "PARDEL01", "hash": "h_del"},
+                "ATTMOV01": {"relative_path": "col/moved.pdf", "filename": "moved.pdf", "parent_key": "PARMOV01", "hash": "h_mov"},
+                "ATTNEW01": {"relative_path": "col/edited.pdf", "filename": "edited.pdf", "parent_key": "PARNEW01", "hash": "h_new"},
+            },
+        }
+        attachments = [
+            {"key": "ATTDEL01", "version": 1, "data": {"key": "ATTDEL01", "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARDEL01", "filename": "1.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+            {"key": "ATTMOV01", "version": 1, "data": {"key": "ATTMOV01", "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARMOV01", "filename": "moved.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+            {"key": "ATTNEW01", "version": 1, "data": {"key": "ATTNEW01", "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARNEW01", "filename": "edited.pdf", "dateModified": "2026-12-22T14:00:00Z"}},
+            {"key": "ATTUNTRK", "version": 1, "data": {"key": "ATTUNTRK", "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARUNTRK", "filename": "brand_new.pdf", "dateModified": "2026-12-22T14:00:00Z"}},
+        ]
+        parents = {
+            "PARDEL01": {"key": "PARDEL01", "version": 1, "data": {"title": "1", "dateModified": "2026-12-20T00:00:00Z"}},
+            "PARMOV01": {"key": "PARMOV01", "version": 1, "data": {"title": "moved", "dateModified": "2026-12-20T00:00:00Z"}},
+            "PARNEW01": {"key": "PARNEW01", "version": 1, "data": {"title": "edited", "dateModified": "2026-12-20T00:00:00Z"}},
+        }
+
+        # Present Drive has some other file + relocated hash h_mov
+        cands, status = zsync.plan_drive_deleted_zotero_trash(
+            ledger,
+            attachments,
+            parents,
+            {"other.pdf": "/d/other.pdf"},
+            {"other.pdf": "/d/other.pdf"},
+            {"other.pdf": "/d/other.pdf"},
+            {"other.pdf": "/d/other.pdf"},
+            {"h_mov": [{"path": "/d/renamed.pdf"}]},
+            now=now,
+        )
+        self.assertEqual(status, "ok")
+        self.assertEqual([c["attachment_key"] for c in cands], ["ATTDEL01"])
+
+        # Empty drive guard
+        cands_empty, status_empty = zsync.plan_drive_deleted_zotero_trash(
+            ledger, attachments, parents, {}, {}, {}, {}, {}, now=now,
+        )
+        self.assertEqual((cands_empty, status_empty), ([], "empty_drive"))
+
+        # Stale ledger guard (> 14 days)
+        stale_ledger = {**ledger, "updated_at": "2026-12-01T00:00:00+00:00"}
+        cands_stale, status_stale = zsync.plan_drive_deleted_zotero_trash(
+            stale_ledger, attachments, parents, {"other.pdf": "/d/other.pdf"}, {}, {}, {}, {}, now=now,
+        )
+        self.assertEqual((cands_stale, status_stale), ([], "stale_ledger"))
+
+        # Safety cap guard
+        cands_cap, status_cap = zsync.plan_drive_deleted_zotero_trash(
+            ledger,
+            attachments,
+            parents,
+            {"other.pdf": "/d/other.pdf"},
+            {},
+            {},
+            {},
+            {},
+            now=now,
+            max_deletes=0,
+        )
+        self.assertEqual((cands_cap, status_cap), ([], "safety_cap_exceeded"))
+
+    def test_reconcile_drive_deleted_pdfs_trashes_empty_parent_and_keeps_parent_with_notes(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ledger_path = str(Path(temp_dir) / "ledger.json")
+            zsync.save_synced_pdf_ledger(
+                {
+                    "ATTEMP01": {"relative_path": "1.pdf", "filename": "1.pdf", "parent_key": "PAREMP01", "hash": "h1"},
+                    "ATTNOT01": {"relative_path": "2.pdf", "filename": "2.pdf", "parent_key": "PARNOT01", "hash": "h2"},
+                },
+                path=ledger_path,
+                updated_at="2026-12-22T12:00:00+00:00",
+            )
+            attachments = [
+                {"key": "ATTEMP01", "version": 1, "data": {"key": "ATTEMP01", "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PAREMP01", "filename": "1.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+                {"key": "ATTNOT01", "version": 1, "data": {"key": "ATTNOT01", "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARNOT01", "filename": "2.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+                {"key": "ATTKEEP1", "version": 1, "data": {"key": "ATTKEEP1", "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARKEEP1", "filename": "keep.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+            ]
+            parents = {
+                "PAREMP01": {"key": "PAREMP01", "version": 1, "data": {"key": "PAREMP01", "title": "1", "dateModified": "2026-12-20T00:00:00Z"}},
+                "PARNOT01": {"key": "PARNOT01", "version": 1, "data": {"key": "PARNOT01", "title": "2", "dateModified": "2026-12-20T00:00:00Z"}},
+                "PARKEEP1": {"key": "PARKEEP1", "version": 1, "data": {"key": "PARKEEP1", "title": "keep", "dateModified": "2026-12-20T00:00:00Z"}},
+            }
+            fake_zot = unittest.mock.MagicMock()
+            fake_zot.children.side_effect = lambda pkey: (
+                [{"key": "ATTEMP01", "version": 1, "data": {"key": "ATTEMP01"}}]
+                if pkey == "PAREMP01"
+                else [
+                    {"key": "ATTNOT01", "version": 1, "data": {"key": "ATTNOT01"}},
+                    {"key": "NOTE0001", "version": 1, "data": {"key": "NOTE0001", "itemType": "note"}},
+                ]
+            )
+            stats = {}
+            with (
+                patch.object(zsync, "move_item_to_zotero_trash", return_value=["ATTEMP01"]) as mock_trash_parent,
+                patch.object(zsync, "patch_item_deleted_flag") as mock_patch_att,
+                patch.object(zsync, "record_duplicate_action"),
+            ):
+                remaining, changed = zsync.reconcile_drive_deleted_pdfs(
+                    fake_zot,
+                    attachments,
+                    parents,
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {},
+                    stats,
+                    ledger_path=ledger_path,
+                    now=zsync.datetime(2026, 12, 22, 15, 0, 0, tzinfo=zsync.UTC),
+                )
+
+            self.assertTrue(changed)
+            self.assertEqual(stats["drive_deleted_trashed_zotero"], 2)
+            self.assertEqual([a["key"] for a in remaining], ["ATTKEEP1"])
+            mock_trash_parent.assert_called_once()
+            self.assertEqual(mock_trash_parent.call_args.args[1], "PAREMP01")
+            mock_patch_att.assert_called_once_with(fake_zot, "ATTNOT01", 1)
+            self.assertNotIn("PAREMP01", parents)
+            self.assertIn("PARNOT01", parents)
+
 
 if __name__ == "__main__":
     unittest.main()
