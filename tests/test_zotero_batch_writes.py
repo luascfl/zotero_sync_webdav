@@ -306,7 +306,7 @@ class ZoteroBatchWriteRegressionTests(unittest.TestCase):
             os.makedirs(att_dir)
             old_name = f"Cópia de Paper {idx:02d}.pdf"
             with open(os.path.join(att_dir, old_name), "wb") as fh:
-                fh.write(f"%PDF-1.4 {idx}".encode("utf-8"))
+                fh.write(f"%PDF-1.4 {idx}".encode())
             attachments.append(_make_attachment(key, old_name, version=2))
 
         zot = BatchCountingZotero(attachments)
@@ -345,7 +345,7 @@ class ZoteroBatchWriteRegressionTests(unittest.TestCase):
             }
             disk_name = old_name if idx < 40 else f"Study {idx:02d} - Silva 2024.pdf"
             with open(os.path.join(att_dir, disk_name), "wb") as fh:
-                fh.write(f"%PDF-1.4 {idx}".encode("utf-8"))
+                fh.write(f"%PDF-1.4 {idx}".encode())
             attachments.append(_make_attachment(key, old_name, parent=pkey, version=2))
 
         zot = BatchCountingZotero(attachments)
@@ -383,7 +383,7 @@ class ZoteroBatchWriteRegressionTests(unittest.TestCase):
             pkey = f"P{idx:03d}"
             akey = f"A{idx:03d}"
             fname = f"Doc {idx:02d} - Silva 2024.pdf"
-            payload_bytes = f"%PDF-1.4 content-{idx:03d}".encode("utf-8")
+            payload_bytes = f"%PDF-1.4 content-{idx:03d}".encode()
 
             drive_pdf = drive_dir / "B" / fname
             local_pdf = local_dir / f"{akey}.pdf"
@@ -545,7 +545,7 @@ class ZoteroBatchWriteRegressionTests(unittest.TestCase):
                 # Linked file that will be rejected by Zotero
                 old_path = os.path.join(linked_dir, old_name)
                 with open(old_path, "wb") as fh:
-                    fh.write(f"%PDF-1.4 linked-{idx}".encode("utf-8"))
+                    fh.write(f"%PDF-1.4 linked-{idx}".encode())
                 zsync.HASH_CACHE[old_path] = {"hash": "hash-linked-49", "mtime": 1.0, "size": 17}
                 attachments.append(
                     _make_attachment(key, old_name, link_mode="linked_file", path=old_path, version=2)
@@ -555,7 +555,7 @@ class ZoteroBatchWriteRegressionTests(unittest.TestCase):
                 os.makedirs(att_dir)
                 old_path = os.path.join(att_dir, old_name)
                 with open(old_path, "wb") as fh:
-                    fh.write(f"%PDF-1.4 local-{idx}".encode("utf-8"))
+                    fh.write(f"%PDF-1.4 local-{idx}".encode())
                 zsync.HASH_CACHE[old_path] = {"hash": f"hash-local-{idx}", "mtime": 1.0, "size": 16}
                 attachments.append(_make_attachment(key, old_name, version=2))
 

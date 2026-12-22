@@ -2528,7 +2528,7 @@ def load_title_review_state(path: str | None = None) -> dict[str, dict[str, str]
     target = path or TITLE_REVIEW_STATE_FILE
     empty: dict[str, dict[str, str]] = {"tagged": {}, "dismissed": {}}
     try:
-        with open(target, "r", encoding="utf-8") as fh:
+        with open(target, encoding="utf-8") as fh:
             raw = json.load(fh)
     except (OSError, ValueError):
         return empty
@@ -6240,7 +6240,7 @@ def _normalize_cache_path(path: str) -> str:
 def load_hash_cache() -> dict[str, dict]:
     """Carrega o cache de hashes persistido em disco."""
     try:
-        with open(CACHE_FILE, "r", encoding="utf-8") as fh:
+        with open(CACHE_FILE, encoding="utf-8") as fh:
             payload = json.load(fh)
     except FileNotFoundError:
         return {}
@@ -8227,7 +8227,7 @@ def choose_hash_match_entry(
             metadata_score = 0
         copy_score = 0 if is_copy_variant_filename(entry.get('filename') or '') else 1
         modified = 0.0
-        parsed = parse_zotero_date(((entry.get('info') or {}).get('dateModified') or ''))
+        parsed = parse_zotero_date((entry.get('info') or {}).get('dateModified') or '')
         if parsed:
             modified = parsed.timestamp()
         scored.append((metadata_score, copy_score, modified, key, entry))
@@ -8398,7 +8398,7 @@ def _download_zotero_attachment_to_local_file(
     item: dict,
     filename: str,
     *,
-    backoff_gate: "WebCacheBackoffGate | None" = None,
+    backoff_gate: WebCacheBackoffGate | None = None,
 ) -> str | None:
     """Baixa o arquivo do anexo Zotero para ~/Zotero/storage/<key>/ sem calcular hash.
 
@@ -11552,7 +11552,7 @@ def reconcile_collection_folder_renames(
     parent_items_by_key: dict[str, dict],
     drive_root: str | Path,
     stats: dict,
-    drive_scan: 'DriveScan | None' = None,
+    drive_scan: DriveScan | None = None,
 ) -> bool:
     """Passo do sync: planeja e aplica renomeações/remoções entre pastas e coleções.
 
@@ -11670,7 +11670,7 @@ def ensure_drive_content_collections(
     collection_by_key: dict[str, dict],
     collection_path_to_key: dict[str, str],
     stats: dict,
-    drive_scan: 'DriveScan | None' = None,
+    drive_scan: DriveScan | None = None,
 ) -> bool:
     """Cria coleções Zotero ausentes para pastas não vazias já existentes no drive."""
     stats.setdefault('created_zotero_collections_from_drive', 0)
@@ -12991,7 +12991,7 @@ def get_registered_folders(target_folder: str) -> dict[str, str]:
 def preprocess_drive_duplicate_folders(
     target_folder: str,
     stats: dict,
-    drive_scan: 'DriveScan | None' = None,
+    drive_scan: DriveScan | None = None,
 ) -> None:
     import shutil
     logging.info("[DEDUP-FOLDER] Verificando pastas duplicadas no Drive...")
