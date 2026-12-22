@@ -160,6 +160,27 @@ class LoadEnvFileTests(unittest.TestCase):
         # Should not raise
         zsync.load_env_file("/tmp/does-not-exist-xyz.env")
 
+    def test_load_env_file_duplicate_keys(self):
+        import zotero_sync_webdav as zsync
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".env", delete=False) as f:
+            f.write("TEST_DUP_KEY=first\n")
+            f.write("TEST_DUP_KEY=second\n")
+            env_path = f.name
+        try:
+            os.environ.pop("TEST_DUP_KEY", None)
+            zsync.load_env_file(env_path, override=False)
+            self.assertEqual(os.environ.get("TEST_DUP_KEY"), "first")
+
+            os.environ.pop("TEST_DUP_KEY", None)
+            zsync.load_env_file(env_path, override=True)
+            self.assertEqual(os.environ.get("TEST_DUP_KEY"), "second")
+
+            parsed = zsync._parse_env_file_values(Path(env_path))
+            self.assertEqual(parsed.get("TEST_DUP_KEY"), "second")
+        finally:
+            os.unlink(env_path)
+            os.environ.pop("TEST_DUP_KEY", None)
+
 
 class ImportAndReadOnlyCliSideEffectTests(unittest.TestCase):
     """Verify module import and read-only CLI commands produce zero cache writes and empty stderr."""
