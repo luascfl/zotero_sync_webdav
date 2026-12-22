@@ -295,6 +295,9 @@ vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: boo
 		if (scenario.clickReviewDuplicates) {
 			await statusState.reviewDuplicatesButton.click();
 		}
+		if (scenario.clickReviewTitles) {
+			await statusState.reviewTitlesButton.click();
+		}
 		if (scenario.clickDismiss) {
 			await statusState.alertDismissButton.click();
 		}
@@ -336,6 +339,10 @@ vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: boo
 			reviewDuplicatesLabel: statusState.reviewDuplicatesButton ? statusState.reviewDuplicatesButton.textContent : "",
 			reviewDuplicatesHighlighted: statusState.reviewDuplicatesButton ? statusState.reviewDuplicatesButton.classList.contains("is-highlighted") : false,
 			reviewDuplicatesDataHighlighted: statusState.reviewDuplicatesButton ? statusState.reviewDuplicatesButton.getAttribute("data-highlighted") : null,
+			reviewTitlesHidden: statusState.reviewTitlesButton ? statusState.reviewTitlesButton.hidden : true,
+			reviewTitlesLabel: statusState.reviewTitlesButton ? statusState.reviewTitlesButton.textContent : "",
+			reviewTitlesHighlighted: statusState.reviewTitlesButton ? statusState.reviewTitlesButton.classList.contains("is-highlighted") : false,
+			reviewTitlesDataHighlighted: statusState.reviewTitlesButton ? statusState.reviewTitlesButton.getAttribute("data-highlighted") : null,
 			hasRefreshButton: Boolean(statusState.refreshButton && statusState.refreshButton.textContent === "Atualizar"),
 			hasCloseButton: Boolean(statusState.closeButton && statusState.closeButton.textContent === "Fechar"),
 			focusedButton: focusedElement ? focusedElement.textContent : null,
@@ -419,6 +426,7 @@ class SyncStatusTests(unittest.TestCase):
                 "duplicateBlocks": 3,
                 "duplicateGroups": 4,
                 "duplicateReview": 3,
+                "titleReview": 0,
                 "pendingImports": 1,
                 "pending": 0,
             },
@@ -580,6 +588,7 @@ class SyncStatusTests(unittest.TestCase):
                 "duplicateBlocks": "3",
                 "duplicateReview": "3",
                 "duplicateGroups": "4",
+                "titleReview": "0",
             },
         )
         for label in (
@@ -591,6 +600,7 @@ class SyncStatusTests(unittest.TestCase):
             "Bloqueios de duplicata",
             "Revisões",
             "Grupos duplicados",
+            "Revisões de título",
         ):
             self.assertIn(label, rendered["summaryText"])
         self.assertFalse(rendered["alertHidden"])
@@ -1791,6 +1801,247 @@ class SyncStatusTests(unittest.TestCase):
             self.assertIn("janela principal do Zotero", unavailable_pane["alertHelper"])
             self.assertIn("janela principal do Zotero", unavailable_pane["alertAnnouncement"])
 
+    def test_publish_sync_status_writes_title_review_count(self):
+        cases = [
+            (
+                "needed_greater",
+                {"title_review_needed": 4, "title_review_tags_applied": 2},
+                4,
+            ),
+            (
+                "tags_applied_greater",
+                {"title_review_needed": 1, "title_review_tags_applied": 3},
+                3,
+            ),
+            (
+                "missing_title_review_stats",
+                {"added": 1},
+                0,
+            ),
+        ]
+        for label, stats, expected in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    status_file = Path(temp_dir) / "sync_status.json"
+                    with patch.object(zsync, "SYNC_STATUS_FILE", str(status_file)):
+                        zsync.publish_sync_status(stats, "completed", "Sincronização finalizada")
+                    snapshot = json.loads(status_file.read_text(encoding="utf-8"))
+                self.assertEqual(snapshot["schemaVersion"], 1)
+                self.assertEqual(snapshot["counts"]["titleReview"], expected)
+
+    def test_completed_sync_with_title_review_only_shows_warning_and_button(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            now_ms = 1797420660000
+            snapshot = {
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-16T11:30:00Z",
+                "progress": {"processed": 5, "total": 5},
+                "counts": {
+                    "added": 2,
+                    "existing": 3,
+                    "errors": 0,
+                    "duplicateBlocks": 0,
+                    "duplicateReview": 0,
+                    "duplicateGroups": 0,
+                    "titleReview": 2,
+                    "pendingImports": 0,
+                    "pending": 0,
+                },
+            }
+            rendered = self._run_status_harness(
+                home,
+                {"mode": "render", "nowMs": now_ms, "snapshot": snapshot},
+            )
+
+        self.assertEqual(rendered["title"], "Sincronização concluída com avisos")
+        self.assertEqual(rendered["metrics"]["titleReview"], "2")
+        self.assertIn("is-warning", rendered["metricClasses"]["titleReview"])
+        self.assertFalse(rendered["alertHidden"])
+        self.assertEqual(rendered["alertClass"], "status-alert is-warning")
+        self.assertEqual(rendered["alertTitle"], "Atenção após a sincronização")
+        self.assertIn("2 itens precisam de revisão de título", rendered["alertHelper"])
+        self.assertIn("Revisar títulos", rendered["alertHelper"])
+        self.assertTrue(rendered["reviewDuplicatesHidden"])
+        self.assertFalse(rendered["reviewTitlesHidden"])
+        self.assertEqual(rendered["reviewTitlesLabel"], "Revisar títulos")
+        self.assertTrue(rendered["reviewTitlesHighlighted"])
+        self.assertEqual(rendered["reviewTitlesDataHighlighted"], "true")
+        self.assertFalse(rendered["openLogHighlighted"])
+
+    def test_completed_sync_with_duplicates_and_titles_shows_both_guidance_and_buttons(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            now_ms = 1797420660000
+            snapshot = {
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-16T11:30:00Z",
+                "progress": {"processed": 8, "total": 8},
+                "counts": {
+                    "duplicateReview": 1,
+                    "titleReview": 1,
+                },
+            }
+            rendered = self._run_status_harness(
+                home,
+                {"mode": "render", "nowMs": now_ms, "snapshot": snapshot},
+            )
+            self.assertEqual(rendered["title"], "Sincronização concluída com avisos")
+            self.assertIn("1 item precisa de revisão de duplicata", rendered["alertHelper"])
+            self.assertIn("1 item precisa de revisão de título", rendered["alertHelper"])
+            self.assertEqual(len(rendered["alertHelper"].splitlines()), 2)
+            self.assertFalse(rendered["reviewDuplicatesHidden"])
+            self.assertFalse(rendered["reviewTitlesHidden"])
+            self.assertTrue(rendered["reviewDuplicatesHighlighted"])
+            self.assertFalse(rendered["reviewTitlesHighlighted"])
+            self.assertFalse(rendered["openLogHighlighted"])
+
+            # Urgent error state keeps Abrir log highlighted ahead of both review buttons
+            urgent = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "nowMs": now_ms,
+                    "snapshot": {
+                        **snapshot,
+                        "state": "failed",
+                        "lastError": "Falha no WebDAV",
+                    },
+                },
+            )
+            self.assertFalse(urgent["reviewDuplicatesHidden"])
+            self.assertFalse(urgent["reviewTitlesHidden"])
+            self.assertFalse(urgent["reviewDuplicatesHighlighted"])
+            self.assertFalse(urgent["reviewTitlesHighlighted"])
+            self.assertTrue(urgent["openLogHighlighted"])
+
+    def test_review_titles_click_searches_tag_selects_items_and_handles_empty_or_unavailable(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            snapshot = {
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-16T11:30:00Z",
+                "progress": {"processed": 10, "total": 10},
+                "counts": {"titleReview": 2},
+            }
+
+            # Standard ZoteroPane.selectItems path
+            rendered = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "snapshot": snapshot,
+                    "userLibraryID": 42,
+                    "searchItemIDs": [501, 602],
+                    "clickReviewTitles": True,
+                },
+            )
+            self.assertEqual(
+                rendered["searchCalls"],
+                [
+                    {
+                        "libraryID": 42,
+                        "conditions": [
+                            {
+                                "field": "tag",
+                                "operator": "is",
+                                "value": zsync.REVIEW_TITLE_TAG,
+                            }
+                        ],
+                    }
+                ],
+            )
+            self.assertEqual(rendered["mainWindowFocusCount"], 1)
+            self.assertEqual(rendered["selectedItemsCalls"], [[501, 602]])
+            self.assertTrue(rendered["alertDismissHidden"])
+            self.assertIn("2 itens selecionados no Zotero para revisão de títulos.", rendered["politeAnnouncement"])
+            self.assertEqual(rendered["alertAnnouncement"], "")
+
+            # Empty search results -> dismissible warning notice mentioning REVIEW_TITLE_TAG
+            empty_result = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "snapshot": snapshot,
+                    "searchItemIDs": [],
+                    "clickReviewTitles": True,
+                },
+            )
+            self.assertEqual(empty_result["mainWindowFocusCount"], 0)
+            self.assertEqual(empty_result["selectedItemsCalls"], [])
+            self.assertFalse(empty_result["alertHidden"])
+            self.assertEqual(empty_result["alertClass"], "status-alert is-warning")
+            self.assertFalse(empty_result["alertDismissHidden"])
+            self.assertIn(zsync.REVIEW_TITLE_TAG, empty_result["alertHelper"])
+            self.assertIn(zsync.REVIEW_TITLE_TAG, empty_result["alertAnnouncement"])
+
+            # Dismissing returns focus to Revisar títulos button
+            dismissed = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "snapshot": snapshot,
+                    "searchItemIDs": [],
+                    "clickReviewTitles": True,
+                    "clickDismiss": True,
+                },
+            )
+            self.assertEqual(dismissed["focusedButton"], "Revisar títulos")
+            self.assertTrue(dismissed["alertDismissHidden"])
+            self.assertEqual(dismissed["alertTitle"], "Atenção após a sincronização")
+
+            # Unavailable main Zotero pane -> dismissible warning notice
+            unavailable_pane = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "snapshot": snapshot,
+                    "mainWindowAvailable": False,
+                    "searchItemIDs": [501],
+                    "clickReviewTitles": True,
+                },
+            )
+            self.assertEqual(unavailable_pane["searchCalls"], [])
+            self.assertFalse(unavailable_pane["alertHidden"])
+            self.assertEqual(unavailable_pane["alertClass"], "status-alert is-warning")
+            self.assertFalse(unavailable_pane["alertDismissHidden"])
+            self.assertIn("janela principal do Zotero", unavailable_pane["alertHelper"])
+
+    def test_snapshot_without_title_review_field_defaults_safely_to_zero(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            legacy_snapshot = {
+                "schemaVersion": 1,
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-16T11:30:00Z",
+                "progress": {"processed": 4, "total": 4},
+                "counts": {
+                    "added": 1,
+                    "existing": 3,
+                    "errors": 0,
+                    "duplicateBlocks": 0,
+                    "duplicateGroups": 0,
+                    "duplicateReview": 0,
+                    "pendingImports": 0,
+                    "pending": 0,
+                },
+            }
+            rendered = self._run_status_harness(
+                home,
+                {"mode": "render", "nowMs": 1797420660000, "snapshot": legacy_snapshot},
+            )
+
+        self.assertEqual(rendered["title"], "Última sincronização concluída")
+        self.assertEqual(rendered["metrics"]["titleReview"], "0")
+        self.assertNotIn("is-warning", rendered["metricClasses"]["titleReview"])
+        self.assertTrue(rendered["alertHidden"])
+        self.assertTrue(rendered["reviewTitlesHidden"])
+        self.assertFalse(rendered["reviewTitlesHighlighted"])
+
     def test_finalize_execution_publishes_failed_sync_outcome_to_status_file(self):
         stats = {"added": 0, "skipped": 0, "errors": 0}
         zsync.record_sync_error(stats, "Mount rclone sem leitura")
@@ -2007,6 +2258,22 @@ class StatusWindowAccessibilityTests(unittest.TestCase):
                 assert(
                     cssText.includes('.status-btn:active:not(:disabled):not([aria-disabled="true"])'),
                     "getStatusWindowStyles() must exclude aria-disabled from :active"
+                );
+                assert(
+                    /\\.status-btn:focus-visible\\s*\\{[^}]*outline:\\s*2px solid AccentColor;[^}]*outline-offset:\\s*2px;/s.test(cssText),
+                    "getStatusWindowStyles() must define .status-btn:focus-visible with separated AccentColor outline"
+                );
+                assert(
+                    /\\.status-btn\\.is-highlighted:hover:not\\(:disabled\\):not\\(\\[aria-disabled="true"\\]\\)\\s*\\{[^}]*background-color:\\s*color-mix\\(in srgb, AccentColor 88%, CanvasText 12%\\);[^}]*border-color:\\s*color-mix\\(in srgb, AccentColor 88%, CanvasText 12%\\);/s.test(cssText),
+                    "getStatusWindowStyles() must define .status-btn.is-highlighted:hover with AccentColor/CanvasText mix"
+                );
+                assert(
+                    /\\.status-btn\\.is-highlighted:active:not\\(:disabled\\):not\\(\\[aria-disabled="true"\\]\\)\\s*\\{[^}]*background-color:\\s*color-mix\\(in srgb, AccentColor 78%, CanvasText 22%\\);[^}]*border-color:\\s*color-mix\\(in srgb, AccentColor 78%, CanvasText 22%\\);/s.test(cssText),
+                    "getStatusWindowStyles() must define .status-btn.is-highlighted:active with AccentColor/CanvasText mix"
+                );
+                assert(
+                    /@media \\(forced-colors: active\\)\\s*\\{[\\s\\S]*\\.status-btn:focus-visible\\s*\\{[^}]*outline:\\s*2px solid Highlight;[^}]*outline-offset:\\s*2px;/s.test(cssText),
+                    "getStatusWindowStyles() must define forced-colors .status-btn:focus-visible with Highlight outline"
                 );
 
                 // 2. Progress bar accessible name (WCAG 4.1.2 / ARIA16).
@@ -2261,7 +2528,7 @@ class StatusWindowReflowTests(unittest.TestCase):
 
             function parseCssBlocks(cssText) {
                 const blocks = {};
-                const blockRe = /([^{}]+)\{([^{}]+)\}/g;
+                const blockRe = /([^{}]+)\\{([^{}]+)\\}/g;
                 let match;
                 while ((match = blockRe.exec(String(cssText || ""))) !== null) {
                     const selector = match[1].trim();
@@ -2564,7 +2831,7 @@ window.__layoutMetrics = () => {{
   const main = document.querySelector(".status-main");
   const footer = document.querySelector(".status-footer");
   const footerRect = footer.getBoundingClientRect();
-  const buttons = Array.from(footer.querySelectorAll("button")).map((b) => {{
+  const buttons = Array.from(footer.querySelectorAll("button:not([hidden])")).map((b) => {{
     const r = b.getBoundingClientRect();
     return {{
       text: b.textContent,
@@ -3259,3 +3526,148 @@ class StatusWindowPollingOptimizationTests(unittest.TestCase):
                 0,
                 f"Polling optimization test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
             )
+
+    def test_highlighted_button_hover_active_and_focus_contrast(self):
+        script = textwrap.dedent(
+            """
+            const fs = require("fs");
+            const vm = require("vm");
+            const code = fs.readFileSync(process.argv[1], "utf8");
+            const sandbox = {
+                console,
+                Map,
+                Date,
+                Number,
+                Math,
+            };
+            vm.runInNewContext(code, sandbox, { filename: process.argv[1] });
+            process.stdout.write(sandbox.getStatusWindowStyles());
+            """
+        )
+        proc = subprocess.run(
+            ["node", "-e", script, str(PLUGIN_BOOTSTRAP_PATH)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        css_text = proc.stdout
+
+        def parse_hex(hex_color):
+            hex_color = hex_color.lstrip("#")
+            return tuple(int(hex_color[i : i + 2], 16) for i in (0, 2, 4))
+
+        def mix_srgb(color_a, weight_a_pct, color_b, weight_b_pct):
+            total = weight_a_pct + weight_b_pct
+            wa = weight_a_pct / total
+            wb = weight_b_pct / total
+            return tuple(a * wa + b * wb for a, b in zip(color_a, color_b))
+
+        def relative_luminance(rgb):
+            def linearize(channel):
+                s = channel / 255.0
+                return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+
+            r, g, b = (linearize(c) for c in rgb)
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+        def contrast_ratio(rgb1, rgb2):
+            l1 = relative_luminance(rgb1)
+            l2 = relative_luminance(rgb2)
+            lighter, darker = max(l1, l2), min(l1, l2)
+            return (lighter + 0.05) / (darker + 0.05)
+
+        hover_match = re.search(
+            r'\.status-btn\.is-highlighted:hover:not\(:disabled\):not\(\[aria-disabled="true"\]\)\s*\{[^}]*'
+            r"background-color:\s*color-mix\(in srgb,\s*AccentColor\s+(\d+(?:\.\d+)?)%,\s*CanvasText\s+(\d+(?:\.\d+)?)%\);",
+            css_text,
+            re.S,
+        )
+        active_match = re.search(
+            r'\.status-btn\.is-highlighted:active:not\(:disabled\):not\(\[aria-disabled="true"\]\)\s*\{[^}]*'
+            r"background-color:\s*color-mix\(in srgb,\s*AccentColor\s+(\d+(?:\.\d+)?)%,\s*CanvasText\s+(\d+(?:\.\d+)?)%\);",
+            css_text,
+            re.S,
+        )
+        footer_match = re.search(
+            r"\.status-footer\s*\{[^}]*"
+            r"background-color:\s*color-mix\(in srgb,\s*CanvasText\s+(\d+(?:\.\d+)?)%,\s*Canvas\);",
+            css_text,
+            re.S,
+        )
+        self.assertIsNotNone(hover_match, "Missing highlighted :hover color-mix rule")
+        self.assertIsNotNone(active_match, "Missing highlighted :active color-mix rule")
+        self.assertIsNotNone(footer_match, "Missing .status-footer background color-mix rule")
+
+        hover_accent_pct, hover_text_pct = float(hover_match.group(1)), float(hover_match.group(2))
+        active_accent_pct, active_text_pct = float(active_match.group(1)), float(active_match.group(2))
+        footer_text_pct = float(footer_match.group(1))
+        footer_canvas_pct = 100.0 - footer_text_pct
+
+        themes = [
+            {
+                "name": "Light Firefox Adwaita",
+                "Canvas": "#ffffff",
+                "CanvasText": "#15141a",
+                "AccentColor": "#0060df",
+                "AccentColorText": "#ffffff",
+            },
+            {
+                "name": "Light Classic Windows",
+                "Canvas": "#ffffff",
+                "CanvasText": "#000000",
+                "AccentColor": "#0060df",
+                "AccentColorText": "#ffffff",
+            },
+            {
+                "name": "Dark Firefox Adwaita",
+                "Canvas": "#1c1b22",
+                "CanvasText": "#fbfbfe",
+                "AccentColor": "#00ddff",
+                "AccentColorText": "#15141a",
+            },
+            {
+                "name": "Dark Firefox Blue Accent",
+                "Canvas": "#23222b",
+                "CanvasText": "#fbfbfe",
+                "AccentColor": "#73a7f3",
+                "AccentColorText": "#15141a",
+            },
+        ]
+
+        for theme in themes:
+            canvas = parse_hex(theme["Canvas"])
+            canvas_text = parse_hex(theme["CanvasText"])
+            accent = parse_hex(theme["AccentColor"])
+            accent_text = parse_hex(theme["AccentColorText"])
+
+            rest_ratio = contrast_ratio(accent, accent_text)
+            hover_bg = mix_srgb(accent, hover_accent_pct, canvas_text, hover_text_pct)
+            active_bg = mix_srgb(accent, active_accent_pct, canvas_text, active_text_pct)
+            hover_ratio = contrast_ratio(hover_bg, accent_text)
+            active_ratio = contrast_ratio(active_bg, accent_text)
+
+            footer_bg = mix_srgb(canvas_text, footer_text_pct, canvas, footer_canvas_pct)
+            focus_outline_ratio = contrast_ratio(accent, footer_bg)
+
+            self.assertGreaterEqual(
+                rest_ratio,
+                4.5,
+                f"{theme['name']} rest contrast {rest_ratio:.2f}:1 below 4.5:1",
+            )
+            self.assertGreaterEqual(
+                hover_ratio,
+                4.5,
+                f"{theme['name']} hover contrast {hover_ratio:.2f}:1 below 4.5:1",
+            )
+            self.assertGreaterEqual(
+                active_ratio,
+                4.5,
+                f"{theme['name']} active contrast {active_ratio:.2f}:1 below 4.5:1",
+            )
+            self.assertGreaterEqual(
+                focus_outline_ratio,
+                3.0,
+                f"{theme['name']} focus outline contrast {focus_outline_ratio:.2f}:1 below 3.0:1",
+            )
+

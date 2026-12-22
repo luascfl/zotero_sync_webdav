@@ -55,7 +55,7 @@ import getpass
 import hashlib
 import heapq
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -361,6 +361,8 @@ QUARANTINE_RETENTION_DAYS = 30
 REVIEW_DUPLICATE_TAG = "zotero-sync: revisar duplicata"
 REVIEW_TITLE_TAG = "zotero-sync: revisar titulo"
 TITLE_REVIEW_STATE_FILE = os.path.join(CACHE_DIR, "title_review_state.json")
+PDF_TITLE_CACHE_FILE = os.path.join(CACHE_DIR, "pdf_title_cache.json")
+PDF_TITLE_CACHE_VERSION = 1
 ZOTERO_READONLY_UPDATE_FIELDS = {"lastRead", "dateAdded", "dateModified", "library"}
 PENDING_QUEUE_NOTIFICATION_SUMMARY = "Zotero fechado"
 COMPLETION_NOTIFICATION_SUMMARY = "Sync concluído"
@@ -1153,6 +1155,10 @@ def build_sync_status_snapshot(
         int(stats.get("blocked_duplicate_risk", 0) or 0),
         int(stats.get("auto_duplicate_cleanup_skipped", 0) or 0),
     )
+    title_review_count = max(
+        int(stats.get("title_review_tags_applied", 0) or 0),
+        int(stats.get("title_review_needed", 0) or 0),
+    )
     snapshot = {
         "schemaVersion": SYNC_STATUS_SCHEMA_VERSION,
         "state": state,
@@ -1170,6 +1176,7 @@ def build_sync_status_snapshot(
             "duplicateBlocks": int(stats.get("blocked_duplicate_risk", 0) or 0),
             "duplicateGroups": int(stats.get("bibliographic_duplicate_groups", 0) or 0),
             "duplicateReview": review_count,
+            "titleReview": title_review_count,
             "pendingImports": len(stats.get("pending_desktop_imports", [])),
             "pending": int(stats.get("pending", 0) or 0),
         },
@@ -2247,28 +2254,163 @@ def extract_title_candidate_from_pdf_text(text: str, *, rejected_titles: Iterabl
     return None
 
 
+_PDF_BIN_UNSET = object()
+
+
+def _normalize_rejected_title_keys(rejected_titles: Iterable[str]) -> list[str]:
+    return sorted(
+        {
+            _normalize_rejected_title_key(value)
+            for value in rejected_titles
+            if _normalize_rejected_title_key(value)
+        }
+    )
+
+
+def load_pdf_title_cache(path: str | None = None) -> dict[str, dict]:
+    """Load versioned PDF title extraction cache from disk."""
+    target = path or PDF_TITLE_CACHE_FILE
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    if payload.get("version") != PDF_TITLE_CACHE_VERSION:
+        return {}
+    entries = payload.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    return {
+        k: v
+        for k, v in entries.items()
+        if isinstance(k, str) and isinstance(v, dict)
+    }
+
+
+def save_pdf_title_cache(
+    cache: dict[str, dict],
+    path: str | None = None,
+) -> None:
+    """Persist versioned PDF title extraction cache atomically."""
+    target = path or PDF_TITLE_CACHE_FILE
+    parent_dir = os.path.dirname(target)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = f"{target}.tmp.{os.getpid()}"
+    payload = {
+        "version": PDF_TITLE_CACHE_VERSION,
+        "entries": dict(cache or {}),
+    }
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        os.replace(tmp_path, target)
+    except OSError as exc:
+        logging.warning("[TITULO-REPARO] Falha ao salvar cache de títulos de PDF em '%s': %s", target, exc)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def _get_cached_pdf_title(
+    pdf_path: str,
+    pdf_title_cache: dict[str, dict],
+    *,
+    rejected_key: list[str],
+    allow_pdf_metadata: bool,
+    stat_result: os.stat_result | None = None,
+) -> tuple[bool, tuple[str | None, str]]:
+    """Return (hit, (candidate_title, source)) when cached entry matches file metadata and options."""
+    cache_key = _normalize_cache_path(pdf_path)
+    entry = pdf_title_cache.get(cache_key)
+    if not isinstance(entry, dict):
+        return False, (None, "")
+    try:
+        stat = stat_result or os.stat(cache_key)
+    except OSError:
+        return False, (None, "")
+    if (
+        entry.get("size") != stat.st_size
+        or entry.get("mtime_ns") != getattr(stat, "st_mtime_ns", None)
+        or entry.get("allow_pdf_metadata") is not bool(allow_pdf_metadata)
+        or entry.get("rejected_titles") != rejected_key
+    ):
+        return False, (None, "")
+    title = entry.get("title")
+    source = entry.get("source")
+    if (title is not None and not isinstance(title, str)) or not isinstance(source, str):
+        return False, (None, "")
+    return True, (title, source)
+
+
+def _store_cached_pdf_title(
+    pdf_title_cache: dict[str, dict],
+    cache_key: str,
+    stat: os.stat_result,
+    *,
+    allow_pdf_metadata: bool,
+    rejected_key: list[str],
+    title: str | None,
+    source: str,
+) -> None:
+    pdf_title_cache[cache_key] = {
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "allow_pdf_metadata": bool(allow_pdf_metadata),
+        "rejected_titles": list(rejected_key),
+        "title": title,
+        "source": source,
+    }
+
+
 def extract_title_candidate_from_pdf(
     pdf_path: str,
     *,
     rejected_titles: Iterable[str] = (),
     allow_pdf_metadata: bool = True,
+    pdftotext_bin: str | None | object = _PDF_BIN_UNSET,
+    pdfinfo_bin: str | None | object = _PDF_BIN_UNSET,
+    pdf_title_cache: dict[str, dict] | None = None,
 ) -> tuple[str | None, str]:
     """Return (candidate_title, source) from local PDF metadata or opening page text."""
     if not pdf_path or not os.path.exists(pdf_path):
         return None, ""
 
-    rejected_norm = {
-        _normalize_rejected_title_key(value)
-        for value in rejected_titles
-        if _normalize_rejected_title_key(value)
-    }
+    rejected_key = _normalize_rejected_title_keys(rejected_titles)
+    rejected_norm = set(rejected_key)
+    cache_key = ""
+    stat_result: os.stat_result | None = None
+    if pdf_title_cache is not None:
+        cache_key = _normalize_cache_path(pdf_path)
+        try:
+            stat_result = os.stat(cache_key)
+        except OSError:
+            return None, ""
+        hit, cached_result = _get_cached_pdf_title(
+            cache_key,
+            pdf_title_cache,
+            rejected_key=rejected_key,
+            allow_pdf_metadata=allow_pdf_metadata,
+            stat_result=stat_result,
+        )
+        if hit:
+            return cached_result
 
+    cacheable = True
     pdf_text = ""
-    pdftotext_bin = shutil.which("pdftotext")
-    if pdftotext_bin:
+    resolved_pdftotext = (
+        shutil.which("pdftotext") if pdftotext_bin is _PDF_BIN_UNSET else pdftotext_bin
+    )
+    if not resolved_pdftotext:
+        cacheable = False
+    else:
         try:
             extracted = subprocess.run(
-                [pdftotext_bin, "-f", "1", "-l", "2", pdf_path, "-"],
+                [resolved_pdftotext, "-f", "1", "-l", "2", pdf_path, "-"],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -2277,44 +2419,86 @@ def extract_title_candidate_from_pdf(
             if extracted.returncode == 0:
                 pdf_text = extracted.stdout
                 if is_screen_share_ui_title(pdf_text):
+                    if pdf_title_cache is not None and stat_result is not None and cacheable:
+                        _store_cached_pdf_title(
+                            pdf_title_cache,
+                            cache_key,
+                            stat_result,
+                            allow_pdf_metadata=allow_pdf_metadata,
+                            rejected_key=rejected_key,
+                            title=None,
+                            source="screen_share_manual_review",
+                        )
                     return None, "screen_share_manual_review"
         except Exception as exc:
+            cacheable = False
             logging.debug("[TITULO-REPARO] pdftotext falhou em '%s': %s", pdf_path, exc)
 
-    pdfinfo_bin = shutil.which("pdfinfo")
-    if allow_pdf_metadata and pdfinfo_bin:
-        try:
-            info = subprocess.run(
-                [pdfinfo_bin, pdf_path],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            if info.returncode == 0:
-                for line in info.stdout.splitlines():
-                    if line.startswith("Title:"):
-                        raw_title = line.split(":", 1)[1].strip()
-                        cleaned = sanitize_filename_component(raw_title, CANONICAL_TITLE_MAX_BYTES)
-                        if (
-                            cleaned
-                            and not PDF_METADATA_JUNK_RE.match(cleaned)
-                            and _normalize_rejected_title_key(cleaned) not in rejected_norm
-                            and is_meaningful_original_title(cleaned)
-                        ):
-                            return cleaned, "pdf_metadata"
-        except Exception as exc:
-            logging.debug("[TITULO-REPARO] pdfinfo falhou em '%s': %s", pdf_path, exc)
+    if allow_pdf_metadata:
+        resolved_pdfinfo = (
+            shutil.which("pdfinfo") if pdfinfo_bin is _PDF_BIN_UNSET else pdfinfo_bin
+        )
+        if not resolved_pdfinfo:
+            cacheable = False
+        else:
+            try:
+                info = subprocess.run(
+                    [resolved_pdfinfo, pdf_path],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                if info.returncode == 0:
+                    for line in info.stdout.splitlines():
+                        if line.startswith("Title:"):
+                            raw_title = line.split(":", 1)[1].strip()
+                            cleaned = sanitize_filename_component(raw_title, CANONICAL_TITLE_MAX_BYTES)
+                            if (
+                                cleaned
+                                and not PDF_METADATA_JUNK_RE.match(cleaned)
+                                and _normalize_rejected_title_key(cleaned) not in rejected_norm
+                                and is_meaningful_original_title(cleaned)
+                            ):
+                                if pdf_title_cache is not None and stat_result is not None and cacheable:
+                                    _store_cached_pdf_title(
+                                        pdf_title_cache,
+                                        cache_key,
+                                        stat_result,
+                                        allow_pdf_metadata=allow_pdf_metadata,
+                                        rejected_key=rejected_key,
+                                        title=cleaned,
+                                        source="pdf_metadata",
+                                    )
+                                return cleaned, "pdf_metadata"
+            except Exception as exc:
+                cacheable = False
+                logging.debug("[TITULO-REPARO] pdfinfo falhou em '%s': %s", pdf_path, exc)
 
+    result: tuple[str | None, str] = (None, "")
     if pdf_text:
         candidate = extract_title_candidate_from_pdf_text(
             pdf_text,
             rejected_titles=rejected_titles,
         )
         if candidate:
-            return candidate, "pdf_first_page"
+            result = (candidate, "pdf_first_page")
 
-    return None, ""
+    if pdf_title_cache is not None and stat_result is not None and cacheable:
+        _store_cached_pdf_title(
+            pdf_title_cache,
+            cache_key,
+            stat_result,
+            allow_pdf_metadata=allow_pdf_metadata,
+            rejected_key=rejected_key,
+            title=result[0],
+            source=result[1],
+        )
+
+    return result
+
+
+_EXTRACT_PDF_TITLE_IMPL = extract_title_candidate_from_pdf
 
 
 def plan_institutional_title_repairs(
@@ -2323,6 +2507,7 @@ def plan_institutional_title_repairs(
     *,
     include_pdf_fallback: bool = True,
     dismissed_parent_keys: Iterable[str] = (),
+    pdf_title_cache: dict[str, dict] | None = None,
 ) -> list[dict]:
     """Plan retroactive title repairs for parent items with unverified institutional/header, empty, or creator-name titles."""
     dismissed_set = set(dismissed_parent_keys or ())
@@ -2332,6 +2517,11 @@ def plan_institutional_title_repairs(
         parent_key = data.get('parentItem')
         if parent_key and attachment_is_pdf(item):
             attachments_by_parent.setdefault(parent_key, []).append(item)
+
+    pdftotext_resolved = False
+    pdftotext_bin: str | None = None
+    pdfinfo_resolved = False
+    pdfinfo_bin: str | None = None
 
     repairs: list[dict] = []
     for parent_key, parent_item in parent_items_by_key.items():
@@ -2362,6 +2552,8 @@ def plan_institutional_title_repairs(
                 break
 
         if not chosen_title and include_pdf_fallback:
+            allow_pdf_metadata = bad_reason != "section_heading"
+            rejected_key = _normalize_rejected_title_keys(rejected_titles) if pdf_title_cache is not None else []
             for att in parent_attachments:
                 att_key = att.get('key') or att.get('data', {}).get('key') or ""
                 att_data = att.get('data', {})
@@ -2373,11 +2565,37 @@ def plan_institutional_title_repairs(
                     local_path = get_latest_pdf_path(key_dir) if key_dir else None
                 if not local_path or not os.path.exists(local_path):
                     continue
-                candidate, source = extract_title_candidate_from_pdf(
-                    local_path,
-                    rejected_titles=rejected_titles,
-                    allow_pdf_metadata=(bad_reason != "section_heading"),
-                )
+                if extract_title_candidate_from_pdf is _EXTRACT_PDF_TITLE_IMPL:
+                    if pdf_title_cache is not None:
+                        hit, (candidate, source) = _get_cached_pdf_title(
+                            local_path,
+                            pdf_title_cache,
+                            rejected_key=rejected_key,
+                            allow_pdf_metadata=allow_pdf_metadata,
+                        )
+                    else:
+                        hit, candidate, source = False, None, ""
+                    if not hit:
+                        if not pdftotext_resolved:
+                            pdftotext_bin = shutil.which("pdftotext")
+                            pdftotext_resolved = True
+                        if allow_pdf_metadata and not pdfinfo_resolved:
+                            pdfinfo_bin = shutil.which("pdfinfo")
+                            pdfinfo_resolved = True
+                        candidate, source = extract_title_candidate_from_pdf(
+                            local_path,
+                            rejected_titles=rejected_titles,
+                            allow_pdf_metadata=allow_pdf_metadata,
+                            pdftotext_bin=pdftotext_bin,
+                            pdfinfo_bin=pdfinfo_bin,
+                            pdf_title_cache=pdf_title_cache,
+                        )
+                else:
+                    candidate, source = extract_title_candidate_from_pdf(
+                        local_path,
+                        rejected_titles=rejected_titles,
+                        allow_pdf_metadata=allow_pdf_metadata,
+                    )
                 if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
                     chosen_title = candidate
                     chosen_source = source
@@ -2407,15 +2625,21 @@ def repair_institutional_parent_titles(
     apply: bool = True,
     include_pdf_fallback: bool = True,
     dismissed_parent_keys: Iterable[str] = (),
+    pdf_title_cache: dict[str, dict] | None = None,
+    pdf_title_cache_path: str | None = None,
 ) -> list[dict]:
     """Repair existing parent items whose titles were scraped from institutional/header lines."""
     stats.setdefault('repaired_institutional_titles', 0)
+    cache_before = dict(pdf_title_cache) if pdf_title_cache is not None else None
     planned = plan_institutional_title_repairs(
         attachments,
         parent_items_by_key,
         include_pdf_fallback=include_pdf_fallback,
         dismissed_parent_keys=dismissed_parent_keys,
+        pdf_title_cache=pdf_title_cache,
     )
+    if pdf_title_cache is not None and pdf_title_cache != cache_before:
+        save_pdf_title_cache(pdf_title_cache, path=pdf_title_cache_path)
     if not planned or not apply or zot is None:
         return planned
 
@@ -2528,7 +2752,7 @@ def load_title_review_state(path: str | None = None) -> dict[str, dict[str, str]
     target = path or TITLE_REVIEW_STATE_FILE
     empty: dict[str, dict[str, str]] = {"tagged": {}, "dismissed": {}}
     try:
-        with open(target, "r", encoding="utf-8") as fh:
+        with open(target, encoding="utf-8") as fh:
             raw = json.load(fh)
     except (OSError, ValueError):
         return empty
@@ -4101,6 +4325,17 @@ class ZoteroLibraryCache:
         )
         return view if read_only else copy.deepcopy(view)
 
+    @staticmethod
+    def _is_bibliographic_item(item: dict, *, include_untitled: bool = False) -> bool:
+        data = item.get("data") or {}
+        if data.get("parentItem"):
+            return False
+        if data.get("itemType") in ("attachment", "note", "annotation"):
+            return False
+        if not include_untitled and not data.get("title"):
+            return False
+        return True
+
     def bibliographic_items(self, read_only: bool = False, *, include_untitled: bool = False) -> list[dict]:
         """Itens top-level não-anexo (com título por padrão), do mais recente ao mais antigo."""
         if include_untitled:
@@ -4108,8 +4343,7 @@ class ZoteroLibraryCache:
                 "bibliographic_items_with_untitled",
                 lambda: [
                     item for item in self.items.values()
-                    if not (item.get("data") or {}).get("parentItem")
-                    and (item.get("data") or {}).get("itemType") not in ("attachment", "note", "annotation")
+                    if self._is_bibliographic_item(item, include_untitled=True)
                 ],
             )
             return view if read_only else copy.deepcopy(view)
@@ -4117,12 +4351,30 @@ class ZoteroLibraryCache:
             "bibliographic_items",
             lambda: [
                 item for item in self.items.values()
-                if not (item.get("data") or {}).get("parentItem")
-                and (item.get("data") or {}).get("itemType") != "attachment"
-                and (item.get("data") or {}).get("title")
+                if self._is_bibliographic_item(item, include_untitled=False)
             ],
         )
         return view if read_only else copy.deepcopy(view)
+
+    def bibliographic_items_by_keys(
+        self,
+        keys,
+        *,
+        read_only: bool = False,
+        include_untitled: bool = False,
+    ) -> dict[str, dict]:
+        """Busca direta O(K) de itens bibliográficos por chave no snapshot."""
+        matched: dict[str, dict] = {}
+        seen: set[str] = set()
+        for key in keys:
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            item = self.items.get(key)
+            if item is None or not self._is_bibliographic_item(item, include_untitled=include_untitled):
+                continue
+            matched[key] = item if read_only else copy.deepcopy(item)
+        return matched
 
     def bibliographic_parent_index(self, read_only: bool = False) -> list[dict]:
         """Índice de itens bibliográficos para parent matching, em cache em memória por revisão."""
@@ -4197,6 +4449,21 @@ def get_library_cache(zot: zotero.Zotero) -> ZoteroLibraryCache:
     if _LIBRARY_CACHE is None or _LIBRARY_CACHE.zot is not zot:
         _LIBRARY_CACHE = ZoteroLibraryCache(zot)
     return _LIBRARY_CACHE
+
+
+def _cache_has_snapshot(cache: ZoteroLibraryCache) -> bool:
+    """Retorna se o cache já possui snapshot carregado, com fallback para mocks sem has_snapshot."""
+    if hasattr(cache, "has_snapshot"):
+        return bool(cache.has_snapshot())
+    return bool(getattr(cache, "_loaded", False))
+
+
+def _get_loaded_library_cache(zot: zotero.Zotero, *, refresh: bool = True) -> ZoteroLibraryCache:
+    """Obtém o cache da biblioteca e atualiza o snapshot quando solicitado ou ainda frio."""
+    cache = get_library_cache(zot)
+    if refresh or not _cache_has_snapshot(cache):
+        cache.refresh()
+    return cache
 
 
 def index_attachment_items(items: list[dict], stats: dict) -> tuple[list[dict], dict, dict]:
@@ -4282,14 +4549,7 @@ def collect_all_attachments(
     snapshot falhar de qualquer forma, volta à listagem completa pela API.
     """
     try:
-        cache = get_library_cache(zot)
-        has_snapshot = (
-            cache.has_snapshot()
-            if hasattr(cache, "has_snapshot")
-            else bool(getattr(cache, "_loaded", False))
-        )
-        if refresh or not has_snapshot:
-            cache.refresh()
+        cache = _get_loaded_library_cache(zot, refresh=refresh)
         items = cache.attachments(read_only=read_only)
     except Exception as exc:
         logging.warning("[SNAPSHOT] Snapshot indisponível (%s); usando listagem completa de anexos.", exc)
@@ -4354,14 +4614,7 @@ def collect_all_bibliographic_items(
 ) -> list[dict]:
     """Itens bibliográficos top-level, a partir do snapshot incremental, para evitar anexos soltos duplicadores."""
     try:
-        cache = get_library_cache(zot)
-        has_snapshot = (
-            cache.has_snapshot()
-            if hasattr(cache, "has_snapshot")
-            else bool(getattr(cache, "_loaded", False))
-        )
-        if refresh or not has_snapshot:
-            cache.refresh()
+        cache = _get_loaded_library_cache(zot, refresh=refresh)
         if include_untitled:
             try:
                 all_items = cache.bibliographic_items(read_only=read_only, include_untitled=True)
@@ -4388,14 +4641,7 @@ def collect_bibliographic_parent_index(
 ) -> list[dict]:
     """Índice de itens bibliográficos top-level, a partir da visão em cache por revisão."""
     try:
-        cache = get_library_cache(zot)
-        has_snapshot = (
-            cache.has_snapshot()
-            if hasattr(cache, "has_snapshot")
-            else bool(getattr(cache, "_loaded", False))
-        )
-        if refresh or not has_snapshot:
-            cache.refresh()
+        cache = _get_loaded_library_cache(zot, refresh=refresh)
         parent_index = cache.bibliographic_parent_index(read_only=read_only)
         stats['library_fetch_mode'] = cache.last_mode
         return parent_index
@@ -4418,12 +4664,7 @@ def _resolve_bibliographic_parent_index(
     if stats.get('library_fetch_mode') in {'full', 'incremental', 'unchanged'}:
         try:
             cache = get_library_cache(zot)
-            has_snapshot = (
-                cache.has_snapshot()
-                if hasattr(cache, "has_snapshot")
-                else bool(getattr(cache, "_loaded", False))
-            )
-            if has_snapshot and cache.bibliographic_items(read_only=True) is bibliographic_items:
+            if _cache_has_snapshot(cache) and cache.bibliographic_items(read_only=True) is bibliographic_items:
                 return collect_bibliographic_parent_index(
                     zot,
                     stats,
@@ -5171,6 +5412,10 @@ def build_library_health_report(items: list[dict], collections: list[dict]) -> d
             item['key'] for item in items
             if REVIEW_DUPLICATE_TAG in {tag.get('tag') for tag in (data_of(item).get('tags') or [])}
         ),
+        'title_review_tagged_items': sorted(
+            item['key'] for item in items
+            if REVIEW_TITLE_TAG in {tag.get('tag') for tag in (data_of(item).get('tags') or [])}
+        ),
     }
 
 
@@ -5190,6 +5435,7 @@ def render_library_health_markdown(report: dict, fetch_mode: str | None = None, 
         ('Coleções vazias, sem subcoleções', report['empty_collections']),
         ('Coleções irmãs com o mesmo nome-núcleo', report['sibling_duplicate_collections']),
         ('Itens com a tag de revisão de duplicata', report['review_tagged_items']),
+        ('Itens com a tag de revisão de título', report.get('title_review_tagged_items') or []),
     ]
     lines = [
         '## Saúde da biblioteca Zotero',
@@ -5496,10 +5742,6 @@ def execute_empty_drive_folders_cleanup(
 def run_duplicate_cleanup_mode(execute: bool) -> None:
     dry_run = not execute
     mode_label = '🔍 DRY-RUN (simulação)' if dry_run else '⚠️  MODO REAL (aplicar alterações)'
-    print(f"\n{'═'*60}")
-    print(f'  REMOÇÃO DE DUPLICATAS ZOTERO  —  {mode_label}')
-    print(f'  library_id={LIBRARY_ID}, type={LIBRARY_TYPE}')
-    print(f"{'═'*60}\n")
 
     print('🔗 Conectando ao Zotero...')
     try:
@@ -5507,6 +5749,11 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
         print('✅ Conexão OK.\n')
     except Exception as exc:
         raise SystemExit(f'❌ Falha na conexão: {exc}')
+
+    print(f"\n{'═'*60}")
+    print(f'  REMOÇÃO DE DUPLICATAS ZOTERO  —  {mode_label}')
+    print(f'  library_id={LIBRARY_ID}, type={LIBRARY_TYPE}')
+    print(f"{'═'*60}\n")
 
     print('📥 Buscando todos os anexos...')
     attachments, _, _ = collect_all_attachments(
@@ -5613,15 +5860,29 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
                 '  ℹ️  Os anexos confirmados serão movidos para a lixeira do Zotero '
                 '(recuperável pela interface do Zotero).'
             )
-            confirm = input(
-                "  Digite 'sim' para mover estes anexos para a lixeira do Zotero: "
-            ).strip().lower()
-            if confirm in ('sim', 's', 'yes', 'y'):
-                print()
-                deleted_ok, deleted_err = delete_attachment_keys(client, keys_to_delete, dry_run=False)
-            else:
+            if not _is_interactive_stdin():
                 attachments_cancelled = True
-                print('  Remoção de anexos cancelada pelo usuário; nenhum anexo foi movido.')
+                print(
+                    '  Terminal não interativo; remoção de anexos cancelada e nenhum anexo foi movido.'
+                )
+            else:
+                try:
+                    confirm = input(
+                        "  Digite 'sim' para mover estes anexos para a lixeira do Zotero: "
+                    ).strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    attachments_cancelled = True
+                    print(
+                        '  Entrada interrompida; remoção de anexos cancelada e nenhum anexo foi movido.'
+                    )
+                else:
+                    if confirm in ('sim', 's', 'yes', 'y'):
+                        print()
+                        deleted_ok, deleted_err = delete_attachment_keys(client, keys_to_delete, dry_run=False)
+                    else:
+                        attachments_cancelled = True
+                        print('  Remoção de anexos cancelada pelo usuário; nenhum anexo foi movido.')
 
     print(f"\n{'═'*60}")
     if dry_run:
@@ -5655,22 +5916,40 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
             for path in candidate_paths:
                 print(f'    - {path}')
             print(
-                '  ⚠️  ATENÇÃO: esta ação remove as pastas do Drive de forma PERMANENTE '
-                '(shutil.rmtree) e NÃO é recuperável pela lixeira do Zotero.'
+                '  ⚠️  ATENÇÃO: esta ação apaga as pastas do disco/Drive de forma PERMANENTE '
+                'e NÃO é recuperável pela lixeira do Zotero.'
             )
-            confirm_folders = input(
-                "  Digite 'sim' para remover permanentemente estas pastas do Drive: "
-            ).strip().lower()
-            if confirm_folders in ('sim', 's', 'yes', 'y'):
-                print()
-                folders_removed, folders_skipped = execute_empty_drive_folders_cleanup(
-                    folder_plan, dry_run=False,
-                )
-            else:
+            if not _is_interactive_stdin():
                 folders_cancelled = True
                 folders_removed = 0
                 folders_skipped = int(folder_plan['skipped']) + len(candidate_paths)
-                print('  Remoção de pastas do Drive cancelada pelo usuário; nenhuma pasta foi removida.')
+                print(
+                    '  Terminal não interativo; remoção de pastas do Drive cancelada e nenhuma pasta foi removida.'
+                )
+            else:
+                try:
+                    confirm_folders = input(
+                        "  Digite 'sim' para remover permanentemente estas pastas do Drive: "
+                    ).strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    folders_cancelled = True
+                    folders_removed = 0
+                    folders_skipped = int(folder_plan['skipped']) + len(candidate_paths)
+                    print(
+                        '  Entrada interrompida; remoção de pastas do Drive cancelada e nenhuma pasta foi removida.'
+                    )
+                else:
+                    if confirm_folders in ('sim', 's', 'yes', 'y'):
+                        print()
+                        folders_removed, folders_skipped = execute_empty_drive_folders_cleanup(
+                            folder_plan, dry_run=False,
+                        )
+                    else:
+                        folders_cancelled = True
+                        folders_removed = 0
+                        folders_skipped = int(folder_plan['skipped']) + len(candidate_paths)
+                        print('  Remoção de pastas do Drive cancelada pelo usuário; nenhuma pasta foi removida.')
     else:
         folders_removed = 0
         folders_skipped = int(folder_plan['skipped'])
@@ -6105,6 +6384,7 @@ def _query_systemd_user_unit(subcommand: str, unit: str) -> str:
 def run_setup_autostart_mode(
     extra_args: list[str] | None = None,
     *,
+    dry_run: bool = False,
     home_dir: Path | None = None,
     source_script: Path | None = None,
     python_bin: str | None = None,
@@ -6114,12 +6394,22 @@ def run_setup_autostart_mode(
     Retorna código de saída inteiro (0 em sucesso, != 0 em erro) sem lançar SystemExit,
     permitindo chamada direta pelo `run_bootstrap` e pelo subcomando `setup-autostart`.
     """
+    args_list = list(extra_args or [])
+    unknown_args = [arg for arg in args_list if arg != "--dry-run"]
+    if unknown_args:
+        unknown_display = " ".join(unknown_args)
+        print(
+            f"Erro: argumento(s) desconhecido(s) para setup-autostart: {unknown_display}. "
+            "Use --dry-run para simular sem aplicar alterações.",
+            file=sys.stderr,
+        )
+        return 2
+
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         print("Erro: Execute este comando como usuário normal, não como root.", file=sys.stderr)
         return 1
 
-    args_list = list(extra_args or [])
-    dry_run = "--dry-run" in args_list
+    dry_run = bool(dry_run or ("--dry-run" in args_list))
 
     home = Path(home_dir) if home_dir is not None else Path.home()
     resolved_script = Path(source_script).resolve() if source_script is not None else Path(__file__).resolve()
@@ -6240,7 +6530,7 @@ def _normalize_cache_path(path: str) -> str:
 def load_hash_cache() -> dict[str, dict]:
     """Carrega o cache de hashes persistido em disco."""
     try:
-        with open(CACHE_FILE, "r", encoding="utf-8") as fh:
+        with open(CACHE_FILE, encoding="utf-8") as fh:
             payload = json.load(fh)
     except FileNotFoundError:
         return {}
@@ -7046,6 +7336,39 @@ def _shallow_copy_attachment_item(item: dict | None) -> dict | None:
     if isinstance(data, dict):
         copied['data'] = dict(data)
     return copied
+
+
+def _copy_item_with_updated_data(
+    base_item: dict,
+    updated_data: dict,
+    new_version: int | None = None,
+) -> dict:
+    """Cria cópia rasa do item Zotero com `data` e `version` atualizados sem mutar o original."""
+    copied = dict(base_item)
+    data_copy = dict(updated_data)
+    if isinstance(data_copy.get("collections"), list):
+        data_copy["collections"] = list(data_copy["collections"])
+    if new_version is not None:
+        data_copy["version"] = new_version
+        if "version" in copied:
+            copied["version"] = new_version
+    copied["data"] = data_copy
+    return copied
+
+
+def _apply_standalone_attachment_updates(
+    attachments: list[dict],
+    attachment_map: dict[str, dict],
+    updated_items: dict[str, dict],
+) -> list[dict]:
+    """Revincula anexos avulsos atualizados via copy-on-write sem mutar a lista memoizada."""
+    if not updated_items:
+        return attachments
+    attachment_map.update(updated_items)
+    return [
+        updated_items.get(att.get('key') or (att.get('data') or {}).get('key'), att)
+        for att in attachments
+    ]
 
 
 def _sync_in_memory_attachment_item(
@@ -8529,7 +8852,7 @@ def choose_hash_match_entry(
             metadata_score = 0
         copy_score = 0 if is_copy_variant_filename(entry.get('filename') or '') else 1
         modified = 0.0
-        parsed = parse_zotero_date(((entry.get('info') or {}).get('dateModified') or ''))
+        parsed = parse_zotero_date((entry.get('info') or {}).get('dateModified') or '')
         if parsed:
             modified = parsed.timestamp()
         scored.append((metadata_score, copy_score, modified, key, entry))
@@ -8700,7 +9023,7 @@ def _download_zotero_attachment_to_local_file(
     item: dict,
     filename: str,
     *,
-    backoff_gate: "WebCacheBackoffGate | None" = None,
+    backoff_gate: WebCacheBackoffGate | None = None,
 ) -> str | None:
     """Baixa o arquivo do anexo Zotero para ~/Zotero/storage/<key>/ sem calcular hash.
 
@@ -9313,38 +9636,41 @@ def upload_web_cache_attachment(
     ).upload()
 
 
-def resolve_web_cache_upload_workers(workers: int | None = None) -> int:
-    """Resolve e limita a concorrência de uploads do web cache entre 1 e 8 workers."""
+def _resolve_clamped_workers(
+    workers: int | None,
+    env_var: str,
+    default: int,
+    min_workers: int,
+    max_workers: int,
+) -> int:
+    """Resolve e limita a contagem de workers com fallback de variável de ambiente."""
     if workers is None:
-        raw_env = os.environ.get("ZOTERO_WEB_CACHE_UPLOAD_WORKERS", "").strip()
-        if raw_env:
-            effective = get_env_int(
-                "ZOTERO_WEB_CACHE_UPLOAD_WORKERS",
-                WEB_CACHE_UPLOAD_WORKERS,
-            )
-        else:
-            effective = WEB_CACHE_UPLOAD_WORKERS
+        raw_env = os.environ.get(env_var, "").strip()
+        effective = get_env_int(env_var, default) if raw_env else default
     else:
         effective = workers
-    return max(WEB_CACHE_UPLOAD_WORKERS_MIN, min(WEB_CACHE_UPLOAD_WORKERS_MAX, effective))
+    return max(min_workers, min(max_workers, effective))
+
+
+def resolve_web_cache_upload_workers(workers: int | None = None) -> int:
+    """Resolve e limita a concorrência de uploads do web cache entre 1 e 8 workers."""
+    return _resolve_clamped_workers(
+        workers,
+        env_var="ZOTERO_WEB_CACHE_UPLOAD_WORKERS",
+        default=WEB_CACHE_UPLOAD_WORKERS,
+        min_workers=WEB_CACHE_UPLOAD_WORKERS_MIN,
+        max_workers=WEB_CACHE_UPLOAD_WORKERS_MAX,
+    )
 
 
 def resolve_materialize_download_workers(workers: int | None = None) -> int:
     """Resolve e limita a concorrência de downloads de materialização entre 1 e 8 workers."""
-    if workers is None:
-        raw_env = os.environ.get("ZOTERO_MATERIALIZE_DOWNLOAD_WORKERS", "").strip()
-        if raw_env:
-            effective = get_env_int(
-                "ZOTERO_MATERIALIZE_DOWNLOAD_WORKERS",
-                MATERIALIZE_DOWNLOAD_WORKERS,
-            )
-        else:
-            effective = MATERIALIZE_DOWNLOAD_WORKERS
-    else:
-        effective = workers
-    return max(
-        MATERIALIZE_DOWNLOAD_WORKERS_MIN,
-        min(MATERIALIZE_DOWNLOAD_WORKERS_MAX, effective),
+    return _resolve_clamped_workers(
+        workers,
+        env_var="ZOTERO_MATERIALIZE_DOWNLOAD_WORKERS",
+        default=MATERIALIZE_DOWNLOAD_WORKERS,
+        min_workers=MATERIALIZE_DOWNLOAD_WORKERS_MIN,
+        max_workers=MATERIALIZE_DOWNLOAD_WORKERS_MAX,
     )
 
 
@@ -9458,6 +9784,43 @@ def _close_zotero_client(zot: zotero.Zotero) -> None:
             close_fn()
         except Exception:
             pass
+
+
+def _run_with_zotero_worker_pool(
+    items: Sequence[Any],
+    *,
+    max_workers: int,
+    client_factory: Callable[[], Any],
+    task_fn: Callable[[Any, Any], Any],
+) -> Iterable[Any]:
+    """Executa tarefas em paralelo com um cliente Zotero por thread e teardown garantido."""
+    if not items:
+        return
+    thread_local = threading.local()
+    worker_clients: list[Any] = []
+    clients_lock = threading.Lock()
+
+    def _get_worker_client() -> Any:
+        client = getattr(thread_local, "zot", None)
+        if client is None:
+            client = client_factory()
+            thread_local.zot = client
+            with clients_lock:
+                worker_clients.append(client)
+        return client
+
+    def _run_item(item: Any) -> Any:
+        return task_fn(_get_worker_client(), item)
+
+    pool_size = min(max_workers, len(items))
+    try:
+        with ThreadPoolExecutor(max_workers=pool_size) as executor:
+            futures = [executor.submit(_run_item, item) for item in items]
+            for future in as_completed(futures):
+                yield future.result()
+    finally:
+        for client in worker_clients:
+            _close_zotero_client(client)
 
 
 def _chunked(items: list, size: int):
@@ -9742,64 +10105,36 @@ def reconcile_zotero_web_cache(
         except Exception as exc:
             return candidate, parent_key, parent_item, exc
 
+    def _record_upload_outcome(
+        candidate: dict,
+        parent_key: str,
+        parent_item: dict | None,
+        exc: Exception | None,
+    ) -> None:
+        if exc is None:
+            stats["web_cache_uploaded"] += 1
+        else:
+            stats["web_cache_errors"] += 1
+            logging.error(
+                "[WEB-CACHE] Falha ao copiar anexo %s para o cache: %s",
+                candidate["source_attachment_key"],
+                exc,
+            )
+            failed_parents.append((parent_key, parent_item))
+
     if worker_count <= 1 or len(created_parents) <= 1:
         for candidate, parent_key, parent_item in created_parents:
-            _, failed_key, failed_item, exc = _upload_one(
-                cache_zot, candidate, parent_key, parent_item
+            _record_upload_outcome(
+                *_upload_one(cache_zot, candidate, parent_key, parent_item)
             )
-            if exc is None:
-                stats["web_cache_uploaded"] += 1
-            else:
-                stats["web_cache_errors"] += 1
-                logging.error(
-                    "[WEB-CACHE] Falha ao copiar anexo %s para o cache: %s",
-                    candidate["source_attachment_key"],
-                    exc,
-                )
-                failed_parents.append((failed_key, failed_item))
     else:
-        thread_local = threading.local()
-        worker_clients: list[zotero.Zotero] = []
-        clients_lock = threading.Lock()
-
-        def _get_worker_client() -> zotero.Zotero:
-            client = getattr(thread_local, "zot", None)
-            if client is None:
-                client = _create_web_cache_client(backoff_gate)
-                thread_local.zot = client
-                with clients_lock:
-                    worker_clients.append(client)
-            return client
-
-        def _worker_task(
-            candidate: dict,
-            parent_key: str,
-            parent_item: dict | None,
-        ) -> tuple[dict, str, dict | None, Exception | None]:
-            return _upload_one(_get_worker_client(), candidate, parent_key, parent_item)
-
-        pool_size = min(worker_count, len(created_parents))
-        try:
-            with ThreadPoolExecutor(max_workers=pool_size) as executor:
-                futures = [
-                    executor.submit(_worker_task, candidate, parent_key, parent_item)
-                    for candidate, parent_key, parent_item in created_parents
-                ]
-                for future in as_completed(futures):
-                    candidate, parent_key, parent_item, exc = future.result()
-                    if exc is None:
-                        stats["web_cache_uploaded"] += 1
-                    else:
-                        stats["web_cache_errors"] += 1
-                        logging.error(
-                            "[WEB-CACHE] Falha ao copiar anexo %s para o cache: %s",
-                            candidate["source_attachment_key"],
-                            exc,
-                        )
-                        failed_parents.append((parent_key, parent_item))
-        finally:
-            for client in worker_clients:
-                _close_zotero_client(client)
+        for outcome in _run_with_zotero_worker_pool(
+            created_parents,
+            max_workers=worker_count,
+            client_factory=lambda: _create_web_cache_client(backoff_gate),
+            task_fn=lambda worker_zot, entry: _upload_one(worker_zot, *entry),
+        ):
+            _record_upload_outcome(*outcome)
 
     if failed_parents:
         parents_to_delete: list[dict] = []
@@ -10058,26 +10393,13 @@ def materialize_zotero_attachments_to_drive(
 
     if effective_workers > 1 and len(planned_downloads) > 1 and effective_factory is not None:
         active_backoff_gate = backoff_gate if backoff_gate is not None else WebCacheBackoffGate()
-        thread_local = threading.local()
-        worker_clients: list[zotero.Zotero] = []
-        clients_lock = threading.Lock()
-
-        def _get_worker_client() -> zotero.Zotero:
-            client = getattr(thread_local, "zot", None)
-            if client is None:
-                client = effective_factory(active_backoff_gate)
-                thread_local.zot = client
-                with clients_lock:
-                    worker_clients.append(client)
-            return client
 
         def _worker_download(
-            key: str,
-            item: dict,
-            filename: str,
+            worker_zot: zotero.Zotero,
+            entry: tuple[str, dict, str],
         ) -> tuple[str, str | None]:
+            key, item, filename = entry
             try:
-                worker_zot = _get_worker_client()
                 downloaded = _download_zotero_attachment_to_local_file(
                     worker_zot,
                     item,
@@ -10089,19 +10411,13 @@ def materialize_zotero_attachments_to_drive(
                 logging.warning("[ZOT->DRIVE] Falha ao baixar anexo %s do Zotero: %s", key, exc)
                 return key, None
 
-        pool_size = min(effective_workers, len(planned_downloads))
-        try:
-            with ThreadPoolExecutor(max_workers=pool_size) as executor:
-                futures = [
-                    executor.submit(_worker_download, key, item, filename)
-                    for key, item, filename in planned_downloads
-                ]
-                for future in as_completed(futures):
-                    dl_key, dl_path = future.result()
-                    prefetched_downloads[dl_key] = dl_path
-        finally:
-            for client in worker_clients:
-                _close_zotero_client(client)
+        for dl_key, dl_path in _run_with_zotero_worker_pool(
+            planned_downloads,
+            max_workers=effective_workers,
+            client_factory=lambda: effective_factory(active_backoff_gate),
+            task_fn=_worker_download,
+        ):
+            prefetched_downloads[dl_key] = dl_path
 
     # Fase 2: commit determinístico na thread principal em ordem original
     seen_keys: set[str] = set()
@@ -10404,11 +10720,12 @@ def reconcile_drive_collection_paths(
     ambiguous_drive_names: set[str],
     move_evidence: dict[tuple[str, str], set] | None = None,
     mutate_items: bool = True,
-) -> None:
+) -> dict[str, dict]:
     """Alinha a coleção do Zotero ao caminho real já existente no drive quando houver conteúdo."""
     stats.setdefault('drive_authoritative_collection_updates', 0)
     pending: list[dict] = []
     pending_keys: set[str] = set()
+    updated_standalone_items: dict[str, dict] = {}
     for item in attachments:
         data = item.get('data', {})
         key = item.get('key') or data.get('key')
@@ -10451,10 +10768,12 @@ def reconcile_drive_collection_paths(
         if not candidate_hash or candidate_hash != local_hash:
             continue
 
-        target_item_key = data.get('parentItem') or key
+        parent_key = data.get('parentItem')
+        is_parent_item = bool(parent_key)
+        target_item_key = parent_key or key
         if not target_item_key or target_item_key in pending_keys or drive_collection_key not in collection_by_key:
             continue
-        target_item = parent_items_by_key.get(data.get('parentItem')) if data.get('parentItem') else item
+        target_item = parent_items_by_key.get(parent_key) if is_parent_item else item
         previous_collection_keys = [
             collection_key
             for collection_key in item_collection_keys_from_context(item, parent_items_by_key)
@@ -10488,6 +10807,8 @@ def reconcile_drive_collection_paths(
                 "key": target_item_key,
                 "payload": item_data,
                 "item": target_item,
+                "fetched_item": zotero_item,
+                "is_parent": is_parent_item,
                 "drive_collection_key": drive_collection_key,
                 "previous_collection_keys": previous_collection_keys,
                 "current_collections": current_collections,
@@ -10496,7 +10817,7 @@ def reconcile_drive_collection_paths(
         )
 
     if not pending:
-        return
+        return updated_standalone_items
 
     def _rebuild_collection_on_conflict(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
         retry_prepared = _prepare_item_collection_update(
@@ -10540,13 +10861,26 @@ def reconcile_drive_collection_paths(
             continue
 
         target_item = entry["item"]
-        if target_item is not None and mutate_items:
-            updated_data = dict(confirmed_info["data"])
-            if confirmed_info["version"] is not None:
-                updated_data["version"] = confirmed_info["version"]
-                if "version" in target_item:
-                    target_item["version"] = confirmed_info["version"]
-            target_item["data"] = updated_data
+        if mutate_items:
+            if target_item is not None:
+                updated_data = dict(confirmed_info["data"])
+                if confirmed_info["version"] is not None:
+                    updated_data["version"] = confirmed_info["version"]
+                    if "version" in target_item:
+                        target_item["version"] = confirmed_info["version"]
+                target_item["data"] = updated_data
+        else:
+            base_item = target_item if target_item is not None else entry.get("fetched_item")
+            if isinstance(base_item, dict):
+                updated_item = _copy_item_with_updated_data(
+                    base_item,
+                    confirmed_info["data"],
+                    confirmed_info["version"],
+                )
+                if entry["is_parent"]:
+                    parent_items_by_key[target_item_key] = updated_item
+                else:
+                    updated_standalone_items[target_item_key] = updated_item
 
         if not confirmed_info.get("unchanged"):
             stats['drive_authoritative_collection_updates'] += 1
@@ -10560,6 +10894,8 @@ def reconcile_drive_collection_paths(
                 entry["current_collections"],
                 entry["new_collections"],
             )
+
+    return updated_standalone_items
 
 
 DEFAULT_OBSIDIAN_SNAP_APP_DIR = Path.home() / "snap/obsidian/current/.config/obsidian"
@@ -10944,14 +11280,7 @@ def fetch_zotero_collections(
 ) -> list[dict]:
     """Busca todas as coleções visíveis da biblioteca, a partir do snapshot incremental."""
     try:
-        cache = get_library_cache(zot)
-        has_snapshot = (
-            cache.has_snapshot()
-            if hasattr(cache, "has_snapshot")
-            else bool(getattr(cache, "_loaded", False))
-        )
-        if refresh or not has_snapshot:
-            cache.refresh()
+        cache = _get_loaded_library_cache(zot, refresh=refresh)
         return cache.collections(read_only=read_only)
     except Exception as exc:
         logging.warning("[SNAPSHOT] Snapshot indisponível (%s); usando listagem completa de coleções.", exc)
@@ -11138,6 +11467,7 @@ def sync_item_collections_to_drive_collection(
     collection_by_key: dict[str, dict],
     item: dict | None = None,
     mutate_item: bool = True,
+    item_store: dict[str, dict] | None = None,
 ) -> bool:
     """Torna a coleção do drive a fonte de verdade entre as coleções espelhadas."""
     if not item_key or not drive_collection_key or drive_collection_key not in collection_by_key:
@@ -11179,12 +11509,19 @@ def sync_item_collections_to_drive_collection(
                 logging.debug("[COLLECTION] Item %s está na lixeira; coleção não alinhada.", item_key)
                 return False
             if retry_prepared is None:
-                if item is not None and mutate_item:
+                if item is not None:
                     fresh_data = dict(fresh_item.get("data") or fresh_item)
-                    item["data"] = fresh_data
                     fresh_ver = fresh_item.get("version", fresh_data.get("version"))
-                    if fresh_ver is not None and "version" in item:
-                        item["version"] = fresh_ver
+                    if mutate_item:
+                        item["data"] = fresh_data
+                        if fresh_ver is not None and "version" in item:
+                            item["version"] = fresh_ver
+                    elif item_store is not None:
+                        item_store[item_key] = _copy_item_with_updated_data(
+                            item,
+                            fresh_data,
+                            fresh_ver,
+                        )
                 return False
             item_data, current_collections, new_collections = retry_prepared
             result = zot.update_item(sanitize_zotero_update_payload(item_data))
@@ -11192,13 +11529,23 @@ def sync_item_collections_to_drive_collection(
         if result is False:
             raise RuntimeError(f"Zotero não confirmou alinhamento do item {item_key}.")
 
-        if item is not None and mutate_item:
-            new_version = _extract_last_modified_version(zot)
-            if new_version is not None:
-                item_data["version"] = new_version
-                if "version" in item:
-                    item["version"] = new_version
-            item["data"] = item_data
+        if mutate_item:
+            if item is not None:
+                new_version = _extract_last_modified_version(zot)
+                if new_version is not None:
+                    item_data["version"] = new_version
+                    if "version" in item:
+                        item["version"] = new_version
+                item["data"] = item_data
+        elif item_store is not None:
+            base_item = item if item is not None else (zotero_item if isinstance(zotero_item, dict) else None)
+            if base_item is not None:
+                new_version = _extract_last_modified_version(zot)
+                item_store[item_key] = _copy_item_with_updated_data(
+                    base_item,
+                    item_data,
+                    new_version,
+                )
         logging.info(
             "[COLLECTION] Item %s agora segue a coleção do drive %s (antes=%s, depois=%s).",
             item_key,
@@ -11854,7 +12201,7 @@ def reconcile_collection_folder_renames(
     parent_items_by_key: dict[str, dict],
     drive_root: str | Path,
     stats: dict,
-    drive_scan: 'DriveScan | None' = None,
+    drive_scan: DriveScan | None = None,
 ) -> bool:
     """Passo do sync: planeja e aplica renomeações/remoções entre pastas e coleções.
 
@@ -11972,7 +12319,7 @@ def ensure_drive_content_collections(
     collection_by_key: dict[str, dict],
     collection_path_to_key: dict[str, str],
     stats: dict,
-    drive_scan: 'DriveScan | None' = None,
+    drive_scan: DriveScan | None = None,
 ) -> bool:
     """Cria coleções Zotero ausentes para pastas não vazias já existentes no drive."""
     stats.setdefault('created_zotero_collections_from_drive', 0)
@@ -13012,9 +13359,9 @@ def build_cli_parser() -> argparse.ArgumentParser:
         help='Executa o configurador de autostart integrado',
     )
     setup_parser.add_argument(
-        'setup_args',
-        nargs=argparse.REMAINDER,
-        help='Argumentos extras repassados ao configurador embutido',
+        '--dry-run',
+        action='store_true',
+        help='Simula a configuração sem criar arquivos nem alterar serviços systemd',
     )
     subparsers.add_parser(
         'build-xpi',
@@ -13293,7 +13640,7 @@ def get_registered_folders(target_folder: str) -> dict[str, str]:
 def preprocess_drive_duplicate_folders(
     target_folder: str,
     stats: dict,
-    drive_scan: 'DriveScan | None' = None,
+    drive_scan: DriveScan | None = None,
 ) -> None:
     import shutil
     logging.info("[DEDUP-FOLDER] Verificando pastas duplicadas no Drive...")
@@ -13692,10 +14039,13 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
     if missing_parent_keys:
         try:
             cache = get_library_cache(zot)
-            all_parents = cache.bibliographic_items(read_only=False, include_untitled=True)
-            for candidate_parent in all_parents:
-                pkey = candidate_parent.get('key') or candidate_parent.get('data', {}).get('key')
-                if pkey in missing_parent_keys and pkey not in parent_items_by_key:
+            missing_parents = cache.bibliographic_items_by_keys(
+                missing_parent_keys,
+                read_only=False,
+                include_untitled=True,
+            )
+            for pkey, candidate_parent in missing_parents.items():
+                if pkey not in parent_items_by_key:
                     parent_items_by_key[pkey] = candidate_parent
         except Exception as exc:
             logging.debug("[TITULO-REPARO] Não foi possível consultar pais sem título no cache: %s", exc)
@@ -13707,6 +14057,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
     if title_review_state_dirty:
         save_title_review_state(title_review_state)
 
+    pdf_title_cache = load_pdf_title_cache()
     repaired_titles = repair_institutional_parent_titles(
         zot,
         all_attachments,
@@ -13715,6 +14066,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         apply=True,
         include_pdf_fallback=True,
         dismissed_parent_keys=dismissed_title_keys,
+        pdf_title_cache=pdf_title_cache,
     )
     if repaired_titles:
         snapshot_dirty = True
@@ -13799,7 +14151,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         )
     collection_move_evidence: dict[tuple[str, str], set] = {}
     before_collection_updates = stats['drive_authoritative_collection_updates']
-    reconcile_drive_collection_paths(
+    updated_standalone_attachments = reconcile_drive_collection_paths(
         zot,
         all_attachments,
         parent_items_by_key,
@@ -13813,6 +14165,12 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         collection_move_evidence,
         mutate_items=False,
     )
+    if isinstance(updated_standalone_attachments, dict) and updated_standalone_attachments:
+        all_attachments = _apply_standalone_attachment_updates(
+            all_attachments,
+            attachment_items_by_key,
+            updated_standalone_attachments,
+        )
     if stats['drive_authoritative_collection_updates'] != before_collection_updates:
         snapshot_dirty = True
     post_pass1_mutated = False
@@ -13924,6 +14282,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                         parent_items_by_key.get(attachment_parent_key)
                         if attachment_parent_key else attachment_item
                     )
+                    target_store = parent_items_by_key if attachment_parent_key else attachment_items_by_key
                     if sync_item_collections_to_drive_collection(
                         zot,
                         target_item_key,
@@ -13931,9 +14290,19 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                         collection_by_key,
                         item=target_item,
                         mutate_item=False,
+                        item_store=target_store,
                     ):
                         snapshot_dirty = True
                         post_pass1_mutated = True
+                    if not attachment_parent_key:
+                        refreshed_standalone = attachment_items_by_key.get(zotero_key)
+                        if refreshed_standalone is not None and refreshed_standalone is not attachment_item:
+                            attachment_item = refreshed_standalone
+                            all_attachments = _apply_standalone_attachment_updates(
+                                all_attachments,
+                                attachment_items_by_key,
+                                {zotero_key: refreshed_standalone},
+                            )
                 expected_filename = os.path.basename(get_filename_from_item(attachment_item)) if attachment_item else file_name
                 desired_location = attachment_target_location(
                     attachment_item or {'data': {'key': zotero_key}},
@@ -14587,7 +14956,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             post_pass1_mutated = True
         if post_pass1_mutated:
             before_post_collection_updates = stats['drive_authoritative_collection_updates']
-            reconcile_drive_collection_paths(
+            updated_standalone_attachments = reconcile_drive_collection_paths(
                 zot,
                 all_attachments,
                 parent_items_by_key,
@@ -14601,6 +14970,12 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                 collection_move_evidence,
                 mutate_items=False,
             )
+            if isinstance(updated_standalone_attachments, dict) and updated_standalone_attachments:
+                all_attachments = _apply_standalone_attachment_updates(
+                    all_attachments,
+                    attachment_items_by_key,
+                    updated_standalone_attachments,
+                )
             if stats['drive_authoritative_collection_updates'] != before_post_collection_updates:
                 snapshot_dirty = True
         collections = fetch_zotero_collections(zot, refresh=snapshot_dirty, read_only=True)
@@ -14845,7 +15220,7 @@ def main(argv: list[str] | None = None) -> int:
         run_events_mode(args.codigo, args.run, args.dias, args.limite)
         return 0
     if args.command == 'setup-autostart':
-        rc = run_setup_autostart_mode(args.setup_args)
+        rc = run_setup_autostart_mode(dry_run=args.dry_run)
         if rc:
             raise SystemExit(rc)
         return 0
@@ -14904,6 +15279,7 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
         parent_items_by_key,
         load_title_review_state(),
     )
+    pdf_title_cache = load_pdf_title_cache()
     planned = repair_institutional_parent_titles(
         zot,
         all_attachments,
@@ -14912,6 +15288,7 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
         apply=not dry_run,
         include_pdf_fallback=True,
         dismissed_parent_keys=dismissed_title_keys,
+        pdf_title_cache=pdf_title_cache,
     )
     manual_reviews = sync_title_review_tags(
         zot,

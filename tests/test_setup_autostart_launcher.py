@@ -1,3 +1,5 @@
+import contextlib
+import io
 import os
 import stat
 import subprocess
@@ -292,6 +294,93 @@ class SetupAutostartLauncherTests(unittest.TestCase):
                         )
 
             self.assertFalse(env_file.exists())
+
+    def test_setup_autostart_cli_exposes_dry_run_and_rejects_unknown_flags(self):
+        parser = zsync.build_cli_parser()
+
+        help_out = io.StringIO()
+        with contextlib.redirect_stdout(help_out):
+            with self.assertRaises(SystemExit) as cm:
+                parser.parse_args(["setup-autostart", "--help"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("--dry-run", help_out.getvalue())
+
+        default_args = parser.parse_args(["setup-autostart"])
+        self.assertEqual(default_args.command, "setup-autostart")
+        self.assertFalse(default_args.dry_run)
+
+        dry_args = parser.parse_args(["setup-autostart", "--dry-run"])
+        self.assertEqual(dry_args.command, "setup-autostart")
+        self.assertTrue(dry_args.dry_run)
+
+        err_out = io.StringIO()
+        with contextlib.redirect_stderr(err_out):
+            with self.assertRaises(SystemExit) as cm:
+                parser.parse_args(["setup-autostart", "--dryrun"])
+        self.assertNotEqual(cm.exception.code, 0)
+        self.assertIn("--dryrun", err_out.getvalue())
+
+    def test_main_dispatches_setup_autostart_dry_run_flag(self):
+        with patch.object(zsync, "run_setup_autostart_mode", return_value=0) as setup_mock:
+            rc = zsync.main(["setup-autostart"])
+        self.assertEqual(rc, 0)
+        setup_mock.assert_called_once_with(dry_run=False)
+
+        with patch.object(zsync, "run_setup_autostart_mode", return_value=0) as setup_mock:
+            rc = zsync.main(["setup-autostart", "--dry-run"])
+        self.assertEqual(rc, 0)
+        setup_mock.assert_called_once_with(dry_run=True)
+
+    def test_run_setup_autostart_mode_supports_dry_run_and_rejects_unknown_extra_args(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            zsync.write_zotero_env_file(
+                env_file=env_file,
+                library_id="987654",
+                api_key="secret-token",
+                target_folder=str(fake_home / "Google Drive" / "zoterodb"),
+            )
+
+            # Reject unknown flag directly before any file or systemd mutations
+            err_out = io.StringIO()
+            with (
+                patch.object(zsync, "stage_desktop_recognizer_assets") as mock_stage,
+                patch.object(zsync, "generate_autostart_units") as mock_gen,
+                patch.object(zsync.subprocess, "run") as mock_run,
+                contextlib.redirect_stderr(err_out),
+            ):
+                rc = zsync.run_setup_autostart_mode(["--dryrun"], home_dir=fake_home)
+
+            self.assertNotEqual(rc, 0)
+            self.assertIn("--dryrun", err_out.getvalue())
+            mock_stage.assert_not_called()
+            mock_gen.assert_not_called()
+            mock_run.assert_not_called()
+
+            # Both dry_run=True keyword and legacy ["--dry-run"] list simulate without mutating
+            for call_kwargs in (
+                {"extra_args": None, "dry_run": True},
+                {"extra_args": ["--dry-run"], "dry_run": False},
+            ):
+                with self.subTest(call_kwargs=call_kwargs):
+                    out = io.StringIO()
+                    with (
+                        patch.object(zsync, "stage_desktop_recognizer_assets") as mock_stage,
+                        patch.object(zsync, "generate_autostart_units") as mock_gen,
+                        patch.object(zsync.subprocess, "run") as mock_run,
+                        contextlib.redirect_stdout(out),
+                    ):
+                        rc = zsync.run_setup_autostart_mode(
+                            call_kwargs["extra_args"],
+                            dry_run=call_kwargs["dry_run"],
+                            home_dir=fake_home,
+                        )
+                    self.assertEqual(rc, 0)
+                    self.assertIn("--dry-run", out.getvalue())
+                    mock_stage.assert_not_called()
+                    mock_gen.assert_not_called()
+                    mock_run.assert_not_called()
 
 
 if __name__ == "__main__":

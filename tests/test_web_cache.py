@@ -1147,5 +1147,77 @@ class LastModifiedVersionHeaderParsingTests(unittest.TestCase):
         )
 
 
+class WorkerPoolHelperTests(unittest.TestCase):
+    def test_resolve_clamped_workers_applies_explicit_env_default_and_bounds(self):
+        env_var = "ZOTERO_TEST_CLAMPED_WORKERS"
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(env_var, None)
+            self.assertEqual(zsync._resolve_clamped_workers(None, env_var, 4, 1, 8), 4)
+            self.assertEqual(zsync._resolve_clamped_workers(0, env_var, 4, 1, 8), 1)
+            self.assertEqual(zsync._resolve_clamped_workers(20, env_var, 4, 1, 8), 8)
+            self.assertEqual(zsync._resolve_clamped_workers(3, env_var, 4, 1, 8), 3)
+            with patch.dict(os.environ, {env_var: "6"}):
+                self.assertEqual(zsync._resolve_clamped_workers(None, env_var, 4, 1, 8), 6)
+                self.assertEqual(zsync._resolve_clamped_workers(2, env_var, 4, 1, 8), 2)
+            with patch.dict(os.environ, {env_var: "   "}):
+                self.assertEqual(zsync._resolve_clamped_workers(None, env_var, 4, 1, 8), 4)
+
+    def test_run_with_zotero_worker_pool_empty_items_skips_factory(self):
+        factory_calls = 0
+
+        def _factory():
+            nonlocal factory_calls
+            factory_calls += 1
+            return object()
+
+        results = list(
+            zsync._run_with_zotero_worker_pool(
+                [],
+                max_workers=4,
+                client_factory=_factory,
+                task_fn=lambda client, item: item,
+            )
+        )
+        self.assertEqual(results, [])
+        self.assertEqual(factory_calls, 0)
+
+    def test_run_with_zotero_worker_pool_closes_all_clients_on_unhandled_exception(self):
+        created_clients = []
+        clients_lock = threading.Lock()
+
+        class _FakeClient:
+            def __init__(self) -> None:
+                self.closed = False
+                self.client = self
+
+            def close(self) -> None:
+                self.closed = True
+
+        def _factory():
+            client = _FakeClient()
+            with clients_lock:
+                created_clients.append(client)
+            return client
+
+        def _task(client, item):
+            if item == 2:
+                raise RuntimeError("boom in worker")
+            return item * 10
+
+        with self.assertRaisesRegex(RuntimeError, "boom in worker"):
+            list(
+                zsync._run_with_zotero_worker_pool(
+                    [1, 2, 3, 4],
+                    max_workers=3,
+                    client_factory=_factory,
+                    task_fn=_task,
+                )
+            )
+
+        self.assertGreaterEqual(len(created_clients), 1)
+        self.assertLessEqual(len(created_clients), 3)
+        self.assertTrue(all(client.closed for client in created_clients))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -88,6 +88,7 @@ class DuplicateCleanupInteractiveTests(unittest.TestCase):
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as temp_dir, \
                 mock.patch.object(zsync, "TARGET_FOLDER", temp_dir), \
+                mock.patch.object(zsync, "_is_interactive_stdin", return_value=True), \
                 mock.patch.object(zsync, "connect_zotero_client", side_effect=fake_connect), \
                 mock.patch.object(zsync, "collect_all_attachments", side_effect=fake_collect), \
                 mock.patch.object(zsync, "build_duplicate_groups", side_effect=fake_groups), \
@@ -180,6 +181,7 @@ class DuplicateCleanupInteractiveTests(unittest.TestCase):
 
             out = io.StringIO()
             with mock.patch.object(zsync, "TARGET_FOLDER", temp_dir), \
+                    mock.patch.object(zsync, "_is_interactive_stdin", return_value=True), \
                     mock.patch.object(zsync, "connect_zotero_client", return_value=client), \
                     mock.patch.object(zsync, "collect_all_attachments", return_value=([], {}, {})), \
                     mock.patch.object(zsync, "build_duplicate_groups", return_value=self._sample_groups()), \
@@ -200,7 +202,8 @@ class DuplicateCleanupInteractiveTests(unittest.TestCase):
             self.assertIn(str(orphan_dir), output)
             self.assertIn(str(dup_empty), output)
             self.assertIn("PERMANENTE", output)
-            self.assertIn("shutil.rmtree", output)
+            self.assertIn("disco/Drive", output)
+            self.assertNotIn("shutil.rmtree", output)
 
     def test_decline_attachments_and_confirm_drive_folders(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -213,6 +216,7 @@ class DuplicateCleanupInteractiveTests(unittest.TestCase):
             out = io.StringIO()
 
             with mock.patch.object(zsync, "TARGET_FOLDER", temp_dir), \
+                    mock.patch.object(zsync, "_is_interactive_stdin", return_value=True), \
                     mock.patch.object(zsync, "connect_zotero_client", return_value=client), \
                     mock.patch.object(zsync, "collect_all_attachments", return_value=([], {}, {})), \
                     mock.patch.object(zsync, "build_duplicate_groups", return_value=self._sample_groups()), \
@@ -273,6 +277,99 @@ class DuplicateCleanupInteractiveTests(unittest.TestCase):
             self.assertEqual((removed, skipped), (1, 1))
             self.assertFalse(orphan_dir.exists())
             self.assertTrue(occupied_dir.exists())
+
+    def test_header_prints_library_id_loaded_by_connect_zotero_client(self):
+        client = _FakeDriveZotero()
+
+        def fake_connect():
+            zsync.LIBRARY_ID = "554433"
+            zsync.LIBRARY_TYPE = "group"
+            return client
+
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as temp_dir, \
+                mock.patch.object(zsync, "TARGET_FOLDER", temp_dir), \
+                mock.patch.object(zsync, "LIBRARY_ID", ""), \
+                mock.patch.object(zsync, "LIBRARY_TYPE", "user"), \
+                mock.patch.object(zsync, "connect_zotero_client", side_effect=fake_connect), \
+                mock.patch.object(zsync, "collect_all_attachments", return_value=([], {}, {})), \
+                mock.patch.object(zsync, "build_duplicate_groups", return_value=[]), \
+                contextlib.redirect_stdout(out):
+            zsync.run_duplicate_cleanup_mode(execute=False)
+
+        output = out.getvalue()
+        self.assertIn("library_id=554433, type=group", output)
+
+    def test_connection_failure_exits_with_error_before_banner(self):
+        out = io.StringIO()
+        with mock.patch.object(
+            zsync,
+            "connect_zotero_client",
+            side_effect=RuntimeError("credenciais ausentes"),
+        ), contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit) as cm:
+                zsync.run_duplicate_cleanup_mode(execute=False)
+
+        self.assertIn("Falha na conexão", str(cm.exception))
+        self.assertIn("credenciais ausentes", str(cm.exception))
+        self.assertNotIn("REMOÇÃO DE DUPLICATAS ZOTERO", out.getvalue())
+
+    def test_non_interactive_stdin_cancels_both_prompts_safely(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            orphan_dir = root / "PastaOrfaVazia"
+            orphan_dir.mkdir()
+
+            client = _FakeDriveZotero(collections_payload=[])
+            out = io.StringIO()
+            with mock.patch.object(zsync, "TARGET_FOLDER", temp_dir), \
+                    mock.patch.object(zsync, "_is_interactive_stdin", return_value=False), \
+                    mock.patch.object(zsync, "connect_zotero_client", return_value=client), \
+                    mock.patch.object(zsync, "collect_all_attachments", return_value=([], {}, {})), \
+                    mock.patch.object(zsync, "build_duplicate_groups", return_value=self._sample_groups()), \
+                    mock.patch.object(zsync, "extract_pdf_content_preview", side_effect=self._sample_preview), \
+                    mock.patch.object(zsync, "delete_attachment_keys") as delete_mock, \
+                    mock.patch.object(zsync.shutil, "rmtree") as rmtree_mock, \
+                    mock.patch("builtins.input", side_effect=AssertionError("input() must not be called")), \
+                    contextlib.redirect_stdout(out):
+                zsync.run_duplicate_cleanup_mode(execute=True)
+
+            delete_mock.assert_not_called()
+            rmtree_mock.assert_not_called()
+            self.assertTrue(orphan_dir.exists())
+            output = out.getvalue()
+            self.assertIn("Terminal não interativo", output)
+            self.assertIn("operação cancelada pelo usuário", output)
+            self.assertIn("remoção cancelada pelo usuário", output)
+
+    def test_eof_and_keyboard_interrupt_cancel_prompts_without_crashing(self):
+        for exc_cls in (EOFError, KeyboardInterrupt):
+            with self.subTest(exc_cls=exc_cls.__name__), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                orphan_dir = root / "PastaOrfaVazia"
+                orphan_dir.mkdir()
+
+                client = _FakeDriveZotero(collections_payload=[])
+                out = io.StringIO()
+                with mock.patch.object(zsync, "TARGET_FOLDER", temp_dir), \
+                        mock.patch.object(zsync, "_is_interactive_stdin", return_value=True), \
+                        mock.patch.object(zsync, "connect_zotero_client", return_value=client), \
+                        mock.patch.object(zsync, "collect_all_attachments", return_value=([], {}, {})), \
+                        mock.patch.object(zsync, "build_duplicate_groups", return_value=self._sample_groups()), \
+                        mock.patch.object(zsync, "extract_pdf_content_preview", side_effect=self._sample_preview), \
+                        mock.patch.object(zsync, "delete_attachment_keys") as delete_mock, \
+                        mock.patch.object(zsync.shutil, "rmtree") as rmtree_mock, \
+                        mock.patch("builtins.input", side_effect=exc_cls()), \
+                        contextlib.redirect_stdout(out):
+                    zsync.run_duplicate_cleanup_mode(execute=True)
+
+                delete_mock.assert_not_called()
+                rmtree_mock.assert_not_called()
+                self.assertTrue(orphan_dir.exists())
+                output = out.getvalue()
+                self.assertIn("Entrada interrompida", output)
+                self.assertIn("operação cancelada pelo usuário", output)
+                self.assertIn("remoção cancelada pelo usuário", output)
 
 
 if __name__ == "__main__":
