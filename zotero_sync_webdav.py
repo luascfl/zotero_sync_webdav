@@ -8426,6 +8426,306 @@ def reconcile_post_recognition_institutional_title(
     return True, restored_name
 
 
+def _fetch_zotero_items_by_keys(
+    zot: zotero.Zotero,
+    keys: Iterable[str],
+    *,
+    batch_size: int = WEB_CACHE_BATCH_SIZE,
+    log_prefix: str = "[DESKTOP]",
+    item_label: str = "item",
+) -> dict[str, dict]:
+    """Busca itens Zotero por chave em lotes via `zot.items(itemKey=...)` com fallback para `zot.item(key)`."""
+    unique_keys: list[str] = []
+    seen: set[str] = set()
+    for raw_key in keys:
+        key = str(raw_key or "").strip()
+        if key and key not in seen:
+            seen.add(key)
+            unique_keys.append(key)
+
+    if not unique_keys:
+        return {}
+
+    indexed: dict[str, dict] = {}
+    effective_batch = min(WEB_CACHE_BATCH_SIZE, max(1, int(batch_size)))
+    supports_batch_fetch = callable(getattr(zot, "items", None))
+
+    def _fetch_keys_individually(fallback_keys: list[str]) -> None:
+        for key in fallback_keys:
+            try:
+                item = zot.item(key)
+            except Exception as exc:
+                logging.warning("%s Falha ao consultar %s %s: %s", log_prefix, item_label, key, exc)
+                continue
+            if isinstance(item, dict):
+                indexed.update(build_item_by_key([item]))
+                if key not in indexed:
+                    indexed[key] = item
+
+    if not supports_batch_fetch:
+        _fetch_keys_individually(unique_keys)
+        return indexed
+
+    for chunk in _chunked(unique_keys, effective_batch):
+        try:
+            fetched = zot.items(itemKey=",".join(chunk))
+        except Exception as exc:
+            logging.warning(
+                "%s Falha ao consultar lote de %d %s(s): %s. Recorrendo à consulta individual.",
+                log_prefix,
+                len(chunk),
+                item_label,
+                exc,
+            )
+            _fetch_keys_individually(chunk)
+            continue
+        if isinstance(fetched, list):
+            indexed.update(build_item_by_key(fetched))
+
+    return indexed
+
+
+def _reconcile_post_recognition_titles_batch(
+    zot: zotero.Zotero,
+    recognized_entries: list[dict],
+) -> int:
+    """Reconcilia em lote títulos pós-reconhecimento, tags de revisão e renomeios de anexos."""
+    if not recognized_entries:
+        return 0
+
+    parent_items_by_key = _fetch_zotero_items_by_keys(
+        zot,
+        (entry["parent_key"] for entry in recognized_entries),
+        log_prefix="[DESKTOP]",
+        item_label="item pai",
+    )
+
+    bad_entries: list[dict] = []
+    seen_parent_keys: set[str] = set()
+    for entry in recognized_entries:
+        parent_key = entry["parent_key"]
+        if parent_key in seen_parent_keys:
+            continue
+        parent_item = parent_items_by_key.get(parent_key)
+        if parent_item is None:
+            continue
+        bad_reason = classify_bad_parent_title_reason(parent_item)
+        if not bad_reason:
+            continue
+        seen_parent_keys.add(parent_key)
+        original_filename = entry["original_filename"]
+        original_title = Path(canonical_duplicate_filename(os.path.basename(original_filename))).stem.strip()
+        parent_data = dict(parent_item.get('data', parent_item))
+        previous_title = str(parent_data.get('title') or '').strip()
+        replacement_title = (
+            original_title
+            if should_preserve_original_title_over_parent(parent_item, original_title)
+            else ""
+        )
+        bad_entries.append(
+            {
+                "attachment_key": entry["attachment_key"],
+                "parent_key": parent_key,
+                "original_filename": original_filename,
+                "original_title": original_title,
+                "parent_item": parent_item,
+                "bad_reason": bad_reason,
+                "previous_title": previous_title,
+                "replacement_title": replacement_title,
+            }
+        )
+
+    if not bad_entries:
+        return 0
+
+    attachment_items_by_key = _fetch_zotero_items_by_keys(
+        zot,
+        (entry["attachment_key"] for entry in bad_entries if entry["attachment_key"]),
+        log_prefix="[DESKTOP]",
+        item_label="anexo",
+    )
+
+    pending_parent_updates: list[dict] = []
+    review_warnings: list[dict] = []
+
+    for entry in bad_entries:
+        parent_key = entry["parent_key"]
+        parent_item = entry["parent_item"]
+        attachment_key = entry["attachment_key"]
+        attachment_item = attachment_items_by_key.get(attachment_key) if attachment_key else None
+        entry["attachment_item"] = attachment_item
+        replacement_title = entry["replacement_title"]
+
+        if not replacement_title and attachment_key and attachment_item is not None:
+            att_data = attachment_item.get('data', {})
+            if att_data.get('linkMode') == 'linked_file':
+                local_path = get_attachment_file_path(attachment_item)
+            else:
+                key_dir = resolve_local_storage_key_dir(attachment_key)
+                local_path = get_latest_pdf_path(key_dir) if key_dir else None
+            if local_path and os.path.exists(local_path):
+                rejected_titles = (
+                    parent_creator_names(parent_item)
+                    + ([entry["previous_title"]] if entry["previous_title"] else [])
+                    + ([entry["original_title"]] if entry["original_title"] else [])
+                )
+                candidate, _source = extract_title_candidate_from_pdf(
+                    local_path,
+                    rejected_titles=rejected_titles,
+                    allow_pdf_metadata=(entry["bad_reason"] != "section_heading"),
+                )
+                if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
+                    replacement_title = candidate
+
+        if replacement_title:
+            parent_data = dict(parent_item.get('data', parent_item))
+            parent_data['title'] = replacement_title
+            clear_creators = has_only_garbage_scraped_creators(parent_item)
+            if clear_creators:
+                parent_data['creators'] = []
+            pending_parent_updates.append(
+                {
+                    "key": parent_key,
+                    "payload": parent_data,
+                    "action": "repair",
+                    "entry": entry,
+                    "replacement_title": replacement_title,
+                    "clear_creators": clear_creators,
+                }
+            )
+        else:
+            review_warnings.append(entry)
+            if not _item_has_tag(parent_item, REVIEW_TITLE_TAG):
+                parent_data = dict(parent_item.get('data', parent_item))
+                tags = list(parent_data.get('tags') or [])
+                tags.append({"tag": REVIEW_TITLE_TAG})
+                parent_data['tags'] = tags
+                pending_parent_updates.append(
+                    {
+                        "key": parent_key,
+                        "payload": parent_data,
+                        "action": "tag",
+                        "entry": entry,
+                    }
+                )
+
+    def _rebuild_parent_on_conflict(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
+        fresh_data = dict(fresh_item.get("data") or fresh_item)
+        if fresh_data.get("deleted"):
+            return False
+        if batch_entry["action"] == "repair":
+            want_clear = bool(
+                batch_entry["clear_creators"]
+                and has_only_garbage_scraped_creators(fresh_item)
+            )
+            if fresh_data.get("title") == batch_entry["replacement_title"] and not want_clear:
+                return None
+            fresh_data["title"] = batch_entry["replacement_title"]
+            if want_clear:
+                fresh_data["creators"] = []
+            return fresh_data
+        fresh_tags = list(fresh_data.get("tags") or [])
+        if any(isinstance(t, dict) and t.get("tag") == REVIEW_TITLE_TAG for t in fresh_tags):
+            return None
+        fresh_tags.append({"tag": REVIEW_TITLE_TAG})
+        fresh_data["tags"] = fresh_tags
+        return fresh_data
+
+    batch_result = (
+        update_zotero_items_batch(
+            zot,
+            pending_parent_updates,
+            rebuild_on_conflict=_rebuild_parent_on_conflict,
+        )
+        if pending_parent_updates
+        else {"confirmed": {}, "failed": {}}
+    )
+
+    confirmed_repairs: list[tuple[dict, str]] = []
+    rename_candidates: list[dict] = []
+    confirmed_tagged: list[dict] = []
+
+    for item_entry in pending_parent_updates:
+        parent_key = item_entry["key"]
+        entry = item_entry["entry"]
+        parent_item = entry["parent_item"]
+        confirmed_info = batch_result["confirmed"].get(parent_key)
+
+        if item_entry["action"] == "repair":
+            if confirmed_info is None:
+                exc = batch_result["failed"].get(parent_key)
+                logging.warning("[DESKTOP] Falha ao restaurar título original de %s: %s", parent_key, exc)
+                continue
+            updated_data = dict(confirmed_info["data"])
+            if confirmed_info["version"] is not None:
+                updated_data["version"] = confirmed_info["version"]
+                if "version" in parent_item:
+                    parent_item["version"] = confirmed_info["version"]
+            parent_item["data"] = updated_data
+            restored_name = canonical_parent_pdf_filename(parent_item) or os.path.basename(entry["original_filename"])
+            attachment_key = entry["attachment_key"]
+            attachment_item = entry["attachment_item"]
+            if attachment_key and attachment_item is not None:
+                current_att_name = os.path.basename(get_filename_from_item(attachment_item) or '')
+                if current_att_name != restored_name:
+                    rename_candidates.append(
+                        {
+                            "key": attachment_key,
+                            "item": attachment_item,
+                            "desired_name": restored_name,
+                        }
+                    )
+            confirmed_repairs.append((entry, item_entry["replacement_title"]))
+        else:
+            if confirmed_info is None:
+                exc = batch_result["failed"].get(parent_key)
+                logging.warning(
+                    "[TITULO-REVISAO] Falha ao aplicar tag '%s' em %s: %s",
+                    REVIEW_TITLE_TAG,
+                    parent_key,
+                    exc,
+                )
+                continue
+            updated_data = dict(confirmed_info["data"])
+            if confirmed_info["version"] is not None:
+                updated_data["version"] = confirmed_info["version"]
+                if "version" in parent_item:
+                    parent_item["version"] = confirmed_info["version"]
+            parent_item["data"] = updated_data
+            confirmed_tagged.append(entry)
+
+    if rename_candidates:
+        _flush_attachment_filename_renames_batch(zot, rename_candidates)
+
+    for entry, replacement_title in confirmed_repairs:
+        logging.info(
+            "[DESKTOP] Título original restaurado em %s após reconhecimento inválido ('%s' -> '%s').",
+            entry["parent_key"],
+            entry["previous_title"],
+            replacement_title,
+        )
+
+    if confirmed_tagged:
+        state = load_title_review_state()
+        for entry in confirmed_tagged:
+            parent_key = entry["parent_key"]
+            state["tagged"][parent_key] = normalize_title_for_header_check(entry["previous_title"])
+            state["dismissed"].pop(parent_key, None)
+        save_title_review_state(state)
+
+    for entry in review_warnings:
+        logging.warning(
+            "[TITULO-REVISAO] Reconhecimento deixou título inválido em %s (%s): '%s'. "
+            "Defina o título real pelo contexto (tag '%s').",
+            entry["parent_key"],
+            entry["bad_reason"],
+            entry["previous_title"],
+            REVIEW_TITLE_TAG,
+        )
+
+    return len(confirmed_repairs)
+
+
 def recognize_standalone_pdf_attachments(
     attachments: list[dict],
     stats: dict,
@@ -8469,6 +8769,7 @@ def recognize_standalone_pdf_attachments(
 
     restored_count = 0
     if zot is not None:
+        recognized_entries: list[dict] = []
         for created in payload.get("createdParents") or []:
             if not isinstance(created, dict) or created.get("source") != "recognized":
                 continue
@@ -8477,15 +8778,16 @@ def recognize_standalone_pdf_attachments(
             par_title = str(created.get("parentTitle") or "").strip()
             orig_name = original_name_by_key.get(att_key, "")
             if att_key and par_key and orig_name:
-                restored, _ = reconcile_post_recognition_institutional_title(
-                    zot,
-                    att_key,
-                    par_key,
-                    orig_name,
-                    par_title,
+                recognized_entries.append(
+                    {
+                        "attachment_key": att_key,
+                        "parent_key": par_key,
+                        "original_filename": orig_name,
+                        "recognized_parent_title": par_title,
+                    }
                 )
-                if restored:
-                    restored_count += 1
+        if recognized_entries:
+            restored_count = _reconcile_post_recognition_titles_batch(zot, recognized_entries)
 
     processed = int(payload.get("processed", 0) or 0)
     skipped = int(payload.get("skipped", 0) or 0)
