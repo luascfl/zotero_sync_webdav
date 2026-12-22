@@ -1194,7 +1194,7 @@ class RunSyncModeDriveScanInvalidationTests(unittest.TestCase):
         for idx in range(num_pdfs):
             key = f"ATT{idx:04d}"
             filename = f"Aligned_{idx:04d}.pdf"
-            content = f"%PDF-1.4 aligned {idx}".encode("utf-8")
+            content = f"%PDF-1.4 aligned {idx}".encode()
             drive_pdf = self.write(self.drive_root, filename, content)
             local_pdf = self.write(self.local_root, f"{key}/{filename}", content)
             drive_paths.add(os.path.abspath(drive_pdf))

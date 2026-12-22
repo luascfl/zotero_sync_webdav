@@ -374,7 +374,7 @@ class AttachmentRenameApiCallTests(unittest.TestCase):
             os.makedirs(att_dir)
             old_name = f"Cópia de Paper {idx:02d}.pdf"
             with open(os.path.join(att_dir, old_name), "wb") as fh:
-                fh.write(f"%PDF-1.4 {idx}".encode("utf-8"))
+                fh.write(f"%PDF-1.4 {idx}".encode())
             attachments.append(make_attachment(key, old_name, version=1))
 
         zot = CountingZotero(attachments)
@@ -413,7 +413,7 @@ class AttachmentRenameApiCallTests(unittest.TestCase):
             else:
                 disk_name = f"Study {idx:02d} - Silva 2024.pdf"
             with open(os.path.join(att_dir, disk_name), "wb") as fh:
-                fh.write(f"%PDF-1.4 {idx}".encode("utf-8"))
+                fh.write(f"%PDF-1.4 {idx}".encode())
             attachments.append(make_attachment(key, old_name, parent=pkey, version=1))
 
         zot = CountingZotero(attachments)
@@ -444,7 +444,7 @@ class AttachmentRenameApiCallTests(unittest.TestCase):
             os.makedirs(att_dir)
             zotero_copy_name = f"Cópia de Article {idx:02d}.pdf"
             drive_clean_name = f"Article {idx:02d}.pdf"
-            content = f"%PDF-1.4 unique-content-{idx:03d}".encode("utf-8")
+            content = f"%PDF-1.4 unique-content-{idx:03d}".encode()
 
             local_path = os.path.join(att_dir, zotero_copy_name)
             drive_path = os.path.join(drive_dir, drive_clean_name)

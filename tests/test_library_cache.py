@@ -304,6 +304,71 @@ class DerivedListsTests(LibraryCacheTestCase):
         keys = [item["key"] for item in self.build().bibliographic_items()]
         self.assertEqual(keys, ["NEW", "OLD"])
 
+    def test_bibliographic_items_by_keys_filters_types_untitled_missing_and_isolates_copies(self):
+        cache = self.build()
+        cache.items["TOP_NOTE"] = make_item("TOP_NOTE", item_type="note", title="standalone note")
+        cache.items["TOP_ANNOT"] = make_item("TOP_ANNOT", item_type="annotation", title="standalone annotation")
+        cache.items["CHILD_BIB"] = make_item("CHILD_BIB", item_type="journalArticle", title="child article", parent="NEW")
+
+        # Default include_untitled=False skips UNTITLED and non-bibliographic / missing / empty keys
+        titled_only = cache.bibliographic_items_by_keys(
+            ["OLD", "UNTITLED", "ATT_NEW", "NOTE", "TOP_NOTE", "TOP_ANNOT", "CHILD_BIB", "MISSING", "", None]
+        )
+        self.assertEqual(set(titled_only), {"OLD"})
+
+        # include_untitled=True includes UNTITLED while still excluding attachments, notes, annotations, and children
+        with_untitled = cache.bibliographic_items_by_keys(
+            ["OLD", "UNTITLED", "UNTITLED", "ATT_NEW", "NOTE", "TOP_NOTE", "TOP_ANNOT", "CHILD_BIB", "MISSING", "", None],
+            read_only=False,
+            include_untitled=True,
+        )
+        self.assertEqual(set(with_untitled), {"OLD", "UNTITLED"})
+
+        # Copy isolation when read_only=False
+        with_untitled["UNTITLED"]["data"]["title"] = "repaired title"
+        with_untitled["UNTITLED"]["version"] = 999
+        self.assertEqual(cache.items["UNTITLED"]["data"]["title"], "")
+        self.assertEqual(cache.items["UNTITLED"]["version"], 1)
+
+        # Direct reference when read_only=True
+        ro = cache.bibliographic_items_by_keys(["UNTITLED"], read_only=True, include_untitled=True)
+        self.assertIs(ro["UNTITLED"], cache.items["UNTITLED"])
+
+    def test_bibliographic_items_by_keys_skips_sorting_and_deepcopies_only_matched_unique_keys(self):
+        items = [
+            make_item(f"BIB{i:04d}", title=f"article {i}", date_added="2025-01-01T00:00:00Z")
+            for i in range(50)
+        ]
+        items.append(make_item("UNTITLED_1", title="", date_added="2025-01-02T00:00:00Z"))
+        items.append(make_item("UNTITLED_2", title="", date_added="2025-01-03T00:00:00Z"))
+        items.append(make_item("ATT_1", item_type="attachment", title="doc.pdf", parent="UNTITLED_1"))
+        cache = self.cache(FakeLibrary(items))
+        cache.refresh()
+
+        with patch.object(zsync.ZoteroLibraryCache, "_sort_items", wraps=zsync.ZoteroLibraryCache._sort_items) as sort_spy, \
+                patch.object(zsync.copy, "deepcopy", wraps=zsync.copy.deepcopy) as deepcopy_spy:
+            found = cache.bibliographic_items_by_keys(
+                ["UNTITLED_1", "UNTITLED_1", "UNTITLED_2", "ATT_1", "MISSING", ""],
+                read_only=False,
+                include_untitled=True,
+            )
+
+        self.assertEqual(set(found), {"UNTITLED_1", "UNTITLED_2"})
+        sort_spy.assert_not_called()
+        self.assertEqual(deepcopy_spy.call_count, 2)
+
+        with patch.object(zsync.ZoteroLibraryCache, "_sort_items", wraps=zsync.ZoteroLibraryCache._sort_items) as sort_spy, \
+                patch.object(zsync.copy, "deepcopy", wraps=zsync.copy.deepcopy) as deepcopy_spy:
+            found_ro = cache.bibliographic_items_by_keys(
+                ["UNTITLED_1", "UNTITLED_2"],
+                read_only=True,
+                include_untitled=True,
+            )
+
+        self.assertEqual(set(found_ro), {"UNTITLED_1", "UNTITLED_2"})
+        sort_spy.assert_not_called()
+        deepcopy_spy.assert_not_called()
+
     def test_attachments_are_newest_first_and_annotations_are_never_stored(self):
         cache = self.build()
         self.assertEqual([item["key"] for item in cache.attachments()], ["ATT_NEW", "ATT_OLD"])
@@ -1330,6 +1395,59 @@ class BibliographicParentIndexCacheTests(LibraryCacheTestCase):
         # build_bibliographic_parent_index runs once before cleanup, and zero times after cleanup
         # even though cleanup mutated the library and triggered a cache refresh before stale-tag clearing.
         self.assertEqual(events, ["build_parent_index", "cleanup"])
+
+    def test_cache_has_snapshot_prefers_method_and_falls_back_to_loaded_flag(self):
+        class WithMethod:
+            def __init__(self, ready: bool):
+                self._ready = ready
+                self._loaded = not ready
+
+            def has_snapshot(self) -> bool:
+                return self._ready
+
+        class LegacyMock:
+            def __init__(self, loaded: bool):
+                self._loaded = loaded
+
+        class BareMock:
+            pass
+
+        self.assertTrue(zsync._cache_has_snapshot(WithMethod(True)))
+        self.assertFalse(zsync._cache_has_snapshot(WithMethod(False)))
+        self.assertTrue(zsync._cache_has_snapshot(LegacyMock(True)))
+        self.assertFalse(zsync._cache_has_snapshot(LegacyMock(False)))
+        self.assertFalse(zsync._cache_has_snapshot(BareMock()))
+
+    def test_get_loaded_library_cache_refreshes_cold_and_skips_warm_when_refresh_false(self):
+        library = FakeLibrary([
+            make_item("A", title="Long Enough Bibliographic Title For Cache Helper", version=10),
+        ])
+        cold_cache = self.cache(library)
+
+        with patch.object(zsync, "get_library_cache", return_value=cold_cache):
+            first = zsync._get_loaded_library_cache(library, refresh=False)
+            self.assertIs(first, cold_cache)
+            self.assertEqual(library.calls.count("version"), 1)
+
+            second = zsync._get_loaded_library_cache(library, refresh=False)
+            self.assertIs(second, cold_cache)
+            self.assertEqual(library.calls.count("version"), 1)
+
+            third = zsync._get_loaded_library_cache(library, refresh=True)
+            self.assertIs(third, cold_cache)
+            self.assertEqual(library.calls.count("version"), 2)
+
+    def test_resolve_bibliographic_parent_index_never_refreshes_cold_cache(self):
+        items = [make_item("A", title="Long Enough Bibliographic Title For Non Refresh", version=10)]
+        library = FakeLibrary(items)
+        cold_cache = self.cache(library)
+        stats = {"library_fetch_mode": "full"}
+
+        with patch.object(zsync, "get_library_cache", return_value=cold_cache), \
+                patch.object(cold_cache, "refresh", side_effect=AssertionError("refresh must not be called")):
+            resolved = zsync._resolve_bibliographic_parent_index(library, stats, items)
+
+        self.assertEqual([entry["key"] for entry in resolved], ["A"])
 
 
 if __name__ == "__main__":
