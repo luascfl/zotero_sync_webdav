@@ -156,7 +156,7 @@ class BootstrapTests(unittest.TestCase):
 
             self._last_getpass_mock.assert_called_once()
             self.assertNotIn("super-secret-api-key", output)
-            self.assertIn("Tudo configurado!", output)
+            self.assertIn("All set!", output)
 
             env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
             self.assertTrue(env_file.is_file())
@@ -192,8 +192,8 @@ class BootstrapTests(unittest.TestCase):
                 watcher_post_install="enabled",
             )
 
-            self.assertIn("Há itens pendentes acima", output)
-            self.assertNotIn("Tudo configurado!", output)
+            self.assertIn("There are pending items above", output)
+            self.assertNotIn("All set!", output)
 
     def test_bootstrap_summary_fails_when_watcher_remains_disabled(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -211,8 +211,8 @@ class BootstrapTests(unittest.TestCase):
                 watcher_post_install="disabled",
             )
 
-            self.assertIn("Há itens pendentes acima", output)
-            self.assertNotIn("Tudo configurado!", output)
+            self.assertIn("There are pending items above", output)
+            self.assertNotIn("All set!", output)
 
     def test_bootstrap_rejects_empty_library_id(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -228,8 +228,8 @@ class BootstrapTests(unittest.TestCase):
                 api_key="secret-key",
             )
 
-            self.assertIn("ZOTERO_LIBRARY_ID é obrigatório", output)
-            self.assertIn("Há itens pendentes acima", output)
+            self.assertIn("ZOTERO_LIBRARY_ID is required", output)
+            self.assertIn("There are pending items above", output)
             self.assertFalse(
                 (fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env").exists()
             )
@@ -257,8 +257,8 @@ class BootstrapTests(unittest.TestCase):
 
             self.assertEqual(self._last_rc, 1)
             self.assertNotIn(bad_key, output)
-            self.assertIn("Falha na validação das credenciais", output)
-            self.assertIn("Há itens pendentes acima", output)
+            self.assertIn("Credential validation failed", output)
+            self.assertIn("There are pending items above", output)
             self.assertFalse(
                 (fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env").exists()
             )
@@ -293,7 +293,7 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(self._last_getpass_mock.call_count, 2)
             self.assertNotIn("bad-secret-key", output)
             self.assertNotIn("good-secret-key", output)
-            self.assertIn("Tudo configurado!", output)
+            self.assertIn("All set!", output)
 
             env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
             self.assertTrue(env_file.is_file())
@@ -337,7 +337,7 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(self._last_rc, 0)
             self.assertNotIn("old-broken-key", output)
             self.assertNotIn("repaired-valid-key", output)
-            self.assertIn("Tudo configurado!", output)
+            self.assertIn("All set!", output)
             env_text = env_file.read_text(encoding="utf-8")
             self.assertIn("ZOTERO_LIBRARY_ID=222222", env_text)
             self.assertIn("ZOTERO_API_KEY=repaired-valid-key", env_text)
@@ -370,7 +370,7 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(self._last_rc, 1)
             self.assertEqual(env_file.read_text(encoding="utf-8"), original_content)
             self.assertIn(str(env_file), output)
-            self.assertIn("Há itens pendentes acima", output)
+            self.assertIn("There are pending items above", output)
 
     def test_bootstrap_non_interactive_broken_config_does_not_prompt_and_returns_1(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -399,7 +399,7 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(self._last_rc, 1)
             self._last_input_mock.assert_not_called()
             self.assertIn(str(env_file), output)
-            self.assertIn("Há itens pendentes acima", output)
+            self.assertIn("There are pending items above", output)
 
     def test_bootstrap_uses_group_library_type_and_custom_target_folder_from_project_env(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -430,8 +430,8 @@ class BootstrapTests(unittest.TestCase):
             self._last_zotero_cls_mock.assert_called_once_with(
                 "777888", "group", "group-secret-key"
             )
-            self.assertIn(f"✔ Pasta do drive: {custom_sync_dir}", output)
-            self.assertIn("Tudo configurado!", output)
+            self.assertIn(f"✔ Drive folder: {custom_sync_dir}", output)
+            self.assertIn("All set!", output)
 
             # Step 6 handoff via setup-autostart should have written zotero_sync.env preserving group type
             config_env = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
@@ -551,7 +551,7 @@ class BootstrapTests(unittest.TestCase):
 
             self.assertEqual(self._last_rc, 1)
             self.assertNotIn("interrupted-secret-key", output)
-            self.assertIn("Entrada interrompida", output)
+            self.assertIn("Input interrupted", output)
             self.assertFalse(
                 (fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env").exists()
             )
@@ -644,16 +644,16 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 1)
             self.assertNotIn("ModuleNotFoundError", proc.stderr)
             self.assertNotIn("ModuleNotFoundError", proc.stdout)
-            self.assertIn("1/6  Dependências do sistema", proc.stdout)
-            self.assertIn("2/6  Dependências Python", proc.stdout)
-            self.assertIn("✗ pyzotero: NÃO INSTALADO", proc.stdout)
-            self.assertIn("✗ python-dotenv: NÃO INSTALADO", proc.stdout)
-            self.assertIn("✗ tqdm: NÃO INSTALADO", proc.stdout)
+            self.assertIn("1/6  System dependencies", proc.stdout)
+            self.assertIn("2/6  Python dependencies", proc.stdout)
+            self.assertIn("✗ pyzotero: NOT INSTALLED", proc.stdout)
+            self.assertIn("✗ python-dotenv: NOT INSTALLED", proc.stdout)
+            self.assertIn("✗ tqdm: NOT INSTALLED", proc.stdout)
             self.assertIn("pip install pyzotero python-dotenv tqdm", proc.stdout)
-            self.assertIn("5/6  Conexão com Zotero API", proc.stdout)
-            self.assertIn("Pulando (dependências ou .env ausentes)", proc.stdout)
-            self.assertIn("Há itens pendentes acima", proc.stdout)
-            self.assertNotIn("Tudo configurado!", proc.stdout)
+            self.assertIn("5/6  Zotero API connection", proc.stdout)
+            self.assertIn("Skipping (missing dependencies or .env)", proc.stdout)
+            self.assertIn("There are pending items above", proc.stdout)
+            self.assertNotIn("All set!", proc.stdout)
 
     def test_bootstrap_reports_missing_tqdm_and_exits_1(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -671,10 +671,10 @@ class BootstrapTests(unittest.TestCase):
             )
 
             self.assertEqual(self._last_rc, 1)
-            self.assertIn("✗ tqdm: NÃO INSTALADO", output)
+            self.assertIn("✗ tqdm: NOT INSTALLED", output)
             self.assertIn("pip install tqdm", output)
-            self.assertIn("Há itens pendentes acima", output)
-            self.assertNotIn("Tudo configurado!", output)
+            self.assertIn("There are pending items above", output)
+            self.assertNotIn("All set!", output)
             self.assertFalse(self._last_autostart_installed)
 
     def test_bootstrap_fails_when_rclone_service_is_inactive(self):
@@ -693,9 +693,9 @@ class BootstrapTests(unittest.TestCase):
             )
 
             self.assertEqual(self._last_rc, 1)
-            self.assertIn("✗ rclone-google-drive.service: não encontrado ou inativo", output)
-            self.assertIn("Há itens pendentes acima", output)
-            self.assertNotIn("Tudo configurado!", output)
+            self.assertIn("✗ rclone-google-drive.service: not found or inactive", output)
+            self.assertIn("There are pending items above", output)
+            self.assertNotIn("All set!", output)
             self.assertFalse(self._last_autostart_installed)
 
     def test_bootstrap_fails_when_target_folder_is_missing_and_skips_autostart(self):
@@ -714,10 +714,10 @@ class BootstrapTests(unittest.TestCase):
             )
 
             self.assertEqual(self._last_rc, 1)
-            self.assertIn("✗ Pasta do drive não encontrada:", output)
+            self.assertIn("✗ Drive folder not found:", output)
             self.assertIn("ExecStartPre", output)
-            self.assertIn("Há itens pendentes acima", output)
-            self.assertNotIn("Tudo configurado!", output)
+            self.assertIn("There are pending items above", output)
+            self.assertNotIn("All set!", output)
             self.assertFalse(self._last_autostart_installed)
 
     def test_bootstrap_fails_when_target_folder_is_unreadable(self):
@@ -745,9 +745,9 @@ class BootstrapTests(unittest.TestCase):
                 )
 
             self.assertEqual(self._last_rc, 1)
-            self.assertIn("sem permissão de leitura", output)
-            self.assertIn("Há itens pendentes acima", output)
-            self.assertNotIn("Tudo configurado!", output)
+            self.assertIn("is not readable", output)
+            self.assertIn("There are pending items above", output)
+            self.assertNotIn("All set!", output)
             self.assertFalse(self._last_autostart_installed)
 
     def test_bootstrap_rechecks_custom_target_folder_entered_in_step4_and_succeeds(self):
@@ -767,8 +767,8 @@ class BootstrapTests(unittest.TestCase):
             )
 
             self.assertEqual(self._last_rc, 0)
-            self.assertIn(f"✔ Pasta do drive: {custom_dir}", output)
-            self.assertIn("Tudo configurado!", output)
+            self.assertIn(f"✔ Drive folder: {custom_dir}", output)
+            self.assertIn("All set!", output)
             self.assertTrue(self._last_autostart_installed)
 
     def test_bootstrap_rechecks_missing_custom_target_folder_entered_in_step4_and_fails(self):
@@ -788,9 +788,9 @@ class BootstrapTests(unittest.TestCase):
             )
 
             self.assertEqual(self._last_rc, 1)
-            self.assertIn(f"✗ Pasta do drive não encontrada: {missing_custom}", output)
-            self.assertIn("Há itens pendentes acima", output)
-            self.assertNotIn("Tudo configurado!", output)
+            self.assertIn(f"✗ Drive folder not found: {missing_custom}", output)
+            self.assertIn("There are pending items above", output)
+            self.assertNotIn("All set!", output)
             self.assertFalse(self._last_autostart_installed)
 
     def test_missing_pyzotero_at_runtime_prints_actionable_error_without_traceback(self):

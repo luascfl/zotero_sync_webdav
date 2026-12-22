@@ -327,7 +327,7 @@ class PluginPingAndErrorCatalogTests(unittest.TestCase):
                 rc = zsync.main(["plugin-ping"])
         self.assertEqual(rc, 1)
         output = out.getvalue()
-        self.assertIn("Não foi possível conectar", output)
+        self.assertIn("Could not connect", output)
         self.assertNotIn(secret_token, output)
 
     def test_error_catalog_zsw_desk_001_references_plugin_ping(self):

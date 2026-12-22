@@ -1,122 +1,132 @@
 # zotero_sync_webdav
 
-Automação em Python que mantém alinhados três lugares: a biblioteca do Zotero, os arquivos dos anexos e uma pasta de PDFs no Google Drive que também funciona como vault do Obsidian.
+Python automation that keeps three locations aligned: your Zotero library, attachment files, and a Google Drive PDF folder that also serves as an Obsidian vault.
 
-## Arquitetura
+## Architecture
 
-Há dois canais de arquivos com papéis diferentes. A separação existe de propósito: ela mantém a leitura dos PDFs rápida.
+There are two file channels with distinct roles. This separation is intentional: it keeps PDF reading fast.
 
 ```mermaid
 flowchart LR
-  Z["Zotero Desktop<br/>~/Zotero (dados e storage/)"]
+  Z["Zotero Desktop<br/>~/Zotero (data and storage/)"]
   K["Koofr WebDAV<br/>/dav/Koofr/zotero"]
   G["Google Drive<br/>zoterodb"]
   O["Obsidian<br/>vault = zoterodb"]
   S["zotero_sync_webdav.py"]
-  Z -- "sincronização de arquivos do Zotero" --> K
-  S -- "API do Zotero" --> Z
+  Z -- "Zotero file sync" --> K
+  S -- "Zotero API" --> Z
   S -- "rclone mount" --> G
   O --- G
-  S -- "cópia local de leitura" --> Z
+  S -- "local reading copy" --> Z
 ```
 
-| Canal | Quem usa | Papel |
+| Channel | Used by | Role |
 |---|---|---|
-| Koofr WebDAV (`/dav/Koofr/zotero`) | O próprio Zotero, de forma nativa | Entrega o PDF inteiro ao Zotero, sem streaming. É o que deixa a abertura rápida. |
-| Google Drive (`zoterodb`) | O script e o Obsidian | Organização por pastas e coleções, notas em Markdown e backup. |
+| Koofr WebDAV (`/dav/Koofr/zotero`) | Zotero itself, natively | Delivers the complete PDF to Zotero without streaming, keeping file opening fast. |
+| Google Drive (`zoterodb`) | This script and Obsidian | Folder/collection organization, Markdown notes, and backup. |
 
-O Zotero não lê o Drive. Quem faz a ponte entre os dois é o script, que lê e grava o `zoterodb` pelo mount do rclone (`~/Google Drive`) e fala com o Zotero pela API e pelo diretório de dados local.
+Zotero does not read Google Drive directly. This script bridges the two by reading and writing `zoterodb` through the rclone mount (`~/Google Drive`) and communicating with Zotero via its API and local data directory.
 
-### O que cada parte guarda
+### What each location stores
 
-- **`~/Zotero`** é o diretório de dados do Zotero Desktop. Em `storage/` ficam as cópias locais dos anexos, uma pasta por anexo. É isso que torna a leitura local e rápida, e também a âncora que o sync usa para comparar conteúdo por hash.
-- **Koofr** guarda os anexos no formato do Zotero: um `CHAVE.zip` com o PDF e um `CHAVE.prop` com data e hash.
-- **`zoterodb`** guarda os PDFs em pastas que espelham as coleções do Zotero, mais as notas `.md` do Obsidian.
+- **`~/Zotero`** is the Zotero Desktop data directory. `storage/` holds local attachment copies (one folder per attachment), enabling fast local reading and providing the hash anchor used by sync.
+- **Koofr** stores attachments in Zotero's WebDAV format: a `KEY.zip` archive containing the PDF and a `KEY.prop` file with timestamp and hash.
+- **`zoterodb`** stores PDFs in folders mirroring Zotero collections, alongside Obsidian `.md` notes.
 
-## Vault unificado
+## Unified vault
 
-A pasta `zoterodb` é ao mesmo tempo o destino físico dos PDFs e o vault do Obsidian. O script trata só arquivos `.pdf` e ignora Markdown e a pasta `.obsidian`.
+The `zoterodb` folder is simultaneously the physical PDF destination and the Obsidian vault. The script only manages `.pdf` files and ignores Markdown files and the `.obsidian` directory.
 
-## Sincronização bidirecional entre pastas e coleções
+## Bidirectional folder and collection sync
 
-A identidade de uma coleção é a chave dela no Zotero. O arquivo `.zotero_folders.json`, na raiz do vault, guarda o caminho de cada chave na última execução limpa. Comparando essa memória com o Zotero e com o Drive, cada mudança vira a operação equivalente do outro lado.
+Each collection is identified by its Zotero key. `.zotero_folders.json` at the vault root records each key's path from the last clean run. Comparing that ledger against Zotero and Drive translates each change into the equivalent operation on the other side.
 
-| Mudança desde a última execução | O que o sync faz |
+| Change since last run | What sync does |
 |---|---|
-| Coleção renomeada ou movida no Zotero | Renomeia a pasta do Drive de uma vez e reaproveita o cache de hash |
-| Pasta renomeada no Drive ou no Obsidian | Renomeia a coleção no lugar, mantendo itens e subcoleções |
-| Coleção apagada no Zotero | Remove só a pasta vazia, nunca PDFs |
-| Pasta apagada no Drive | Apaga só coleção vazia e sem subcoleções |
+| Collection renamed or moved in Zotero | Renames the Drive folder in one step and reuses the hash cache |
+| Folder renamed in Drive or Obsidian | Renames the Zotero collection in place, keeping items and subcollections |
+| Collection deleted in Zotero | Removes only empty folders, never PDFs |
+| Folder deleted in Drive | Deletes only empty collections with no subcollections |
 
-Salvaguardas: se nenhuma pasta do registro existe, o sync assume drive desmontado e não age; um registro com mais de 14 dias só é renovado; no máximo 10 coleções são apagadas por execução; toda ação fica em `~/.cache/zotero_sync_webdav/duplicate_actions.jsonl`. Com `ZOTERO_FOLDER_SYNC_DRY_RUN=1` o plano só é registrado.
+Safeguards: if no recorded folder exists, sync assumes Drive is unmounted and takes no action; ledgers older than 14 days are only refreshed; at most 10 collections are deleted per run; every action is logged to `~/.cache/zotero_sync_webdav/duplicate_actions.jsonl`. Set `ZOTERO_FOLDER_SYNC_DRY_RUN=1` to log the plan without applying changes.
 
-## Segurança dos dados
+## Data safety
 
-Duplicatas e arquivos removidos nunca são apagados de imediato. O arquivo vai para uma quarentena local com verificação de hash e expira depois de 30 dias. Itens do Zotero vão para a lixeira do próprio Zotero, que é recuperável pela interface.
+Duplicates and removed files are never deleted immediately. Files move to a local hash-verified quarantine and expire after 30 days. Zotero items go to Zotero's built-in trash, where they can be restored from the UI.
 
-## Uso
+## Usage
 
 ```bash
-python3 zotero_sync_webdav.py                      # sincronização principal
-python3 zotero_sync_webdav.py diagnostico          # diagnóstico
-python3 zotero_sync_webdav.py duplicatas-relatorio # relatório de duplicatas, só leitura
-python3 zotero_sync_webdav.py remove-duplicatas    # simulação; --apply move para a lixeira
-python3 zotero_sync_webdav.py setup-autostart      # launcher, timer e watcher systemd
+python3 zotero_sync_webdav.py                      # main synchronization
+python3 zotero_sync_webdav.py diagnose             # diagnostics (alias: diagnostico)
+python3 zotero_sync_webdav.py duplicates-report    # read-only duplicate report (alias: duplicatas-relatorio)
+python3 zotero_sync_webdav.py remove-duplicates    # dry-run; --apply moves to trash (alias: remove-duplicatas)
+python3 zotero_sync_webdav.py repair-titles        # repair institutional titles (alias: reparar-titulos)
+python3 zotero_sync_webdav.py setup-autostart      # systemd launcher, timer, and watcher
 ZOTERO_FOLDER_SYNC_DRY_RUN=1 python3 zotero_sync_webdav.py sync
 ```
 
-A configuração fica em `~/.config/zotero_sync_webdav/zotero_sync.env`: `ZOTERO_LIBRARY_ID`, `ZOTERO_LIBRARY_TYPE`, `ZOTERO_API_KEY` e `ZOTERO_SYNC_TARGET_FOLDER`. Nunca commite esse arquivo.
+Configuration lives in `~/.config/zotero_sync_webdav/zotero_sync.env`: `ZOTERO_LIBRARY_ID`, `ZOTERO_LIBRARY_TYPE`, `ZOTERO_API_KEY`, and `ZOTERO_SYNC_TARGET_FOLDER`. Never commit this file.
 
-## Log, códigos de erro e depuração
+### Language (English default / Portuguese toggle)
 
-Cada falha ou pendência relevante tem um código estável no formato `ZSW-ÁREA-NNN`, definido em `ERROR_CATALOG` no código. Três gravidades:
+CLI output, help text, desktop notifications, and the Zotero Desktop status window default to **English (`en`)** and support **Portuguese (`pt` / `pt-BR`)**:
 
-| Gravidade | Significa | Conta como erro |
+- **CLI flag** (highest precedence): pass `--lang en`, `--lang pt`, or `--lang pt-BR` (case-insensitive) to `zotero_sync_webdav.py` or `zotero_storage_quota_audit.py`.
+- **Environment variable**: set `ZOTERO_LANG=pt` or `ZOTERO_LANG=pt-BR` (defaults to `en`).
+- **Zotero Desktop plugin**: click the language toggle button (`PT-BR` / `EN`) in the **Zotero Sync Status** window; the preference is saved in `Zotero.Prefs` under `extensions.zotero-sync-recognizer.language`.
+- **Backward-compatible Portuguese aliases**: `diagnostico`, `remove-duplicatas`, `duplicatas-relatorio`, `biblioteca-relatorio`, `explicar`, `eventos` (with `--codigo`, `--dias`, `--limite`, `--run ultimo`), and `reparar-titulos` continue to work alongside the canonical English commands.
+
+## Logs, error codes, and debugging
+
+Every relevant failure or pending item has a stable code in the `ZSW-AREA-NNN` format, defined in `ERROR_CATALOG`. Three severity levels:
+
+| Severity | Meaning | Counts as error |
 |---|---|---|
-| `error` | Falha que torna o run ruim | Sim, entra em `Erros` e muda o código de saída |
-| `pending` | Algo ficou sem fazer e será tentado de novo | Não, mas aparece como `Pendências` na notificação e no painel |
-| `warning` | Situação esperada ou informativa | Não |
+| `error` | Failure that marks the run as failed | Yes — increments `Errors` and sets a non-zero exit code |
+| `pending` | Deferred work that will be retried | No — appears under `Pending` in notifications and the status panel |
+| `warning` | Expected or informational condition | No |
 
-Todo evento vai para o log legível do dia (`~/.cache/zotero_sync_webdav/logs/zotero_sync_today.log`, com o `run_id` de 8 caracteres em cada linha) e para um arquivo estruturado, `events-AAAA-MM-DD.jsonl`, na mesma pasta. O relatório final do sync traz um bloco com os códigos do run.
+Every event is written to the human-readable daily log (`~/.cache/zotero_sync_webdav/logs/zotero_sync_today.log`, tagged with the 8-character `run_id`) and to a structured JSONL file (`events-YYYY-MM-DD.jsonl`) in the same folder. The final sync report includes a summary of codes from the run.
 
 ```bash
-python3 zotero_sync_webdav.py explicar                    # lista o catálogo
-python3 zotero_sync_webdav.py explicar ZSW-HASH-001       # causa provável e ação
-python3 zotero_sync_webdav.py eventos --run ultimo        # tudo que aconteceu no último sync
-python3 zotero_sync_webdav.py eventos --codigo ZSW-HASH-001 --dias 7
+python3 zotero_sync_webdav.py explain                    # list the error catalog (alias: explicar)
+python3 zotero_sync_webdav.py explain ZSW-HASH-001       # probable cause and recommended action
+python3 zotero_sync_webdav.py events --run latest        # everything from the latest run (alias: eventos --run ultimo)
+python3 zotero_sync_webdav.py events --code ZSW-HASH-001 --days 7
 ```
 
-O mesmo assunto (por exemplo um caminho) conta uma vez por run, então 30 PDFs presos aparecem como 30 eventos, não como centenas de linhas repetidas. O log do dia é arquivado como `zotero_sync_AAAA-MM-DD.log` na virada e apagado depois de 14 dias (`ZOTERO_LOG_RETENTION_DAYS`).
+The same subject (for example, a file path) is counted once per run, so 30 stuck PDFs appear as 30 events rather than hundreds of repeated lines. The daily log rotates to `zotero_sync_YYYY-MM-DD.log` at midnight and is pruned after 14 days (`ZOTERO_LOG_RETENTION_DAYS`).
 
-## Testes
+## Tests
 
 ```bash
 python3 -m unittest discover -s tests
 ```
 
-O GitHub Actions roda a mesma suíte a cada push, em `.github/workflows/tests.yml`.
+GitHub Actions runs the same suite on every push via `.github/workflows/tests.yml`.
 
-A suíte inteira roda isolada do seu ambiente: o primeiro módulo carregado (`tests/test_000_isolation.py`) usa um HOME descartável e notificadores falsos, então ela não toca no log, no cache de hash nem na auditoria reais e não abre notificações. Rodar um arquivo sozinho (`python3 -m unittest tests.test_x`) não carrega esse isolamento.
+The full suite runs isolated from your local environment: the first loaded module (`tests/test_000_isolation.py`) sets up a disposable `HOME` and stub notifiers, so it never touches your real logs, hash cache, or audit files and never sends desktop notifications. Running a single test file directly (`python3 -m unittest tests.test_x`) bypasses that isolation.
 
-## Direção planejada: rodar fora do PC
+## Planned direction: running off-PC
 
-Isto ainda não está implementado. Decisão: o sync **não** vai gravar `.zip` e `.prop` direto no WebDAV do Koofr. Um arquivo fora do padrão faria o Zotero marcar o anexo como corrompido, e o risco não compensa. A importação de PDFs continua exclusiva do Zotero Desktop, pelo recognizer, que é o caminho oficial.
+This is not implemented yet. Decision: sync will **not** write `.zip` and `.prop` files directly to Koofr WebDAV. A non-standard archive would cause Zotero to flag the attachment as corrupted, which is not worth the risk. PDF import remains exclusive to Zotero Desktop via the recognizer plugin, which is the official path.
 
-Rodar fora do PC ficou como um modo sem importação, que não está agendado: sincronização de pastas e coleções, renomeações, relatório e limpeza de duplicatas só precisam da API do Zotero e da leitura do Drive, e PDFs novos esperariam na fila até o PC rodar o sync. Um servidor com o Zotero Desktop em headless, por exemplo numa VM Oracle, foi avaliado e **descartado** por não compensar o custo de manter outra máquina. Se um dia o modo sem importação for retomado, o cache de hash e o lock precisariam sair da máquina local.
+Off-PC execution remains a possible import-free mode (not scheduled): folder/collection sync, renames, reporting, and duplicate cleanup only need the Zotero API and Drive access, while new PDFs would wait in the queue until the desktop runs sync. Hosting headless Zotero Desktop on a remote VM (such as Oracle Cloud) was evaluated and **discarded** because maintaining another machine is not worth the overhead. If an import-free mode is revisited later, the hash cache and lock would need to move off the local machine.
 
-## O que roda online, sem risco
+## What runs online safely
 
-O workflow `.github/workflows/library-health.yml` roda toda segunda-feira e sob demanda (aba Actions, "Run workflow"). Ele é **somente leitura e só usa a API do Zotero**: não toca no Drive, não altera a biblioteca e não importa PDFs. O comando equivalente local é `python3 zotero_sync_webdav.py biblioteca-relatorio`.
+The `.github/workflows/library-health.yml` workflow runs every Monday and on demand (Actions tab -> "Run workflow"). It is **read-only and Zotero API-only**: it never touches Drive, never modifies the library, and never imports PDFs. The equivalent local command is `python3 zotero_sync_webdav.py library-health` (alias: `biblioteca-relatorio`).
 
-O relatório mostra contagens da biblioteca e aponta PDFs soltos sem item pai, grupos de itens duplicados, coleções vazias, coleções irmãs com o mesmo nome e itens com a tag de revisão de duplicata. Como o repositório é público, ele traz só **contagens e chaves de itens**, nunca títulos, nomes de arquivo ou nomes de coleção, e há um teste que garante isso.
+The report shows library counts and highlights standalone PDFs without a parent item, duplicate item groups, empty collections, sibling collections with the same core name, and items carrying review tags. Because the repository is public, it outputs only **counts and item keys** — never titles, filenames, or collection names — enforced by automated tests.
 
-Para ativar, crie dois secrets em Settings, Secrets and variables, Actions:
+To enable it, create two secrets under Settings -> Secrets and variables -> Actions:
 
-- `ZOTERO_LIBRARY_ID`: o número da biblioteca de usuário.
-- `ZOTERO_API_KEY`: uma chave **criada só para isto, com acesso de leitura** em `zotero.org/settings/keys`. Não reutilize a chave do sync, que tem permissão de escrita.
+- `ZOTERO_LIBRARY_ID`: your numeric user library ID.
+- `ZOTERO_API_KEY`: a dedicated **read-only** key created at `zotero.org/settings/keys`. Do not reuse your write-enabled sync key.
 
-Sem os secrets, o workflow apenas registra no resumo que eles faltam e termina sem erro. O workflow nunca roda em pull request, para os secrets não chegarem a forks.
+Without those secrets, the workflow notes their absence in the summary and exits cleanly. It never runs on pull requests so secrets are never exposed to forks.
 
-## Contexto do projeto
+## Project context
 
-A documentação técnica fica em `.context/docs/`, o plano em `.context/plans/` e as histórias em `.context/workflow/prd.json`.
+Technical documentation lives in `.context/docs/`, plans in `.context/plans/`, and stories in `.context/workflow/prd.json`.

@@ -2539,7 +2539,7 @@ class BibliographicMatchingTests(unittest.TestCase):
         self.assertTrue(zsync.has_noteworthy_sync_activity(stats))
         body = zsync.build_completion_notification_body(stats, None)
         self.assertIn(zsync.REVIEW_TITLE_TAG, body)
-        self.assertIn("Revisar títulos: 1", body)
+        self.assertIn("Review titles: 1", body)
 
         # Second run is idempotent: no redundant batch writes.
         stats2 = {}

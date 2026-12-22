@@ -290,8 +290,14 @@ class DesktopRecognizerAssetsTests(unittest.TestCase):
         self.assertEqual(tracked_bytes, expected_bytes)
 
         with zipfile.ZipFile(tracked_xpi, "r") as archive:
-            self.assertEqual(archive.namelist(), ["manifest.json", "bootstrap.js"])
-            for entry in ("manifest.json", "bootstrap.js"):
+            expected_entries = [
+                "manifest.json",
+                "bootstrap.js",
+                "locales/en.json",
+                "locales/pt-BR.json",
+            ]
+            self.assertEqual(archive.namelist(), expected_entries)
+            for entry in expected_entries:
                 self.assertEqual(
                     archive.read(entry),
                     (plugin_dir / entry).read_bytes(),
@@ -337,7 +343,10 @@ class DesktopRecognizerAssetsTests(unittest.TestCase):
 
         payload = zsync.build_desktop_recognizer_xpi()
         with zipfile.ZipFile(io.BytesIO(payload), "r") as archive:
-            self.assertEqual(archive.namelist(), ["manifest.json", "bootstrap.js"])
+            self.assertEqual(
+                archive.namelist(),
+                ["manifest.json", "bootstrap.js", "locales/en.json", "locales/pt-BR.json"],
+            )
 
 
 class DesktopImportEndpointSecurityTests(unittest.TestCase):

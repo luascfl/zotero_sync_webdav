@@ -10,18 +10,18 @@ class ZoteroWatchModeTests(unittest.TestCase):
     def test_first_open_sync_progress_notification_mentions_detected_open_zotero(self):
         progress_body = zsync.build_first_open_sync_notification_body()
 
-        self.assertEqual(zsync.SYNC_PROGRESS_NOTIFICATION_SUMMARY, "Sync em andamento")
+        self.assertEqual(zsync.SYNC_PROGRESS_NOTIFICATION_SUMMARY, "Sync in progress")
         self.assertEqual(
             progress_body,
-            "Zotero aberto detectado. Primeira sync iniciada.",
+            "Open Zotero detected. Initial sync started.",
         )
 
         with patch.object(zsync, "send_desktop_notification") as mock_notify:
             zsync.send_sync_progress_notification(progress_body)
 
         mock_notify.assert_called_once_with(
-            "Sync em andamento",
-            "Zotero aberto detectado. Primeira sync iniciada.",
+            "Sync in progress",
+            "Open Zotero detected. Initial sync started.",
             icon="zotero",
         )
 
@@ -200,7 +200,7 @@ class ZoteroWatchModeTests(unittest.TestCase):
                 zsync.main(["comando-inexistente"])
 
         self.assertEqual(raised.exception.code, 2)
-        fake_parser.error.assert_called_once_with("Comando não suportado: comando-inexistente")
+        fake_parser.error.assert_called_once_with("Unsupported command: comando-inexistente")
 
 
 if __name__ == "__main__":
