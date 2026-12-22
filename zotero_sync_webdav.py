@@ -431,9 +431,21 @@ QUARANTINE_RETENTION_DAYS = 30
 
 REVIEW_DUPLICATE_TAG = "zotero-sync: revisar duplicata"
 REVIEW_TITLE_TAG = "zotero-sync: revisar titulo"
+NO_OCR_TAG = "zotero-sync: sem ocr"
 TITLE_REVIEW_STATE_FILE = os.path.join(CACHE_DIR, "title_review_state.json")
 PDF_TITLE_CACHE_FILE = os.path.join(CACHE_DIR, "pdf_title_cache.json")
 PDF_TITLE_CACHE_VERSION = 2
+OCR_STATUS_CACHE_FILE = os.path.join(CACHE_DIR, "ocr_status_cache.json")
+OCR_STATUS_CACHE_VERSION = 1
+NO_OCR_MIN_WORDS = 10
+OCR_SCAN_WORKERS = 4
+OCR_PDFTOTEXT_TIMEOUT_SECONDS = 5
+SYNCED_PDF_LEDGER_FILE = os.path.join(CACHE_DIR, "synced_pdfs_ledger.json")
+SYNCED_PDF_LEDGER_VERSION = 1
+DRIVE_DELETE_MAX_PER_RUN = 20
+DRIVE_DELETE_MAX_RATIO = 0.05
+DRIVE_DELETE_LEDGER_MAX_AGE_DAYS = 14
+LOCAL_UNINDEXED_RECENT_WINDOW_SECONDS = 24 * 3600
 CATALOG_CARD_CACHE_FILE = os.path.join(CACHE_DIR, "catalog_card_cache.json")
 CATALOG_CARD_CACHE_VERSION = 4
 ZOTERO_COMMON_UPDATE_FIELDS = frozenset({
@@ -1474,6 +1486,9 @@ def has_noteworthy_sync_activity(
         "review_tags_applied",
         "title_review_tags_applied",
         "repaired_institutional_titles",
+        "no_ocr_tags_applied",
+        "no_ocr_tags_removed",
+        "drive_deleted_trashed_zotero",
         "blocked_duplicate_risk",
         "auto_duplicate_cleanup_skipped",
     )
@@ -1525,6 +1540,13 @@ def build_completion_notification_body(
             "notify.body.review_titles",
             count=title_review_count,
             tag=REVIEW_TITLE_TAG,
+        )
+    no_ocr_count = int(stats.get('no_ocr_pdfs', 0) or 0)
+    if no_ocr_count > 0:
+        body += "\n" + i18n.t(
+            "notify.body.no_ocr",
+            count=no_ocr_count,
+            tag=NO_OCR_TAG,
         )
     if is_failed:
         error_detail = resolved_outcome.error_message or stats.get("last_error")
@@ -2591,6 +2613,166 @@ def save_pdf_title_cache(
                 os.remove(tmp_path)
         except OSError:
             pass
+
+
+def load_ocr_status_cache(path: str | None = None) -> dict[str, dict]:
+    """Load versioned PDF OCR status cache from disk."""
+    target = path or OCR_STATUS_CACHE_FILE
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    if payload.get("version") != OCR_STATUS_CACHE_VERSION:
+        return {}
+    entries = payload.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    return {
+        k: v
+        for k, v in entries.items()
+        if isinstance(k, str) and isinstance(v, dict)
+    }
+
+
+def save_ocr_status_cache(
+    cache: dict[str, dict],
+    path: str | None = None,
+) -> None:
+    """Persist versioned PDF OCR status cache atomically."""
+    target = path or OCR_STATUS_CACHE_FILE
+    parent_dir = os.path.dirname(target)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = f"{target}.tmp.{os.getpid()}"
+    payload = {
+        "version": OCR_STATUS_CACHE_VERSION,
+        "entries": dict(cache or {}),
+    }
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        os.replace(tmp_path, target)
+    except OSError as exc:
+        logging.warning("[OCR-AUDIT] Falha ao salvar cache de OCR em '%s': %s", target, exc)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def _get_cached_ocr_status(
+    pdf_path: str,
+    ocr_cache: dict[str, dict],
+    *,
+    stat_result: os.stat_result | None = None,
+) -> tuple[bool, bool | None]:
+    """Return (hit, has_ocr) when cached entry matches file size and mtime_ns."""
+    cache_key = _normalize_cache_path(pdf_path)
+    entry = ocr_cache.get(cache_key)
+    if not isinstance(entry, dict):
+        return False, None
+    try:
+        stat = stat_result or os.stat(cache_key)
+    except OSError:
+        return False, None
+    if (
+        entry.get("size") != stat.st_size
+        or entry.get("mtime_ns") != getattr(stat, "st_mtime_ns", None)
+    ):
+        return False, None
+    has_ocr = entry.get("has_ocr")
+    if not isinstance(has_ocr, bool):
+        return False, None
+    return True, has_ocr
+
+
+def _store_cached_ocr_status(
+    ocr_cache: dict[str, dict],
+    cache_key: str,
+    stat: os.stat_result,
+    has_ocr: bool,
+) -> None:
+    ocr_cache[cache_key] = {
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "has_ocr": bool(has_ocr),
+    }
+
+
+def text_has_usable_ocr(text: str, *, min_words: int = NO_OCR_MIN_WORDS) -> bool:
+    """Return True when extracted PDF text contains at least min_words alphabetic words."""
+    words = re.findall(r'[A-Za-z\u00C0-\u024F]{3,}', str(text or ''))
+    return len(words) >= min_words
+
+
+def pdf_has_ocr_text(
+    pdf_path: str,
+    *,
+    pdftotext_bin: str | None | object = _PDF_BIN_UNSET,
+    ocr_cache: dict[str, dict] | None = None,
+) -> bool | None:
+    """Return True if PDF has usable OCR/text, False if not, or None if unreadable."""
+    if not pdf_path or not os.path.exists(pdf_path):
+        return None
+
+    cache_key = ""
+    stat_result: os.stat_result | None = None
+    if ocr_cache is not None:
+        cache_key = _normalize_cache_path(pdf_path)
+        try:
+            stat_result = os.stat(cache_key)
+        except OSError:
+            return None
+        hit, cached_val = _get_cached_ocr_status(cache_key, ocr_cache, stat_result=stat_result)
+        if hit:
+            return cached_val
+
+    resolved_pdftotext = (
+        shutil.which("pdftotext") if pdftotext_bin is _PDF_BIN_UNSET else pdftotext_bin
+    )
+    if not resolved_pdftotext:
+        return None
+
+    try:
+        first = subprocess.run(
+            [resolved_pdftotext, "-f", "1", "-l", "5", pdf_path, "-"],
+            capture_output=True,
+            text=True,
+            timeout=OCR_PDFTOTEXT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except Exception as exc:
+        logging.debug("[OCR-AUDIT] pdftotext (p1-5) falhou em '%s': %s", pdf_path, exc)
+        return None
+
+    if first.returncode != 0:
+        return None
+
+    has_ocr = text_has_usable_ocr(first.stdout)
+    if not has_ocr:
+        try:
+            second = subprocess.run(
+                [resolved_pdftotext, "-f", "6", "-l", "15", pdf_path, "-"],
+                capture_output=True,
+                text=True,
+                timeout=OCR_PDFTOTEXT_TIMEOUT_SECONDS,
+                check=False,
+            )
+            if second.returncode == 0 and text_has_usable_ocr(second.stdout):
+                has_ocr = True
+        except subprocess.TimeoutExpired:
+            logging.debug("[OCR-AUDIT] pdftotext (p6-15) timeout em '%s'", pdf_path)
+            return None
+        except Exception as exc:
+            logging.debug("[OCR-AUDIT] pdftotext (p6-15) falhou em '%s': %s", pdf_path, exc)
+
+    if ocr_cache is not None and stat_result is not None:
+        _store_cached_ocr_status(ocr_cache, cache_key, stat_result, has_ocr)
+    return has_ocr
 
 
 def _get_cached_pdf_title(
@@ -4488,6 +4670,233 @@ def sync_title_review_tags(
         save_title_review_state(state, state_path)
 
     return reviews
+
+
+def sync_no_ocr_tags(
+    zot: zotero.Zotero | None,
+    attachments: list[dict],
+    parent_items_by_key: dict[str, dict],
+    stats: dict,
+    *,
+    apply: bool = True,
+    tag_name: str = NO_OCR_TAG,
+    ocr_cache: dict[str, dict] | None = None,
+    ocr_cache_path: str | None = None,
+    pdftotext_bin: str | None | object = _PDF_BIN_UNSET,
+    key_to_path: dict[str, str] | None = None,
+) -> list[dict]:
+    """Detect local PDFs without usable OCR/text and maintain NO_OCR_TAG in Zotero."""
+    stats.setdefault('no_ocr_pdfs', 0)
+    stats.setdefault('no_ocr_tags_applied', 0)
+    stats.setdefault('no_ocr_tags_removed', 0)
+
+    resolved_pdftotext = (
+        shutil.which("pdftotext") if pdftotext_bin is _PDF_BIN_UNSET else pdftotext_bin
+    )
+    if not resolved_pdftotext:
+        logging.warning("[OCR-AUDIT] pdftotext não encontrado; verificação de OCR ignorada.")
+        return []
+
+    cache = ocr_cache if ocr_cache is not None else load_ocr_status_cache(ocr_cache_path)
+    cache_before = dict(cache)
+    cache_dirty = False
+
+    att_by_key = build_item_by_key(attachments)
+    results_by_att_key: dict[str, tuple[str, str, bool | None]] = {}
+    uncached: list[tuple[str, str, str, str, os.stat_result]] = []
+    try:
+        resolved_local_copy_dir = str(Path(LOCAL_COPY_DIR).expanduser().resolve()) if LOCAL_COPY_DIR else ""
+    except (OSError, ValueError, RuntimeError):
+        resolved_local_copy_dir = ""
+
+    for att in attachments:
+        if not attachment_is_pdf(att):
+            continue
+        att_data = att.get('data', {})
+        att_key = str(att.get('key') or att_data.get('key') or '').strip()
+        if not att_key:
+            continue
+        local_path = None
+        stat_result: os.stat_result | None = None
+        if att_data.get('linkMode') == 'linked_file':
+            local_path = get_attachment_file_path(att)
+        else:
+            mapped_path = key_to_path.get(att_key) if key_to_path is not None else None
+            if mapped_path:
+                try:
+                    mapped_stat = os.stat(mapped_path)
+                    if stat.S_ISREG(mapped_stat.st_mode):
+                        local_path = mapped_path
+                        stat_result = mapped_stat
+                except OSError:
+                    local_path = None
+            if not local_path:
+                expected_name = get_filename_from_item(att)
+                if resolved_local_copy_dir and expected_name:
+                    direct_path, direct_stat = _resolve_direct_local_pdf(
+                        resolved_local_copy_dir,
+                        att_key,
+                        expected_name,
+                    )
+                    if direct_path and direct_stat is not None:
+                        local_path = direct_path
+                        stat_result = direct_stat
+            if not local_path:
+                key_dir = resolve_local_storage_key_dir(att_key)
+                local_path = get_latest_pdf_path(key_dir) if key_dir else None
+        if not local_path:
+            continue
+
+        norm_path = _normalize_cache_path(local_path)
+        if stat_result is None:
+            try:
+                stat_result = os.stat(norm_path)
+            except OSError:
+                continue
+        if not stat.S_ISREG(stat_result.st_mode):
+            continue
+
+        parent_key = str(att_data.get('parentItem') or '').strip()
+        target_key = parent_key if (parent_key and parent_key in parent_items_by_key) else att_key
+        filename = os.path.basename(get_filename_from_item(att) or local_path)
+
+        hit, cached_val = _get_cached_ocr_status(norm_path, cache, stat_result=stat_result)
+        if hit:
+            results_by_att_key[att_key] = (target_key, filename, cached_val)
+        else:
+            uncached.append((att_key, target_key, filename, norm_path, stat_result))
+
+    if uncached:
+        def _probe_entry(entry: tuple[str, str, str, str, os.stat_result]) -> bool | None:
+            return pdf_has_ocr_text(entry[3], pdftotext_bin=resolved_pdftotext)
+
+        with ThreadPoolExecutor(max_workers=OCR_SCAN_WORKERS) as executor:
+            probed_values = list(executor.map(_probe_entry, uncached))
+
+        for (att_key, target_key, filename, norm_path, stat_result), has_ocr in zip(uncached, probed_values):
+            if has_ocr is not None:
+                _store_cached_ocr_status(cache, norm_path, stat_result, has_ocr)
+                cache_dirty = True
+            results_by_att_key[att_key] = (target_key, filename, has_ocr)
+
+    if cache_dirty and cache != cache_before:
+        save_ocr_status_cache(cache, path=ocr_cache_path)
+
+    no_ocr_entries: list[dict] = []
+    no_ocr_target_keys: set[str] = set()
+    inspected_target_keys: set[str] = set()
+
+    for att_key, (target_key, filename, has_ocr) in results_by_att_key.items():
+        if has_ocr is None:
+            continue
+        inspected_target_keys.add(target_key)
+        if has_ocr is False:
+            no_ocr_target_keys.add(target_key)
+            no_ocr_entries.append(
+                {
+                    "attachment_key": att_key,
+                    "target_key": target_key,
+                    "filename": filename,
+                }
+            )
+
+    stats['no_ocr_pdfs'] = len(no_ocr_entries)
+
+    if not apply or zot is None:
+        logging.info(
+            "[OCR-AUDIT] PDFs sem OCR: %d | tags aplicadas: +%d | removidas: -%d.",
+            stats['no_ocr_pdfs'],
+            stats['no_ocr_tags_applied'],
+            stats['no_ocr_tags_removed'],
+        )
+        return no_ocr_entries
+
+    target_items_by_key: dict[str, dict] = {}
+    for key in no_ocr_target_keys | inspected_target_keys:
+        if key in parent_items_by_key:
+            target_items_by_key[key] = parent_items_by_key[key]
+        elif key in att_by_key:
+            target_items_by_key[key] = att_by_key[key]
+
+    pending_add: list[dict] = []
+    for target_key in sorted(no_ocr_target_keys):
+        target_item = target_items_by_key.get(target_key)
+        if not target_item or _item_has_tag(target_item, tag_name):
+            continue
+        item_data = dict(target_item.get('data', target_item))
+        tags = list(item_data.get('tags') or [])
+        tags.append({"tag": tag_name})
+        item_data['tags'] = tags
+        pending_add.append(
+            {
+                "key": target_key,
+                "payload": item_data,
+                "target_item": target_item,
+            }
+        )
+
+    if pending_add:
+        add_result = update_zotero_items_batch(
+            zot,
+            pending_add,
+            rebuild_on_conflict=_make_tag_conflict_rebuilder(tag_name),
+        )
+        for item_entry in pending_add:
+            target_key = item_entry["key"]
+            confirmed_info = add_result["confirmed"].get(target_key)
+            if confirmed_info is None:
+                exc = add_result["failed"].get(target_key)
+                logging.warning("[OCR-AUDIT] Falha ao aplicar tag em %s: %s", target_key, exc)
+                continue
+            updated_data = dict(confirmed_info["data"])
+            _propagate_confirmed_version(item_entry["target_item"], updated_data, confirmed_info["version"])
+            item_entry["target_item"]['data'] = updated_data
+            stats['no_ocr_tags_applied'] += 1
+
+    pending_remove: list[dict] = []
+    for target_key in sorted(inspected_target_keys - no_ocr_target_keys):
+        target_item = target_items_by_key.get(target_key)
+        if not target_item or not _item_has_tag(target_item, tag_name):
+            continue
+        item_data = dict(target_item.get('data', target_item))
+        kept_tags = [
+            tag for tag in (item_data.get('tags') or [])
+            if not (isinstance(tag, dict) and tag.get('tag') == tag_name)
+        ]
+        item_data['tags'] = kept_tags
+        pending_remove.append(
+            {
+                "key": target_key,
+                "payload": item_data,
+                "target_item": target_item,
+            }
+        )
+
+    if pending_remove:
+        remove_result = update_zotero_items_batch(
+            zot,
+            pending_remove,
+            rebuild_on_conflict=_make_tag_conflict_rebuilder(tag_name, remove=True),
+        )
+        for item_entry in pending_remove:
+            target_key = item_entry["key"]
+            confirmed_info = remove_result["confirmed"].get(target_key)
+            if confirmed_info is None:
+                exc = remove_result["failed"].get(target_key)
+                logging.warning("[OCR-AUDIT] Falha ao remover tag obsoleta em %s: %s", target_key, exc)
+                continue
+            updated_data = dict(confirmed_info["data"])
+            _propagate_confirmed_version(item_entry["target_item"], updated_data, confirmed_info["version"])
+            item_entry["target_item"]['data'] = updated_data
+            stats['no_ocr_tags_removed'] += 1
+
+    logging.info(
+        "[OCR-AUDIT] PDFs sem OCR: %d | tags aplicadas: +%d | removidas: -%d.",
+        stats['no_ocr_pdfs'],
+        stats['no_ocr_tags_applied'],
+        stats['no_ocr_tags_removed'],
+    )
+    return no_ocr_entries
 
 
 def canonical_standalone_attachment_filename(item: dict) -> str | None:
@@ -8849,12 +9258,17 @@ def build_local_storage_index(existing_filenames: dict[str, dict]) -> tuple[dict
 
     return hash_index, key_to_path
 
-def build_unindexed_local_storage_hashes(indexed_paths: dict[str, str]) -> set[str]:
+def build_unindexed_local_storage_hashes(
+    indexed_paths: dict[str, str],
+    *,
+    max_age_seconds: float | None = LOCAL_UNINDEXED_RECENT_WINDOW_SECONDS,
+) -> set[str]:
     """Localiza anexos recém-importados que ainda não chegaram à API do Zotero."""
     hashes: set[str] = set()
     if not os.path.isdir(LOCAL_COPY_DIR):
         return hashes
 
+    now_ts = time.time()
     indexed: set[str] | None = None
     for entry in os.scandir(LOCAL_COPY_DIR):
         if not entry.is_dir():
@@ -8864,6 +9278,12 @@ def build_unindexed_local_storage_hashes(indexed_paths: dict[str, str]) -> set[s
         local_file = get_latest_pdf_path(entry.path)
         if not local_file:
             continue
+        if max_age_seconds is not None:
+            try:
+                if now_ts - os.path.getmtime(local_file) > max_age_seconds:
+                    continue
+            except OSError:
+                continue
         if indexed is None:
             indexed = {os.path.realpath(path) for path in indexed_paths.values()}
         if os.path.realpath(local_file) in indexed:
@@ -8872,6 +9292,44 @@ def build_unindexed_local_storage_hashes(indexed_paths: dict[str, str]) -> set[s
         if file_hash:
             hashes.add(file_hash)
     return hashes
+
+
+def _update_fallback_parent_title_from_drive_rename(
+    zot: zotero.Zotero | None,
+    parent_item: dict | None,
+    webdav_name: str,
+) -> bool:
+    """Propagate a newer/non-copy Drive filename to a bare fallback document parent title."""
+    if not zot or not parent_item or not webdav_name:
+        return False
+    if not is_rerecognizable_fallback_parent(parent_item):
+        return False
+    new_stem = Path(canonical_duplicate_filename(os.path.basename(webdav_name))).stem.strip()
+    if not new_stem or not is_meaningful_original_title(new_stem):
+        return False
+    parent_data = dict(parent_item.get("data", parent_item))
+    cur_title = str(parent_data.get("title") or "").strip()
+    if normalize_title_for_header_check(new_stem) == normalize_title_for_header_check(cur_title):
+        return False
+    parent_key = str(parent_item.get("key") or parent_data.get("key") or "").strip()
+    parent_data["title"] = new_stem
+    try:
+        zot.update_item(sanitize_zotero_update_payload(parent_data))
+        parent_item["data"] = parent_data
+        logging.info(
+            "[CASO 3] Título do item fallback %s atualizado pelo rename no drive: '%s' -> '%s'.",
+            parent_key,
+            cur_title,
+            new_stem,
+        )
+        return True
+    except Exception as exc:
+        logging.warning(
+            "[CASO 3] Falha ao atualizar título do item fallback %s: %s",
+            parent_key,
+            exc,
+        )
+        return False
 
 
 def enforce_drive_canonical_name(
@@ -14341,6 +14799,409 @@ def write_folder_ledger_if_clean(
     return sync_registered_folders_state(drive_root, collection_by_key)
 
 
+def load_synced_pdf_ledger(path: str | None = None) -> dict | None:
+    """Load the versioned ledger of previously synced Drive PDFs."""
+    target = path or SYNCED_PDF_LEDGER_FILE
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("version") != SYNCED_PDF_LEDGER_VERSION:
+        return None
+    entries = payload.get("entries")
+    if not isinstance(entries, dict):
+        return None
+    return {
+        "version": SYNCED_PDF_LEDGER_VERSION,
+        "updated_at": str(payload.get("updated_at") or ""),
+        "entries": {
+            str(k): v for k, v in entries.items()
+            if isinstance(k, str) and isinstance(v, dict)
+        },
+    }
+
+
+def save_synced_pdf_ledger(
+    entries: dict[str, dict],
+    path: str | None = None,
+    *,
+    updated_at: str | None = None,
+) -> None:
+    """Persist the synced PDFs ledger atomically."""
+    target = path or SYNCED_PDF_LEDGER_FILE
+    parent_dir = os.path.dirname(target)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = f"{target}.tmp.{os.getpid()}"
+    payload = {
+        "version": SYNCED_PDF_LEDGER_VERSION,
+        "updated_at": updated_at or datetime.now(UTC).isoformat(),
+        "entries": dict(entries or {}),
+    }
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        os.replace(tmp_path, target)
+    except OSError as exc:
+        logging.warning("[DRIVE-DEL] Falha ao salvar ledger de PDFs em '%s': %s", target, exc)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def build_synced_pdf_ledger_entries(
+    target_folder: str,
+    attachments: list[dict],
+    parent_items_by_key: dict[str, dict],
+    collection_by_key: dict[str, dict],
+    drive_paths: list[str],
+    key_to_path: dict[str, str],
+    *,
+    drive_indexes: tuple[dict, dict, dict, dict] | None = None,
+    stat_lookup: Callable[[str], os.stat_result | None] | None = None,
+) -> dict[str, dict]:
+    """Build ledger entries for PDF attachments currently confirmed present on Drive."""
+    if drive_indexes is not None:
+        (
+            drive_name_index,
+            drive_aggressive_index,
+            drive_path_index,
+            drive_path_aggressive_index,
+        ) = drive_indexes
+    else:
+        (
+            drive_name_index,
+            drive_aggressive_index,
+            drive_path_index,
+            drive_path_aggressive_index,
+        ) = build_drive_name_path_indexes(target_folder, drive_paths)
+    entries: dict[str, dict] = {}
+    for att in attachments:
+        if not attachment_is_pdf(att):
+            continue
+        data = att.get("data", {})
+        if data.get("deleted"):
+            continue
+        att_key = str(att.get("key") or data.get("key") or "").strip()
+        if not att_key:
+            continue
+        filename = os.path.basename(get_filename_from_item(att) or "")
+        if not filename:
+            continue
+        parent_key = str(data.get("parentItem") or "").strip()
+        expected_loc = attachment_target_location(
+            att,
+            filename,
+            parent_items_by_key,
+            collection_by_key,
+        )
+        expected_rel = expected_loc.get("relative_path") or filename
+        matched_drive_path = (
+            drive_path_index.get(normalize_relative_path_key(expected_rel))
+            or drive_path_aggressive_index.get(normalize_relative_path_aggressive_key(expected_rel))
+            or drive_name_index.get(normalize_filename(filename))
+            or drive_aggressive_index.get(normalize_aggressive(filename))
+        )
+        if not matched_drive_path:
+            continue
+        relpath = relpath_from_root(target_folder, matched_drive_path)
+        drive_stat = stat_lookup(matched_drive_path) if stat_lookup is not None else None
+        cached_hash = (
+            get_cached_hash(matched_drive_path, HASH_CACHE, stat_result=drive_stat)
+            if (stat_lookup is None or drive_stat is not None)
+            else None
+        ) or ""
+        if not cached_hash:
+            local_path = key_to_path.get(att_key)
+            if local_path:
+                cached_hash = get_cached_hash(local_path, HASH_CACHE) or ""
+        entries[att_key] = {
+            "relative_path": relpath,
+            "filename": filename,
+            "parent_key": parent_key,
+            "hash": cached_hash,
+        }
+    return entries
+
+
+def write_synced_pdf_ledger_if_clean(
+    target_folder: str,
+    attachments: list[dict],
+    parent_items_by_key: dict[str, dict],
+    collection_by_key: dict[str, dict],
+    drive_paths: list[str],
+    key_to_path: dict[str, str],
+    stats: dict,
+    *,
+    path: str | None = None,
+    drive_indexes: tuple[dict, dict, dict, dict] | None = None,
+    stat_lookup: Callable[[str], os.stat_result | None] | None = None,
+) -> bool:
+    """Persist the synced PDFs ledger only after a clean sync on a non-empty Drive."""
+    if not drive_paths:
+        logging.warning("[DRIVE-DEL] Ledger de PDFs mantido: varredura do drive vazia.")
+        return False
+    if int(stats.get("errors", 0) or 0) > 0:
+        logging.warning("[DRIVE-DEL] Ledger de PDFs mantido: houve erros nesta execução.")
+        return False
+    if int(stats.get("recoverable_hash_skips", 0) or 0) > 0:
+        logging.warning("[DRIVE-DEL] Ledger de PDFs mantido: houve hash skips recuperáveis.")
+        return False
+    entries = build_synced_pdf_ledger_entries(
+        target_folder,
+        attachments,
+        parent_items_by_key,
+        collection_by_key,
+        drive_paths,
+        key_to_path,
+        drive_indexes=drive_indexes,
+        stat_lookup=stat_lookup,
+    )
+    if not entries:
+        return False
+    save_synced_pdf_ledger(entries, path=path)
+    return True
+
+
+def plan_drive_deleted_zotero_trash(
+    ledger: dict | None,
+    attachments: list[dict],
+    parent_items_by_key: dict[str, dict],
+    drive_name_index: dict,
+    drive_aggressive_index: dict,
+    drive_path_index: dict,
+    drive_path_aggressive_index: dict,
+    drive_hash_lookup: Callable[[], dict] | dict,
+    *,
+    now: datetime | None = None,
+    max_deletes: int = DRIVE_DELETE_MAX_PER_RUN,
+    max_ratio: float = DRIVE_DELETE_MAX_RATIO,
+    max_age_days: int = DRIVE_DELETE_LEDGER_MAX_AGE_DAYS,
+) -> tuple[list[dict], str]:
+    """Identify previously synced PDFs removed on Drive, guarded by age, mount, hash, recency, and caps."""
+    if not isinstance(ledger, dict) or ledger.get("version") != SYNCED_PDF_LEDGER_VERSION:
+        return [], "no_ledger"
+    ledger_entries = ledger.get("entries")
+    if not isinstance(ledger_entries, dict) or not ledger_entries:
+        return [], "empty_ledger"
+    if not drive_name_index:
+        return [], "empty_drive"
+
+    updated_dt = parse_zotero_date(str(ledger.get("updated_at") or ""))
+    if updated_dt is None:
+        return [], "invalid_ledger_date"
+    if updated_dt.tzinfo is None:
+        updated_dt = updated_dt.replace(tzinfo=UTC)
+    current_dt = now or datetime.now(UTC)
+    if current_dt.tzinfo is None:
+        current_dt = current_dt.replace(tzinfo=UTC)
+    if (current_dt - updated_dt) > timedelta(days=max_age_days):
+        logging.warning("[DRIVE-DEL] Ledger antigo (> %d dias); exclusões ignoradas nesta execução.", max_age_days)
+        return [], "stale_ledger"
+
+    att_by_key = build_item_by_key(attachments)
+    raw_missing: list[tuple[str, dict, dict]] = []
+    for att_key, entry in ledger_entries.items():
+        if not isinstance(entry, dict):
+            continue
+        att_item = att_by_key.get(att_key)
+        if not att_item or not attachment_is_pdf(att_item):
+            continue
+        att_data = att_item.get("data", {})
+        if att_data.get("deleted"):
+            continue
+        relpath = str(entry.get("relative_path") or "")
+        ledger_filename = os.path.basename(str(entry.get("filename") or ""))
+        current_filename = os.path.basename(get_filename_from_item(att_item) or "")
+        if (
+            ledger_filename
+            and current_filename
+            and normalize_filename(ledger_filename) != normalize_filename(current_filename)
+        ):
+            continue
+        filename = current_filename or ledger_filename
+        if relpath and (
+            normalize_relative_path_key(relpath) in drive_path_index
+            or normalize_relative_path_aggressive_key(relpath) in drive_path_aggressive_index
+        ):
+            continue
+        if filename and (
+            normalize_filename(filename) in drive_name_index
+            or normalize_aggressive(filename) in drive_aggressive_index
+        ):
+            continue
+        raw_missing.append((att_key, entry, att_item))
+
+    if not raw_missing:
+        return [], "none"
+
+    drive_hashes = drive_hash_lookup() if callable(drive_hash_lookup) else (drive_hash_lookup or {})
+    candidates: list[dict] = []
+    for att_key, entry, att_item in raw_missing:
+        att_data = att_item.get("data", {})
+        entry_hash = str(entry.get("hash") or "").strip()
+        if entry_hash and entry_hash in drive_hashes:
+            logging.info(
+                "[DRIVE-DEL] '%s' (%s) ausente no caminho antigo, mas hash ainda existe no drive (movido/renomeado).",
+                entry.get("filename") or att_key,
+                att_key,
+            )
+            continue
+
+        att_mod = parse_zotero_date(str(att_data.get("dateModified") or ""))
+        if att_mod is not None:
+            if att_mod.tzinfo is None:
+                att_mod = att_mod.replace(tzinfo=UTC)
+            if att_mod > updated_dt:
+                logging.info("[DRIVE-DEL] '%s' (%s) modificado no Zotero após o ledger; preservando.", entry.get("filename") or att_key, att_key)
+                continue
+
+        parent_key = str(att_data.get("parentItem") or entry.get("parent_key") or "").strip()
+        parent_item = parent_items_by_key.get(parent_key) if parent_key else None
+        if parent_item:
+            par_mod = parse_zotero_date(str(parent_item.get("data", parent_item).get("dateModified") or ""))
+            if par_mod is not None:
+                if par_mod.tzinfo is None:
+                    par_mod = par_mod.replace(tzinfo=UTC)
+                if par_mod > updated_dt:
+                    logging.info("[DRIVE-DEL] Pai %s de %s modificado no Zotero após o ledger; preservando.", parent_key, att_key)
+                    continue
+
+        candidates.append(
+            {
+                "attachment_key": att_key,
+                "parent_key": parent_key,
+                "filename": os.path.basename(get_filename_from_item(att_item) or entry.get("filename") or ""),
+                "relative_path": str(entry.get("relative_path") or ""),
+                "attachment_item": att_item,
+            }
+        )
+
+    if not candidates:
+        return [], "none"
+    if len(candidates) > max_deletes or (len(ledger_entries) >= 20 and (len(candidates) / len(ledger_entries)) > max_ratio):
+        logging.warning(
+            "[DRIVE-DEL] Trava de segurança: %d/%d PDF(s) ausentes no drive excedem o limite (%d ou %.0f%%). Nada foi movido para a lixeira.",
+            len(candidates),
+            len(ledger_entries),
+            max_deletes,
+            max_ratio * 100,
+        )
+        return [], "safety_cap_exceeded"
+    return candidates, "ok"
+
+
+def reconcile_drive_deleted_pdfs(
+    zot: zotero.Zotero,
+    attachments: list[dict],
+    parent_items_by_key: dict[str, dict],
+    drive_name_index: dict,
+    drive_aggressive_index: dict,
+    drive_path_index: dict,
+    drive_path_aggressive_index: dict,
+    drive_hash_lookup: Callable[[], dict] | dict,
+    stats: dict,
+    *,
+    ledger_path: str | None = None,
+    now: datetime | None = None,
+) -> tuple[list[dict], bool]:
+    """Move Zotero attachments (and empty parents) to recoverable Trash when deleted on Drive."""
+    stats.setdefault("drive_deleted_trashed_zotero", 0)
+    ledger = load_synced_pdf_ledger(ledger_path)
+    candidates, status = plan_drive_deleted_zotero_trash(
+        ledger,
+        attachments,
+        parent_items_by_key,
+        drive_name_index,
+        drive_aggressive_index,
+        drive_path_index,
+        drive_path_aggressive_index,
+        drive_hash_lookup,
+        now=now,
+    )
+    if status != "ok" or not candidates:
+        return attachments, False
+
+    candidate_att_keys = {c["attachment_key"] for c in candidates}
+    trashed_att_keys: set[str] = set()
+    trashed_parent_keys: set[str] = set()
+
+    for entry in candidates:
+        att_key = entry["attachment_key"]
+        if att_key in trashed_att_keys:
+            continue
+        parent_key = entry["parent_key"]
+        att_item = entry["attachment_item"]
+        att_version = att_item.get("version") or (att_item.get("data") or {}).get("version")
+
+        try:
+            if parent_key and parent_key in parent_items_by_key and parent_key not in trashed_parent_keys:
+                children = zot.children(parent_key)
+                surviving_children = [
+                    child for child in children
+                    if not (child.get("data") or {}).get("deleted")
+                    and (child.get("key") or (child.get("data") or {}).get("key")) not in candidate_att_keys
+                    and (child.get("key") or (child.get("data") or {}).get("key")) not in trashed_att_keys
+                ]
+                if not surviving_children:
+                    parent_item = parent_items_by_key[parent_key]
+                    parent_title = str((parent_item.get("data") or parent_item).get("title") or "")
+                    trashed_children = move_item_to_zotero_trash(
+                        zot,
+                        parent_key,
+                        action="drive_delete_trash",
+                        reason="deleted_on_drive",
+                        title=parent_title,
+                        children=children,
+                        item=parent_item,
+                    )
+                    trashed_parent_keys.add(parent_key)
+                    trashed_att_keys.add(att_key)
+                    trashed_att_keys.update(trashed_children)
+                    parent_items_by_key.pop(parent_key, None)
+                    stats["drive_deleted_trashed_zotero"] += 1
+                    logging.info(
+                        "[DRIVE-DEL] '%s' excluído no drive -> pai %s e anexo(s) movidos para a lixeira do Zotero.",
+                        entry["filename"],
+                        parent_key,
+                    )
+                    continue
+
+            patch_item_deleted_flag(zot, att_key, att_version)
+            record_duplicate_action(
+                {
+                    "action": "drive_delete_trash_attachment",
+                    "reason": "deleted_on_drive",
+                    "item_key": att_key,
+                    "parent_key": parent_key or None,
+                    "title": entry["filename"][:200],
+                }
+            )
+            trashed_att_keys.add(att_key)
+            stats["drive_deleted_trashed_zotero"] += 1
+            logging.info(
+                "[DRIVE-DEL] '%s' (%s) excluído no drive -> anexo movido para a lixeira do Zotero.",
+                entry["filename"],
+                att_key,
+            )
+        except Exception as exc:
+            stats["errors"] = stats.get("errors", 0) + 1
+            logging.warning("[DRIVE-DEL] Falha ao mover '%s' (%s) para a lixeira: %s", entry["filename"], att_key, exc)
+
+    if not trashed_att_keys:
+        return attachments, False
+    remaining = [
+        att for att in attachments
+        if (att.get("key") or (att.get("data") or {}).get("key")) not in trashed_att_keys
+    ]
+    return remaining, True
+
+
 def nonempty_directory_paths_from_files(root: str | Path, file_paths: list[str]) -> list[str]:
     """Deriva diretórios relativos que contêm PDFs a partir de uma lista de caminhos já coletada."""
     root_abs = os.path.abspath(str(root))
@@ -16157,6 +17018,10 @@ def run_sync_mode(notification_policy: dict | None = None):
         'title_review_tags_applied': 0,
         'title_review_tags_removed': 0,
         'title_review_items': [],
+        'no_ocr_pdfs': 0,
+        'no_ocr_tags_applied': 0,
+        'no_ocr_tags_removed': 0,
+        'drive_deleted_trashed_zotero': 0,
         'normalized_standalone_attachments': 0,
         'desktop_plugin_updates': 0,
         'desktop_recognition_requested': 0,
@@ -16484,6 +17349,13 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         return hash_index, unindexed_local_hashes
     drive_name_index_fast, drive_aggressive_index_fast, drive_path_index_fast, drive_path_aggressive_index_fast = build_drive_name_path_indexes(TARGET_FOLDER, drive_scan.paths())
     pass1_drive_scan_revision = drive_scan.revision
+    latest_drive_indexes: tuple[dict, dict, dict, dict] = (
+        drive_name_index_fast,
+        drive_aggressive_index_fast,
+        drive_path_index_fast,
+        drive_path_aggressive_index_fast,
+    )
+    latest_drive_revision = pass1_drive_scan_revision
     ambiguous_drive_names = find_ambiguous_drive_names(drive_scan.paths(), TARGET_FOLDER)
     stats['ambiguous_drive_names'] = len(ambiguous_drive_names)
     for ambiguous_name in sorted(ambiguous_drive_names):
@@ -16819,7 +17691,8 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                     file_name, norm_local, norm_local_aggressive, file_hash,
                 )
             local_hash_index, local_unindexed_hashes = ensure_local_hash_indexes()
-            if file_hash in local_unindexed_hashes:
+            hash_matches = local_hash_index.get(file_hash, [])
+            if not hash_matches and file_hash in local_unindexed_hashes:
                 logging.info(
                     "[CASO 4] '%s' já foi importado no storage local e aguarda sincronização da API. "
                     "Ignorando para não criar uma cópia duplicada.",
@@ -16828,8 +17701,6 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                 stats['skipped'] += 1
                 continue
 
-
-            hash_matches = local_hash_index.get(file_hash, [])
             if hash_matches:
                 # CASO 3: hash encontrado, nome diferente → reconciliar nomes pelo mtime
                 entry = choose_hash_match_entry(
@@ -16955,6 +17826,8 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                         if updated_path != canonical_path:
                             snapshot_dirty = True
                             post_pass1_mutated = True
+                            if _update_fallback_parent_title_from_drive_rename(zot, attachment_parent_item, webdav_name):
+                                snapshot_dirty = True
                         canonical_name = webdav_name
                     elif webdav_mtime > zotero_mtime:
                         updated_path = _rename_caso3_local_attachment(
@@ -16973,6 +17846,8 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                         if updated_path != canonical_path:
                             snapshot_dirty = True
                             post_pass1_mutated = True
+                            if _update_fallback_parent_title_from_drive_rename(zot, attachment_parent_item, webdav_name):
+                                snapshot_dirty = True
 
                         canonical_drive_path = os.path.join(os.path.dirname(file_path), zotero_name)
                         if canonical_drive_path != file_path and os.path.exists(canonical_drive_path):
@@ -17246,6 +18121,27 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         publish_sync_status(
             stats,
             "running",
+            "Verificando PDFs sem OCR",
+            phase="ocr_audit",
+            phase_progress=build_phase_progress(
+                "indeterminate",
+                label="Verificando PDFs sem OCR...",
+            ),
+        )
+        sync_no_ocr_tags(
+            zot,
+            all_attachments,
+            parent_items_by_key,
+            stats,
+            apply=True,
+            key_to_path=key_to_path,
+        )
+        if stats.get('no_ocr_tags_applied', 0) or stats.get('no_ocr_tags_removed', 0):
+            snapshot_dirty = True
+
+        publish_sync_status(
+            stats,
+            "running",
             "Limpando duplicatas bibliográficas",
             phase="bibliographic_cleanup",
             phase_progress=build_phase_progress(
@@ -17337,8 +18233,43 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                 drive_path_index,
                 drive_path_aggressive_index,
             ) = build_drive_name_path_indexes(TARGET_FOLDER, drive_paths)
+            latest_drive_indexes = (
+                drive_name_index,
+                drive_aggressive_index,
+                drive_path_index,
+                drive_path_aggressive_index,
+            )
+            latest_drive_revision = drive_scan.revision
             ambiguous_drive_names = find_ambiguous_drive_names(drive_paths, TARGET_FOLDER)
             stats['ambiguous_drive_names'] = len(ambiguous_drive_names)
+        drive_hash_index_cache: dict | None = None
+
+        def _get_lazy_drive_hash_index() -> dict:
+            nonlocal drive_hash_index_cache
+            if drive_hash_index_cache is None:
+                drive_hash_index_cache = build_drive_hash_index(
+                    TARGET_FOLDER,
+                    drive_paths,
+                    stats,
+                    stat_lookup=drive_scan.stat_for,
+                )
+            return drive_hash_index_cache
+
+        all_attachments, drive_deletes_applied = reconcile_drive_deleted_pdfs(
+            zot,
+            all_attachments,
+            parent_items_by_key,
+            drive_name_index,
+            drive_aggressive_index,
+            drive_path_index,
+            drive_path_aggressive_index,
+            _get_lazy_drive_hash_index,
+            stats,
+        )
+        if drive_deletes_applied:
+            snapshot_dirty = True
+            post_pass1_mutated = True
+
         before_materialize_stats = (
             stats.get('downloaded_zotero', 0),
             stats.get('local_copies', 0),
@@ -17357,7 +18288,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             drive_aggressive_index,
             drive_path_index,
             drive_path_aggressive_index,
-            lambda: build_drive_hash_index(TARGET_FOLDER, drive_paths, stats, stat_lookup=drive_scan.stat_for),
+            _get_lazy_drive_hash_index,
             key_to_path,
             stats,
             tie_conflicts,
@@ -17475,6 +18406,23 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             logging.error("[WEB-CACHE] Reconciliação interrompida: %s", exc)
 
     write_folder_ledger_if_clean(TARGET_FOLDER, collection_by_key, stats)
+    final_drive_paths = drive_scan.paths()
+    final_drive_indexes = (
+        latest_drive_indexes
+        if drive_scan.revision == latest_drive_revision
+        else None
+    )
+    write_synced_pdf_ledger_if_clean(
+        TARGET_FOLDER,
+        all_attachments,
+        parent_items_by_key,
+        collection_by_key,
+        final_drive_paths,
+        key_to_path,
+        stats,
+        drive_indexes=final_drive_indexes,
+        stat_lookup=drive_scan.stat_for,
+    )
 
     # 5. Relatório final
     total_verificados = stats['processed'] or stats['folder_checked_pdfs']
@@ -17568,6 +18516,9 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         f"│ {i18n.t('sync.summary.review_tags')} +{stats['review_tags_applied']} -{stats['review_tags_removed']}",
         f"│ {i18n.t('sync.summary.titles_manual_review')} {stats['title_review_needed']}",
         f"│ {i18n.t('sync.summary.title_review_tags')} +{stats['title_review_tags_applied']} -{stats['title_review_tags_removed']}",
+        f"│ {i18n.t('sync.summary.no_ocr_pdfs')} {stats['no_ocr_pdfs']}",
+        f"│ {i18n.t('sync.summary.no_ocr_tags')} +{stats['no_ocr_tags_applied']} -{stats['no_ocr_tags_removed']}",
+        f"│ {i18n.t('sync.summary.drive_deleted_trashed')} {stats['drive_deleted_trashed_zotero']}",
         f"│ {i18n.t('sync.summary.blocked_dup_risk')} {stats['blocked_duplicate_risk']}",
         f"│ {i18n.t('sync.summary.bib_dup_groups')} {stats['bibliographic_duplicate_groups']}",
         f"│ {i18n.t('sync.summary.auto_removed_dups')} {stats['auto_removed_bibliographic_duplicates']}",

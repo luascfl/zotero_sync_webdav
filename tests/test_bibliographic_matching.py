@@ -5108,6 +5108,210 @@ class BibliographicMatchingTests(unittest.TestCase):
             mock_enforce.assert_called_once()
             self.assertIn("PAR_NEW", parent_items)
 
+    def test_text_has_usable_ocr_and_pdf_has_ocr_text_two_step_and_cache(self):
+        self.assertFalse(zsync.text_has_usable_ocr(""))
+        self.assertFalse(zsync.text_has_usable_ocr('1 ! " # $ % & ( ) * + , - . /'))
+        self.assertFalse(zsync.text_has_usable_ocr("um dois tres quatro cinco"))
+        self.assertTrue(
+            zsync.text_has_usable_ocr(
+                "Esta frase contem mais de dez palavras reais legiveis extraidas do documento analisado hoje"
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            pdf_p1 = root / "p1_ok.pdf"
+            pdf_p6 = root / "p6_ok.pdf"
+            pdf_no = root / "no_ocr.pdf"
+            pdf_bad = root / "bad.pdf"
+            for p in (pdf_p1, pdf_p6, pdf_no, pdf_bad):
+                p.write_bytes(b"%PDF-1.4")
+
+            ok_text = "Esta pagina contem texto suficiente com mais de dez palavras reais para validar OCR agora"
+            calls = []
+
+            def fake_run(cmd, **_kwargs):
+                page_range = (cmd[2], cmd[4])
+                target = Path(cmd[-2]).name
+                calls.append((target, page_range))
+                if target == "bad.pdf":
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="corrupt")
+                if target == "p1_ok.pdf":
+                    return subprocess.CompletedProcess(cmd, 0, stdout=ok_text, stderr="")
+                if target == "p6_ok.pdf":
+                    if page_range == ("1", "5"):
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    return subprocess.CompletedProcess(cmd, 0, stdout=ok_text, stderr="")
+                if target == "no_ocr.pdf":
+                    if page_range == ("1", "5"):
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="last page exceeded")
+                raise AssertionError(f"Unexpected call: {cmd}")
+
+            cache = {}
+            with unittest.mock.patch.object(zsync.subprocess, "run", side_effect=fake_run):
+                # 1. Text on pages 1-5 returns True without probing pages 6-15
+                self.assertTrue(zsync.pdf_has_ocr_text(str(pdf_p1), pdftotext_bin="/usr/bin/pdftotext", ocr_cache=cache))
+                self.assertEqual(calls, [("p1_ok.pdf", ("1", "5"))])
+
+                # 2. Image-only cover pages 1-5 fall through to pages 6-15 and return True
+                calls.clear()
+                self.assertTrue(zsync.pdf_has_ocr_text(str(pdf_p6), pdftotext_bin="/usr/bin/pdftotext", ocr_cache=cache))
+                self.assertEqual(calls, [("p6_ok.pdf", ("1", "5")), ("p6_ok.pdf", ("6", "15"))])
+
+                # 3. Short PDF with no OCR returns False even when step 2 exits non-zero
+                calls.clear()
+                self.assertIs(zsync.pdf_has_ocr_text(str(pdf_no), pdftotext_bin="/usr/bin/pdftotext", ocr_cache=cache), False)
+
+                # 4. Unreadable PDF returns None and is NOT cached
+                calls.clear()
+                self.assertIsNone(zsync.pdf_has_ocr_text(str(pdf_bad), pdftotext_bin="/usr/bin/pdftotext", ocr_cache=cache))
+                self.assertNotIn(zsync._normalize_cache_path(str(pdf_bad)), cache)
+
+                # 5. Cache hit avoids invoking pdftotext again
+                calls.clear()
+                self.assertTrue(zsync.pdf_has_ocr_text(str(pdf_p1), pdftotext_bin="/usr/bin/pdftotext", ocr_cache=cache))
+                self.assertIs(zsync.pdf_has_ocr_text(str(pdf_no), pdftotext_bin="/usr/bin/pdftotext", ocr_cache=cache), False)
+                self.assertEqual(calls, [])
+
+                # 6. Cache invalidates when file size/content changes
+                pdf_no.write_bytes(b"%PDF-1.4 updated with more bytes")
+                with unittest.mock.patch.object(
+                    zsync.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], 0, stdout=ok_text, stderr=""),
+                ):
+                    self.assertTrue(zsync.pdf_has_ocr_text(str(pdf_no), pdftotext_bin="/usr/bin/pdftotext", ocr_cache=cache))
+
+    def test_sync_no_ocr_tags_and_notifications(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            storage_dir = root / "storage"
+            cache_path = str(root / "ocr_cache.json")
+            for k in ("ATTNO001", "ATTST001", "ATTOK001", "ATTBD001"):
+                d = storage_dir / k
+                d.mkdir(parents=True)
+                (d / f"{k}.pdf").write_bytes(b"%PDF-1.4")
+
+            parent_items = {
+                "PARNO001": {
+                    "key": "PARNO001",
+                    "version": 1,
+                    "data": {"key": "PARNO001", "version": 1, "itemType": "book", "title": "Scan", "tags": []},
+                },
+                "PAROK001": {
+                    "key": "PAROK001",
+                    "version": 1,
+                    "data": {
+                        "key": "PAROK001",
+                        "version": 1,
+                        "itemType": "book",
+                        "title": "Now OCRd",
+                        "tags": [{"tag": zsync.NO_OCR_TAG}],
+                    },
+                },
+                "PARBD001": {
+                    "key": "PARBD001",
+                    "version": 1,
+                    "data": {
+                        "key": "PARBD001",
+                        "version": 1,
+                        "itemType": "book",
+                        "title": "Unreadable",
+                        "tags": [{"tag": zsync.NO_OCR_TAG}],
+                    },
+                },
+            }
+            attachments = [
+                {"key": "ATTNO001", "version": 1, "data": {"key": "ATTNO001", "version": 1, "itemType": "attachment", "parentItem": "PARNO001", "contentType": "application/pdf", "filename": "ATTNO001.pdf"}},
+                {"key": "ATTST001", "version": 1, "data": {"key": "ATTST001", "version": 1, "itemType": "attachment", "parentItem": None, "contentType": "application/pdf", "filename": "ATTST001.pdf", "tags": []}},
+                {"key": "ATTOK001", "version": 1, "data": {"key": "ATTOK001", "version": 1, "itemType": "attachment", "parentItem": "PAROK001", "contentType": "application/pdf", "filename": "ATTOK001.pdf"}},
+                {"key": "ATTBD001", "version": 1, "data": {"key": "ATTBD001", "version": 1, "itemType": "attachment", "parentItem": "PARBD001", "contentType": "application/pdf", "filename": "ATTBD001.pdf"}},
+            ]
+            probe_map = {
+                "ATTNO001.pdf": False,
+                "ATTST001.pdf": False,
+                "ATTOK001.pdf": True,
+                "ATTBD001.pdf": None,
+            }
+            batches = []
+
+            def fake_batch(_zot, pending, rebuild_on_conflict=None):
+                batches.append([e["key"] for e in pending])
+                confirmed = {}
+                for e in pending:
+                    payload = dict(e["payload"])
+                    payload["version"] = int(payload.get("version", 0)) + 1
+                    confirmed[e["key"]] = {"data": payload, "version": payload["version"]}
+                return {"confirmed": confirmed, "failed": {}}
+
+            stats = {}
+            fake_zot = unittest.mock.Mock()
+            with (
+                unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+                unittest.mock.patch.object(zsync, "pdf_has_ocr_text", side_effect=lambda p, **_kw: probe_map[Path(p).name]),
+                unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_batch),
+            ):
+                entries = zsync.sync_no_ocr_tags(
+                    fake_zot,
+                    attachments,
+                    parent_items,
+                    stats,
+                    apply=True,
+                    ocr_cache_path=cache_path,
+                    pdftotext_bin="/usr/bin/pdftotext",
+                )
+
+            self.assertEqual(len(entries), 2)
+            self.assertEqual(stats["no_ocr_pdfs"], 2)
+            self.assertEqual(stats["no_ocr_tags_applied"], 2)
+            self.assertEqual(stats["no_ocr_tags_removed"], 1)
+            self.assertEqual(batches, [["ATTST001", "PARNO001"], ["PAROK001"]])
+            self.assertTrue(zsync._item_has_tag(parent_items["PARNO001"], zsync.NO_OCR_TAG))
+            self.assertTrue(zsync._item_has_tag(attachments[1], zsync.NO_OCR_TAG))
+            self.assertFalse(zsync._item_has_tag(parent_items["PAROK001"], zsync.NO_OCR_TAG))
+            self.assertTrue(zsync._item_has_tag(parent_items["PARBD001"], zsync.NO_OCR_TAG))
+
+            # Second run is idempotent: cached PDFs are not re-probed, only unreadable ATTBD001 is retried, 0 writes
+            batches.clear()
+            retried = []
+            stats2 = {}
+
+            def _retry_probe(p, **_kw):
+                name = Path(p).name
+                retried.append(name)
+                if name != "ATTBD001.pdf":
+                    raise AssertionError(f"should use cache for {name}")
+                return None
+
+            with (
+                unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+                unittest.mock.patch.object(zsync, "pdf_has_ocr_text", side_effect=_retry_probe),
+                unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_batch),
+            ):
+                zsync.sync_no_ocr_tags(
+                    fake_zot,
+                    attachments,
+                    parent_items,
+                    stats2,
+                    apply=True,
+                    ocr_cache_path=cache_path,
+                    pdftotext_bin="/usr/bin/pdftotext",
+                )
+            self.assertEqual(retried, ["ATTBD001.pdf"])
+            self.assertEqual(batches, [])
+            self.assertEqual(stats2["no_ocr_pdfs"], 2)
+            self.assertEqual(stats2["no_ocr_tags_applied"], 0)
+            self.assertEqual(stats2["no_ocr_tags_removed"], 0)
+
+        # Notification & noteworthy activity behavior
+        self.assertFalse(zsync.has_noteworthy_sync_activity({"no_ocr_pdfs": 10}))
+        self.assertTrue(zsync.has_noteworthy_sync_activity({"no_ocr_tags_applied": 1}))
+        self.assertTrue(zsync.has_noteworthy_sync_activity({"no_ocr_tags_removed": 1}))
+        body = zsync.build_completion_notification_body({"added": 0, "skipped": 5, "no_ocr_pdfs": 3}, None)
+        self.assertIn("PDFs without OCR: 3", body)
+        self.assertIn(zsync.NO_OCR_TAG, body)
+
 
 if __name__ == "__main__":
     unittest.main()
