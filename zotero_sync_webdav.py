@@ -2501,6 +2501,41 @@ def _item_has_tag(item: dict | None, tag_name: str) -> bool:
     return any(isinstance(tag, dict) and tag.get('tag') == tag_name for tag in tags)
 
 
+def _make_tag_conflict_rebuilder(
+    tag_name: str,
+    *,
+    remove: bool = False,
+) -> Callable[[dict, dict], dict | None | bool]:
+    def _rebuild(_batch_entry: dict, fresh_item: dict) -> dict | None | bool:
+        fresh_data = dict(fresh_item.get("data") or fresh_item)
+        if fresh_data.get("deleted"):
+            return False
+        fresh_tags = list(fresh_data.get("tags") or [])
+        if remove:
+            kept = [
+                tag for tag in fresh_tags
+                if not (isinstance(tag, dict) and tag.get("tag") == tag_name)
+            ]
+            if len(kept) == len(fresh_tags):
+                return None
+            fresh_data["tags"] = kept
+            return fresh_data
+        if any(isinstance(tag, dict) and tag.get("tag") == tag_name for tag in fresh_tags):
+            return None
+        fresh_tags.append({"tag": tag_name})
+        fresh_data["tags"] = fresh_tags
+        return fresh_data
+
+    return _rebuild
+
+
+def _propagate_confirmed_version(item: dict, target_data: dict, confirmed_version: object) -> None:
+    if confirmed_version is not None:
+        target_data["version"] = confirmed_version
+        if "version" in item:
+            item["version"] = confirmed_version
+
+
 def _apply_single_item_tag(zot: zotero.Zotero | None, parent_item: dict, tag_name: str) -> bool:
     """Attach tag_name to a single parent item when missing; returns True if newly applied."""
     if not zot or not parent_item or _item_has_tag(parent_item, tag_name):
@@ -2758,18 +2793,11 @@ def sync_title_review_tags(
         )
 
     if pending_add:
-        def _rebuild_add_tag(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
-            fresh_data = dict(fresh_item.get("data") or fresh_item)
-            if fresh_data.get("deleted"):
-                return False
-            fresh_tags = list(fresh_data.get("tags") or [])
-            if any(isinstance(t, dict) and t.get("tag") == tag_name for t in fresh_tags):
-                return None
-            fresh_tags.append({"tag": tag_name})
-            fresh_data["tags"] = fresh_tags
-            return fresh_data
-
-        add_result = update_zotero_items_batch(zot, pending_add, rebuild_on_conflict=_rebuild_add_tag)
+        add_result = update_zotero_items_batch(
+            zot,
+            pending_add,
+            rebuild_on_conflict=_make_tag_conflict_rebuilder(tag_name),
+        )
         for item_entry in pending_add:
             parent_key = item_entry["key"]
             confirmed_info = add_result["confirmed"].get(parent_key)
@@ -2778,10 +2806,7 @@ def sync_title_review_tags(
                 logging.warning("[TITULO-REVISAO] Falha ao aplicar tag em %s: %s", parent_key, exc)
                 continue
             updated_data = dict(confirmed_info["data"])
-            if confirmed_info["version"] is not None:
-                updated_data["version"] = confirmed_info["version"]
-                if "version" in item_entry["parent_item"]:
-                    item_entry["parent_item"]["version"] = confirmed_info["version"]
+            _propagate_confirmed_version(item_entry["parent_item"], updated_data, confirmed_info["version"])
             item_entry["parent_item"]['data'] = updated_data
             state["tagged"][parent_key] = item_entry["norm_title"]
             state["dismissed"].pop(parent_key, None)
@@ -2808,21 +2833,11 @@ def sync_title_review_tags(
         )
 
     if pending_remove:
-        def _rebuild_remove_tag(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
-            fresh_data = dict(fresh_item.get("data") or fresh_item)
-            if fresh_data.get("deleted"):
-                return False
-            fresh_tags = list(fresh_data.get("tags") or [])
-            kept = [
-                tag for tag in fresh_tags
-                if not (isinstance(tag, dict) and tag.get("tag") == tag_name)
-            ]
-            if len(kept) == len(fresh_tags):
-                return None
-            fresh_data["tags"] = kept
-            return fresh_data
-
-        remove_result = update_zotero_items_batch(zot, pending_remove, rebuild_on_conflict=_rebuild_remove_tag)
+        remove_result = update_zotero_items_batch(
+            zot,
+            pending_remove,
+            rebuild_on_conflict=_make_tag_conflict_rebuilder(tag_name, remove=True),
+        )
         for item_entry in pending_remove:
             parent_key = item_entry["key"]
             confirmed_info = remove_result["confirmed"].get(parent_key)
@@ -2831,10 +2846,7 @@ def sync_title_review_tags(
                 logging.warning("[TITULO-REVISAO] Falha ao remover tag obsoleta em %s: %s", parent_key, exc)
                 continue
             updated_data = dict(confirmed_info["data"])
-            if confirmed_info["version"] is not None:
-                updated_data["version"] = confirmed_info["version"]
-                if "version" in item_entry["parent_item"]:
-                    item_entry["parent_item"]["version"] = confirmed_info["version"]
+            _propagate_confirmed_version(item_entry["parent_item"], updated_data, confirmed_info["version"])
             item_entry["parent_item"]['data'] = updated_data
             state["tagged"].pop(parent_key, None)
             state["dismissed"].pop(parent_key, None)
@@ -3680,24 +3692,10 @@ def clear_stale_review_duplicate_tags(
     if not pending:
         return
 
-    def _rebuild_tags_on_conflict(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
-        fresh_data = dict(fresh_item.get("data") or fresh_item)
-        if fresh_data.get("deleted"):
-            return False
-        fresh_tags = list(fresh_data.get("tags") or [])
-        kept = [
-            tag for tag in fresh_tags
-            if not (isinstance(tag, dict) and tag.get("tag") == tag_name)
-        ]
-        if len(kept) == len(fresh_tags):
-            return None
-        fresh_data["tags"] = kept
-        return fresh_data
-
     batch_result = update_zotero_items_batch(
         zot,
         pending,
-        rebuild_on_conflict=_rebuild_tags_on_conflict,
+        rebuild_on_conflict=_make_tag_conflict_rebuilder(tag_name, remove=True),
     )
 
     for item_entry in pending:
@@ -3711,10 +3709,7 @@ def clear_stale_review_duplicate_tags(
         if item_obj is not None and mutate_items:
             target_data = item_obj.setdefault("data", {})
             target_data["tags"] = list(confirmed_info["data"].get("tags", item_entry["kept_tags"]))
-            if confirmed_info["version"] is not None:
-                target_data["version"] = confirmed_info["version"]
-                if "version" in item_obj:
-                    item_obj["version"] = confirmed_info["version"]
+            _propagate_confirmed_version(item_obj, target_data, confirmed_info["version"])
         stats['review_tags_removed'] += 1
         logging.info("[TAG] Item %s deixou de bater como duplicado; tag '%s' removida.", item_key, tag_name)
 

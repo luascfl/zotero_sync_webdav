@@ -683,6 +683,65 @@ class ZoteroBatchWriteRegressionTests(unittest.TestCase):
         self.assertNotIn("dir_002", collection_path_to_key)
         self.assertNotIn("dir_002/subchild", collection_path_to_key)
 
+    def test_make_tag_conflict_rebuilder_add_mode(self):
+        rebuild = zsync._make_tag_conflict_rebuilder("revisar-titulo")
+
+        self.assertIs(rebuild({}, {"data": {"key": "A1", "deleted": 1, "tags": []}}), False)
+        self.assertIs(rebuild({}, {"key": "A1", "deleted": True, "tags": []}), False)
+
+        already_tagged = {"data": {"key": "A1", "version": 5, "tags": [{"tag": "revisar-titulo"}]}}
+        self.assertIsNone(rebuild({}, already_tagged))
+
+        fresh_item = {"data": {"key": "A1", "version": 5, "tags": [{"tag": "keep"}, "raw"]}}
+        updated = rebuild({}, fresh_item)
+        self.assertIsInstance(updated, dict)
+        self.assertEqual(updated["version"], 5)
+        self.assertEqual(updated["tags"], [{"tag": "keep"}, "raw", {"tag": "revisar-titulo"}])
+        self.assertEqual(fresh_item["data"]["tags"], [{"tag": "keep"}, "raw"])
+
+    def test_make_tag_conflict_rebuilder_remove_mode(self):
+        rebuild = zsync._make_tag_conflict_rebuilder("revisar-duplicata", remove=True)
+
+        self.assertIs(rebuild({}, {"data": {"key": "B1", "deleted": 1, "tags": [{"tag": "revisar-duplicata"}]}}), False)
+
+        without_tag = {"data": {"key": "B1", "version": 7, "tags": [{"tag": "keep"}]}}
+        self.assertIsNone(rebuild({}, without_tag))
+
+        fresh_item = {
+            "data": {
+                "key": "B1",
+                "version": 7,
+                "tags": [{"tag": "revisar-duplicata"}, {"tag": "keep"}, "raw"],
+            }
+        }
+        updated = rebuild({}, fresh_item)
+        self.assertIsInstance(updated, dict)
+        self.assertEqual(updated["version"], 7)
+        self.assertEqual(updated["tags"], [{"tag": "keep"}, "raw"])
+        self.assertEqual(
+            fresh_item["data"]["tags"],
+            [{"tag": "revisar-duplicata"}, {"tag": "keep"}, "raw"],
+        )
+
+    def test_propagate_confirmed_version(self):
+        item_with_version = {"key": "V1", "version": 3, "data": {"key": "V1", "version": 3}}
+        target_with_version = {"key": "V1", "version": 3}
+        zsync._propagate_confirmed_version(item_with_version, target_with_version, 8)
+        self.assertEqual(target_with_version["version"], 8)
+        self.assertEqual(item_with_version["version"], 8)
+
+        item_without_version = {"key": "V2", "data": {"key": "V2", "version": 3}}
+        target_without_version = {"key": "V2", "version": 3}
+        zsync._propagate_confirmed_version(item_without_version, target_without_version, 9)
+        self.assertEqual(target_without_version["version"], 9)
+        self.assertNotIn("version", item_without_version)
+
+        item_none = {"key": "V3", "version": 4, "data": {"key": "V3", "version": 4}}
+        target_none = {"key": "V3", "version": 4}
+        zsync._propagate_confirmed_version(item_none, target_none, None)
+        self.assertEqual(target_none["version"], 4)
+        self.assertEqual(item_none["version"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()
