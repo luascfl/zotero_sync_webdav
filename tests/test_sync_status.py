@@ -2261,7 +2261,7 @@ class StatusWindowReflowTests(unittest.TestCase):
 
             function parseCssBlocks(cssText) {
                 const blocks = {};
-                const blockRe = /([^{}]+)\{([^{}]+)\}/g;
+                const blockRe = /([^{}]+)\\{([^{}]+)\\}/g;
                 let match;
                 while ((match = blockRe.exec(String(cssText || ""))) !== null) {
                     const selector = match[1].trim();

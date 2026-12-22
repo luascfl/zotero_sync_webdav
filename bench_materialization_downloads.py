@@ -54,7 +54,7 @@ class _SimulatedDownloadClient:
             if self._latency_seconds > 0:
                 time.sleep(self._latency_seconds)
             out_path = Path(path) / filename
-            out_path.write_bytes(f"%PDF-1.4 benchmark {key}\n".encode("utf-8"))
+            out_path.write_bytes(f"%PDF-1.4 benchmark {key}\n".encode())
         finally:
             with self._metrics_lock:
                 self._metrics["in_flight"] -= 1

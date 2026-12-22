@@ -41,7 +41,7 @@ class _FakeDownloadClient:
             self._on_dump(self, key, filename, path)
             return
         assert filename is not None and path is not None
-        (Path(path) / filename).write_bytes(f"%PDF-1.4 {key}\n".encode("utf-8"))
+        (Path(path) / filename).write_bytes(f"%PDF-1.4 {key}\n".encode())
 
 
 def _make_attachment(key: str, filename: str, *, date_modified: str = "2026-12-01T12:00:00Z") -> dict:
@@ -144,7 +144,7 @@ class MaterializeParallelDownloadsTests(unittest.TestCase):
                 except threading.BrokenBarrierError:
                     pass
                 time.sleep(0.02)
-                (Path(path) / filename).write_bytes(f"%PDF-1.4 {key}\n".encode("utf-8"))
+                (Path(path) / filename).write_bytes(f"%PDF-1.4 {key}\n".encode())
             finally:
                 with lock:
                     in_flight -= 1
@@ -215,7 +215,7 @@ class MaterializeParallelDownloadsTests(unittest.TestCase):
                 # Subsequent dumps across sibling workers must not start before backoff expires
                 with lock:
                     second_wave_started_at.append(time.monotonic())
-            (Path(path) / filename).write_bytes(f"%PDF-1.4 {key}\n".encode("utf-8"))
+            (Path(path) / filename).write_bytes(f"%PDF-1.4 {key}\n".encode())
 
         worker_clients: list[_FakeDownloadClient] = []
 
@@ -271,7 +271,7 @@ class MaterializeParallelDownloadsTests(unittest.TestCase):
         def _on_dump(client, key, filename, path):
             if key in failing_keys:
                 raise RuntimeError(f"simulated dump failure for {key}")
-            (Path(path) / filename).write_bytes(f"%PDF-1.4 {key}\n".encode("utf-8"))
+            (Path(path) / filename).write_bytes(f"%PDF-1.4 {key}\n".encode())
 
         def _factory(gate):
             client = _FakeDownloadClient(on_dump=_on_dump, backoff_gate=gate)
@@ -373,11 +373,11 @@ class MaterializeParallelDownloadsTests(unittest.TestCase):
         def _worker_dump_ok(client, key, filename, path):
             with lock:
                 worker_keys.append(key)
-            (Path(path) / filename).write_bytes(f"%PDF-1.4 {key}\n".encode("utf-8"))
+            (Path(path) / filename).write_bytes(f"%PDF-1.4 {key}\n".encode())
 
         def _main_dump_record(client, key, filename, path):
             main_keys.append(key)
-            (Path(path) / filename).write_bytes(f"%PDF-1.4 {key}\n".encode("utf-8"))
+            (Path(path) / filename).write_bytes(f"%PDF-1.4 {key}\n".encode())
 
         stats_ok = _empty_stats()
         with (
@@ -425,11 +425,11 @@ class MaterializeParallelDownloadsTests(unittest.TestCase):
                     worker_keys_2.append(key)
                 if key == "DUPA0001":
                     raise RuntimeError("first key unavailable")
-                (Path(path) / filename).write_bytes(f"%PDF-1.4 {key}\n".encode("utf-8"))
+                (Path(path) / filename).write_bytes(f"%PDF-1.4 {key}\n".encode())
 
             def _main_dump_fallback(client, key, filename, path):
                 main_keys_2.append(key)
-                (Path(path) / filename).write_bytes(f"%PDF-1.4 {key}\n".encode("utf-8"))
+                (Path(path) / filename).write_bytes(f"%PDF-1.4 {key}\n".encode())
 
             stats_fb = _empty_stats()
             with (
