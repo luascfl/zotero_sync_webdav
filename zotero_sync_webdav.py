@@ -7048,6 +7048,39 @@ def _shallow_copy_attachment_item(item: dict | None) -> dict | None:
     return copied
 
 
+def _copy_item_with_updated_data(
+    base_item: dict,
+    updated_data: dict,
+    new_version: int | None = None,
+) -> dict:
+    """Cria cópia rasa do item Zotero com `data` e `version` atualizados sem mutar o original."""
+    copied = dict(base_item)
+    data_copy = dict(updated_data)
+    if isinstance(data_copy.get("collections"), list):
+        data_copy["collections"] = list(data_copy["collections"])
+    if new_version is not None:
+        data_copy["version"] = new_version
+        if "version" in copied:
+            copied["version"] = new_version
+    copied["data"] = data_copy
+    return copied
+
+
+def _apply_standalone_attachment_updates(
+    attachments: list[dict],
+    attachment_map: dict[str, dict],
+    updated_items: dict[str, dict],
+) -> list[dict]:
+    """Revincula anexos avulsos atualizados via copy-on-write sem mutar a lista memoizada."""
+    if not updated_items:
+        return attachments
+    attachment_map.update(updated_items)
+    return [
+        updated_items.get(att.get('key') or (att.get('data') or {}).get('key'), att)
+        for att in attachments
+    ]
+
+
 def _sync_in_memory_attachment_item(
     item: dict | None,
     applied_data: dict,
@@ -10102,11 +10135,12 @@ def reconcile_drive_collection_paths(
     ambiguous_drive_names: set[str],
     move_evidence: dict[tuple[str, str], set] | None = None,
     mutate_items: bool = True,
-) -> None:
+) -> dict[str, dict]:
     """Alinha a coleção do Zotero ao caminho real já existente no drive quando houver conteúdo."""
     stats.setdefault('drive_authoritative_collection_updates', 0)
     pending: list[dict] = []
     pending_keys: set[str] = set()
+    updated_standalone_items: dict[str, dict] = {}
     for item in attachments:
         data = item.get('data', {})
         key = item.get('key') or data.get('key')
@@ -10149,10 +10183,12 @@ def reconcile_drive_collection_paths(
         if not candidate_hash or candidate_hash != local_hash:
             continue
 
-        target_item_key = data.get('parentItem') or key
+        parent_key = data.get('parentItem')
+        is_parent_item = bool(parent_key)
+        target_item_key = parent_key or key
         if not target_item_key or target_item_key in pending_keys or drive_collection_key not in collection_by_key:
             continue
-        target_item = parent_items_by_key.get(data.get('parentItem')) if data.get('parentItem') else item
+        target_item = parent_items_by_key.get(parent_key) if is_parent_item else item
         previous_collection_keys = [
             collection_key
             for collection_key in item_collection_keys_from_context(item, parent_items_by_key)
@@ -10186,6 +10222,8 @@ def reconcile_drive_collection_paths(
                 "key": target_item_key,
                 "payload": item_data,
                 "item": target_item,
+                "fetched_item": zotero_item,
+                "is_parent": is_parent_item,
                 "drive_collection_key": drive_collection_key,
                 "previous_collection_keys": previous_collection_keys,
                 "current_collections": current_collections,
@@ -10194,7 +10232,7 @@ def reconcile_drive_collection_paths(
         )
 
     if not pending:
-        return
+        return updated_standalone_items
 
     def _rebuild_collection_on_conflict(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
         retry_prepared = _prepare_item_collection_update(
@@ -10238,13 +10276,26 @@ def reconcile_drive_collection_paths(
             continue
 
         target_item = entry["item"]
-        if target_item is not None and mutate_items:
-            updated_data = dict(confirmed_info["data"])
-            if confirmed_info["version"] is not None:
-                updated_data["version"] = confirmed_info["version"]
-                if "version" in target_item:
-                    target_item["version"] = confirmed_info["version"]
-            target_item["data"] = updated_data
+        if mutate_items:
+            if target_item is not None:
+                updated_data = dict(confirmed_info["data"])
+                if confirmed_info["version"] is not None:
+                    updated_data["version"] = confirmed_info["version"]
+                    if "version" in target_item:
+                        target_item["version"] = confirmed_info["version"]
+                target_item["data"] = updated_data
+        else:
+            base_item = target_item if target_item is not None else entry.get("fetched_item")
+            if isinstance(base_item, dict):
+                updated_item = _copy_item_with_updated_data(
+                    base_item,
+                    confirmed_info["data"],
+                    confirmed_info["version"],
+                )
+                if entry["is_parent"]:
+                    parent_items_by_key[target_item_key] = updated_item
+                else:
+                    updated_standalone_items[target_item_key] = updated_item
 
         if not confirmed_info.get("unchanged"):
             stats['drive_authoritative_collection_updates'] += 1
@@ -10258,6 +10309,8 @@ def reconcile_drive_collection_paths(
                 entry["current_collections"],
                 entry["new_collections"],
             )
+
+    return updated_standalone_items
 
 
 DEFAULT_OBSIDIAN_SNAP_APP_DIR = Path.home() / "snap/obsidian/current/.config/obsidian"
@@ -10836,6 +10889,7 @@ def sync_item_collections_to_drive_collection(
     collection_by_key: dict[str, dict],
     item: dict | None = None,
     mutate_item: bool = True,
+    item_store: dict[str, dict] | None = None,
 ) -> bool:
     """Torna a coleção do drive a fonte de verdade entre as coleções espelhadas."""
     if not item_key or not drive_collection_key or drive_collection_key not in collection_by_key:
@@ -10877,12 +10931,19 @@ def sync_item_collections_to_drive_collection(
                 logging.debug("[COLLECTION] Item %s está na lixeira; coleção não alinhada.", item_key)
                 return False
             if retry_prepared is None:
-                if item is not None and mutate_item:
+                if item is not None:
                     fresh_data = dict(fresh_item.get("data") or fresh_item)
-                    item["data"] = fresh_data
                     fresh_ver = fresh_item.get("version", fresh_data.get("version"))
-                    if fresh_ver is not None and "version" in item:
-                        item["version"] = fresh_ver
+                    if mutate_item:
+                        item["data"] = fresh_data
+                        if fresh_ver is not None and "version" in item:
+                            item["version"] = fresh_ver
+                    elif item_store is not None:
+                        item_store[item_key] = _copy_item_with_updated_data(
+                            item,
+                            fresh_data,
+                            fresh_ver,
+                        )
                 return False
             item_data, current_collections, new_collections = retry_prepared
             result = zot.update_item(sanitize_zotero_update_payload(item_data))
@@ -10890,13 +10951,23 @@ def sync_item_collections_to_drive_collection(
         if result is False:
             raise RuntimeError(f"Zotero não confirmou alinhamento do item {item_key}.")
 
-        if item is not None and mutate_item:
-            new_version = _extract_last_modified_version(zot)
-            if new_version is not None:
-                item_data["version"] = new_version
-                if "version" in item:
-                    item["version"] = new_version
-            item["data"] = item_data
+        if mutate_item:
+            if item is not None:
+                new_version = _extract_last_modified_version(zot)
+                if new_version is not None:
+                    item_data["version"] = new_version
+                    if "version" in item:
+                        item["version"] = new_version
+                item["data"] = item_data
+        elif item_store is not None:
+            base_item = item if item is not None else (zotero_item if isinstance(zotero_item, dict) else None)
+            if base_item is not None:
+                new_version = _extract_last_modified_version(zot)
+                item_store[item_key] = _copy_item_with_updated_data(
+                    base_item,
+                    item_data,
+                    new_version,
+                )
         logging.info(
             "[COLLECTION] Item %s agora segue a coleção do drive %s (antes=%s, depois=%s).",
             item_key,
@@ -13497,7 +13568,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         )
     collection_move_evidence: dict[tuple[str, str], set] = {}
     before_collection_updates = stats['drive_authoritative_collection_updates']
-    reconcile_drive_collection_paths(
+    updated_standalone_attachments = reconcile_drive_collection_paths(
         zot,
         all_attachments,
         parent_items_by_key,
@@ -13511,6 +13582,12 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         collection_move_evidence,
         mutate_items=False,
     )
+    if isinstance(updated_standalone_attachments, dict) and updated_standalone_attachments:
+        all_attachments = _apply_standalone_attachment_updates(
+            all_attachments,
+            attachment_items_by_key,
+            updated_standalone_attachments,
+        )
     if stats['drive_authoritative_collection_updates'] != before_collection_updates:
         snapshot_dirty = True
     post_pass1_mutated = False
@@ -13622,6 +13699,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                         parent_items_by_key.get(attachment_parent_key)
                         if attachment_parent_key else attachment_item
                     )
+                    target_store = parent_items_by_key if attachment_parent_key else attachment_items_by_key
                     if sync_item_collections_to_drive_collection(
                         zot,
                         target_item_key,
@@ -13629,9 +13707,19 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                         collection_by_key,
                         item=target_item,
                         mutate_item=False,
+                        item_store=target_store,
                     ):
                         snapshot_dirty = True
                         post_pass1_mutated = True
+                    if not attachment_parent_key:
+                        refreshed_standalone = attachment_items_by_key.get(zotero_key)
+                        if refreshed_standalone is not None and refreshed_standalone is not attachment_item:
+                            attachment_item = refreshed_standalone
+                            all_attachments = _apply_standalone_attachment_updates(
+                                all_attachments,
+                                attachment_items_by_key,
+                                {zotero_key: refreshed_standalone},
+                            )
                 expected_filename = os.path.basename(get_filename_from_item(attachment_item)) if attachment_item else file_name
                 desired_location = attachment_target_location(
                     attachment_item or {'data': {'key': zotero_key}},
@@ -14285,7 +14373,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             post_pass1_mutated = True
         if post_pass1_mutated:
             before_post_collection_updates = stats['drive_authoritative_collection_updates']
-            reconcile_drive_collection_paths(
+            updated_standalone_attachments = reconcile_drive_collection_paths(
                 zot,
                 all_attachments,
                 parent_items_by_key,
@@ -14299,6 +14387,12 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                 collection_move_evidence,
                 mutate_items=False,
             )
+            if isinstance(updated_standalone_attachments, dict) and updated_standalone_attachments:
+                all_attachments = _apply_standalone_attachment_updates(
+                    all_attachments,
+                    attachment_items_by_key,
+                    updated_standalone_attachments,
+                )
             if stats['drive_authoritative_collection_updates'] != before_post_collection_updates:
                 snapshot_dirty = True
         collections = fetch_zotero_collections(zot, refresh=snapshot_dirty, read_only=True)
