@@ -1299,7 +1299,7 @@ class BibliographicMatchingTests(unittest.TestCase):
     def test_desktop_recognizer_manifest_declares_update_url(self):
         manifest = json.loads(Path("zotero_sync_recognizer/manifest.json").read_text(encoding="utf-8"))
         zotero_app = manifest["applications"]["zotero"]
-        self.assertEqual(zotero_app["id"], "zotero-sync-recognizer@example.com")
+        self.assertEqual(zotero_app["id"], "zotero-sync-recognizer@luascfl.github.io")
         self.assertTrue(zotero_app["update_url"].startswith("https://"))
         self.assertEqual(zotero_app["strict_max_version"], "9.*")
 

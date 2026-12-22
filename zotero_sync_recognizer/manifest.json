@@ -6,8 +6,8 @@
   "author": "Oh My Pi",
   "applications": {
     "zotero": {
-      "id": "zotero-sync-recognizer@example.com",
-      "update_url": "https://example.com/zotero-sync-recognizer/updates.json",
+      "id": "zotero-sync-recognizer@luascfl.github.io",
+      "update_url": "https://github.com/luascfl/zotero_sync_webdav/releases/latest/download/updates.json",
       "strict_min_version": "6.999",
       "strict_max_version": "9.*"
     }
