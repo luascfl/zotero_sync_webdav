@@ -363,6 +363,79 @@ REVIEW_TITLE_TAG = "zotero-sync: revisar titulo"
 TITLE_REVIEW_STATE_FILE = os.path.join(CACHE_DIR, "title_review_state.json")
 PDF_TITLE_CACHE_FILE = os.path.join(CACHE_DIR, "pdf_title_cache.json")
 PDF_TITLE_CACHE_VERSION = 1
+CATALOG_CARD_CACHE_FILE = os.path.join(CACHE_DIR, "catalog_card_cache.json")
+CATALOG_CARD_CACHE_VERSION = 4
+ZOTERO_COMMON_UPDATE_FIELDS = frozenset({
+    "key",
+    "version",
+    "itemType",
+    "creators",
+    "collections",
+    "tags",
+    "relations",
+    "title",
+    "abstractNote",
+    "date",
+    "shortTitle",
+    "language",
+    "libraryCatalog",
+    "callNumber",
+    "rights",
+    "extra",
+    "url",
+    "accessDate",
+    "archive",
+    "archiveLocation",
+    "citationKey",
+    "DOI",
+})
+ZOTERO_ITEM_TYPE_EXTRA_FIELDS = {
+    "document": frozenset({"type", "publisher", "place"}),
+    "book": frozenset({
+        "series",
+        "seriesNumber",
+        "volume",
+        "numberOfVolumes",
+        "edition",
+        "publisher",
+        "place",
+        "originalDate",
+        "originalPublisher",
+        "originalPlace",
+        "format",
+        "numPages",
+        "ISBN",
+        "ISSN",
+    }),
+    "thesis": frozenset({
+        "thesisType",
+        "university",
+        "place",
+        "series",
+        "seriesNumber",
+        "numPages",
+        "ISBN",
+        "ISSN",
+    }),
+    "journalArticle": frozenset({
+        "publicationTitle",
+        "publisher",
+        "place",
+        "volume",
+        "issue",
+        "section",
+        "partNumber",
+        "partTitle",
+        "pages",
+        "series",
+        "seriesTitle",
+        "seriesText",
+        "journalAbbreviation",
+        "PMID",
+        "PMCID",
+        "ISSN",
+    }),
+}
 ZOTERO_READONLY_UPDATE_FIELDS = {"lastRead", "dateAdded", "dateModified", "library"}
 PENDING_QUEUE_NOTIFICATION_SUMMARY = "Zotero fechado"
 COMPLETION_NOTIFICATION_SUMMARY = "Sync concluído"
@@ -2785,6 +2858,1095 @@ def repair_institutional_parent_titles(
             "[TITULO-REPARO] Título restaurado em %s (%s): '%s' -> '%s'.",
             parent_key,
             plan_entry["source"],
+            plan_entry["old_title"],
+            plan_entry["new_title"],
+        )
+    return applied
+
+
+_PORTUGUESE_MONTHS = {
+    "jan": "01",
+    "janeiro": "01",
+    "fev": "02",
+    "fevereiro": "02",
+    "mar": "03",
+    "marco": "03",
+    "abr": "04",
+    "abril": "04",
+    "mai": "05",
+    "maio": "05",
+    "jun": "06",
+    "junho": "06",
+    "jul": "07",
+    "julho": "07",
+    "ago": "08",
+    "agosto": "08",
+    "set": "09",
+    "setembro": "09",
+    "out": "10",
+    "outubro": "10",
+    "nov": "11",
+    "novembro": "11",
+    "dez": "12",
+    "dezembro": "12",
+}
+_PORTUGUESE_TITLE_LOWER_WORDS = frozenset({
+    "a",
+    "as",
+    "o",
+    "os",
+    "de",
+    "da",
+    "das",
+    "do",
+    "dos",
+    "e",
+    "em",
+    "na",
+    "nas",
+    "no",
+    "nos",
+    "para",
+    "por",
+    "com",
+    "sem",
+    "um",
+    "uma",
+    "ao",
+    "aos",
+    "à",
+    "às",
+    "ou",
+})
+_CATALOG_CARD_COMPACT_CUE_RE = re.compile(
+    r"(?:fichacatalograf[il1]ca|dadosinternacionaisdecatalogacao|"
+    r"catalogacaonapublicacao|catalogacaonafonte|cipbrasil)"
+)
+_CATALOG_CARD_STOP_LINE_RE = re.compile(
+    r"^(?:[ií]ndices?\s+para\s+cat[aá]logo|reservados\s+todos|todos\s+os\s+direitos|"
+    r"impresso\s+no\s+brasil|copyright\b|©|\u00a9|sac\b|rua\b|av\.?\b|avenida\b|"
+    r"tel\.?:|fone:|cep\b|fax:|e-?mail:|www\.|http|harpercollins\s+brasil\s+[eé])",
+    re.IGNORECASE,
+)
+_CATALOG_CARD_PREAMBLE_SKIP_RE = re.compile(
+    r"^(?:ficha\s+catalogr[aá]f[il1]ca|dados\s+internacionais|cip[\s-]+bras[ií]l|"
+    r"cat[ao]loga[cç][aã]o[\s-]+na[\s-]+(?:fonte|publica[cç][aã]o)|"
+    r"sindicato\s+nacional|c[aâ]mara\s+brasileira|\(?\s*preparada\s+pelo|"
+    r"\(?\s*benitez|\(?\s*biblioteca\b|\(?\s*cataloga[cç][aã]o|"
+    r"elaborada\s+por|respons[aá]vel\s*:|\d+[\s.-]*ed\.?$|reimpress[aã]o)",
+    re.IGNORECASE,
+)
+_CATALOG_CARD_ISSN_RE = re.compile(r"\bISSN\b\s*[:–—-]?\s*(\d{4}\s*[-–—]\s*\d{3}[\dXx])", re.IGNORECASE)
+_CATALOG_CARD_ISBN_RE = re.compile(
+    r"\bISBN\b\s*[:–—-]?\s*(97[89][-\s]?\d{1,5}[-\s]?\d{1,7}[-\s]?\d{1,7}[-\s]?[\dXx]"
+    r"|\d{1,5}[-\s]?\d{1,7}[-\s]?\d{1,7}[-\s]?[\dXx])",
+    re.IGNORECASE,
+)
+_CATALOG_CARD_CLASS_RE = re.compile(r"\b(?:CDD|CDU)\s*[:–—;.-]?\s*\d", re.IGNORECASE)
+_CATALOG_CARD_CRB_RE = re.compile(r"\bCRB\b", re.IGNORECASE)
+_CATALOG_CARD_CUTTER_RE = re.compile(r"^\s*([A-Z]\d{2,4}[a-z]{0,2})\s*$")
+_CATALOG_CARD_CUTTER_PREFIX_RE = re.compile(r"^[A-Z]\d{2,4}[a-z]{0,2}\s+")
+_CATALOG_CARD_IMPRINT_RE = re.compile(
+    r"([A-ZÀ-Ý][A-Za-zÀ-ÿ\s'’-]{2,36}(?:,\s*[A-Z]{2})?)\s*:\s*"
+    r"([^\n,;/:]{2,70}?)\s*,\s*(?:([A-Za-zçÇ]{3,9})\.?\s*)?((?:19|20)\d{2})\b"
+)
+_CATALOG_CARD_IMPRINT_COMMA_RE = re.compile(
+    r"([A-ZÀ-Ý][A-Za-zÀ-ÿ\s'’-]{2,30}(?:,\s*[A-Z]{2})?)\s*,\s*"
+    r"([A-ZÀ-Ý][A-Za-zÀ-ÿ.\s'’&-]{2,45}?)\s*,\s*((?:19|20)\d{2})\b(?!\s*[–—-]\s*\d{4})"
+)
+_CATALOG_CARD_PLACEHOLDER_RE = re.compile(r"^\[?\s*s\.?\s*[nl]\.?\s*\]?\.?$", re.IGNORECASE)
+_CATALOG_CARD_SLASH_SEP_RE = re.compile(r"(?:\s/\s|\s/\s*$|\s*\|\s*)")
+_CATALOG_CARD_LIBRARIAN_LINE_RE = re.compile(
+    r"^(?:elabora(?:[cç][aã]o\s*:|d[ao]\s+(?:por|pel[ao]s?)\b)|biblioteca\b|escola\s+de\s+enfermagem\b)",
+    re.IGNORECASE,
+)
+_CATALOG_CARD_GENERIC_PROCEEDINGS_RE = re.compile(
+    r"^(?:livro\s+de\s+resumos|anais|caderno\s+de\s+resumos|resumos)$",
+    re.IGNORECASE,
+)
+_CATALOG_CARD_THESIS_RE = re.compile(
+    r"\b(Disserta[cç][aã]o|Tese|Monografia|Trabalho\s+de\s+Conclus[aã]o\s+de\s+Curso)\s*"
+    r"\(([^)]{2,80})\)\s*[–—-]\s*([^\n]+)",
+    re.IGNORECASE,
+)
+_CATALOG_CARD_DATE_MONTH_YEAR_RE = re.compile(
+    r"\b(jan|janeiro|fev|fevereiro|mar|mar[cç]o|abr|abril|mai|maio|jun|junho|"
+    r"jul|julho|ago|agosto|set|setembro|out|outubro|nov|novembro|dez|dezembro)"
+    r"\.?\s*(?:de\s+)?((?:19|20)\d{2})\b",
+    re.IGNORECASE,
+)
+_CATALOG_CARD_PAGES_RE = re.compile(r"\b(\d{2,4})\s*(?:p\.|f\.)(?=\s|$|[;,])")
+_CATALOG_CARD_EDITION_RE = re.compile(r"\b(\d{1,2})\.\s*ed\b", re.IGNORECASE)
+_CATALOG_CARD_ISSUE_RE = re.compile(r"\bn(?:[º°]|\.?)\s*(\d{1,4})\b", re.IGNORECASE)
+_CATALOG_CARD_VOLUME_RE = re.compile(r"\b(?:vol\.?|v\.)\s*(\d{1,4})\b", re.IGNORECASE)
+_CATALOG_CARD_AUTHOR_HEADING_RE = re.compile(
+    r"^([A-ZÀ-Ý][A-Za-zÀ-ÿ'’-]+(?:\s+(?:de|da|do|das|dos|e)\s+[A-ZÀ-Ý][A-Za-zÀ-ÿ'’-]+)?),\s+"
+    r"([A-ZÀ-Ý][A-Za-zÀ-ÿ.\s'’-]{1,50}?(?:\s+(?:dos|das|de|da|do))?)"
+    r"(?:\s*,\s*\d{4}\s*[–—-]\s*(?:\d{4})?)?"
+    r"(?:\s+et\s+al\.?)?"
+    r"(?:\s*\(\s*(?:Org|Orgs|Coord|Coords|Ed|Eds)\.?\s*\))?"
+    r"\.?$"
+)
+_CATALOG_CARD_AUTHOR_TRAILING_PARTICLE_RE = _CATALOG_CARD_AUTHOR_HEADING_RE
+_CATALOG_CARD_TRACING_ITEM_RE = re.compile(
+    r"\b(?:I|II|III|IV|V|VI|VII|VIII|IX|X)\.\s+"
+    r"([A-ZÀ-Ý][^.;]{2,80}?)(?=\.\s*(?:[IVX]+\.|\d|$|CDD|CDU|\n)|$)"
+)
+_CATALOG_CARD_TRACING_SKIP_RE = re.compile(
+    r"^(?:t[ií]tulo|s[eé]rie|orientador|co[\s-]?orientador|disserta[cç][aã]o|tese|"
+    r"monografia|brasil|psicologia|educa[cç][aã]o|ci[eê]ncias|hist[oó]ria|filosofia|"
+    r"sociologia|economia|direito|escola\s+de|programa\s+de|universidade\s+federal\s+de)",
+    re.IGNORECASE,
+)
+
+
+def _compact_norm(text: str) -> str:
+    """Normalize text by stripping accents, lowercasing, and removing whitespace."""
+    return re.sub(r"\s+", "", normalize_title_for_header_check(text))
+
+
+def _smart_portuguese_title_case(value: str) -> str:
+    """Convert ALL-CAPS Portuguese titles to readable title case while leaving mixed-case text intact."""
+    cleaned = re.sub(r"\s+", " ", str(value or "")).strip()
+    if not cleaned:
+        return ""
+    letters = [ch for ch in cleaned if ch.isalpha()]
+    if not letters or sum(1 for ch in letters if ch.isupper()) / len(letters) < 0.85:
+        return cleaned
+    words = cleaned.split(" ")
+    out: list[str] = []
+    for idx, word in enumerate(words):
+        if len(word) <= 4 and word.isupper() and word in {"DSM", "SUS", "CFP", "CRB", "ABNT", "NBR", "UNEB", "UFBA", "USP", "PUC", "ISSN", "ISBN", "II", "III", "IV", "VI"}:
+            out.append(word)
+            continue
+        lower = word.lower()
+        if idx > 0 and not out[-1].endswith((":", "-", "–", "—", ".")) and lower in _PORTUGUESE_TITLE_LOWER_WORDS:
+            out.append(lower)
+        else:
+            out.append(lower[:1].upper() + lower[1:])
+    return " ".join(out)
+
+
+def _clean_catalog_isbn(raw: str) -> str:
+    cleaned = re.sub(r"[^0-9Xx-]", "", str(raw or "")).strip("-")
+    digits = re.sub(r"[^0-9Xx]", "", cleaned)
+    if len(digits) not in (10, 13):
+        return ""
+    return cleaned.upper()
+
+
+def _clean_catalog_issn(raw: str) -> str:
+    digits = re.sub(r"[^0-9Xx]", "", str(raw or "")).upper()
+    if len(digits) != 8:
+        return ""
+    return f"{digits[:4]}-{digits[4:]}"
+
+
+def _parse_catalog_date(text: str, imprint_year: str = "", imprint_month: str = "") -> str:
+    if imprint_year:
+        if imprint_month:
+            m_norm = normalize_title_for_header_check(imprint_month).rstrip(".")
+            mm = _PORTUGUESE_MONTHS.get(m_norm) or _PORTUGUESE_MONTHS.get(m_norm[:3])
+            if mm:
+                return f"{imprint_year}-{mm}"
+        return imprint_year
+    m_my = _CATALOG_CARD_DATE_MONTH_YEAR_RE.search(text)
+    if m_my:
+        m_norm = normalize_title_for_header_check(m_my.group(1)).rstrip(".")
+        mm = _PORTUGUESE_MONTHS.get(m_norm) or _PORTUGUESE_MONTHS.get(m_norm[:3])
+        if mm:
+            return f"{m_my.group(2)}-{mm}"
+    m_yr = re.search(r"\b((?:19|20)\d{2})\b", text)
+    return m_yr.group(1) if m_yr else ""
+
+
+def _parse_catalog_person_or_org(raw_name: str, creator_type: str = "author") -> dict | None:
+    cleaned = re.sub(r"\s+", " ", str(raw_name or "")).strip(" .;:,–—-[]")
+    if not cleaned or len(cleaned) < 4 or len(cleaned) > 95:
+        return None
+    if _CATALOG_CARD_TRACING_SKIP_RE.match(cleaned):
+        return None
+    m_person = _CATALOG_CARD_AUTHOR_TRAILING_PARTICLE_RE.match(cleaned) or _CATALOG_CARD_AUTHOR_HEADING_RE.match(cleaned)
+    if m_person:
+        last_name = re.sub(r"\s+", " ", m_person.group(1)).strip(" ,.")
+        if last_name.isupper() and len(last_name) > 2:
+            last_name = _smart_portuguese_title_case(last_name)
+        first_name = re.sub(r"\s+", " ", m_person.group(2)).strip(" ,.")
+        first_name = re.sub(r"\s+et\s+al\.?$", "", first_name, flags=re.IGNORECASE).strip(" ,.")
+        first_name = re.sub(r"\s*\(\s*(?:Org|Orgs|Coord|Coords|Ed|Eds)\.?\s*\)$", "", first_name, flags=re.IGNORECASE).strip(" ,.")
+        eff_type = creator_type
+        if re.search(r"\(\s*(?:Org|Orgs|Coord|Coords|Ed|Eds)\.?\s*\)", cleaned, re.IGNORECASE):
+            eff_type = "editor"
+        creator = {"creatorType": eff_type, "firstName": first_name, "lastName": last_name}
+        if is_garbage_scraped_creator(creator):
+            return None
+        return creator
+    if re.search(r"\b(?:conselho|funda[cç][aã]o|minist[eé]rio|secretaria|instituto|c[ií]rculo|associa[cç][aã]o|sociedade|comiss[aã]o)\b", cleaned, re.IGNORECASE):
+        if len(cleaned.split()) <= 8:
+            return {"creatorType": creator_type, "name": cleaned}
+    return None
+
+
+def _is_catalog_card_page(page_text: str) -> bool:
+    """Return True when page_text contains a structured AACR2/CIP ficha catalográfica block."""
+    raw = str(page_text or "")
+    if len(raw.strip()) < 60:
+        return False
+    if not _CATALOG_CARD_COMPACT_CUE_RE.search(_compact_norm(raw)):
+        return False
+    markers = 0
+    if _CATALOG_CARD_CLASS_RE.search(raw):
+        markers += 1
+    if _CATALOG_CARD_CRB_RE.search(raw):
+        markers += 1
+    if _CATALOG_CARD_ISBN_RE.search(raw) or _CATALOG_CARD_ISSN_RE.search(raw):
+        markers += 1
+    if re.search(
+        r"(?ms)^\s*1\.\s+[A-ZÀ-Ý].{0,400}(?:I\.\s+(?:T[ií]tulo|[A-ZÀ-Ý])|\bper[ií]odicos?\b|\b2\.\s+[A-ZÀ-Ý])",
+        raw,
+    ):
+        markers += 1
+    collapsed_raw = re.sub(r"\s+", " ", raw)
+    if (
+        _CATALOG_CARD_IMPRINT_RE.search(collapsed_raw)
+        or _CATALOG_CARD_IMPRINT_COMMA_RE.search(collapsed_raw)
+        or _CATALOG_CARD_THESIS_RE.search(collapsed_raw)
+        or (_CATALOG_CARD_ISSN_RE.search(collapsed_raw) and _CATALOG_CARD_ISSUE_RE.search(collapsed_raw))
+    ):
+        markers += 1
+    if re.search(r"(?m)^\s*[A-Z]\d{2,4}[a-z]{0,2}\s*$", raw):
+        markers += 1
+    return markers >= 2
+
+
+def _isolate_catalog_card_block(page_text: str) -> str:
+    """Slice out the CIP card region from a verso/copyright page."""
+    raw_lines = [line.rstrip() for line in str(page_text or "").splitlines()]
+    cue_idx = -1
+    cue_is_footer = False
+    for idx, line in enumerate(raw_lines):
+        compact = _compact_norm(line)
+        if not compact:
+            continue
+        if _CATALOG_CARD_COMPACT_CUE_RE.search(compact):
+            cue_idx = idx
+            norm = normalize_title_for_header_check(line)
+            if "elaborada por" in norm or _CATALOG_CARD_CRB_RE.search(line) or idx >= len(raw_lines) * 0.65:
+                cue_is_footer = True
+            break
+
+    if cue_idx < 0:
+        return page_text
+
+    trailing_meaningful = [
+        ln.strip()
+        for ln in raw_lines[cue_idx + 1 :]
+        if ln.strip() and not _CATALOG_CARD_STOP_LINE_RE.match(ln.strip())
+    ]
+    cue_norm = normalize_title_for_header_check(raw_lines[cue_idx])
+    cue_is_footer = bool(
+        "elaborada por" in cue_norm
+        or "elaboracao:" in cue_norm
+        or _CATALOG_CARD_CRB_RE.search(raw_lines[cue_idx])
+        or re.match(r"^cataloga[cç][aã]o\s+na\s+(?:publica[cç][aã]o|fonte)\s*:", cue_norm)
+        or len(trailing_meaningful) < 2
+    )
+
+    if not cue_is_footer:
+        selected: list[str] = []
+        for line in raw_lines[cue_idx + 1 :]:
+            stripped = line.strip()
+            if stripped and _CATALOG_CARD_STOP_LINE_RE.match(stripped):
+                break
+            selected.append(line)
+        block = "\n".join(selected).strip()
+        if block:
+            return block
+
+    # Bottom CIP footer: scan upward to Cutter code or start of card entries, skipping publisher boilerplate.
+    start_idx = 0
+    for idx in range(cue_idx - 1, -1, -1):
+        stripped = raw_lines[idx].strip()
+        if not stripped:
+            continue
+        norm = normalize_title_for_header_check(stripped)
+        if _CATALOG_CARD_STOP_LINE_RE.match(stripped) or re.match(
+            r"^(?:capa|revis[aã]o|gerente|coordenador(?:a)?|editora[cç][aã]o|desenvolvimento|"
+            r"prepara[cç][aã]o|leitura\s+final|unidade\s+s[aã]o|[eé]\s+proibida|projeto\s+gr[aá]fico|"
+            r"idealiza[cç][aã]o|impress[aã]o|diagrama[cç][aã]o|supervis[aã]o|endere[cç]o|"
+            r"colaboraram|formas\s+ou\s+por|web\s+e\s+outros|caixa\s+postal)\b",
+            norm,
+        ):
+            start_idx = idx + 1
+            break
+    selected = [
+        line for line in raw_lines[start_idx:cue_idx]
+        if line.strip() and not _CATALOG_CARD_STOP_LINE_RE.match(line.strip())
+    ]
+    block = "\n".join(selected).strip()
+    return block or page_text
+
+
+def _is_catalog_author_or_heading_line(line: str) -> bool:
+    """Return True when line looks like an AACR2 personal author heading."""
+    cleaned = re.sub(r"\s+", " ", str(line or "")).strip()
+    if not cleaned or "/" in cleaned or ":" in cleaned or _CATALOG_CARD_ISSN_RE.search(cleaned):
+        return False
+    return bool(_CATALOG_CARD_AUTHOR_TRAILING_PARTICLE_RE.match(cleaned) or _CATALOG_CARD_AUTHOR_HEADING_RE.match(cleaned))
+
+
+def _strip_catalog_preamble_lines(block: str) -> list[str]:
+    """Return meaningful non-empty lines from a CIP block with header/librarian/Cutter noise removed."""
+    cleaned_lines: list[str] = []
+    started = False
+    in_paren_preamble = False
+    for raw_line in block.splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line:
+            continue
+        if in_paren_preamble:
+            if ")" in line:
+                in_paren_preamble = False
+            continue
+        if not started:
+            compact = _compact_norm(line)
+            if _CATALOG_CARD_COMPACT_CUE_RE.search(compact) and len(line) < 95:
+                continue
+            if _CATALOG_CARD_PREAMBLE_SKIP_RE.match(line):
+                continue
+            if re.match(r"^\d[\d\s.-]*$", line):
+                continue
+            if _CATALOG_CARD_LIBRARIAN_LINE_RE.match(line):
+                continue
+            if _CATALOG_CARD_CRB_RE.search(line):
+                continue
+            if line.startswith("("):
+                if ")" not in line:
+                    in_paren_preamble = True
+                continue
+            if _CATALOG_CARD_CUTTER_RE.match(line):
+                continue
+            started = True
+        elif _CATALOG_CARD_COMPACT_CUE_RE.search(_compact_norm(line)) and len(line) < 95:
+            if len(cleaned_lines) <= 2:
+                continue
+        if started and len(cleaned_lines) <= 2 and (
+            _CATALOG_CARD_LIBRARIAN_LINE_RE.match(line)
+            or _CATALOG_CARD_CRB_RE.search(line)
+        ):
+            continue
+        if re.match(r"^\d{1,2}\.\s*ed\.?$", line, re.IGNORECASE) and not cleaned_lines:
+            continue
+        cleaned_lines.append(line)
+
+    cutter_idx = -1
+    for idx, line in enumerate(cleaned_lines[:10]):
+        if _CATALOG_CARD_CUTTER_RE.match(line):
+            cutter_idx = idx
+            break
+    if cutter_idx >= 0:
+        if cutter_idx > 0 and _is_catalog_author_or_heading_line(cleaned_lines[cutter_idx - 1]):
+            cleaned_lines = [cleaned_lines[cutter_idx - 1]] + cleaned_lines[cutter_idx + 1 :]
+        else:
+            cleaned_lines = cleaned_lines[cutter_idx + 1 :]
+
+    lines: list[str] = []
+    for line in cleaned_lines:
+        if _CATALOG_CARD_CUTTER_RE.match(line):
+            continue
+        if not lines and re.match(r"^\d{1,2}\.\s*ed\.?$", line, re.IGNORECASE):
+            continue
+        cleaned = _CATALOG_CARD_CUTTER_PREFIX_RE.sub("", line).strip()
+        if cleaned:
+            lines.append(cleaned)
+    return lines
+
+
+def _extract_catalog_creators(block: str, entry_lines: list[str], *, item_type: str) -> list[dict]:
+    """Extract authors/editors from AACR2 heading, statement of responsibility, or tracings."""
+    creators: list[dict] = []
+    seen: set[str] = set()
+
+    def _add(creator: dict | None) -> None:
+        if not creator:
+            return
+        if item_type == "thesis" and creator.get("creatorType") not in ("author", "contributor"):
+            creator = dict(creator, creatorType="contributor")
+        key = _compact_norm(
+            creator.get("name") or f"{creator.get('firstName', '')} {creator.get('lastName', '')}"
+        )
+        if key and key not in seen:
+            seen.add(key)
+            creators.append(creator)
+
+    # 1. Classic AACR2 author heading on the first line (e.g. "May, Rollo." / "Basaglia, Ricardo.")
+    if entry_lines and item_type != "journalArticle":
+        first_line = entry_lines[0]
+        if "/" not in first_line and ":" not in first_line and not _CATALOG_CARD_ISSN_RE.search(first_line):
+            heading = _parse_catalog_person_or_org(first_line, "author")
+            if heading:
+                _add(heading)
+
+    # 2. If no heading author, look for "Organizadores" / "[editor, organização...]" in statement of responsibility.
+    collapsed = re.sub(r"\s+", " ", block)
+    if not creators and item_type != "journalArticle":
+        is_org_statement = bool(re.search(r"(?:organizad|organiza[cç][aã]o|\borg\.?\b|\beditor\b|coordena[cç][aã]o)", collapsed, re.IGNORECASE))
+        ctype = "editor" if (is_org_statement and item_type == "book") else "author"
+        # Use AACR2 tracings ("I. Sobrenome, Prenome.") when present — cleanest form in Brazilian CIP cards.
+        tracing_match = re.search(r"\b1\.\s+(.+)", collapsed)
+        if tracing_match:
+            tracing_tail = tracing_match.group(1)
+            for m_tr in _CATALOG_CARD_TRACING_ITEM_RE.finditer(tracing_tail):
+                raw_tr = m_tr.group(1).strip()
+                parsed = _parse_catalog_person_or_org(raw_tr, ctype)
+                if parsed and "name" in parsed:
+                    parsed["creatorType"] = "author"
+                if parsed:
+                    _add(parsed)
+        if not creators:
+            m_org_line = re.search(
+                r"\[\s*editor[^\]]*\]\s*([^.–—;/]{4,80})",
+                collapsed,
+                re.IGNORECASE,
+            )
+            if m_org_line:
+                _add(_parse_catalog_person_or_org(m_org_line.group(1), "author"))
+    return creators[:12]
+
+
+def _extract_catalog_title_text(entry_lines: list[str], *, item_type: str, creators: list[dict]) -> str:
+    """Extract main work title from the stripped lines of a CIP card."""
+    if not entry_lines:
+        return ""
+    start_idx = 0
+    if item_type != "journalArticle":
+        if _is_catalog_author_or_heading_line(entry_lines[0]):
+            start_idx = 1
+        elif creators:
+            first_norm = _compact_norm(entry_lines[0]).strip(".,;:")
+            c0 = creators[0]
+            c0_rev = _compact_norm(f"{c0.get('lastName', '')}, {c0.get('firstName', '')}").strip(".,;:")
+            c0_full = _compact_norm(c0.get("name") or f"{c0.get('firstName', '')} {c0.get('lastName', '')}").strip(".,;:")
+            if first_norm in (c0_rev, c0_full):
+                start_idx = 1
+
+        skipped_event_name = ""
+        if start_idx < len(entry_lines) - 1:
+            ln0 = entry_lines[start_idx]
+            has_slash_later = any(_CATALOG_CARD_SLASH_SEP_RE.search(ln) for ln in entry_lines[start_idx + 1 : start_idx + 6])
+            if has_slash_later and not _CATALOG_CARD_SLASH_SEP_RE.search(ln0):
+                if re.search(r"\(\s*\d+\.?\s*:\s*(?:19|20)\d{2}\b[^)]*\)\s*$", ln0):
+                    if re.search(r"\b(?:jornada|congresso|simp[oó]sio|semin[aá]rio|encontro|col[oó]quio|semana)\b", ln0, re.IGNORECASE):
+                        skipped_event_name = re.sub(r"\s*\([^)]*\)\s*$", "", ln0).strip(" .,:;-–—")
+                    start_idx += 1
+                elif re.search(r"\b(?:universidade|pontif[ií]cia|sistema\s+integrado\s+de|instituto|faculdade|conselho|minist[eé]rio|secretaria)\b", ln0, re.IGNORECASE):
+                    if ln0.rstrip().endswith("."):
+                        start_idx += 1
+                    elif start_idx + 1 < len(entry_lines) - 1 and len(entry_lines[start_idx + 1].split()) <= 3 and entry_lines[start_idx + 1].rstrip().endswith("."):
+                        start_idx += 2
+    else:
+        skipped_event_name = ""
+
+    buf: list[str] = []
+    for line in entry_lines[start_idx:start_idx + 6]:
+        if re.match(r"^(?:1\.|ISBN\b|ISSN\b|CDD\b|CDU\b|Editado\b|Tradu[cç][aã]o\s+de:|V[aá]rios\s+colaboradores|Bibliografia|Inclui\b|Orientador|Co[\s-]?orientador|Disserta[cç][aã]o|Tese|Semestral|Mensal|Trimestral|\d{2,4}\s*(?:p\.|f\.))", line, re.IGNORECASE):
+            break
+        buf.append(line)
+        if _CATALOG_CARD_SLASH_SEP_RE.search(line) or _CATALOG_CARD_IMPRINT_RE.search(line) or _CATALOG_CARD_IMPRINT_COMMA_RE.search(line):
+            break
+    joined = re.sub(r"\s+", " ", " ".join(buf)).strip()
+    if not joined:
+        return ""
+
+    if item_type == "journalArticle":
+        # e.g. "ESTUDOS DE PSICANÁLISE. Rio de Janeiro: Círculo Brasileiro de Psicanálise, n. 55, jul. 2021."
+        m_period = re.match(r"^([^.:]+?)\.\s+[A-ZÀ-Ý]", joined)
+        raw_title = m_period.group(1) if m_period else _CATALOG_CARD_SLASH_SEP_RE.split(joined, maxsplit=1)[0]
+        raw_title = re.sub(r"\s*[-–—]\s*$", "", raw_title).strip(" .,:;-–—")
+        return _smart_portuguese_title_case(raw_title)
+
+    # For book / thesis: split before AACR2 statement of responsibility (' / ' or OCR '|'), preserving 'e/ou'
+    joined = _CATALOG_CARD_SLASH_SEP_RE.split(joined, maxsplit=1)[0]
+    joined = re.sub(r"\.\s*[–—-]\s*(?:\d+\.\s*ed\.?\s*[–—-]\s*)?(?:19|20)\d{2}.*$", "", joined)
+    joined = re.sub(r"\[\s*recurso\s+eletr[oô]nico\s*\]", "", joined, flags=re.IGNORECASE)
+    joined = re.sub(r"\s*:\s*", ": ", joined)
+    joined = re.sub(r"\s+", " ", joined).strip(" .,:;-–—")
+    title = _smart_portuguese_title_case(joined)
+    if skipped_event_name and _CATALOG_CARD_GENERIC_PROCEEDINGS_RE.match(title):
+        title = f"{title} - {skipped_event_name}"
+    return title
+
+
+def extract_catalog_card_metadata_from_text(page_text: str) -> dict | None:
+    """Extract structured Zotero metadata from a single page containing a ficha catalográfica."""
+    if not _is_catalog_card_page(page_text):
+        return None
+    block = _isolate_catalog_card_block(page_text)
+    collapsed = re.sub(r"\s+", " ", block).strip()
+    entry_lines = _strip_catalog_preamble_lines(block)
+    if not entry_lines:
+        return None
+
+    m_issn = _CATALOG_CARD_ISSN_RE.search(collapsed)
+    issn = _clean_catalog_issn(m_issn.group(1)) if m_issn else ""
+    m_isbn = _CATALOG_CARD_ISBN_RE.search(collapsed)
+    isbn = _clean_catalog_isbn(m_isbn.group(1)) if m_isbn else ""
+    m_thesis = _CATALOG_CARD_THESIS_RE.search(block)
+    m_issue = _CATALOG_CARD_ISSUE_RE.search(collapsed)
+    m_vol = _CATALOG_CARD_VOLUME_RE.search(collapsed)
+    m_pages = _CATALOG_CARD_PAGES_RE.search(collapsed)
+    m_ed = _CATALOG_CARD_EDITION_RE.search(collapsed)
+
+    periodical_cue = bool(
+        issn and (
+            not isbn
+            or re.search(r"\b(?:peri[oó]dicos?|semestral|mensal|bimestral|trimestral|anual)\b", collapsed, re.IGNORECASE)
+            or m_issue
+        )
+    )
+    if periodical_cue:
+        item_type = "journalArticle"
+    elif m_thesis:
+        item_type = "thesis"
+    else:
+        item_type = "book"
+
+    imprint_lines = entry_lines[1:] if (item_type != "journalArticle" and entry_lines and _is_catalog_author_or_heading_line(entry_lines[0])) else entry_lines
+    imprint_scope = re.sub(r"\s+", " ", " ".join(imprint_lines)).strip() or collapsed
+
+    place = ""
+    publisher = ""
+    imprint_year = ""
+    imprint_month = ""
+    m_imp = _CATALOG_CARD_IMPRINT_RE.search(imprint_scope)
+    if not m_imp:
+        m_imp = re.search(
+            r"([A-ZÀ-Ý][A-Za-zÀ-ÿ\s'’-]{2,36}(?:,\s*[A-Z]{2})?)\s*:\s*"
+            r"([^\n,;/:]{2,70}?)\s*,\s*(?:n(?:[º°]|\.?)\s*\d+\s*,\s*)?"
+            r"(?:([A-Za-zçÇ]{3,9})\.?\s*)?((?:19|20)\d{2})\b",
+            imprint_scope,
+        )
+    if m_imp:
+        place = re.sub(r"\s+", " ", m_imp.group(1)).strip(" ,.;–—-")
+        publisher = re.sub(r"\s+", " ", m_imp.group(2)).strip(" ,.;–—-")
+        imprint_month = (m_imp.group(3) or "").strip()
+        imprint_year = (m_imp.group(4) or "").strip()
+    else:
+        m_imp2 = _CATALOG_CARD_IMPRINT_COMMA_RE.search(imprint_scope)
+        if m_imp2:
+            place = re.sub(r"\s+", " ", m_imp2.group(1)).strip(" ,.;–—-")
+            publisher = re.sub(r"\s+", " ", m_imp2.group(2)).strip(" ,.;–—-")
+            imprint_year = (m_imp2.group(3) or "").strip()
+
+    if place and (len(place.split()) > 5 or re.search(r"\b(?:ISBN|ISSN|CDD|CDU|tradu[cç][aã]o|orientador)\b", place, re.IGNORECASE)):
+        place = ""
+        publisher = ""
+        imprint_year = ""
+        imprint_month = ""
+    if place and _CATALOG_CARD_PLACEHOLDER_RE.match(place):
+        place = ""
+    if publisher and _CATALOG_CARD_PLACEHOLDER_RE.match(publisher):
+        publisher = ""
+
+    date_val = _parse_catalog_date(imprint_scope, imprint_year=imprint_year, imprint_month=imprint_month)
+    creators = _extract_catalog_creators(block, entry_lines, item_type=item_type)
+    base_title = _extract_catalog_title_text(entry_lines, item_type=item_type, creators=creators)
+    if (
+        not base_title
+        or len(base_title) < 4
+        or not is_meaningful_original_title(base_title)
+        or is_numbered_section_heading_title(base_title)
+    ):
+        return None
+
+    meta: dict = {
+        "itemType": item_type,
+        "title": base_title,
+        "libraryCatalog": "Ficha Catalográfica",
+    }
+    if creators:
+        meta["creators"] = creators
+    if place:
+        meta["place"] = place
+    if date_val:
+        meta["date"] = date_val
+    if issn:
+        meta["ISSN"] = issn
+    if isbn and item_type != "journalArticle":
+        meta["ISBN"] = isbn
+
+    if item_type == "journalArticle":
+        meta["publicationTitle"] = base_title
+        if publisher:
+            meta["publisher"] = publisher
+        if m_issue:
+            meta["issue"] = m_issue.group(1)
+            meta["title"] = f"{base_title}, n. {m_issue.group(1)}"
+        elif m_vol:
+            meta["volume"] = m_vol.group(1)
+            meta["title"] = f"{base_title}, v. {m_vol.group(1)}"
+        if m_pages:
+            meta["pages"] = m_pages.group(1)
+    elif item_type == "thesis":
+        kind = m_thesis.group(1).strip()
+        degree = re.sub(r"\s+", " ", m_thesis.group(2)).strip()
+        univ = re.sub(r"\s+", " ", m_thesis.group(3)).strip(" .;,")
+        meta["thesisType"] = f"{kind} ({degree})"
+        if univ:
+            meta["university"] = univ
+        if m_pages:
+            meta["numPages"] = m_pages.group(1)
+    else:
+        if publisher:
+            meta["publisher"] = publisher
+        if m_ed:
+            meta["edition"] = m_ed.group(1)
+        if m_pages:
+            meta["numPages"] = m_pages.group(1)
+
+    evidence_fields = sum(
+        1
+        for field in ("creators", "publisher", "university", "place", "date", "ISBN", "ISSN", "issue", "numPages", "pages")
+        if meta.get(field)
+    )
+    if evidence_fields < 2:
+        return None
+    return meta
+
+
+def extract_journal_issue_metadata_from_pdf_text(text: str, *, page_count: int = 0) -> dict | None:
+    """Extract metadata for a full journal issue PDF (30+ pages) with ISSN, issue/volume, and year in pages 1-4."""
+    if page_count < 30:
+        return None
+    pages = str(text or "").split("\x0c")[:4]
+    head_text = "\n".join(pages)
+    if not head_text.strip():
+        return None
+    m_issn = _CATALOG_CARD_ISSN_RE.search(head_text)
+    if not m_issn:
+        return None
+    issn = _clean_catalog_issn(m_issn.group(1))
+    if not issn:
+        return None
+    m_issue = _CATALOG_CARD_ISSUE_RE.search(head_text)
+    m_vol = _CATALOG_CARD_VOLUME_RE.search(head_text)
+    if not (m_issue or m_vol):
+        return None
+    date_val = _parse_catalog_date(head_text)
+    if not date_val:
+        return None
+
+    journal_title = ""
+    for page in pages[:3]:
+        lines = [re.sub(r"\s+", " ", ln).strip() for ln in page.splitlines() if ln.strip()]
+        for idx, ln in enumerate(lines[:12]):
+            if _CATALOG_CARD_ISSN_RE.search(ln) or re.match(r"^(?:n(?:[º°]|\.?)|vol\.?|v\.|p\.)", ln, re.IGNORECASE):
+                continue
+            if _is_pdf_title_noise_line(ln):
+                continue
+            parts = [ln]
+            if idx + 1 < len(lines) and len(ln.split()) <= 3:
+                nxt = lines[idx + 1]
+                if not _CATALOG_CARD_ISSN_RE.search(nxt) and not _is_pdf_title_noise_line(nxt) and not re.match(r"^(?:n(?:[º°]|\.?)|vol\.?|v\.|p\.|publica[cç][aã]o\b)", nxt, re.IGNORECASE):
+                    parts.append(nxt)
+            cleaned = _smart_portuguese_title_case(" ".join(parts).strip(" .,:;-–—"))
+            if is_meaningful_original_title(cleaned) and not is_numbered_section_heading_title(cleaned):
+                journal_title = cleaned
+                break
+        if journal_title:
+            break
+    if not journal_title:
+        return None
+
+    meta: dict = {
+        "itemType": "journalArticle",
+        "publicationTitle": journal_title,
+        "title": (
+            f"{journal_title}, n. {m_issue.group(1)}"
+            if m_issue
+            else f"{journal_title}, v. {m_vol.group(1)}"
+        ),
+        "date": date_val,
+        "ISSN": issn,
+        "libraryCatalog": "Zotero Sync (ISSN)",
+    }
+    if m_issue:
+        meta["issue"] = m_issue.group(1)
+    if m_vol:
+        meta["volume"] = m_vol.group(1)
+    return meta
+
+
+def is_fallback_unenriched_parent(parent_item: dict | None) -> bool:
+    """Return True when parent_item is an unenriched fallback document with no catalog metadata or creators."""
+    if not parent_item or has_strong_bibliographic_metadata(parent_item):
+        return False
+    data = parent_item.get("data", parent_item)
+    if data.get("itemType") != "document":
+        return False
+    if str(data.get("libraryCatalog") or "").strip():
+        return False
+    if data.get("creators"):
+        return False
+    for field in ("date", "publisher", "ISBN", "ISSN"):
+        if str(data.get(field) or "").strip():
+            return False
+    return True
+
+
+def apply_catalog_metadata_to_item_data(item_data: dict, metadata: dict) -> dict:
+    """Convert item_data cleanly to the target itemType and apply extracted catalog-card metadata."""
+    base = sanitize_zotero_update_payload(dict(item_data or {}))
+    target_type = str(metadata.get("itemType") or base.get("itemType") or "document").strip()
+    allowed_fields = ZOTERO_COMMON_UPDATE_FIELDS | ZOTERO_ITEM_TYPE_EXTRA_FIELDS.get(
+        target_type,
+        ZOTERO_ITEM_TYPE_EXTRA_FIELDS["document"],
+    )
+    payload = {k: v for k, v in base.items() if k in allowed_fields}
+    payload["itemType"] = target_type
+
+    for field, value in metadata.items():
+        if field == "itemType" or value in (None, "", []):
+            continue
+        if field == "creators":
+            normalized_creators: list[dict] = []
+            for creator in value:
+                if not isinstance(creator, dict):
+                    continue
+                c = dict(creator)
+                if target_type == "thesis" and c.get("creatorType") not in ("author", "contributor"):
+                    c["creatorType"] = "contributor"
+                normalized_creators.append(c)
+            if normalized_creators:
+                payload["creators"] = normalized_creators
+            continue
+        if field in allowed_fields:
+            payload[field] = value
+    return payload
+
+
+def load_catalog_card_cache(path: str | None = None) -> dict[str, dict]:
+    """Load versioned ficha catalográfica / journal-ISSN extraction cache."""
+    target = path or CATALOG_CARD_CACHE_FILE
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict) or payload.get("version") != CATALOG_CARD_CACHE_VERSION:
+        return {}
+    entries = payload.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    return {
+        k: v for k, v in entries.items()
+        if isinstance(k, str) and isinstance(v, dict)
+    }
+
+
+def save_catalog_card_cache(cache: dict[str, dict], path: str | None = None) -> None:
+    """Persist versioned catalog-card extraction cache atomically."""
+    target = path or CATALOG_CARD_CACHE_FILE
+    parent_dir = os.path.dirname(target)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = f"{target}.tmp.{os.getpid()}"
+    payload = {
+        "version": CATALOG_CARD_CACHE_VERSION,
+        "entries": dict(cache or {}),
+    }
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        os.replace(tmp_path, target)
+    except OSError as exc:
+        logging.warning("[FICHA-CAT] Falha ao salvar cache em '%s': %s", target, exc)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def _get_cached_catalog_card(
+    pdf_path: str,
+    catalog_cache: dict[str, dict],
+    *,
+    stat_result: os.stat_result | None = None,
+) -> tuple[bool, tuple[dict | None, str]]:
+    cache_key = _normalize_cache_path(pdf_path)
+    entry = catalog_cache.get(cache_key)
+    if not isinstance(entry, dict):
+        return False, (None, "")
+    try:
+        stat = stat_result or os.stat(cache_key)
+    except OSError:
+        return False, (None, "")
+    if entry.get("size") != stat.st_size or entry.get("mtime_ns") != getattr(stat, "st_mtime_ns", None):
+        return False, (None, "")
+    meta = entry.get("metadata")
+    source = entry.get("source")
+    if (meta is not None and not isinstance(meta, dict)) or not isinstance(source, str):
+        return False, (None, "")
+    return True, (dict(meta) if isinstance(meta, dict) else None, source)
+
+
+def _store_cached_catalog_card(
+    catalog_cache: dict[str, dict],
+    cache_key: str,
+    stat: os.stat_result,
+    *,
+    metadata: dict | None,
+    source: str,
+) -> None:
+    catalog_cache[cache_key] = {
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "metadata": dict(metadata) if isinstance(metadata, dict) else None,
+        "source": source,
+    }
+
+
+def extract_catalog_card_metadata_from_pdf(
+    pdf_path: str,
+    *,
+    pdftotext_bin: str | None | object = _PDF_BIN_UNSET,
+    pdfinfo_bin: str | None | object = _PDF_BIN_UNSET,
+    catalog_cache: dict[str, dict] | None = None,
+) -> tuple[dict | None, str]:
+    """Return (metadata_dict, source) from a PDF's ficha catalográfica (p1-8) or full journal-issue ISSN front matter."""
+    if not pdf_path or not os.path.exists(pdf_path):
+        return None, ""
+    cache_key = ""
+    stat_result: os.stat_result | None = None
+    if catalog_cache is not None:
+        cache_key = _normalize_cache_path(pdf_path)
+        try:
+            stat_result = os.stat(cache_key)
+        except OSError:
+            return None, ""
+        hit, cached = _get_cached_catalog_card(pdf_path, catalog_cache, stat_result=stat_result)
+        if hit:
+            return cached
+
+    if pdftotext_bin is _PDF_BIN_UNSET:
+        pdftotext_bin = shutil.which("pdftotext")
+    if not pdftotext_bin:
+        return None, ""
+
+    pdf_text = ""
+    try:
+        extracted = subprocess.run(
+            [pdftotext_bin, "-f", "1", "-l", "8", pdf_path, "-"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if extracted.returncode == 0:
+            pdf_text = extracted.stdout
+    except Exception as exc:
+        logging.debug("[FICHA-CAT] pdftotext falhou em '%s': %s", pdf_path, exc)
+        return None, ""
+
+    found_meta: dict | None = None
+    found_source = ""
+    if pdf_text:
+        for page in pdf_text.split("\x0c"):
+            candidate = extract_catalog_card_metadata_from_text(page)
+            if candidate:
+                found_meta = candidate
+                found_source = "ficha_catalografica"
+                break
+
+        if not found_meta and _CATALOG_CARD_ISSN_RE.search("\n".join(pdf_text.split("\x0c")[:4])):
+            if pdfinfo_bin is _PDF_BIN_UNSET:
+                pdfinfo_bin = shutil.which("pdfinfo")
+            page_count = 0
+            if pdfinfo_bin:
+                try:
+                    info = subprocess.run(
+                        [pdfinfo_bin, pdf_path],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    if info.returncode == 0:
+                        pm = re.search(r"Pages:\s*(\d+)", info.stdout)
+                        if pm:
+                            page_count = int(pm.group(1))
+                except Exception as exc:
+                    logging.debug("[FICHA-CAT] pdfinfo falhou em '%s': %s", pdf_path, exc)
+            journal_meta = extract_journal_issue_metadata_from_pdf_text(pdf_text, page_count=page_count)
+            if journal_meta:
+                found_meta = journal_meta
+                found_source = "journal_issn"
+
+    if catalog_cache is not None and stat_result is not None:
+        _store_cached_catalog_card(
+            catalog_cache,
+            cache_key,
+            stat_result,
+            metadata=found_meta,
+            source=found_source,
+        )
+    return found_meta, found_source
+
+
+def plan_catalog_card_enrichments(
+    attachments: list[dict],
+    parent_items_by_key: dict[str, dict],
+    *,
+    dismissed_parent_keys: Iterable[str] = (),
+    catalog_cache: dict[str, dict] | None = None,
+) -> list[dict]:
+    """Plan retroactive metadata enrichment for unenriched fallback documents with ficha catalográfica or journal ISSN."""
+    dismissed_set = set(dismissed_parent_keys or ())
+    attachments_by_parent: dict[str, list[dict]] = {}
+    for item in attachments:
+        data = item.get("data", {})
+        parent_key = data.get("parentItem")
+        if parent_key and attachment_is_pdf(item):
+            attachments_by_parent.setdefault(parent_key, []).append(item)
+
+    pdftotext_resolved = False
+    pdftotext_bin: str | None = None
+    pdfinfo_resolved = False
+    pdfinfo_bin: str | None = None
+
+    plans: list[dict] = []
+    for parent_key, parent_item in parent_items_by_key.items():
+        if parent_key in dismissed_set or not is_fallback_unenriched_parent(parent_item):
+            continue
+        parent_attachments = attachments_by_parent.get(parent_key, [])
+        if not parent_attachments:
+            continue
+        old_title = str(parent_item.get("data", parent_item).get("title") or "").strip()
+        for att in parent_attachments:
+            att_key = att.get("key") or att.get("data", {}).get("key") or ""
+            att_data = att.get("data", {})
+            local_path = None
+            if att_data.get("linkMode") == "linked_file":
+                local_path = get_attachment_file_path(att)
+            elif att_key:
+                key_dir = resolve_local_storage_key_dir(att_key)
+                local_path = get_latest_pdf_path(key_dir) if key_dir else None
+            if not local_path or not os.path.exists(local_path):
+                continue
+            if catalog_cache is not None:
+                hit, (meta, source) = _get_cached_catalog_card(local_path, catalog_cache)
+            else:
+                hit, meta, source = False, None, ""
+            if not hit:
+                if not pdftotext_resolved:
+                    pdftotext_bin = shutil.which("pdftotext")
+                    pdftotext_resolved = True
+                if not pdfinfo_resolved:
+                    pdfinfo_bin = shutil.which("pdfinfo")
+                    pdfinfo_resolved = True
+                meta, source = extract_catalog_card_metadata_from_pdf(
+                    local_path,
+                    pdftotext_bin=pdftotext_bin,
+                    pdfinfo_bin=pdfinfo_bin,
+                    catalog_cache=catalog_cache,
+                )
+            if meta:
+                plans.append(
+                    {
+                        "parent_key": parent_key,
+                        "attachment_key": att_key,
+                        "old_title": old_title,
+                        "new_title": meta.get("title") or old_title,
+                        "itemType": meta.get("itemType") or "book",
+                        "source": source,
+                        "metadata": meta,
+                    }
+                )
+                break
+    return plans
+
+
+def enrich_fallback_parents_from_catalog_card(
+    zot: zotero.Zotero | None,
+    attachments: list[dict],
+    parent_items_by_key: dict[str, dict],
+    stats: dict,
+    *,
+    apply: bool = True,
+    dismissed_parent_keys: Iterable[str] = (),
+    catalog_cache: dict[str, dict] | None = None,
+    catalog_cache_path: str | None = None,
+) -> list[dict]:
+    """Enrich unenriched fallback parents using ficha catalográfica (all types) or journal-issue ISSN."""
+    stats.setdefault("enriched_catalog_card_items", 0)
+    cache_before = dict(catalog_cache) if catalog_cache is not None else None
+    planned = plan_catalog_card_enrichments(
+        attachments,
+        parent_items_by_key,
+        dismissed_parent_keys=dismissed_parent_keys,
+        catalog_cache=catalog_cache,
+    )
+    if catalog_cache is not None and catalog_cache != cache_before:
+        save_catalog_card_cache(catalog_cache, path=catalog_cache_path)
+    if not planned or not apply or zot is None:
+        return planned
+
+    pending: list[dict] = []
+    for entry in planned:
+        parent_key = entry["parent_key"]
+        parent_item = parent_items_by_key.get(parent_key)
+        if not parent_item:
+            continue
+        payload = apply_catalog_metadata_to_item_data(
+            parent_item.get("data", parent_item),
+            entry["metadata"],
+        )
+        pending.append(
+            {
+                "key": parent_key,
+                "payload": payload,
+                "plan_entry": entry,
+                "parent_item": parent_item,
+            }
+        )
+    if not pending:
+        return []
+
+    def _rebuild_catalog_on_conflict(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
+        fresh_data = dict(fresh_item.get("data") or fresh_item)
+        if fresh_data.get("deleted") or not is_fallback_unenriched_parent(fresh_item):
+            return False
+        return apply_catalog_metadata_to_item_data(fresh_data, batch_entry["plan_entry"]["metadata"])
+
+    batch_result = update_zotero_items_batch(
+        zot,
+        pending,
+        rebuild_on_conflict=_rebuild_catalog_on_conflict,
+    )
+    applied: list[dict] = []
+    for item_entry in pending:
+        parent_key = item_entry["key"]
+        plan_entry = item_entry["plan_entry"]
+        parent_item = item_entry["parent_item"]
+        confirmed_info = batch_result["confirmed"].get(parent_key)
+        if confirmed_info is None:
+            exc = batch_result["failed"].get(parent_key)
+            logging.warning("[FICHA-CAT] Falha ao enriquecer %s: %s", parent_key, exc)
+            continue
+        updated_data = dict(confirmed_info["data"])
+        if confirmed_info["version"] is not None:
+            updated_data["version"] = confirmed_info["version"]
+            if "version" in parent_item:
+                parent_item["version"] = confirmed_info["version"]
+        parent_item["data"] = updated_data
+        stats["enriched_catalog_card_items"] += 1
+        applied.append(plan_entry)
+        logging.info(
+            "[FICHA-CAT] Metadados preenchidos em %s (%s/%s): '%s' -> '%s'.",
+            parent_key,
+            plan_entry["source"],
+            plan_entry["itemType"],
             plan_entry["old_title"],
             plan_entry["new_title"],
         )
@@ -8865,6 +10027,65 @@ def _reconcile_post_recognition_titles_batch(
     return len(confirmed_repairs)
 
 
+def _enrich_fallback_parents_from_catalog_card_batch(
+    zot: zotero.Zotero,
+    fallback_entries: list[dict],
+) -> int:
+    """Enriquece pais fallback recém-criados usando ficha catalográfica ou ISSN de edição de revista."""
+    if not fallback_entries:
+        return 0
+    parent_items_by_key = _fetch_zotero_items_by_keys(
+        zot,
+        (entry["parent_key"] for entry in fallback_entries),
+        log_prefix="[FICHA-CAT]",
+        item_label="item pai fallback",
+    )
+    attachment_items_by_key = _fetch_zotero_items_by_keys(
+        zot,
+        (entry["attachment_key"] for entry in fallback_entries if entry.get("attachment_key")),
+        log_prefix="[FICHA-CAT]",
+        item_label="anexo fallback",
+    )
+    attachments = list(attachment_items_by_key.values())
+    if not attachments:
+        return 0
+    stats: dict = {}
+    catalog_cache = load_catalog_card_cache()
+    applied = enrich_fallback_parents_from_catalog_card(
+        zot,
+        attachments,
+        parent_items_by_key,
+        stats,
+        apply=True,
+        catalog_cache=catalog_cache,
+    )
+    if not applied:
+        return 0
+    rename_candidates: list[dict] = []
+    for entry in applied:
+        att_key = entry.get("attachment_key") or ""
+        parent_key = entry["parent_key"]
+        att_item = attachment_items_by_key.get(att_key)
+        parent_item = parent_items_by_key.get(parent_key)
+        if not att_item or not parent_item:
+            continue
+        desired_name = canonical_parent_pdf_filename(parent_item)
+        current_name = os.path.basename(get_filename_from_item(att_item) or "")
+        if desired_name and current_name != desired_name:
+            rename_candidates.append(
+                {
+                    "key": att_key,
+                    "parent_key": parent_key,
+                    "item": att_item,
+                    "current_name": current_name,
+                    "desired_name": desired_name,
+                }
+            )
+    if rename_candidates:
+        _flush_attachment_filename_renames_batch(zot, rename_candidates)
+    return len(applied)
+
+
 def recognize_standalone_pdf_attachments(
     attachments: list[dict],
     stats: dict,
@@ -8909,14 +10130,16 @@ def recognize_standalone_pdf_attachments(
     restored_count = 0
     if zot is not None:
         recognized_entries: list[dict] = []
+        fallback_entries: list[dict] = []
         for created in payload.get("createdParents") or []:
-            if not isinstance(created, dict) or created.get("source") != "recognized":
+            if not isinstance(created, dict):
                 continue
+            source = created.get("source")
             att_key = str(created.get("attachmentKey") or "").strip()
             par_key = str(created.get("parentKey") or "").strip()
             par_title = str(created.get("parentTitle") or "").strip()
             orig_name = original_name_by_key.get(att_key, "")
-            if att_key and par_key and orig_name:
+            if source == "recognized" and att_key and par_key and orig_name:
                 recognized_entries.append(
                     {
                         "attachment_key": att_key,
@@ -8925,8 +10148,17 @@ def recognize_standalone_pdf_attachments(
                         "recognized_parent_title": par_title,
                     }
                 )
+            elif source == "fallback" and att_key and par_key:
+                fallback_entries.append(
+                    {
+                        "attachment_key": att_key,
+                        "parent_key": par_key,
+                    }
+                )
         if recognized_entries:
             restored_count = _reconcile_post_recognition_titles_batch(zot, recognized_entries)
+        if fallback_entries:
+            restored_count += _enrich_fallback_parents_from_catalog_card_batch(zot, fallback_entries)
 
     processed = int(payload.get("processed", 0) or 0)
     skipped = int(payload.get("skipped", 0) or 0)
@@ -14255,6 +15487,19 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
     if repaired_titles:
         snapshot_dirty = True
 
+    catalog_card_cache = load_catalog_card_cache()
+    enriched_catalog_items = enrich_fallback_parents_from_catalog_card(
+        zot,
+        all_attachments,
+        parent_items_by_key,
+        stats,
+        apply=True,
+        dismissed_parent_keys=dismissed_title_keys,
+        catalog_cache=catalog_card_cache,
+    )
+    if enriched_catalog_items:
+        snapshot_dirty = True
+
     title_reviews = sync_title_review_tags(
         zot,
         all_attachments,
@@ -15569,16 +16814,26 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
         dismissed_parent_keys=dismissed_title_keys,
         pdf_title_cache=pdf_title_cache,
     )
+    catalog_card_cache = load_catalog_card_cache()
+    catalog_enrichments = enrich_fallback_parents_from_catalog_card(
+        zot,
+        all_attachments,
+        parent_items_by_key,
+        stats,
+        apply=not dry_run,
+        dismissed_parent_keys=dismissed_title_keys,
+        catalog_cache=catalog_card_cache,
+    )
     manual_reviews = sync_title_review_tags(
         zot,
         all_attachments,
         parent_items_by_key,
         stats,
-        repaired_parent_keys={entry["parent_key"] for entry in planned},
+        repaired_parent_keys={entry["parent_key"] for entry in planned} | {entry["parent_key"] for entry in catalog_enrichments},
         apply=not dry_run,
     )
 
-    if not planned and not manual_reviews:
+    if not planned and not catalog_enrichments and not manual_reviews:
         print("✓ Nenhum item com título institucional reparável encontrado.")
         return 0
 
@@ -15589,6 +16844,21 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
             print(
                 f"  - {entry['parent_key']} ({entry['source']}): "
                 f"'{entry['old_title']}' -> '{entry['new_title']}'"
+            )
+    if catalog_enrichments:
+        print(f"Enriquecimento por ficha catalográfica / ISSN [{mode_label}]: {len(catalog_enrichments)} item(ns)")
+        for entry in catalog_enrichments:
+            meta = entry.get("metadata") or {}
+            details = []
+            if meta.get("creators"):
+                details.append("creators=" + str(len(meta["creators"])))
+            for f in ("publisher", "university", "place", "date", "ISBN", "ISSN", "issue", "edition", "numPages", "pages"):
+                if meta.get(f):
+                    details.append(f"{f}={meta[f]}")
+            detail_str = ", ".join(details)
+            print(
+                f"  - {entry['parent_key']} ({entry['source']} -> {entry['itemType']}): "
+                f"'{entry['old_title']}' -> '{entry['new_title']}' [{detail_str}]"
             )
     if manual_reviews:
         print(

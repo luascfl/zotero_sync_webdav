@@ -3915,6 +3915,574 @@ class BibliographicMatchingTests(unittest.TestCase):
             )
             self.assertEqual(zsync.load_pdf_title_cache(str(wrong_version_path)), {})
 
+    def test_extract_catalog_card_journal_book_manual_thesis_and_rejects_prose(self):
+        # 1. Journal issue (spaced 'F ic ha C ata l o g r á f ic a')
+        revista_page = (
+            "REVISTA\nESTUDOS DE PSICANÁLISE\n"
+            "Os artigos são de total responsabilidade dos autores.\n\n"
+            "F ic ha C ata l o g r á f ic a\n"
+            "ESTUDOS DE PSICANÁLISE. Rio de Janeiro: Círculo Brasileiro de Psicanálise,\n"
+            "n. 55, jul. 2021. 266 p.\n"
+            "Semestral. ISSN: 0100-3437 – 28 x 21cm\n"
+            "1. Psicanálise – periódicos\n"
+        )
+        rev = zsync.extract_catalog_card_metadata_from_text(revista_page)
+        self.assertIsNotNone(rev)
+        self.assertEqual(rev["itemType"], "journalArticle")
+        self.assertEqual(rev["title"], "Estudos de Psicanálise, n. 55")
+        self.assertEqual(rev["publicationTitle"], "Estudos de Psicanálise")
+        self.assertEqual(rev["publisher"], "Círculo Brasileiro de Psicanálise")
+        self.assertEqual(rev["place"], "Rio de Janeiro")
+        self.assertEqual(rev["issue"], "55")
+        self.assertEqual(rev["date"], "2021-07")
+        self.assertEqual(rev["pages"], "266")
+        self.assertEqual(rev["ISSN"], "0100-3437")
+        self.assertEqual(rev["libraryCatalog"], "Ficha Catalográfica")
+
+        # 2. Book with bottom CIP footer and Organizadores
+        artmed_page = (
+            "© Artmed Editora Ltda., 2018.\n"
+            "Gerente editorial: Letícia Bispo de Lima\n"
+            "Editoração: TIPOS – design editorial e fotografia\n"
+            "SAC 0800 703-3444 – www.grupoa.com.br\n"
+            "D419\n\n"
+            "Avaliação psicológica da inteligência e da personalidade\n"
+            "/ [recurso eletrônico] / Organizadores, Claudio Simon Hutz,\n"
+            "Bandeira, Denise Ruschel Bandeira, Clarissa Marceli Trentini. – Porto\n"
+            "Alegre : Artmed, 2018.\n"
+            "Editado também como livro eletrônico em 2018.\n"
+            "ISBN 978-85-8271-488-1\n"
+            "1. Psicologia – Avaliação. I. Hutz, Claudio\n"
+            "Simon. II. Bandeira, Denise Ruschel. III. Trentini, Clarissa\n"
+            "Marceli.\n"
+            "CDU 159.91\n\n"
+            "Catalogação na publicação: Karin Lorien Menoncin – CRB 10/2147\n"
+        )
+        book_org = zsync.extract_catalog_card_metadata_from_text(artmed_page)
+        self.assertIsNotNone(book_org)
+        self.assertEqual(book_org["itemType"], "book")
+        self.assertEqual(book_org["title"], "Avaliação psicológica da inteligência e da personalidade")
+        self.assertEqual(book_org["place"], "Porto Alegre")
+        self.assertEqual(book_org["publisher"], "Artmed")
+        self.assertEqual(book_org["date"], "2018")
+        self.assertEqual(book_org["ISBN"], "978-85-8271-488-1")
+        self.assertEqual(len(book_org["creators"]), 3)
+        self.assertEqual(book_org["creators"][0]["lastName"], "Hutz")
+        self.assertEqual(book_org["creators"][0]["creatorType"], "editor")
+
+        # 3. Classic book with author heading and OCR typo in 'Catologação'
+        may_page = (
+            "FICHA CATALOGRÁFICA\n"
+            "CIP-Brasíl. Catologação-na-fonte.\n"
+            "Sindicato Nacional dos Editores de Lívros, RJ.\n"
+            "May, Rollo.\n"
+            "M42c A Coragem de criar / Rollo May ; tradução de\n"
+            "Aulyde Soares Rodrigues. — Rio de Janeiro : Nova Fronteira, 1982.\n"
+            "Tradução de: The courage to creste. Bibliografia.\n"
+            "I. Criatividade I. Título. CDD — 153.35\n"
+            "82-0235\n"
+            "CDU — 159.954.433\n"
+        )
+        may = zsync.extract_catalog_card_metadata_from_text(may_page)
+        self.assertIsNotNone(may)
+        self.assertEqual(may["itemType"], "book")
+        self.assertEqual(may["title"], "A Coragem de criar")
+        self.assertEqual(may["creators"], [{"creatorType": "author", "firstName": "Rollo", "lastName": "May"}])
+        self.assertEqual(may["place"], "Rio de Janeiro")
+        self.assertEqual(may["publisher"], "Nova Fronteira")
+        self.assertEqual(may["date"], "1982")
+
+        # 4. Institutional manual (CFP)
+        cfp_page = (
+            "Dados Internacionais de Catalogação na Publicação (CIP)\n"
+            "(BENITEZ Catalogação Ass. Editorial, MS, Brasil)\n"
+            "M294\n"
+            "1.ed.\n"
+            "Manual orientativo de registro e elaboração de\n"
+            "documentos psicológicos / [editor, organização\n"
+            "e coordenação] Conselho Federal de Psicologia.\n"
+            "– 1.ed. – Brasília, DF : Conselho Federal de\n"
+            "Psicologia, 2025.\n"
+            "ISBN 978-65-84219-04-5\n"
+            "1. Laudos psicológicos. I. Conselho Federal de Psicologia.\n"
+            "CDD 150.287\n"
+        )
+        cfp = zsync.extract_catalog_card_metadata_from_text(cfp_page)
+        self.assertIsNotNone(cfp)
+        self.assertEqual(cfp["itemType"], "book")
+        self.assertEqual(cfp["title"], "Manual orientativo de registro e elaboração de documentos psicológicos")
+        self.assertEqual(cfp["place"], "Brasília, DF")
+        self.assertEqual(cfp["publisher"], "Conselho Federal de Psicologia")
+        self.assertEqual(cfp["date"], "2025")
+        self.assertEqual(cfp["edition"], "1")
+        self.assertEqual(cfp["ISBN"], "978-65-84219-04-5")
+        self.assertEqual(cfp["creators"], [{"creatorType": "author", "name": "Conselho Federal de Psicologia"}])
+
+        # 5. Master's thesis
+        thesis_page = (
+            "Basaglia, Ricardo.\n"
+            "Onboarding : a percepção dos profissionais recém-contratados no primeiro\n"
+            "ano / Ricardo Basaglia. - 2019.\n"
+            "70 f.\n"
+            "Orientador: Beatriz Maria Braga.\n"
+            "Dissertação (mestrado profissional MPA) – Fundação Getulio Vargas,\n"
+            "Escola de Administração de Empresas de São Paulo.\n"
+            "1. Cultura organizacional. I. Título.\n"
+            "CDU 658.3\n"
+            "Ficha Catalográfica elaborada por: Isabele Oliveira CRB SP-010191/O\n"
+        )
+        thesis = zsync.extract_catalog_card_metadata_from_text(thesis_page)
+        self.assertIsNotNone(thesis)
+        self.assertEqual(thesis["itemType"], "thesis")
+        self.assertEqual(
+            thesis["title"],
+            "Onboarding: a percepção dos profissionais recém-contratados no primeiro ano",
+        )
+        self.assertEqual(thesis["creators"], [{"creatorType": "author", "firstName": "Ricardo", "lastName": "Basaglia"}])
+        self.assertEqual(thesis["date"], "2019")
+        self.assertEqual(thesis["numPages"], "70")
+        self.assertIn("Dissertação", thesis["thesisType"])
+        self.assertIn("Fundação Getulio Vargas", thesis["university"])
+
+        # 6. Negative: prose article *about* ficha catalográfica
+        prose_page = (
+            "FICHA CATALOGRÁFICA: um elemento pré-textual\n"
+            "Luiz Carlos dos Santos\n\n"
+            "A Ficha Catalográfica é um elemento pré-textual obrigatório em monografias,\n"
+            "bem como teses e dissertações. Deve ser elaborada por bibliotecário.\n"
+            "Cabe ressaltar que a Ficha Catalográfica traz dados como autoria e título.\n"
+        )
+        self.assertIsNone(zsync.extract_catalog_card_metadata_from_text(prose_page))
+
+    def test_journal_issue_issn_fallback_requires_full_issue_page_count(self):
+        issue_text = (
+            "Nº 12 - OUTUBRO 2023\x0c\x0c"
+            "REVISTA BRASILEIRA DE PSICANÁLISE\n"
+            "ISSN 0486-641X\n"
+            "n. 12\noutubro 2023\n"
+        )
+        self.assertIsNone(zsync.extract_journal_issue_metadata_from_pdf_text(issue_text, page_count=14))
+        parsed = zsync.extract_journal_issue_metadata_from_pdf_text(issue_text, page_count=120)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["itemType"], "journalArticle")
+        self.assertEqual(parsed["title"], "Revista Brasileira de Psicanálise, n. 12")
+        self.assertEqual(parsed["publicationTitle"], "Revista Brasileira de Psicanálise")
+        self.assertEqual(parsed["ISSN"], "0486-641X")
+        self.assertEqual(parsed["issue"], "12")
+        self.assertEqual(parsed["date"], "2023-10")
+
+    def test_apply_catalog_metadata_strips_incompatible_fields_on_type_conversion(self):
+        doc_data = {
+            "key": "DOC1",
+            "version": 2,
+            "itemType": "document",
+            "type": "Report",
+            "title": "revista55",
+            "publisher": "OldPub",
+            "creators": [],
+            "tags": [],
+            "collections": ["COL1"],
+            "dateModified": "2026-01-01T00:00:00Z",
+        }
+        thesis_payload = zsync.apply_catalog_metadata_to_item_data(
+            doc_data,
+            {
+                "itemType": "thesis",
+                "title": "Tese Teste",
+                "thesisType": "Dissertação (mestrado)",
+                "university": "UFBA",
+                "creators": [{"creatorType": "editor", "firstName": "Ana", "lastName": "Silva"}],
+                "libraryCatalog": "Ficha Catalográfica",
+            },
+        )
+        self.assertEqual(thesis_payload["itemType"], "thesis")
+        self.assertNotIn("type", thesis_payload)
+        self.assertNotIn("publisher", thesis_payload)
+        self.assertNotIn("dateModified", thesis_payload)
+        self.assertEqual(thesis_payload["university"], "UFBA")
+        self.assertEqual(thesis_payload["creators"][0]["creatorType"], "contributor")
+
+    def test_catalog_card_cache_hits_and_invalidates_on_change(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "book.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4 initial")
+            cache_path = str(Path(temp_dir) / "catalog_cache.json")
+            cache = zsync.load_catalog_card_cache(cache_path)
+
+            cip_text = (
+                "FICHA CATALOGRÁFICA\n"
+                "May, Rollo.\n"
+                "M42c A Coragem de criar / Rollo May. — Rio de Janeiro : Nova Fronteira, 1982.\n"
+                "I. Criatividade I. Título. CDD — 153.35\n"
+            )
+            calls = []
+
+            def fake_run(cmd, **_kwargs):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout=cip_text, stderr="")
+
+            with unittest.mock.patch.object(zsync.subprocess, "run", side_effect=fake_run):
+                meta1, src1 = zsync.extract_catalog_card_metadata_from_pdf(
+                    str(pdf_path),
+                    pdftotext_bin="/usr/bin/pdftotext",
+                    pdfinfo_bin="/usr/bin/pdfinfo",
+                    catalog_cache=cache,
+                )
+                self.assertEqual(src1, "ficha_catalografica")
+                self.assertEqual(meta1["title"], "A Coragem de criar")
+                self.assertEqual(len(calls), 1)
+
+                zsync.save_catalog_card_cache(cache, path=cache_path)
+                reloaded = zsync.load_catalog_card_cache(cache_path)
+                meta2, src2 = zsync.extract_catalog_card_metadata_from_pdf(
+                    str(pdf_path),
+                    pdftotext_bin="/usr/bin/pdftotext",
+                    pdfinfo_bin="/usr/bin/pdfinfo",
+                    catalog_cache=reloaded,
+                )
+                self.assertEqual(src2, "ficha_catalografica")
+                self.assertEqual(meta2["title"], "A Coragem de criar")
+                self.assertEqual(len(calls), 1)
+
+                pdf_path.write_bytes(b"%PDF-1.4 modified content longer")
+                meta3, src3 = zsync.extract_catalog_card_metadata_from_pdf(
+                    str(pdf_path),
+                    pdftotext_bin="/usr/bin/pdftotext",
+                    pdfinfo_bin="/usr/bin/pdfinfo",
+                    catalog_cache=reloaded,
+                )
+                self.assertEqual(src3, "ficha_catalografica")
+                self.assertEqual(meta3["title"], "A Coragem de criar")
+                self.assertEqual(len(calls), 2)
+
+    def test_plan_and_enrich_fallback_parents_skip_enriched_and_handle_post_recognition_fallback(self):
+        parent_items = {
+            "FALL1": {
+                "key": "FALL1",
+                "version": 1,
+                "data": {
+                    "key": "FALL1",
+                    "itemType": "document",
+                    "title": "revista55",
+                    "libraryCatalog": "",
+                    "creators": [],
+                    "date": "",
+                    "publisher": "",
+                },
+            },
+            "SKIP_CREATOR": {
+                "key": "SKIP_CREATOR",
+                "version": 1,
+                "data": {
+                    "key": "SKIP_CREATOR",
+                    "itemType": "document",
+                    "title": "Já tem autor",
+                    "libraryCatalog": "",
+                    "creators": [{"creatorType": "author", "firstName": "João", "lastName": "Silva"}],
+                },
+            },
+        }
+        attachments = [
+            {
+                "key": "ATTF1",
+                "data": {
+                    "key": "ATTF1",
+                    "parentItem": "FALL1",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "application/pdf",
+                    "filename": "revista55.pdf",
+                },
+            },
+            {
+                "key": "ATTS1",
+                "data": {
+                    "key": "ATTS1",
+                    "parentItem": "SKIP_CREATOR",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "application/pdf",
+                    "filename": "ja_tem_autor.pdf",
+                },
+            },
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage = Path(temp_dir) / "storage"
+            (storage / "ATTF1").mkdir(parents=True)
+            (storage / "ATTF1" / "revista55.pdf").write_bytes(b"%PDF-1.4")
+            (storage / "ATTS1").mkdir(parents=True)
+            (storage / "ATTS1" / "ja_tem_autor.pdf").write_bytes(b"%PDF-1.4")
+
+            sample_meta = {
+                "itemType": "journalArticle",
+                "title": "Estudos de Psicanálise, n. 55",
+                "publicationTitle": "Estudos de Psicanálise",
+                "ISSN": "0100-3437",
+                "issue": "55",
+                "date": "2021-07",
+                "libraryCatalog": "Ficha Catalográfica",
+            }
+            with (
+                unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage)),
+                unittest.mock.patch.object(
+                    zsync,
+                    "extract_catalog_card_metadata_from_pdf",
+                    return_value=(sample_meta, "ficha_catalografica"),
+                ),
+            ):
+                planned = zsync.plan_catalog_card_enrichments(attachments, parent_items)
+                self.assertEqual(len(planned), 1)
+                self.assertEqual(planned[0]["parent_key"], "FALL1")
+
+                # Verify preventive wiring inside recognize_standalone_pdf_attachments
+                fake_zot = unittest.mock.Mock()
+                stats = {}
+                with (
+                    unittest.mock.patch.object(zsync, "ensure_desktop_recognizer_available", return_value=True),
+                    unittest.mock.patch.object(
+                        zsync,
+                        "request_local_json",
+                        return_value=(
+                            200,
+                            {
+                                "processed": 0,
+                                "skipped": 0,
+                                "fallbackParents": 1,
+                                "createdParents": [
+                                    {
+                                        "source": "fallback",
+                                        "attachmentKey": "ATTF1",
+                                        "parentKey": "FALL1",
+                                        "parentTitle": "revista55",
+                                    }
+                                ],
+                            },
+                        ),
+                    ),
+                    unittest.mock.patch.object(
+                        zsync,
+                        "_enrich_fallback_parents_from_catalog_card_batch",
+                        return_value=1,
+                    ) as mock_enrich,
+                ):
+                    changed = zsync.recognize_standalone_pdf_attachments(
+                        [
+                            {
+                                "key": "ATTF1",
+                                "data": {
+                                    "key": "ATTF1",
+                                    "itemType": "attachment",
+                                    "contentType": "application/pdf",
+                                    "filename": "revista55.pdf",
+                                },
+                            }
+                        ],
+                        stats,
+                        zot=fake_zot,
+                    )
+                self.assertTrue(changed)
+                mock_enrich.assert_called_once_with(
+                    fake_zot,
+                    [{"attachment_key": "ATTF1", "parent_key": "FALL1"}],
+                )
+
+    def test_catalog_card_real_world_regressions(self):
+        # 1. Full revista55.pdf page 4 with 14+ lines BEFORE the spaced cue must NOT be treated as a footer
+        revista_full_p4 = (
+            "REVISTA\nESTUDOS DE\nPSICANÁLISE\n"
+            "Indexada em:\n"
+            "CLASE (UNAM – México)\n"
+            "IndexPsi Periódicos (BVS – PSI) – www.bvs-psi.org.br\n"
+            "Latindex (Sistema Regional de Información en Línea)\n"
+            "Diadorim\n"
+            "CAPES – Coordenação de Aperfeiçoamento de Pessoal de Nível Superior\n"
+            "ANPEPP – Associação Nacional de Pesquisa\n"
+            "Classificação Capes/Anppep–B2 - Psicologia\n"
+            "Esta revista é encaminhada como doação\n"
+            "da Rede Brasileira de Bibliotecas – ReBAP\n"
+            "Os artigos são de total responsabilidade dos autores.\n\n"
+            "F ic ha C ata l o g r á f ic a\n"
+            "ESTUDOS DE PSICANÁLISE. Rio de Janeiro: Círculo Brasileiro de Psicanálise,\n"
+            "n. 55, jul. 2021. 266 p.\n"
+            "Semestral. ISSN: 0100-3437 – 28 x 21cm\n"
+            "1. Psicanálise – periódicos\n"
+        )
+        rev = zsync.extract_catalog_card_metadata_from_text(revista_full_p4)
+        self.assertIsNotNone(rev)
+        self.assertEqual(rev["itemType"], "journalArticle")
+        self.assertEqual(rev["title"], "Estudos de Psicanálise, n. 55")
+        self.assertEqual(rev["publisher"], "Círculo Brasileiro de Psicanálise")
+        self.assertEqual(rev["place"], "Rio de Janeiro")
+        self.assertEqual(rev["date"], "2021-07")
+        self.assertEqual(rev["ISSN"], "0100-3437")
+        self.assertEqual(rev["pages"], "266")
+
+        # 2. Walden II: life dates '1904 — 1990' must NOT match imprint or leak into title
+        walden = (
+            "FICHA CATALOGRÁFICA\n"
+            "(Preparada pelo Centro de Catalogação — na — fonte,\n"
+            "Câmara Brasileira do Livro, SP)\n\n"
+            "Skinner, Burrhus Frederic, 1904 — 1990\n"
+            "S639w\n\n"
+            "Walden II: uma sociedade do futuro | tradução brasileira\n"
+            "de Rachel Moreno e Nelson Raul Saraiva | São Paulo, Herder,\n"
+            "1972.\n"
+            "1. Ficção científica 2. Utopias\n"
+            "CDD-813.5083\n"
+        )
+        w = zsync.extract_catalog_card_metadata_from_text(walden)
+        self.assertIsNotNone(w)
+        self.assertEqual(w["title"], "Walden II: uma sociedade do futuro")
+        self.assertEqual(w["creators"], [{"creatorType": "author", "firstName": "Burrhus Frederic", "lastName": "Skinner"}])
+        self.assertEqual(w["place"], "São Paulo")
+        self.assertEqual(w["publisher"], "Herder")
+        self.assertEqual(w["date"], "1972")
+
+        # 3. Bottom CIP with library/school header + Cutter C122
+        eeusp = (
+            "Biblioteca “Wanda de Aguiar Horta”\n"
+            "Escola de Enfermagem da Universidade de São Paulo\n"
+            "C122\n"
+            "Barros, Sônia\n"
+            "Atenção psicossocial a crianças e adolescentes negros no SUS: caderno de textos / Sônia Barros. - São Paulo: EEUSP, 2021.\n"
+            "120p.\n"
+            "1. Assistência à Saúde. I. Título.\n"
+            "CDD: 614\n\n"
+            "Ficha catalográfica elaborada por Fabiana Gulin Longhi (CRB-8: 7257)\n"
+        )
+        e = zsync.extract_catalog_card_metadata_from_text(eeusp)
+        self.assertIsNotNone(e)
+        self.assertEqual(e["title"], "Atenção psicossocial a crianças e adolescentes negros no SUS: caderno de textos")
+        self.assertEqual(e["creators"], [{"creatorType": "author", "firstName": "Sônia", "lastName": "Barros"}])
+
+        # 4. Multi-line parenthetical preamble + Cutter B235e
+        ufsc = (
+            "Ficha Catalográflca\n"
+            "(C atalogação na fonte pela B iblioteca U niversitária da\n"
+            "U niversidade Federal de Santa Catarina)\n\n"
+            "B235e\n\n"
+            "Barbetta, Pedro Alberto\n"
+            "Estatística aplicada às Ciências Sociais / Pedro Alberto\n"
+            "Barbetta. 5. ed. - Florianópolis: Ed. da UFSC, 2002.\n"
+            "340p. :il.\n"
+            "1. Estatística. 2. Ciências Sociais. 1. Título.\n"
+            "CDD: 300:21\n"
+        )
+        u = zsync.extract_catalog_card_metadata_from_text(ufsc)
+        self.assertIsNotNone(u)
+        self.assertEqual(u["title"], "Estatística aplicada às Ciências Sociais")
+        self.assertEqual(u["creators"], [{"creatorType": "author", "firstName": "Pedro Alberto", "lastName": "Barbetta"}])
+
+        # 5. ALL-CAPS surname with 'et al (Orgs.)'
+        orgs = (
+            "Dados Internacionais de Catalogação na Publicação (CIP)\n"
+            "LUCAS, Doglas Cesar et al (Orgs.)\n"
+            "Direitos Humanos e Democracia em tempos de crise: a proteção jurídica das minorias - Volume 3 [recurso eletrônico] /\n"
+            "Doglas Cesar Lucas et al (Orgs.) -- Porto Alegre, RS: Editora Fi, 2019.\n"
+            "617 p.\n"
+            "ISBN - 978-65-81512-16-3\n"
+            "1. Direitos Humanos; I. Título.\n"
+            "CDD: 340\n"
+        )
+        o = zsync.extract_catalog_card_metadata_from_text(orgs)
+        self.assertIsNotNone(o)
+        self.assertEqual(o["title"], "Direitos Humanos e Democracia em tempos de crise: a proteção jurídica das minorias - Volume 3")
+        self.assertEqual(o["creators"], [{"creatorType": "editor", "firstName": "Doglas Cesar", "lastName": "Lucas"}])
+
+        # 6. Phone lines + repeated cue + Cutter P816o + institutional corporate author + 'e/ou'
+        puc = (
+            "3319 4329\n3319 4282\n\n"
+            "Ficha catalográfica\n"
+            "Elaborada pela Biblioteca da Pontifícia Universidade Católica de Minas Gerais*\n\n"
+            "P816o\n\n"
+            "Pontifícia Universidade Católica de Minas Gerais. Sistema Integrado de\n"
+            "Bibliotecas.\n"
+            "Orientações para elaboração de projetos de pesquisa, relatórios técnicos e/ou científicos / elaboração: Fabiana Marques.\n"
+            "Belo Horizonte, 2023 - 5. ed.\n"
+            "269 p. : il.\n"
+            "1. Redação acadêmica. I. Título.\n"
+            "CDU: 001.81\n"
+        )
+        p = zsync.extract_catalog_card_metadata_from_text(puc)
+        self.assertIsNotNone(p)
+        self.assertEqual(
+            p["title"],
+            "Orientações para elaboração de projetos de pesquisa, relatórios técnicos e/ou científicos",
+        )
+
+        # 7. Placeholder '[s.n.]' publisher is dropped and line starting with 'elaboração do' is preserved
+        sn_card = (
+            "FICHA CATALOGRÁFICA\n"
+            "Santos, Luiz Carlos dos\n"
+            "Projeto pedagógico: um instrumento basilar na\n"
+            "elaboração do currículo para o ensino superior / Luiz Carlos dos Santos. — Salvador : [s.n.], 2005.\n"
+            "118 p.\n"
+            "1. Educação. I. Título.\n"
+            "CDD 378\n"
+        )
+        sn = zsync.extract_catalog_card_metadata_from_text(sn_card)
+        self.assertIsNotNone(sn)
+        self.assertEqual(
+            sn["title"],
+            "Projeto pedagógico: um instrumento basilar na elaboração do currículo para o ensino superior",
+        )
+        self.assertNotIn("publisher", sn)
+        self.assertEqual(sn["place"], "Salvador")
+        self.assertEqual(sn["date"], "2005")
+
+        # 8. Standalone year line '2004.' must NOT be stripped (M8L8SWGJ)
+        gaspari = (
+            "Dados Internacionais de Catalogação na Publicação (CIP)\n"
+            "(Câmara Brasileira do Livro, SP, Brasil)\n"
+            "Gaspari, Elio\n"
+            "A ditadura encurralada / Elio Gaspari. — São Paulo: Companhia das Letras,\n"
+            "2004.\n"
+            "Bibliografia.\n"
+            "ISBN 85-359-0509-X\n"
+            "1. Brasil - História - 1964-1985. I. Título.\n"
+            "04-2899\n"
+        )
+        g = zsync.extract_catalog_card_metadata_from_text(gaspari)
+        self.assertIsNotNone(g)
+        self.assertEqual(g["place"], "São Paulo")
+        self.assertEqual(g["publisher"], "Companhia das Letras")
+        self.assertEqual(g["date"], "2004")
+
+        # 9. Proceedings event heading preserved for generic 'Livro de resumos' (HUDVM2FU)
+        jornada = (
+            "FICHA CATALOGRÁFICA\n"
+            "Jornada de Iniciação Científica da UNEB ( 9.: 2005 : Salvador)\n"
+            "Livro de resumos / IX Jornada de Iniciação Científica da UNEB,\n"
+            "Salvador 19-20 de outubro de 2005. – Salvador : UNEB,\n"
+            "2005.\n"
+            "236p.\n"
+            "1. Pesquisa científica - Congressos – Resumos. I. Título.\n"
+            "CDD : 001.42\n"
+        )
+        j = zsync.extract_catalog_card_metadata_from_text(jornada)
+        self.assertIsNotNone(j)
+        self.assertEqual(j["title"], "Livro de resumos - Jornada de Iniciação Científica da UNEB")
+        self.assertEqual(j["place"], "Salvador")
+        self.assertEqual(j["publisher"], "UNEB")
+        self.assertEqual(j["date"], "2005")
+
+        # 10. Librarian attribution line 'Elaboração: <name>' stripped cleanly (9IXLWGDC)
+        uneb_col = (
+            "FICHA CATALOGRÁFICA\n"
+            "Elaboração: Neuza Tinôco Melo Nunesmaia\n"
+            "Bibliotecária - CRB-5/1229\n"
+            "SANTOS, Luiz Carlos dos\n"
+            "Artigos técnicos-científicos e textos de opinião: coletânea / Luiz Carlos dos Santos. — Salvador : Editora UNEB, 2004.\n"
+            "130 p.\n"
+            "1. Artigos científicos. I. Título.\n"
+            "CDD 808.02\n"
+        )
+        uc = zsync.extract_catalog_card_metadata_from_text(uneb_col)
+        self.assertIsNotNone(uc)
+        self.assertEqual(uc["title"], "Artigos técnicos-científicos e textos de opinião: coletânea")
+        self.assertEqual(uc["creators"], [{"creatorType": "author", "firstName": "Luiz Carlos dos", "lastName": "Santos"}])
+        self.assertEqual(uc["publisher"], "Editora UNEB")
+
 
 if __name__ == "__main__":
     unittest.main()
