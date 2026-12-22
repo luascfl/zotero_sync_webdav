@@ -361,6 +361,8 @@ QUARANTINE_RETENTION_DAYS = 30
 REVIEW_DUPLICATE_TAG = "zotero-sync: revisar duplicata"
 REVIEW_TITLE_TAG = "zotero-sync: revisar titulo"
 TITLE_REVIEW_STATE_FILE = os.path.join(CACHE_DIR, "title_review_state.json")
+PDF_TITLE_CACHE_FILE = os.path.join(CACHE_DIR, "pdf_title_cache.json")
+PDF_TITLE_CACHE_VERSION = 1
 ZOTERO_READONLY_UPDATE_FIELDS = {"lastRead", "dateAdded", "dateModified", "library"}
 PENDING_QUEUE_NOTIFICATION_SUMMARY = "Zotero fechado"
 COMPLETION_NOTIFICATION_SUMMARY = "Sync concluído"
@@ -2252,28 +2254,163 @@ def extract_title_candidate_from_pdf_text(text: str, *, rejected_titles: Iterabl
     return None
 
 
+_PDF_BIN_UNSET = object()
+
+
+def _normalize_rejected_title_keys(rejected_titles: Iterable[str]) -> list[str]:
+    return sorted(
+        {
+            _normalize_rejected_title_key(value)
+            for value in rejected_titles
+            if _normalize_rejected_title_key(value)
+        }
+    )
+
+
+def load_pdf_title_cache(path: str | None = None) -> dict[str, dict]:
+    """Load versioned PDF title extraction cache from disk."""
+    target = path or PDF_TITLE_CACHE_FILE
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    if payload.get("version") != PDF_TITLE_CACHE_VERSION:
+        return {}
+    entries = payload.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    return {
+        k: v
+        for k, v in entries.items()
+        if isinstance(k, str) and isinstance(v, dict)
+    }
+
+
+def save_pdf_title_cache(
+    cache: dict[str, dict],
+    path: str | None = None,
+) -> None:
+    """Persist versioned PDF title extraction cache atomically."""
+    target = path or PDF_TITLE_CACHE_FILE
+    parent_dir = os.path.dirname(target)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = f"{target}.tmp.{os.getpid()}"
+    payload = {
+        "version": PDF_TITLE_CACHE_VERSION,
+        "entries": dict(cache or {}),
+    }
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        os.replace(tmp_path, target)
+    except OSError as exc:
+        logging.warning("[TITULO-REPARO] Falha ao salvar cache de títulos de PDF em '%s': %s", target, exc)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def _get_cached_pdf_title(
+    pdf_path: str,
+    pdf_title_cache: dict[str, dict],
+    *,
+    rejected_key: list[str],
+    allow_pdf_metadata: bool,
+    stat_result: os.stat_result | None = None,
+) -> tuple[bool, tuple[str | None, str]]:
+    """Return (hit, (candidate_title, source)) when cached entry matches file metadata and options."""
+    cache_key = _normalize_cache_path(pdf_path)
+    entry = pdf_title_cache.get(cache_key)
+    if not isinstance(entry, dict):
+        return False, (None, "")
+    try:
+        stat = stat_result or os.stat(cache_key)
+    except OSError:
+        return False, (None, "")
+    if (
+        entry.get("size") != stat.st_size
+        or entry.get("mtime_ns") != getattr(stat, "st_mtime_ns", None)
+        or entry.get("allow_pdf_metadata") is not bool(allow_pdf_metadata)
+        or entry.get("rejected_titles") != rejected_key
+    ):
+        return False, (None, "")
+    title = entry.get("title")
+    source = entry.get("source")
+    if (title is not None and not isinstance(title, str)) or not isinstance(source, str):
+        return False, (None, "")
+    return True, (title, source)
+
+
+def _store_cached_pdf_title(
+    pdf_title_cache: dict[str, dict],
+    cache_key: str,
+    stat: os.stat_result,
+    *,
+    allow_pdf_metadata: bool,
+    rejected_key: list[str],
+    title: str | None,
+    source: str,
+) -> None:
+    pdf_title_cache[cache_key] = {
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "allow_pdf_metadata": bool(allow_pdf_metadata),
+        "rejected_titles": list(rejected_key),
+        "title": title,
+        "source": source,
+    }
+
+
 def extract_title_candidate_from_pdf(
     pdf_path: str,
     *,
     rejected_titles: Iterable[str] = (),
     allow_pdf_metadata: bool = True,
+    pdftotext_bin: str | None | object = _PDF_BIN_UNSET,
+    pdfinfo_bin: str | None | object = _PDF_BIN_UNSET,
+    pdf_title_cache: dict[str, dict] | None = None,
 ) -> tuple[str | None, str]:
     """Return (candidate_title, source) from local PDF metadata or opening page text."""
     if not pdf_path or not os.path.exists(pdf_path):
         return None, ""
 
-    rejected_norm = {
-        _normalize_rejected_title_key(value)
-        for value in rejected_titles
-        if _normalize_rejected_title_key(value)
-    }
+    rejected_key = _normalize_rejected_title_keys(rejected_titles)
+    rejected_norm = set(rejected_key)
+    cache_key = ""
+    stat_result: os.stat_result | None = None
+    if pdf_title_cache is not None:
+        cache_key = _normalize_cache_path(pdf_path)
+        try:
+            stat_result = os.stat(cache_key)
+        except OSError:
+            return None, ""
+        hit, cached_result = _get_cached_pdf_title(
+            cache_key,
+            pdf_title_cache,
+            rejected_key=rejected_key,
+            allow_pdf_metadata=allow_pdf_metadata,
+            stat_result=stat_result,
+        )
+        if hit:
+            return cached_result
 
+    cacheable = True
     pdf_text = ""
-    pdftotext_bin = shutil.which("pdftotext")
-    if pdftotext_bin:
+    resolved_pdftotext = (
+        shutil.which("pdftotext") if pdftotext_bin is _PDF_BIN_UNSET else pdftotext_bin
+    )
+    if not resolved_pdftotext:
+        cacheable = False
+    else:
         try:
             extracted = subprocess.run(
-                [pdftotext_bin, "-f", "1", "-l", "2", pdf_path, "-"],
+                [resolved_pdftotext, "-f", "1", "-l", "2", pdf_path, "-"],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -2282,44 +2419,86 @@ def extract_title_candidate_from_pdf(
             if extracted.returncode == 0:
                 pdf_text = extracted.stdout
                 if is_screen_share_ui_title(pdf_text):
+                    if pdf_title_cache is not None and stat_result is not None and cacheable:
+                        _store_cached_pdf_title(
+                            pdf_title_cache,
+                            cache_key,
+                            stat_result,
+                            allow_pdf_metadata=allow_pdf_metadata,
+                            rejected_key=rejected_key,
+                            title=None,
+                            source="screen_share_manual_review",
+                        )
                     return None, "screen_share_manual_review"
         except Exception as exc:
+            cacheable = False
             logging.debug("[TITULO-REPARO] pdftotext falhou em '%s': %s", pdf_path, exc)
 
-    pdfinfo_bin = shutil.which("pdfinfo")
-    if allow_pdf_metadata and pdfinfo_bin:
-        try:
-            info = subprocess.run(
-                [pdfinfo_bin, pdf_path],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            if info.returncode == 0:
-                for line in info.stdout.splitlines():
-                    if line.startswith("Title:"):
-                        raw_title = line.split(":", 1)[1].strip()
-                        cleaned = sanitize_filename_component(raw_title, CANONICAL_TITLE_MAX_BYTES)
-                        if (
-                            cleaned
-                            and not PDF_METADATA_JUNK_RE.match(cleaned)
-                            and _normalize_rejected_title_key(cleaned) not in rejected_norm
-                            and is_meaningful_original_title(cleaned)
-                        ):
-                            return cleaned, "pdf_metadata"
-        except Exception as exc:
-            logging.debug("[TITULO-REPARO] pdfinfo falhou em '%s': %s", pdf_path, exc)
+    if allow_pdf_metadata:
+        resolved_pdfinfo = (
+            shutil.which("pdfinfo") if pdfinfo_bin is _PDF_BIN_UNSET else pdfinfo_bin
+        )
+        if not resolved_pdfinfo:
+            cacheable = False
+        else:
+            try:
+                info = subprocess.run(
+                    [resolved_pdfinfo, pdf_path],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                if info.returncode == 0:
+                    for line in info.stdout.splitlines():
+                        if line.startswith("Title:"):
+                            raw_title = line.split(":", 1)[1].strip()
+                            cleaned = sanitize_filename_component(raw_title, CANONICAL_TITLE_MAX_BYTES)
+                            if (
+                                cleaned
+                                and not PDF_METADATA_JUNK_RE.match(cleaned)
+                                and _normalize_rejected_title_key(cleaned) not in rejected_norm
+                                and is_meaningful_original_title(cleaned)
+                            ):
+                                if pdf_title_cache is not None and stat_result is not None and cacheable:
+                                    _store_cached_pdf_title(
+                                        pdf_title_cache,
+                                        cache_key,
+                                        stat_result,
+                                        allow_pdf_metadata=allow_pdf_metadata,
+                                        rejected_key=rejected_key,
+                                        title=cleaned,
+                                        source="pdf_metadata",
+                                    )
+                                return cleaned, "pdf_metadata"
+            except Exception as exc:
+                cacheable = False
+                logging.debug("[TITULO-REPARO] pdfinfo falhou em '%s': %s", pdf_path, exc)
 
+    result: tuple[str | None, str] = (None, "")
     if pdf_text:
         candidate = extract_title_candidate_from_pdf_text(
             pdf_text,
             rejected_titles=rejected_titles,
         )
         if candidate:
-            return candidate, "pdf_first_page"
+            result = (candidate, "pdf_first_page")
 
-    return None, ""
+    if pdf_title_cache is not None and stat_result is not None and cacheable:
+        _store_cached_pdf_title(
+            pdf_title_cache,
+            cache_key,
+            stat_result,
+            allow_pdf_metadata=allow_pdf_metadata,
+            rejected_key=rejected_key,
+            title=result[0],
+            source=result[1],
+        )
+
+    return result
+
+
+_EXTRACT_PDF_TITLE_IMPL = extract_title_candidate_from_pdf
 
 
 def plan_institutional_title_repairs(
@@ -2328,6 +2507,7 @@ def plan_institutional_title_repairs(
     *,
     include_pdf_fallback: bool = True,
     dismissed_parent_keys: Iterable[str] = (),
+    pdf_title_cache: dict[str, dict] | None = None,
 ) -> list[dict]:
     """Plan retroactive title repairs for parent items with unverified institutional/header, empty, or creator-name titles."""
     dismissed_set = set(dismissed_parent_keys or ())
@@ -2337,6 +2517,11 @@ def plan_institutional_title_repairs(
         parent_key = data.get('parentItem')
         if parent_key and attachment_is_pdf(item):
             attachments_by_parent.setdefault(parent_key, []).append(item)
+
+    pdftotext_resolved = False
+    pdftotext_bin: str | None = None
+    pdfinfo_resolved = False
+    pdfinfo_bin: str | None = None
 
     repairs: list[dict] = []
     for parent_key, parent_item in parent_items_by_key.items():
@@ -2367,6 +2552,8 @@ def plan_institutional_title_repairs(
                 break
 
         if not chosen_title and include_pdf_fallback:
+            allow_pdf_metadata = bad_reason != "section_heading"
+            rejected_key = _normalize_rejected_title_keys(rejected_titles) if pdf_title_cache is not None else []
             for att in parent_attachments:
                 att_key = att.get('key') or att.get('data', {}).get('key') or ""
                 att_data = att.get('data', {})
@@ -2378,11 +2565,37 @@ def plan_institutional_title_repairs(
                     local_path = get_latest_pdf_path(key_dir) if key_dir else None
                 if not local_path or not os.path.exists(local_path):
                     continue
-                candidate, source = extract_title_candidate_from_pdf(
-                    local_path,
-                    rejected_titles=rejected_titles,
-                    allow_pdf_metadata=(bad_reason != "section_heading"),
-                )
+                if extract_title_candidate_from_pdf is _EXTRACT_PDF_TITLE_IMPL:
+                    if pdf_title_cache is not None:
+                        hit, (candidate, source) = _get_cached_pdf_title(
+                            local_path,
+                            pdf_title_cache,
+                            rejected_key=rejected_key,
+                            allow_pdf_metadata=allow_pdf_metadata,
+                        )
+                    else:
+                        hit, candidate, source = False, None, ""
+                    if not hit:
+                        if not pdftotext_resolved:
+                            pdftotext_bin = shutil.which("pdftotext")
+                            pdftotext_resolved = True
+                        if allow_pdf_metadata and not pdfinfo_resolved:
+                            pdfinfo_bin = shutil.which("pdfinfo")
+                            pdfinfo_resolved = True
+                        candidate, source = extract_title_candidate_from_pdf(
+                            local_path,
+                            rejected_titles=rejected_titles,
+                            allow_pdf_metadata=allow_pdf_metadata,
+                            pdftotext_bin=pdftotext_bin,
+                            pdfinfo_bin=pdfinfo_bin,
+                            pdf_title_cache=pdf_title_cache,
+                        )
+                else:
+                    candidate, source = extract_title_candidate_from_pdf(
+                        local_path,
+                        rejected_titles=rejected_titles,
+                        allow_pdf_metadata=allow_pdf_metadata,
+                    )
                 if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
                     chosen_title = candidate
                     chosen_source = source
@@ -2412,15 +2625,21 @@ def repair_institutional_parent_titles(
     apply: bool = True,
     include_pdf_fallback: bool = True,
     dismissed_parent_keys: Iterable[str] = (),
+    pdf_title_cache: dict[str, dict] | None = None,
+    pdf_title_cache_path: str | None = None,
 ) -> list[dict]:
     """Repair existing parent items whose titles were scraped from institutional/header lines."""
     stats.setdefault('repaired_institutional_titles', 0)
+    cache_before = dict(pdf_title_cache) if pdf_title_cache is not None else None
     planned = plan_institutional_title_repairs(
         attachments,
         parent_items_by_key,
         include_pdf_fallback=include_pdf_fallback,
         dismissed_parent_keys=dismissed_parent_keys,
+        pdf_title_cache=pdf_title_cache,
     )
+    if pdf_title_cache is not None and pdf_title_cache != cache_before:
+        save_pdf_title_cache(pdf_title_cache, path=pdf_title_cache_path)
     if not planned or not apply or zot is None:
         return planned
 
@@ -13536,6 +13755,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
     if title_review_state_dirty:
         save_title_review_state(title_review_state)
 
+    pdf_title_cache = load_pdf_title_cache()
     repaired_titles = repair_institutional_parent_titles(
         zot,
         all_attachments,
@@ -13544,6 +13764,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         apply=True,
         include_pdf_fallback=True,
         dismissed_parent_keys=dismissed_title_keys,
+        pdf_title_cache=pdf_title_cache,
     )
     if repaired_titles:
         snapshot_dirty = True
@@ -14756,6 +14977,7 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
         parent_items_by_key,
         load_title_review_state(),
     )
+    pdf_title_cache = load_pdf_title_cache()
     planned = repair_institutional_parent_titles(
         zot,
         all_attachments,
@@ -14764,6 +14986,7 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
         apply=not dry_run,
         include_pdf_fallback=True,
         dismissed_parent_keys=dismissed_title_keys,
+        pdf_title_cache=pdf_title_cache,
     )
     manual_reviews = sync_title_review_tags(
         zot,

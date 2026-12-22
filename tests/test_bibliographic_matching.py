@@ -3158,6 +3158,301 @@ class BibliographicMatchingTests(unittest.TestCase):
         self.assertEqual(captured[0]["key"], "EQHDMBQ6")
         self.assertEqual(captured[0]["desired_name"], "Anamnese caso Davi.pdf")
 
+    def test_pdf_title_cache_skips_subprocesses_and_which_on_repeat_scans(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage_dir = Path(temp_dir) / "storage"
+            cache_path = str(Path(temp_dir) / "pdf_title_cache.json")
+
+            att1_dir = storage_dir / "ATTPOS01"
+            att1_dir.mkdir(parents=True)
+            pdf_pos = att1_dir / "UNIVERSIDADE FEDERAL DA BAHIA.pdf"
+            pdf_pos.write_bytes(b"%PDF-1.4 positive")
+
+            att2_dir = storage_dir / "ATTNEG02"
+            att2_dir.mkdir(parents=True)
+            pdf_neg = att2_dir / "UNIVERSIDADE FEDERAL DA BAHIA.pdf"
+            pdf_neg.write_bytes(b"%PDF-1.4 negative")
+
+            parent_items = {
+                "PARPOS01": {
+                    "key": "PARPOS01",
+                    "version": 1,
+                    "data": {
+                        "key": "PARPOS01",
+                        "itemType": "journalArticle",
+                        "title": "UNIVERSIDADE FEDERAL DA BAHIA",
+                        "libraryCatalog": "Zotero",
+                    },
+                },
+                "PARNEG02": {
+                    "key": "PARNEG02",
+                    "version": 1,
+                    "data": {
+                        "key": "PARNEG02",
+                        "itemType": "journalArticle",
+                        "title": "UNIVERSIDADE FEDERAL DA BAHIA",
+                        "libraryCatalog": "Zotero",
+                    },
+                },
+            }
+            attachments = [
+                {
+                    "key": "ATTPOS01",
+                    "data": {
+                        "key": "ATTPOS01",
+                        "parentItem": "PARPOS01",
+                        "itemType": "attachment",
+                        "linkMode": "imported_file",
+                        "contentType": "application/pdf",
+                        "filename": "UNIVERSIDADE FEDERAL DA BAHIA.pdf",
+                    },
+                },
+                {
+                    "key": "ATTNEG02",
+                    "data": {
+                        "key": "ATTNEG02",
+                        "parentItem": "PARNEG02",
+                        "itemType": "attachment",
+                        "linkMode": "imported_file",
+                        "contentType": "application/pdf",
+                        "filename": "UNIVERSIDADE FEDERAL DA BAHIA.pdf",
+                    },
+                },
+            ]
+
+            which_calls: list[str] = []
+            run_calls: list[list[str]] = []
+
+            def fake_which(name):
+                which_calls.append(name)
+                return f"/usr/bin/{name}"
+
+            def fake_run(cmd, **_kwargs):
+                run_calls.append(list(cmd))
+                exe = Path(cmd[0]).name
+                target = cmd[-2] if exe == "pdftotext" else cmd[-1]
+                if exe == "pdftotext":
+                    if target == str(pdf_pos):
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout="UNIVERSIDADE FEDERAL DA BAHIA\nPsicologia social e políticas públicas\n",
+                            stderr="",
+                        )
+                    return subprocess.CompletedProcess(cmd, 0, stdout="UNIVERSIDADE FEDERAL DA BAHIA\n", stderr="")
+                if exe == "pdfinfo":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Title: \n", stderr="")
+                raise AssertionError(f"Unexpected binary: {cmd}")
+
+            # Run 1: cold cache -> populates both positive and negative outcomes with 1 which() per binary.
+            cache_run1 = zsync.load_pdf_title_cache(cache_path)
+            self.assertEqual(cache_run1, {})
+            with (
+                unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+                unittest.mock.patch.object(zsync.shutil, "which", side_effect=fake_which),
+                unittest.mock.patch.object(zsync.subprocess, "run", side_effect=fake_run),
+            ):
+                planned1 = zsync.repair_institutional_parent_titles(
+                    None,
+                    attachments,
+                    parent_items,
+                    {},
+                    apply=False,
+                    include_pdf_fallback=True,
+                    pdf_title_cache=cache_run1,
+                    pdf_title_cache_path=cache_path,
+                )
+
+            self.assertEqual(len(planned1), 1)
+            self.assertEqual(planned1[0]["parent_key"], "PARPOS01")
+            self.assertEqual(planned1[0]["new_title"], "Psicologia social e políticas públicas")
+            self.assertEqual(which_calls, ["pdftotext", "pdfinfo"])
+            self.assertEqual(len(run_calls), 4)
+            self.assertTrue(os.path.exists(cache_path))
+
+            # Run 2: reload cache from disk -> zero subprocesses, zero which(), and no redundant save.
+            which_calls.clear()
+            run_calls.clear()
+            cache_run2 = zsync.load_pdf_title_cache(cache_path)
+            self.assertEqual(len(cache_run2), 2)
+            with (
+                unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+                unittest.mock.patch.object(zsync.shutil, "which", side_effect=fake_which),
+                unittest.mock.patch.object(zsync.subprocess, "run", side_effect=fake_run),
+                unittest.mock.patch.object(zsync, "save_pdf_title_cache") as mock_save,
+            ):
+                planned2 = zsync.repair_institutional_parent_titles(
+                    None,
+                    attachments,
+                    parent_items,
+                    {},
+                    apply=False,
+                    include_pdf_fallback=True,
+                    pdf_title_cache=cache_run2,
+                    pdf_title_cache_path=cache_path,
+                )
+
+            self.assertEqual(planned2, planned1)
+            self.assertEqual(which_calls, [])
+            self.assertEqual(run_calls, [])
+            mock_save.assert_not_called()
+
+    def test_pdf_title_cache_invalidates_on_file_rejected_titles_and_metadata_flag_changes(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "doc.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4 v1")
+            cache: dict[str, dict] = {}
+            run_calls: list[list[str]] = []
+            current_text = ["UNIVERSIDADE FEDERAL\nTítulo Inicial do Artigo\n"]
+            current_meta = ["Title: Título Metadado\n"]
+
+            def fake_run(cmd, **_kwargs):
+                run_calls.append(list(cmd))
+                exe = Path(cmd[0]).name
+                if exe == "pdftotext":
+                    return subprocess.CompletedProcess(cmd, 0, stdout=current_text[0], stderr="")
+                if exe == "pdfinfo":
+                    return subprocess.CompletedProcess(cmd, 0, stdout=current_meta[0], stderr="")
+                raise AssertionError(f"Unexpected binary: {cmd}")
+
+            with (
+                unittest.mock.patch.object(zsync.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+                unittest.mock.patch.object(zsync.subprocess, "run", side_effect=fake_run),
+            ):
+                # 1. Cold call populates cache
+                title1, source1 = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    rejected_titles=["Autor Um"],
+                    allow_pdf_metadata=True,
+                    pdf_title_cache=cache,
+                )
+                self.assertEqual((title1, source1), ("Título Metadado", "pdf_metadata"))
+                self.assertEqual(len(run_calls), 2)
+
+                # 2. Same inputs (even with differently ordered/cased rejected_titles) -> cache hit
+                run_calls.clear()
+                title2, source2 = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    rejected_titles=["  autor um  "],
+                    allow_pdf_metadata=True,
+                    pdf_title_cache=cache,
+                )
+                self.assertEqual((title2, source2), ("Título Metadado", "pdf_metadata"))
+                self.assertEqual(run_calls, [])
+
+                # 3. rejected_titles changes -> cache miss, falls back to first page
+                title3, source3 = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    rejected_titles=["Autor Um", "Título Metadado"],
+                    allow_pdf_metadata=True,
+                    pdf_title_cache=cache,
+                )
+                self.assertEqual((title3, source3), ("Título Inicial do Artigo", "pdf_first_page"))
+                self.assertEqual(len(run_calls), 2)
+
+                # 4. allow_pdf_metadata changes -> cache miss
+                run_calls.clear()
+                title4, source4 = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    rejected_titles=["Autor Um", "Título Metadado"],
+                    allow_pdf_metadata=False,
+                    pdf_title_cache=cache,
+                )
+                self.assertEqual((title4, source4), ("Título Inicial do Artigo", "pdf_first_page"))
+                self.assertEqual(len(run_calls), 1)
+
+                # 5. File size/content changes -> cache miss
+                run_calls.clear()
+                current_text[0] = "UNIVERSIDADE FEDERAL\nNovo Título Atualizado\n"
+                pdf_path.write_bytes(b"%PDF-1.4 v2 updated content")
+                title5, source5 = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    rejected_titles=["Autor Um", "Título Metadado"],
+                    allow_pdf_metadata=False,
+                    pdf_title_cache=cache,
+                )
+                self.assertEqual((title5, source5), ("Novo Título Atualizado", "pdf_first_page"))
+                self.assertEqual(len(run_calls), 1)
+
+                # 6. File mtime changes with same size -> cache miss
+                run_calls.clear()
+                stat_before = os.stat(pdf_path)
+                os.utime(pdf_path, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns + 1_000_000))
+                current_text[0] = "UNIVERSIDADE FEDERAL\nTítulo Após Mtime Novo\n"
+                title6, source6 = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    rejected_titles=["Autor Um", "Título Metadado"],
+                    allow_pdf_metadata=False,
+                    pdf_title_cache=cache,
+                )
+                self.assertEqual((title6, source6), ("Título Após Mtime Novo", "pdf_first_page"))
+                self.assertEqual(len(run_calls), 1)
+
+    def test_pdf_title_cache_skips_caching_on_timeout_or_missing_binary_and_handles_bad_cache_file(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "retry.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4")
+            cache: dict[str, dict] = {}
+
+            # 1. TimeoutExpired must not be cached -> next call retries and succeeds.
+            attempts = {"count": 0}
+
+            def flaky_run(cmd, **_kwargs):
+                exe = Path(cmd[0]).name
+                if exe == "pdftotext":
+                    attempts["count"] += 1
+                    if attempts["count"] == 1:
+                        raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout="UNIVERSIDADE FEDERAL\nEducação crítica e democracia\n",
+                        stderr="",
+                    )
+                if exe == "pdfinfo":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Title: \n", stderr="")
+                raise AssertionError(f"Unexpected binary: {cmd}")
+
+            with (
+                unittest.mock.patch.object(zsync.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+                unittest.mock.patch.object(zsync.subprocess, "run", side_effect=flaky_run),
+            ):
+                title_fail, source_fail = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    pdf_title_cache=cache,
+                )
+                self.assertEqual((title_fail, source_fail), (None, ""))
+                self.assertEqual(cache, {})
+
+                title_ok, source_ok = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    pdf_title_cache=cache,
+                )
+                self.assertEqual((title_ok, source_ok), ("Educação crítica e democracia", "pdf_first_page"))
+                self.assertEqual(len(cache), 1)
+
+            # 2. Missing binary must not be cached.
+            cache_missing: dict[str, dict] = {}
+            with unittest.mock.patch.object(zsync.shutil, "which", return_value=None):
+                title_missing, source_missing = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    pdf_title_cache=cache_missing,
+                )
+            self.assertEqual((title_missing, source_missing), (None, ""))
+            self.assertEqual(cache_missing, {})
+
+            # 3. Corrupted or version-mismatched cache file falls back to empty dict.
+            bad_json_path = Path(temp_dir) / "corrupt.json"
+            bad_json_path.write_text("{not valid json", encoding="utf-8")
+            self.assertEqual(zsync.load_pdf_title_cache(str(bad_json_path)), {})
+
+            wrong_version_path = Path(temp_dir) / "old_version.json"
+            wrong_version_path.write_text(
+                json.dumps({"version": zsync.PDF_TITLE_CACHE_VERSION + 99, "entries": {"a": {}}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(zsync.load_pdf_title_cache(str(wrong_version_path)), {})
+
 
 
 if __name__ == "__main__":
