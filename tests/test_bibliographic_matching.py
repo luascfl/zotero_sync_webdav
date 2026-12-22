@@ -3158,6 +3158,762 @@ class BibliographicMatchingTests(unittest.TestCase):
         self.assertEqual(captured[0]["key"], "EQHDMBQ6")
         self.assertEqual(captured[0]["desired_name"], "Anamnese caso Davi.pdf")
 
+    def _make_batch_zotero_double(
+        self,
+        items_by_key: dict[str, dict],
+        *,
+        fail_update_keys: set[str] | None = None,
+        conflict_once_keys: set[str] | None = None,
+    ):
+        fail_keys = set(fail_update_keys or ())
+        conflict_keys = set(conflict_once_keys or ())
+
+        class BatchFakeZotero:
+            def __init__(self, store: dict[str, dict]):
+                self.store = store
+                self.items_calls: list[list[str]] = []
+                self.item_calls: list[str] = []
+                self.update_items_calls: list[list[str]] = []
+                self.update_item_calls: list[str] = []
+                self.request = None
+                self.version_counter = 100
+
+            def items(self, **kwargs):
+                raw_keys = str(kwargs.get("itemKey") or "")
+                keys = [k for k in raw_keys.split(",") if k]
+                self.items_calls.append(keys)
+                return [self.store[k] for k in keys if k in self.store]
+
+            def item(self, key: str):
+                self.item_calls.append(key)
+                return self.store[key]
+
+            def update_items(self, payloads: list[dict]):
+                self.update_items_calls.append([p["key"] for p in payloads])
+                successful: dict[str, dict] = {}
+                failed: dict[str, dict] = {}
+                for idx, payload in enumerate(payloads):
+                    key = payload["key"]
+                    if key in fail_keys:
+                        failed[str(idx)] = {"code": 400, "message": "Rejected in test"}
+                        continue
+                    if key in conflict_keys:
+                        conflict_keys.remove(key)
+                        failed[str(idx)] = {"code": 412, "message": "Precondition Failed"}
+                        continue
+                    self.version_counter += 1
+                    updated = dict(payload)
+                    updated["version"] = self.version_counter
+                    self.store[key]["version"] = self.version_counter
+                    self.store[key]["data"] = updated
+                    successful[str(idx)] = {"key": key, "version": self.version_counter, "data": updated}
+
+                class FakeResp:
+                    def __init__(self, body: dict, ver: int):
+                        self._body = body
+                        self.headers = {"Last-Modified-Version": str(ver)}
+
+                    def json(self):
+                        return self._body
+
+                self.request = FakeResp(
+                    {"successful": successful, "unchanged": {}, "failed": failed},
+                    self.version_counter,
+                )
+                return True
+
+            def update_item(self, payload: dict):
+                key = payload["key"]
+                self.update_item_calls.append(key)
+                if key in fail_keys:
+                    return False
+                self.version_counter += 1
+                updated = dict(payload)
+                updated["version"] = self.version_counter
+                self.store[key]["version"] = self.version_counter
+                self.store[key]["data"] = updated
+
+                class FakeResp:
+                    def __init__(self, ver: int):
+                        self.headers = {"Last-Modified-Version": str(ver)}
+
+                self.request = FakeResp(self.version_counter)
+                return True
+
+        return BatchFakeZotero(items_by_key)
+
+    def test_recognize_standalone_batch_valid_titles_only_fetches_parents_in_chunks(self):
+        count = 65
+        store: dict[str, dict] = {}
+        attachments: list[dict] = []
+        created_parents: list[dict] = []
+
+        for idx in range(count):
+            att_key = f"ATT{idx:05d}"
+            par_key = f"PAR{idx:05d}"
+            title = f"Estudo empírico sobre educação pública {idx}"
+            store[par_key] = {
+                "key": par_key,
+                "version": 1,
+                "data": {
+                    "key": par_key,
+                    "version": 1,
+                    "itemType": "journalArticle",
+                    "title": title,
+                    "libraryCatalog": "Zotero",
+                },
+            }
+            store[att_key] = {
+                "key": att_key,
+                "version": 1,
+                "data": {
+                    "key": att_key,
+                    "version": 1,
+                    "parentItem": par_key,
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "title": f"{title}.pdf",
+                    "filename": f"{title}.pdf",
+                    "contentType": "application/pdf",
+                },
+            }
+            attachments.append(
+                {
+                    "key": att_key,
+                    "data": {
+                        "key": att_key,
+                        "itemType": "attachment",
+                        "contentType": "application/pdf",
+                        "filename": f"{title}.pdf",
+                        "title": f"{title}.pdf",
+                    },
+                }
+            )
+            created_parents.append(
+                {
+                    "attachmentKey": att_key,
+                    "parentKey": par_key,
+                    "parentTitle": title,
+                    "source": "recognized",
+                }
+            )
+
+        fake_zot = self._make_batch_zotero_double(store)
+        stats: dict = {}
+        with unittest.mock.patch.object(zsync, "ensure_desktop_recognizer_available", return_value=True), \
+             unittest.mock.patch.object(
+                 zsync,
+                 "request_local_json",
+                 return_value=(200, {"processed": count, "skipped": 0, "fallbackParents": 0, "createdParents": created_parents}),
+             ), \
+             unittest.mock.patch.object(zsync, "load_title_review_state") as load_state_mock, \
+             unittest.mock.patch.object(zsync, "save_title_review_state") as save_state_mock, \
+             unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", ""):
+            changed = zsync.recognize_standalone_pdf_attachments(attachments, stats, zot=fake_zot)
+
+        self.assertTrue(changed)
+        self.assertEqual(len(fake_zot.items_calls), 2)
+        self.assertEqual([len(c) for c in fake_zot.items_calls], [50, 15])
+        self.assertEqual(fake_zot.item_calls, [])
+        self.assertEqual(fake_zot.update_items_calls, [])
+        self.assertEqual(fake_zot.update_item_calls, [])
+        load_state_mock.assert_not_called()
+        save_state_mock.assert_not_called()
+
+    def test_recognize_standalone_batch_filename_repairs_over_50_and_skips_failed_parent_rename(self):
+        count = 60
+        fail_parent = "PAR00005"
+        store: dict[str, dict] = {}
+        attachments: list[dict] = []
+        created_parents: list[dict] = []
+
+        for idx in range(count):
+            att_key = f"ATT{idx:05d}"
+            par_key = f"PAR{idx:05d}"
+            orig_title = f"Análise de políticas públicas municipais {idx}"
+            orig_filename = f"{orig_title}.pdf"
+            store[par_key] = {
+                "key": par_key,
+                "version": 2,
+                "data": {
+                    "key": par_key,
+                    "version": 2,
+                    "itemType": "journalArticle",
+                    "title": "UNIVERSIDADE FEDERAL DA BAHIA",
+                    "libraryCatalog": "Zotero",
+                },
+            }
+            store[att_key] = {
+                "key": att_key,
+                "version": 2,
+                "data": {
+                    "key": att_key,
+                    "version": 2,
+                    "parentItem": par_key,
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "title": "UNIVERSIDADE FEDERAL DA BAHIA.pdf",
+                    "filename": "UNIVERSIDADE FEDERAL DA BAHIA.pdf",
+                    "contentType": "application/pdf",
+                },
+            }
+            attachments.append(
+                {
+                    "key": att_key,
+                    "data": {
+                        "key": att_key,
+                        "itemType": "attachment",
+                        "contentType": "application/pdf",
+                        "filename": orig_filename,
+                        "title": orig_filename,
+                    },
+                }
+            )
+            created_parents.append(
+                {
+                    "attachmentKey": att_key,
+                    "parentKey": par_key,
+                    "parentTitle": "UNIVERSIDADE FEDERAL DA BAHIA",
+                    "source": "recognized",
+                }
+            )
+
+        fake_zot = self._make_batch_zotero_double(store, fail_update_keys={fail_parent})
+        stats: dict = {}
+        with unittest.mock.patch.object(zsync, "ensure_desktop_recognizer_available", return_value=True), \
+             unittest.mock.patch.object(
+                 zsync,
+                 "request_local_json",
+                 return_value=(200, {"processed": count, "skipped": 0, "fallbackParents": 0, "createdParents": created_parents}),
+             ), \
+             unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", ""):
+            changed = zsync.recognize_standalone_pdf_attachments(attachments, stats, zot=fake_zot)
+
+        self.assertTrue(changed)
+        # 2 parent GETs + 2 attachment GETs = 4 batched GETs
+        self.assertEqual([len(c) for c in fake_zot.items_calls], [50, 10, 50, 10])
+        # 2 parent POSTs (50 + 10) + 2 attachment rename POSTs (50 + 9 confirmed) = 4 batched POSTs
+        self.assertEqual([len(c) for c in fake_zot.update_items_calls], [50, 10, 50, 9])
+        self.assertEqual(fake_zot.item_calls, [])
+        self.assertEqual(fake_zot.update_item_calls, [])
+
+        # Failed parent was NOT updated and its attachment was NOT renamed
+        self.assertEqual(store[fail_parent]["data"]["title"], "UNIVERSIDADE FEDERAL DA BAHIA")
+        self.assertEqual(store["ATT00005"]["data"]["filename"], "UNIVERSIDADE FEDERAL DA BAHIA.pdf")
+
+        # Confirmed parents and attachments were updated
+        self.assertEqual(store["PAR00000"]["data"]["title"], "Análise de políticas públicas municipais 0")
+        self.assertEqual(store["ATT00000"]["data"]["filename"], "Análise de políticas públicas municipais 0.pdf")
+        self.assertEqual(store["PAR00059"]["data"]["title"], "Análise de políticas públicas municipais 59")
+        self.assertEqual(store["ATT00059"]["data"]["filename"], "Análise de políticas públicas municipais 59.pdf")
+
+    def test_recognize_standalone_batch_mixed_pdf_repair_review_tags_state_once_and_412_conflict(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "title_review_state.json")
+            storage_dir = os.path.join(tmpdir, "storage")
+            pdf_dir = os.path.join(storage_dir, "ATTPDF01")
+            os.makedirs(pdf_dir, exist_ok=True)
+            pdf_file = os.path.join(pdf_dir, "UNIVERSIDADE DO ESTADO DA BAHIA.pdf")
+            with open(pdf_file, "wb") as fh:
+                fh.write(b"%PDF-1.4\n")
+
+            store: dict[str, dict] = {
+                # 1. Valid title (must not be fetched as attachment or updated)
+                "PARVAL01": {
+                    "key": "PARVAL01",
+                    "version": 1,
+                    "data": {
+                        "key": "PARVAL01",
+                        "version": 1,
+                        "itemType": "journalArticle",
+                        "title": "A psicologia social contemporânea no Brasil",
+                        "libraryCatalog": "Zotero",
+                    },
+                },
+                # 2. PDF-extracted title repair (hits 412 once on batch update, rebuilt on conflict)
+                "PARPDF01": {
+                    "key": "PARPDF01",
+                    "version": 2,
+                    "data": {
+                        "key": "PARPDF01",
+                        "version": 2,
+                        "itemType": "journalArticle",
+                        "title": "UNIVERSIDADE DO ESTADO DA BAHIA",
+                        "creators": [{"creatorType": "author", "lastName": "Silva"}],
+                        "date": "2025",
+                        "libraryCatalog": "Zotero",
+                    },
+                },
+                "ATTPDF01": {
+                    "key": "ATTPDF01",
+                    "version": 2,
+                    "data": {
+                        "key": "ATTPDF01",
+                        "version": 2,
+                        "parentItem": "PARPDF01",
+                        "itemType": "attachment",
+                        "linkMode": "imported_file",
+                        "title": "UNIVERSIDADE DO ESTADO DA BAHIA.pdf",
+                        "filename": "UNIVERSIDADE DO ESTADO DA BAHIA.pdf",
+                        "contentType": "application/pdf",
+                    },
+                },
+                # 3. Unrepairable bad title #1 (confirmed tag)
+                "PARREV01": {
+                    "key": "PARREV01",
+                    "version": 3,
+                    "data": {
+                        "key": "PARREV01",
+                        "version": 3,
+                        "itemType": "journalArticle",
+                        "title": "Você está visualizando a tela de Bianca - Instituto Cactus Visualizar Opções",
+                        "tags": [],
+                        "libraryCatalog": "Zotero",
+                    },
+                },
+                "ATTREV01": {
+                    "key": "ATTREV01",
+                    "version": 3,
+                    "data": {
+                        "key": "ATTREV01",
+                        "version": 3,
+                        "parentItem": "PARREV01",
+                        "itemType": "attachment",
+                        "linkMode": "imported_file",
+                        "title": "doc1.pdf",
+                        "filename": "doc1.pdf",
+                        "contentType": "application/pdf",
+                    },
+                },
+                # 4. Unrepairable bad title #2 (confirmed tag; proves single state write for multiple tags)
+                "PARREV02": {
+                    "key": "PARREV02",
+                    "version": 4,
+                    "data": {
+                        "key": "PARREV02",
+                        "version": 4,
+                        "itemType": "journalArticle",
+                        "title": "Você está visualizando a tela de Lucas - Projeto Visualizar Opções",
+                        "tags": [],
+                        "libraryCatalog": "Zotero",
+                    },
+                },
+                "ATTREV02": {
+                    "key": "ATTREV02",
+                    "version": 4,
+                    "data": {
+                        "key": "ATTREV02",
+                        "version": 4,
+                        "parentItem": "PARREV02",
+                        "itemType": "attachment",
+                        "linkMode": "imported_file",
+                        "title": "doc2.pdf",
+                        "filename": "doc2.pdf",
+                        "contentType": "application/pdf",
+                    },
+                },
+                # 5. Unrepairable bad title #3 (tag update fails -> must NOT be recorded in state)
+                "PARREV03": {
+                    "key": "PARREV03",
+                    "version": 5,
+                    "data": {
+                        "key": "PARREV03",
+                        "version": 5,
+                        "itemType": "journalArticle",
+                        "title": "Você está visualizando a tela de Maria - Equipe Visualizar Opções",
+                        "tags": [],
+                        "libraryCatalog": "Zotero",
+                    },
+                },
+                "ATTREV03": {
+                    "key": "ATTREV03",
+                    "version": 5,
+                    "data": {
+                        "key": "ATTREV03",
+                        "version": 5,
+                        "parentItem": "PARREV03",
+                        "itemType": "attachment",
+                        "linkMode": "imported_file",
+                        "title": "doc3.pdf",
+                        "filename": "doc3.pdf",
+                        "contentType": "application/pdf",
+                    },
+                },
+            }
+
+            attachments = [
+                {
+                    "key": "ATTVAL01",
+                    "data": {"key": "ATTVAL01", "itemType": "attachment", "contentType": "application/pdf", "filename": "A psicologia social contemporânea no Brasil.pdf"},
+                },
+                {
+                    "key": "ATTPDF01",
+                    "data": {"key": "ATTPDF01", "itemType": "attachment", "contentType": "application/pdf", "filename": "UNIVERSIDADE DO ESTADO DA BAHIA.pdf"},
+                },
+                {
+                    "key": "ATTREV01",
+                    "data": {"key": "ATTREV01", "itemType": "attachment", "contentType": "application/pdf", "filename": "doc1.pdf"},
+                },
+                {
+                    "key": "ATTREV02",
+                    "data": {"key": "ATTREV02", "itemType": "attachment", "contentType": "application/pdf", "filename": "doc2.pdf"},
+                },
+                {
+                    "key": "ATTREV03",
+                    "data": {"key": "ATTREV03", "itemType": "attachment", "contentType": "application/pdf", "filename": "doc3.pdf"},
+                },
+            ]
+            created_parents = [
+                {"attachmentKey": "ATTVAL01", "parentKey": "PARVAL01", "parentTitle": "A psicologia social contemporânea no Brasil", "source": "recognized"},
+                {"attachmentKey": "ATTPDF01", "parentKey": "PARPDF01", "parentTitle": "UNIVERSIDADE DO ESTADO DA BAHIA", "source": "recognized"},
+                {"attachmentKey": "ATTREV01", "parentKey": "PARREV01", "parentTitle": "Você está visualizando a tela de Bianca - Instituto Cactus Visualizar Opções", "source": "recognized"},
+                {"attachmentKey": "ATTREV02", "parentKey": "PARREV02", "parentTitle": "Você está visualizando a tela de Lucas - Projeto Visualizar Opções", "source": "recognized"},
+                {"attachmentKey": "ATTREV03", "parentKey": "PARREV03", "parentTitle": "Você está visualizando a tela de Maria - Equipe Visualizar Opções", "source": "recognized"},
+            ]
+
+            fake_zot = self._make_batch_zotero_double(
+                store,
+                fail_update_keys={"PARREV03"},
+                conflict_once_keys={"PARPDF01"},
+            )
+            stats: dict = {}
+            with unittest.mock.patch.object(zsync, "ensure_desktop_recognizer_available", return_value=True), \
+                 unittest.mock.patch.object(
+                     zsync,
+                     "request_local_json",
+                     return_value=(200, {"processed": 5, "skipped": 0, "fallbackParents": 0, "createdParents": created_parents}),
+                 ), \
+                 unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", storage_dir), \
+                 unittest.mock.patch.object(zsync, "TITLE_REVIEW_STATE_FILE", state_path), \
+                 unittest.mock.patch.object(
+                     zsync,
+                     "extract_title_candidate_from_pdf",
+                     return_value=("Relatório de pesquisa em psicologia comunitária", "pdf_first_page"),
+                 ), \
+                 unittest.mock.patch.object(zsync, "load_title_review_state", wraps=zsync.load_title_review_state) as load_spy, \
+                 unittest.mock.patch.object(zsync, "save_title_review_state", wraps=zsync.save_title_review_state) as save_spy:
+                changed = zsync.recognize_standalone_pdf_attachments(attachments, stats, zot=fake_zot)
+
+            self.assertTrue(changed)
+            # Parent fetch (5 keys) + attachment fetch (only 4 bad-title attachments, NOT ATTVAL01)
+            self.assertEqual(len(fake_zot.items_calls), 2)
+            self.assertEqual(fake_zot.items_calls[1], ["ATTPDF01", "ATTREV01", "ATTREV02", "ATTREV03"])
+            # 1 combined parent batch update (4 items) + 1 attachment rename batch (1 item)
+            self.assertEqual(len(fake_zot.update_items_calls), 2)
+            self.assertEqual(fake_zot.update_items_calls[0], ["PARPDF01", "PARREV01", "PARREV02", "PARREV03"])
+            self.assertEqual(fake_zot.update_items_calls[1], ["ATTPDF01"])
+            # Only PARPDF01 triggered 412 conflict reload + single retry
+            self.assertEqual(fake_zot.item_calls, ["PARPDF01"])
+            self.assertEqual(fake_zot.update_item_calls, ["PARPDF01"])
+
+            # PDF repair applied after 412 retry and attachment renamed both on disk and in Zotero
+            expected_pdf_name = "Relatório de pesquisa em psicologia comunitária - Silva 2025.pdf"
+            self.assertEqual(store["PARPDF01"]["data"]["title"], "Relatório de pesquisa em psicologia comunitária")
+            self.assertEqual(store["ATTPDF01"]["data"]["filename"], expected_pdf_name)
+            self.assertTrue(os.path.exists(os.path.join(pdf_dir, expected_pdf_name)))
+
+            # State file read and written exactly ONCE for both confirmed review tags
+            self.assertEqual(load_spy.call_count, 1)
+            self.assertEqual(save_spy.call_count, 1)
+            saved_state = zsync.load_title_review_state(state_path)
+            self.assertIn("PARREV01", saved_state["tagged"])
+            self.assertIn("PARREV02", saved_state["tagged"])
+            self.assertNotIn("PARREV03", saved_state["tagged"])
+
+    def test_pdf_title_cache_skips_subprocesses_and_which_on_repeat_scans(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage_dir = Path(temp_dir) / "storage"
+            cache_path = str(Path(temp_dir) / "pdf_title_cache.json")
+
+            att1_dir = storage_dir / "ATTPOS01"
+            att1_dir.mkdir(parents=True)
+            pdf_pos = att1_dir / "UNIVERSIDADE FEDERAL DA BAHIA.pdf"
+            pdf_pos.write_bytes(b"%PDF-1.4 positive")
+
+            att2_dir = storage_dir / "ATTNEG02"
+            att2_dir.mkdir(parents=True)
+            pdf_neg = att2_dir / "UNIVERSIDADE FEDERAL DA BAHIA.pdf"
+            pdf_neg.write_bytes(b"%PDF-1.4 negative")
+
+            parent_items = {
+                "PARPOS01": {
+                    "key": "PARPOS01",
+                    "version": 1,
+                    "data": {
+                        "key": "PARPOS01",
+                        "itemType": "journalArticle",
+                        "title": "UNIVERSIDADE FEDERAL DA BAHIA",
+                        "libraryCatalog": "Zotero",
+                    },
+                },
+                "PARNEG02": {
+                    "key": "PARNEG02",
+                    "version": 1,
+                    "data": {
+                        "key": "PARNEG02",
+                        "itemType": "journalArticle",
+                        "title": "UNIVERSIDADE FEDERAL DA BAHIA",
+                        "libraryCatalog": "Zotero",
+                    },
+                },
+            }
+            attachments = [
+                {
+                    "key": "ATTPOS01",
+                    "data": {
+                        "key": "ATTPOS01",
+                        "parentItem": "PARPOS01",
+                        "itemType": "attachment",
+                        "linkMode": "imported_file",
+                        "contentType": "application/pdf",
+                        "filename": "UNIVERSIDADE FEDERAL DA BAHIA.pdf",
+                    },
+                },
+                {
+                    "key": "ATTNEG02",
+                    "data": {
+                        "key": "ATTNEG02",
+                        "parentItem": "PARNEG02",
+                        "itemType": "attachment",
+                        "linkMode": "imported_file",
+                        "contentType": "application/pdf",
+                        "filename": "UNIVERSIDADE FEDERAL DA BAHIA.pdf",
+                    },
+                },
+            ]
+
+            which_calls: list[str] = []
+            run_calls: list[list[str]] = []
+
+            def fake_which(name):
+                which_calls.append(name)
+                return f"/usr/bin/{name}"
+
+            def fake_run(cmd, **_kwargs):
+                run_calls.append(list(cmd))
+                exe = Path(cmd[0]).name
+                target = cmd[-2] if exe == "pdftotext" else cmd[-1]
+                if exe == "pdftotext":
+                    if target == str(pdf_pos):
+                        return subprocess.CompletedProcess(
+                            cmd,
+                            0,
+                            stdout="UNIVERSIDADE FEDERAL DA BAHIA\nPsicologia social e políticas públicas\n",
+                            stderr="",
+                        )
+                    return subprocess.CompletedProcess(cmd, 0, stdout="UNIVERSIDADE FEDERAL DA BAHIA\n", stderr="")
+                if exe == "pdfinfo":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Title: \n", stderr="")
+                raise AssertionError(f"Unexpected binary: {cmd}")
+
+            # Run 1: cold cache -> populates both positive and negative outcomes with 1 which() per binary.
+            cache_run1 = zsync.load_pdf_title_cache(cache_path)
+            self.assertEqual(cache_run1, {})
+            with (
+                unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+                unittest.mock.patch.object(zsync.shutil, "which", side_effect=fake_which),
+                unittest.mock.patch.object(zsync.subprocess, "run", side_effect=fake_run),
+            ):
+                planned1 = zsync.repair_institutional_parent_titles(
+                    None,
+                    attachments,
+                    parent_items,
+                    {},
+                    apply=False,
+                    include_pdf_fallback=True,
+                    pdf_title_cache=cache_run1,
+                    pdf_title_cache_path=cache_path,
+                )
+
+            self.assertEqual(len(planned1), 1)
+            self.assertEqual(planned1[0]["parent_key"], "PARPOS01")
+            self.assertEqual(planned1[0]["new_title"], "Psicologia social e políticas públicas")
+            self.assertEqual(which_calls, ["pdftotext", "pdfinfo"])
+            self.assertEqual(len(run_calls), 4)
+            self.assertTrue(os.path.exists(cache_path))
+
+            # Run 2: reload cache from disk -> zero subprocesses, zero which(), and no redundant save.
+            which_calls.clear()
+            run_calls.clear()
+            cache_run2 = zsync.load_pdf_title_cache(cache_path)
+            self.assertEqual(len(cache_run2), 2)
+            with (
+                unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+                unittest.mock.patch.object(zsync.shutil, "which", side_effect=fake_which),
+                unittest.mock.patch.object(zsync.subprocess, "run", side_effect=fake_run),
+                unittest.mock.patch.object(zsync, "save_pdf_title_cache") as mock_save,
+            ):
+                planned2 = zsync.repair_institutional_parent_titles(
+                    None,
+                    attachments,
+                    parent_items,
+                    {},
+                    apply=False,
+                    include_pdf_fallback=True,
+                    pdf_title_cache=cache_run2,
+                    pdf_title_cache_path=cache_path,
+                )
+
+            self.assertEqual(planned2, planned1)
+            self.assertEqual(which_calls, [])
+            self.assertEqual(run_calls, [])
+            mock_save.assert_not_called()
+
+    def test_pdf_title_cache_invalidates_on_file_rejected_titles_and_metadata_flag_changes(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "doc.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4 v1")
+            cache: dict[str, dict] = {}
+            run_calls: list[list[str]] = []
+            current_text = ["UNIVERSIDADE FEDERAL\nTítulo Inicial do Artigo\n"]
+            current_meta = ["Title: Título Metadado\n"]
+
+            def fake_run(cmd, **_kwargs):
+                run_calls.append(list(cmd))
+                exe = Path(cmd[0]).name
+                if exe == "pdftotext":
+                    return subprocess.CompletedProcess(cmd, 0, stdout=current_text[0], stderr="")
+                if exe == "pdfinfo":
+                    return subprocess.CompletedProcess(cmd, 0, stdout=current_meta[0], stderr="")
+                raise AssertionError(f"Unexpected binary: {cmd}")
+
+            with (
+                unittest.mock.patch.object(zsync.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+                unittest.mock.patch.object(zsync.subprocess, "run", side_effect=fake_run),
+            ):
+                # 1. Cold call populates cache
+                title1, source1 = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    rejected_titles=["Autor Um"],
+                    allow_pdf_metadata=True,
+                    pdf_title_cache=cache,
+                )
+                self.assertEqual((title1, source1), ("Título Metadado", "pdf_metadata"))
+                self.assertEqual(len(run_calls), 2)
+
+                # 2. Same inputs (even with differently ordered/cased rejected_titles) -> cache hit
+                run_calls.clear()
+                title2, source2 = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    rejected_titles=["  autor um  "],
+                    allow_pdf_metadata=True,
+                    pdf_title_cache=cache,
+                )
+                self.assertEqual((title2, source2), ("Título Metadado", "pdf_metadata"))
+                self.assertEqual(run_calls, [])
+
+                # 3. rejected_titles changes -> cache miss, falls back to first page
+                title3, source3 = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    rejected_titles=["Autor Um", "Título Metadado"],
+                    allow_pdf_metadata=True,
+                    pdf_title_cache=cache,
+                )
+                self.assertEqual((title3, source3), ("Título Inicial do Artigo", "pdf_first_page"))
+                self.assertEqual(len(run_calls), 2)
+
+                # 4. allow_pdf_metadata changes -> cache miss
+                run_calls.clear()
+                title4, source4 = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    rejected_titles=["Autor Um", "Título Metadado"],
+                    allow_pdf_metadata=False,
+                    pdf_title_cache=cache,
+                )
+                self.assertEqual((title4, source4), ("Título Inicial do Artigo", "pdf_first_page"))
+                self.assertEqual(len(run_calls), 1)
+
+                # 5. File size/content changes -> cache miss
+                run_calls.clear()
+                current_text[0] = "UNIVERSIDADE FEDERAL\nNovo Título Atualizado\n"
+                pdf_path.write_bytes(b"%PDF-1.4 v2 updated content")
+                title5, source5 = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    rejected_titles=["Autor Um", "Título Metadado"],
+                    allow_pdf_metadata=False,
+                    pdf_title_cache=cache,
+                )
+                self.assertEqual((title5, source5), ("Novo Título Atualizado", "pdf_first_page"))
+                self.assertEqual(len(run_calls), 1)
+
+                # 6. File mtime changes with same size -> cache miss
+                run_calls.clear()
+                stat_before = os.stat(pdf_path)
+                os.utime(pdf_path, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns + 1_000_000))
+                current_text[0] = "UNIVERSIDADE FEDERAL\nTítulo Após Mtime Novo\n"
+                title6, source6 = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    rejected_titles=["Autor Um", "Título Metadado"],
+                    allow_pdf_metadata=False,
+                    pdf_title_cache=cache,
+                )
+                self.assertEqual((title6, source6), ("Título Após Mtime Novo", "pdf_first_page"))
+                self.assertEqual(len(run_calls), 1)
+
+    def test_pdf_title_cache_skips_caching_on_timeout_or_missing_binary_and_handles_bad_cache_file(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "retry.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4")
+            cache: dict[str, dict] = {}
+
+            # 1. TimeoutExpired must not be cached -> next call retries and succeeds.
+            attempts = {"count": 0}
+
+            def flaky_run(cmd, **_kwargs):
+                exe = Path(cmd[0]).name
+                if exe == "pdftotext":
+                    attempts["count"] += 1
+                    if attempts["count"] == 1:
+                        raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout="UNIVERSIDADE FEDERAL\nEducação crítica e democracia\n",
+                        stderr="",
+                    )
+                if exe == "pdfinfo":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Title: \n", stderr="")
+                raise AssertionError(f"Unexpected binary: {cmd}")
+
+            with (
+                unittest.mock.patch.object(zsync.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+                unittest.mock.patch.object(zsync.subprocess, "run", side_effect=flaky_run),
+            ):
+                title_fail, source_fail = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    pdf_title_cache=cache,
+                )
+                self.assertEqual((title_fail, source_fail), (None, ""))
+                self.assertEqual(cache, {})
+
+                title_ok, source_ok = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    pdf_title_cache=cache,
+                )
+                self.assertEqual((title_ok, source_ok), ("Educação crítica e democracia", "pdf_first_page"))
+                self.assertEqual(len(cache), 1)
+
+            # 2. Missing binary must not be cached.
+            cache_missing: dict[str, dict] = {}
+            with unittest.mock.patch.object(zsync.shutil, "which", return_value=None):
+                title_missing, source_missing = zsync.extract_title_candidate_from_pdf(
+                    str(pdf_path),
+                    pdf_title_cache=cache_missing,
+                )
+            self.assertEqual((title_missing, source_missing), (None, ""))
+            self.assertEqual(cache_missing, {})
+
+            # 3. Corrupted or version-mismatched cache file falls back to empty dict.
+            bad_json_path = Path(temp_dir) / "corrupt.json"
+            bad_json_path.write_text("{not valid json", encoding="utf-8")
+            self.assertEqual(zsync.load_pdf_title_cache(str(bad_json_path)), {})
+
+            wrong_version_path = Path(temp_dir) / "old_version.json"
+            wrong_version_path.write_text(
+                json.dumps({"version": zsync.PDF_TITLE_CACHE_VERSION + 99, "entries": {"a": {}}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(zsync.load_pdf_title_cache(str(wrong_version_path)), {})
 
 
 if __name__ == "__main__":

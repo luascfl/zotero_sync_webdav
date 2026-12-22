@@ -742,6 +742,392 @@ class ZoteroBatchWriteRegressionTests(unittest.TestCase):
         self.assertEqual(target_none["version"], 4)
         self.assertEqual(item_none["version"], 4)
 
+    def test_cow_reconcile_pass1_main_loop_pass2_avoids_412_and_preserves_cache_for_50_and_250_items(self):
+        for total_moved, expected_requests in ((50, 1), (250, 5)):
+            with self.subTest(total_moved=total_moved):
+                run_root = Path(self.tmpdir) / f"cow_{total_moved}"
+                drive_dir = run_root / "drive"
+                local_dir = run_root / "local"
+                (drive_dir / "B").mkdir(parents=True)
+                local_dir.mkdir(parents=True)
+
+                collections = {
+                    "COLA": {"relative_path": "A", "name": "A"},
+                    "COLB": {"relative_path": "B", "name": "B"},
+                }
+                path_to_key = {"a": "COLA", "b": "COLB"}
+
+                standalone_count = 5
+                parent_count = total_moved - standalone_count
+                cached_parents: dict[str, dict] = {}
+                cached_attachments: list[dict] = []
+                drive_name_index: dict[str, str] = {}
+                drive_aggressive_index: dict[str, str] = {}
+                key_to_path: dict[str, str] = {}
+                server_items: list[dict] = []
+
+                for idx in range(parent_count):
+                    pkey = f"P{idx:03d}"
+                    akey = f"A{idx:03d}"
+                    fname = f"Paper {idx:03d} - Silva 2024.pdf"
+                    payload_bytes = f"%PDF-1.4 parent-{total_moved}-{idx:03d}".encode("utf-8")
+                    drive_pdf = drive_dir / "B" / fname
+                    local_pdf = local_dir / f"{akey}.pdf"
+                    drive_pdf.write_bytes(payload_bytes)
+                    local_pdf.write_bytes(payload_bytes)
+
+                    parent_item = {
+                        "key": pkey,
+                        "version": 7,
+                        "data": {
+                            "key": pkey,
+                            "version": 7,
+                            "itemType": "journalArticle",
+                            "title": f"Paper {idx:03d}",
+                            "date": "2024",
+                            "creators": [{"creatorType": "author", "lastName": "Silva"}],
+                            "collections": ["COLA", "UNMANAGED"],
+                        },
+                    }
+                    cached_parents[pkey] = parent_item
+                    server_items.append(parent_item)
+                    cached_attachments.append(_make_attachment(akey, fname, parent=pkey, version=1))
+                    drive_name_index[zsync.normalize_filename(fname)] = str(drive_pdf)
+                    drive_aggressive_index[zsync.normalize_aggressive(fname)] = str(drive_pdf)
+                    key_to_path[akey] = str(local_pdf)
+
+                for idx in range(standalone_count):
+                    skey = f"S{idx:03d}"
+                    fname = f"Standalone {idx:03d}.pdf"
+                    payload_bytes = f"%PDF-1.4 standalone-{total_moved}-{idx:03d}".encode("utf-8")
+                    drive_pdf = drive_dir / "B" / fname
+                    local_pdf = local_dir / f"{skey}.pdf"
+                    drive_pdf.write_bytes(payload_bytes)
+                    local_pdf.write_bytes(payload_bytes)
+
+                    standalone_item = {
+                        "key": skey,
+                        "version": 3,
+                        "data": {
+                            "key": skey,
+                            "version": 3,
+                            "itemType": "attachment",
+                            "linkMode": "imported_file",
+                            "contentType": "application/pdf",
+                            "filename": fname,
+                            "collections": ["COLA"],
+                        },
+                    }
+                    cached_attachments.append(standalone_item)
+                    server_items.append(standalone_item)
+                    drive_name_index[zsync.normalize_filename(fname)] = str(drive_pdf)
+                    drive_aggressive_index[zsync.normalize_aggressive(fname)] = str(drive_pdf)
+                    key_to_path[skey] = str(local_pdf)
+
+                # Trashed parent must be skipped and left unchanged.
+                trashed_fname = "Trashed Item - Silva 2024.pdf"
+                trashed_drive = drive_dir / "B" / trashed_fname
+                trashed_local = local_dir / "ATRS.pdf"
+                trashed_drive.write_bytes(b"%PDF-1.4 trashed")
+                trashed_local.write_bytes(b"%PDF-1.4 trashed")
+                trashed_parent = {
+                    "key": "PTRS",
+                    "version": 7,
+                    "data": {
+                        "key": "PTRS",
+                        "version": 7,
+                        "deleted": 1,
+                        "itemType": "journalArticle",
+                        "title": "Trashed Item",
+                        "date": "2024",
+                        "creators": [{"creatorType": "author", "lastName": "Silva"}],
+                        "collections": ["COLA"],
+                    },
+                }
+                cached_parents["PTRS"] = trashed_parent
+                server_items.append(trashed_parent)
+                cached_attachments.append(_make_attachment("ATRS", trashed_fname, parent="PTRS", version=1))
+                drive_name_index[zsync.normalize_filename(trashed_fname)] = str(trashed_drive)
+                drive_aggressive_index[zsync.normalize_aggressive(trashed_fname)] = str(trashed_drive)
+                key_to_path["ATRS"] = str(trashed_local)
+
+                # Snapshot original cache state to assert strict immutability.
+                cached_parents_before = copy.deepcopy(cached_parents)
+                cached_attachments_before = copy.deepcopy(cached_attachments)
+
+                # Per-run lookup maps (same pattern as run_sync_mode).
+                parent_items_by_key = dict(cached_parents)
+                all_attachments = cached_attachments
+                attachment_items_by_key = zsync.build_item_by_key(all_attachments)
+
+                zot = BatchCountingZotero(server_items)
+                stats: dict = {}
+                move_evidence: dict = {}
+
+                with patch.object(zsync, "TARGET_FOLDER", str(drive_dir)):
+                    # Stage 1: Pass 1 batch reconciliation with mutate_items=False
+                    updated_standalone = zsync.reconcile_drive_collection_paths(
+                        zot,
+                        all_attachments,
+                        parent_items_by_key,
+                        collections,
+                        path_to_key,
+                        drive_name_index,
+                        drive_aggressive_index,
+                        key_to_path,
+                        stats,
+                        set(),
+                        move_evidence=move_evidence,
+                        mutate_items=False,
+                    )
+                    all_attachments = zsync._apply_standalone_attachment_updates(
+                        all_attachments,
+                        attachment_items_by_key,
+                        updated_standalone,
+                    )
+
+                    # Stage 2: Main file loop calling sync_item_collections_to_drive_collection(mutate_item=False)
+                    for att in all_attachments:
+                        akey = att["key"]
+                        pkey = att["data"].get("parentItem")
+                        target_key = pkey or akey
+                        target_item = parent_items_by_key.get(pkey) if pkey else attachment_items_by_key.get(akey)
+                        target_store = parent_items_by_key if pkey else attachment_items_by_key
+                        changed = zsync.sync_item_collections_to_drive_collection(
+                            zot,
+                            target_key,
+                            "COLB",
+                            collections,
+                            item=target_item,
+                            mutate_item=False,
+                            item_store=target_store,
+                        )
+                        self.assertFalse(changed)
+
+                    # Stage 3: Pass 2 reconciliation with mutate_items=False
+                    updated_standalone_pass2 = zsync.reconcile_drive_collection_paths(
+                        zot,
+                        all_attachments,
+                        parent_items_by_key,
+                        collections,
+                        path_to_key,
+                        drive_name_index,
+                        drive_aggressive_index,
+                        key_to_path,
+                        stats,
+                        set(),
+                        move_evidence=move_evidence,
+                        mutate_items=False,
+                    )
+                    self.assertEqual(updated_standalone_pass2, {})
+
+                total_api_requests = (
+                    len(zot.update_items_calls) + len(zot.update_item_calls) + len(zot.item_calls)
+                )
+                self.assertEqual(stats["drive_authoritative_collection_updates"], total_moved)
+                self.assertEqual(len(zot.update_items_calls), expected_requests)
+                self.assertEqual(len(zot.update_item_calls), 0)
+                self.assertEqual(len(zot.item_calls), 0)
+                self.assertEqual(total_api_requests, expected_requests)
+                self.assertEqual(len(move_evidence[("COLA", "COLB")]), total_moved)
+
+                # Per-run maps reflect updated collections and versions.
+                self.assertEqual(parent_items_by_key["P000"]["data"]["collections"], ["UNMANAGED", "COLB"])
+                self.assertEqual(parent_items_by_key["P000"]["version"], 8)
+                self.assertEqual(attachment_items_by_key["S000"]["data"]["collections"], ["COLB"])
+                self.assertEqual(attachment_items_by_key["S000"]["version"], 4)
+                self.assertIs(parent_items_by_key["PTRS"], cached_parents["PTRS"])
+
+                # Original ZoteroLibraryCache dicts and list were never mutated.
+                self.assertEqual(cached_parents, cached_parents_before)
+                self.assertEqual(cached_attachments, cached_attachments_before)
+                self.assertIsNot(all_attachments, cached_attachments)
+
+    def test_cow_reconcile_parent_only_does_not_copy_all_attachments_and_keeps_failed_unchanged(self):
+        drive_dir = Path(self.tmpdir) / "cow_parent_only_drive"
+        local_dir = Path(self.tmpdir) / "cow_parent_only_local"
+        (drive_dir / "B").mkdir(parents=True)
+        local_dir.mkdir(parents=True)
+
+        collections = {
+            "COLA": {"relative_path": "A", "name": "A"},
+            "COLB": {"relative_path": "B", "name": "B"},
+        }
+        path_to_key = {"a": "COLA", "b": "COLB"}
+
+        cached_parents: dict[str, dict] = {}
+        cached_attachments: list[dict] = []
+        drive_name_index: dict[str, str] = {}
+        drive_aggressive_index: dict[str, str] = {}
+        key_to_path: dict[str, str] = {}
+
+        for key_suffix in ("OK", "FAIL"):
+            pkey = f"P{key_suffix}"
+            akey = f"A{key_suffix}"
+            fname = f"Doc {key_suffix} - Silva 2024.pdf"
+            payload = f"%PDF-1.4 {key_suffix}".encode("utf-8")
+            drive_pdf = drive_dir / "B" / fname
+            local_pdf = local_dir / f"{akey}.pdf"
+            drive_pdf.write_bytes(payload)
+            local_pdf.write_bytes(payload)
+
+            cached_parents[pkey] = {
+                "key": pkey,
+                "version": 5,
+                "data": {
+                    "key": pkey,
+                    "version": 5,
+                    "itemType": "journalArticle",
+                    "title": f"Doc {key_suffix}",
+                    "date": "2024",
+                    "creators": [{"creatorType": "author", "lastName": "Silva"}],
+                    "collections": ["COLA"],
+                },
+            }
+            cached_attachments.append(_make_attachment(akey, fname, parent=pkey, version=1))
+            drive_name_index[zsync.normalize_filename(fname)] = str(drive_pdf)
+            drive_aggressive_index[zsync.normalize_aggressive(fname)] = str(drive_pdf)
+            key_to_path[akey] = str(local_pdf)
+
+        parent_items_by_key = dict(cached_parents)
+        attachment_items_by_key = zsync.build_item_by_key(cached_attachments)
+        zot = BatchCountingZotero(list(cached_parents.values()), reject_keys={"PFAIL"})
+        stats: dict = {}
+
+        with patch.object(zsync, "TARGET_FOLDER", str(drive_dir)):
+            updated_standalone = zsync.reconcile_drive_collection_paths(
+                zot,
+                cached_attachments,
+                parent_items_by_key,
+                collections,
+                path_to_key,
+                drive_name_index,
+                drive_aggressive_index,
+                key_to_path,
+                stats,
+                set(),
+                mutate_items=False,
+            )
+
+        self.assertEqual(updated_standalone, {})
+        all_attachments = zsync._apply_standalone_attachment_updates(
+            cached_attachments,
+            attachment_items_by_key,
+            updated_standalone,
+        )
+        # No standalone updates -> original list reused without allocating a copy.
+        self.assertIs(all_attachments, cached_attachments)
+        # Confirmed parent rebound via copy-on-write; original cache dict untouched.
+        self.assertEqual(parent_items_by_key["POK"]["data"]["collections"], ["COLB"])
+        self.assertEqual(parent_items_by_key["POK"]["version"], 6)
+        self.assertEqual(cached_parents["POK"]["data"]["collections"], ["COLA"])
+        self.assertEqual(cached_parents["POK"]["version"], 5)
+        # Rejected parent left pointing to original entry.
+        self.assertIs(parent_items_by_key["PFAIL"], cached_parents["PFAIL"])
+        self.assertEqual(parent_items_by_key["PFAIL"]["data"]["collections"], ["COLA"])
+
+    def test_sync_item_collections_cow_item_store_propagates_confirmed_write_and_412_reload(self):
+        collections = {"OLDCOL": {}, "NEWCOL": {}}
+
+        # Case 1: Confirmed write with mutate_item=False writes copy into item_store without mutating original.
+        original_item = {
+            "key": "ITEM1",
+            "version": 10,
+            "data": {
+                "key": "ITEM1",
+                "version": 10,
+                "collections": ["OLDCOL", "FREEFORM"],
+            },
+        }
+        original_snapshot = copy.deepcopy(original_item)
+        item_store = {"ITEM1": original_item}
+        zot = BatchCountingZotero([original_item])
+
+        changed = zsync.sync_item_collections_to_drive_collection(
+            zot,
+            "ITEM1",
+            "NEWCOL",
+            collections,
+            item=item_store["ITEM1"],
+            mutate_item=False,
+            item_store=item_store,
+        )
+        self.assertTrue(changed)
+        self.assertEqual(original_item, original_snapshot)
+        self.assertIsNot(item_store["ITEM1"], original_item)
+        self.assertEqual(item_store["ITEM1"]["data"]["collections"], ["FREEFORM", "NEWCOL"])
+        self.assertEqual(item_store["ITEM1"]["version"], 11)
+        self.assertEqual(item_store["ITEM1"]["data"]["version"], 11)
+
+        # Follow-up call reads updated item_store entry -> 0 extra API calls.
+        changed_again = zsync.sync_item_collections_to_drive_collection(
+            zot,
+            "ITEM1",
+            "NEWCOL",
+            collections,
+            item=item_store["ITEM1"],
+            mutate_item=False,
+            item_store=item_store,
+        )
+        self.assertFalse(changed_again)
+        self.assertEqual(len(zot.update_item_calls), 1)
+        self.assertEqual(len(zot.item_calls), 0)
+
+        # Case 2: HTTP 412 reload where server already has NEWCOL writes fresh copy into item_store.
+        stale_item = {
+            "key": "ITEM2",
+            "version": 5,
+            "data": {
+                "key": "ITEM2",
+                "version": 5,
+                "collections": ["OLDCOL"],
+            },
+        }
+        stale_snapshot = copy.deepcopy(stale_item)
+        server_already_aligned = {
+            "key": "ITEM2",
+            "version": 9,
+            "data": {
+                "key": "ITEM2",
+                "version": 9,
+                "collections": ["NEWCOL"],
+            },
+        }
+        item_store_412 = {"ITEM2": stale_item}
+        zot_412 = BatchCountingZotero([server_already_aligned])
+
+        changed_412 = zsync.sync_item_collections_to_drive_collection(
+            zot_412,
+            "ITEM2",
+            "NEWCOL",
+            collections,
+            item=item_store_412["ITEM2"],
+            mutate_item=False,
+            item_store=item_store_412,
+        )
+        self.assertFalse(changed_412)
+        self.assertEqual(stale_item, stale_snapshot)
+        self.assertIsNot(item_store_412["ITEM2"], stale_item)
+        self.assertEqual(item_store_412["ITEM2"]["data"]["collections"], ["NEWCOL"])
+        self.assertEqual(item_store_412["ITEM2"]["version"], 9)
+        self.assertEqual(item_store_412["ITEM2"]["data"]["version"], 9)
+        self.assertEqual(len(zot_412.update_item_calls), 1)
+        self.assertEqual(zot_412.item_calls, ["ITEM2"])
+
+        # Follow-up call sees refreshed item_store_412 entry -> 0 extra PUTs/GETs.
+        changed_412_again = zsync.sync_item_collections_to_drive_collection(
+            zot_412,
+            "ITEM2",
+            "NEWCOL",
+            collections,
+            item=item_store_412["ITEM2"],
+            mutate_item=False,
+            item_store=item_store_412,
+        )
+        self.assertFalse(changed_412_again)
+        self.assertEqual(len(zot_412.update_item_calls), 1)
+        self.assertEqual(zot_412.item_calls, ["ITEM2"])
+
 
 if __name__ == "__main__":
     unittest.main()

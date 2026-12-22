@@ -304,6 +304,71 @@ class DerivedListsTests(LibraryCacheTestCase):
         keys = [item["key"] for item in self.build().bibliographic_items()]
         self.assertEqual(keys, ["NEW", "OLD"])
 
+    def test_bibliographic_items_by_keys_filters_types_untitled_missing_and_isolates_copies(self):
+        cache = self.build()
+        cache.items["TOP_NOTE"] = make_item("TOP_NOTE", item_type="note", title="standalone note")
+        cache.items["TOP_ANNOT"] = make_item("TOP_ANNOT", item_type="annotation", title="standalone annotation")
+        cache.items["CHILD_BIB"] = make_item("CHILD_BIB", item_type="journalArticle", title="child article", parent="NEW")
+
+        # Default include_untitled=False skips UNTITLED and non-bibliographic / missing / empty keys
+        titled_only = cache.bibliographic_items_by_keys(
+            ["OLD", "UNTITLED", "ATT_NEW", "NOTE", "TOP_NOTE", "TOP_ANNOT", "CHILD_BIB", "MISSING", "", None]
+        )
+        self.assertEqual(set(titled_only), {"OLD"})
+
+        # include_untitled=True includes UNTITLED while still excluding attachments, notes, annotations, and children
+        with_untitled = cache.bibliographic_items_by_keys(
+            ["OLD", "UNTITLED", "UNTITLED", "ATT_NEW", "NOTE", "TOP_NOTE", "TOP_ANNOT", "CHILD_BIB", "MISSING", "", None],
+            read_only=False,
+            include_untitled=True,
+        )
+        self.assertEqual(set(with_untitled), {"OLD", "UNTITLED"})
+
+        # Copy isolation when read_only=False
+        with_untitled["UNTITLED"]["data"]["title"] = "repaired title"
+        with_untitled["UNTITLED"]["version"] = 999
+        self.assertEqual(cache.items["UNTITLED"]["data"]["title"], "")
+        self.assertEqual(cache.items["UNTITLED"]["version"], 1)
+
+        # Direct reference when read_only=True
+        ro = cache.bibliographic_items_by_keys(["UNTITLED"], read_only=True, include_untitled=True)
+        self.assertIs(ro["UNTITLED"], cache.items["UNTITLED"])
+
+    def test_bibliographic_items_by_keys_skips_sorting_and_deepcopies_only_matched_unique_keys(self):
+        items = [
+            make_item(f"BIB{i:04d}", title=f"article {i}", date_added="2025-01-01T00:00:00Z")
+            for i in range(50)
+        ]
+        items.append(make_item("UNTITLED_1", title="", date_added="2025-01-02T00:00:00Z"))
+        items.append(make_item("UNTITLED_2", title="", date_added="2025-01-03T00:00:00Z"))
+        items.append(make_item("ATT_1", item_type="attachment", title="doc.pdf", parent="UNTITLED_1"))
+        cache = self.cache(FakeLibrary(items))
+        cache.refresh()
+
+        with patch.object(zsync.ZoteroLibraryCache, "_sort_items", wraps=zsync.ZoteroLibraryCache._sort_items) as sort_spy, \
+                patch.object(zsync.copy, "deepcopy", wraps=zsync.copy.deepcopy) as deepcopy_spy:
+            found = cache.bibliographic_items_by_keys(
+                ["UNTITLED_1", "UNTITLED_1", "UNTITLED_2", "ATT_1", "MISSING", ""],
+                read_only=False,
+                include_untitled=True,
+            )
+
+        self.assertEqual(set(found), {"UNTITLED_1", "UNTITLED_2"})
+        sort_spy.assert_not_called()
+        self.assertEqual(deepcopy_spy.call_count, 2)
+
+        with patch.object(zsync.ZoteroLibraryCache, "_sort_items", wraps=zsync.ZoteroLibraryCache._sort_items) as sort_spy, \
+                patch.object(zsync.copy, "deepcopy", wraps=zsync.copy.deepcopy) as deepcopy_spy:
+            found_ro = cache.bibliographic_items_by_keys(
+                ["UNTITLED_1", "UNTITLED_2"],
+                read_only=True,
+                include_untitled=True,
+            )
+
+        self.assertEqual(set(found_ro), {"UNTITLED_1", "UNTITLED_2"})
+        sort_spy.assert_not_called()
+        deepcopy_spy.assert_not_called()
+
     def test_attachments_are_newest_first_and_annotations_are_never_stored(self):
         cache = self.build()
         self.assertEqual([item["key"] for item in cache.attachments()], ["ATT_NEW", "ATT_OLD"])
@@ -680,7 +745,7 @@ class ViewMemoizationAndFlagsTests(LibraryCacheTestCase):
             return original_collect(*args, **kwargs)
 
         with patch.object(zsync, "load_config"), \
-                patch.object(zsync, "check_environment_requirements", return_value=[]), \
+                patch.object(zsync, "check_environment_requirements", return_value=None), \
                 patch.object(zsync, "connect_zotero_client", return_value=library), \
                 patch.object(zsync, "get_library_cache", return_value=cache), \
                 patch.object(zsync, "collect_all_attachments", side_effect=spy_collect), \
