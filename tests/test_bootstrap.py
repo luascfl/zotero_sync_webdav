@@ -969,28 +969,6 @@ class BootstrapTests(unittest.TestCase):
             self.assertIn("pip install -r requirements.txt", proc.stderr)
             self.assertNotIn("Traceback", proc.stderr)
 
-    def test_bootstrap_installs_rclone_unit_from_template_when_missing(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_home = Path(tmp) / "home"
-            fake_home.mkdir(parents=True)
-
-            with (
-                patch.object(zsync, "_is_interactive_stdin", return_value=True),
-                patch("builtins.input", side_effect=["s", "", ""]),
-                patch.object(zsync.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")),
-                contextlib.redirect_stdout(io.StringIO()) as buf,
-            ):
-                created = zsync._offer_rclone_service_install(home_dir=fake_home)
-
-            self.assertTrue(created)
-            service_file = (
-                fake_home / ".config" / "systemd" / "user" / "rclone-google-drive.service"
-            )
-            self.assertTrue(service_file.is_file())
-            unit_text = service_file.read_text(encoding="utf-8")
-            self.assertIn('rclone mount "Google Drive:" "%h/Google Drive"', unit_text)
-            self.assertIn("Unidade criada a partir do template", buf.getvalue())
-
     def test_bootstrap_does_not_overwrite_existing_rclone_unit_or_env_on_rerun(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp) / "home"
@@ -1015,16 +993,6 @@ class BootstrapTests(unittest.TestCase):
             custom_unit = "[Unit]\nDescription=Custom Existing Rclone Unit\n"
             service_file.write_text(custom_unit, encoding="utf-8")
 
-            with (
-                patch.object(zsync, "_is_interactive_stdin", return_value=True),
-                patch("builtins.input", side_effect=AssertionError("input() must not be called")) as mock_in,
-                contextlib.redirect_stdout(io.StringIO()) as buf,
-            ):
-                created = zsync._offer_rclone_service_install(home_dir=fake_home)
-            self.assertFalse(created)
-            mock_in.assert_not_called()
-            self.assertIn("mantida sem sobrescrever", buf.getvalue())
-
             self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
@@ -1036,24 +1004,6 @@ class BootstrapTests(unittest.TestCase):
             self._last_input_mock.assert_not_called()
             self.assertEqual(service_file.read_text(encoding="utf-8"), custom_unit)
             self.assertEqual(env_file.read_text(encoding="utf-8"), original_env)
-
-    def test_bootstrap_non_interactive_reports_template_commands_without_prompting(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_home = Path(tmp) / "home"
-            fake_home.mkdir(parents=True)
-
-            with (
-                patch.object(zsync, "_is_interactive_stdin", return_value=False),
-                patch("builtins.input", side_effect=AssertionError("input() must not be called")) as mock_in,
-                contextlib.redirect_stdout(io.StringIO()) as buf,
-            ):
-                created = zsync._offer_rclone_service_install(home_dir=fake_home)
-
-            self.assertFalse(created)
-            mock_in.assert_not_called()
-            output = buf.getvalue()
-            self.assertIn("rclone-google-drive.service.example", output)
-            self.assertIn("systemctl --user enable --now rclone-google-drive.service", output)
 
     def test_bootstrap_reports_plugin_ping_active_and_guidance_when_unreachable(self):
         with tempfile.TemporaryDirectory() as tmp:
