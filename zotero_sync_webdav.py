@@ -4101,6 +4101,17 @@ class ZoteroLibraryCache:
         )
         return view if read_only else copy.deepcopy(view)
 
+    @staticmethod
+    def _is_bibliographic_item(item: dict, *, include_untitled: bool = False) -> bool:
+        data = item.get("data") or {}
+        if data.get("parentItem"):
+            return False
+        if data.get("itemType") in ("attachment", "note", "annotation"):
+            return False
+        if not include_untitled and not data.get("title"):
+            return False
+        return True
+
     def bibliographic_items(self, read_only: bool = False, *, include_untitled: bool = False) -> list[dict]:
         """Itens top-level não-anexo (com título por padrão), do mais recente ao mais antigo."""
         if include_untitled:
@@ -4108,8 +4119,7 @@ class ZoteroLibraryCache:
                 "bibliographic_items_with_untitled",
                 lambda: [
                     item for item in self.items.values()
-                    if not (item.get("data") or {}).get("parentItem")
-                    and (item.get("data") or {}).get("itemType") not in ("attachment", "note", "annotation")
+                    if self._is_bibliographic_item(item, include_untitled=True)
                 ],
             )
             return view if read_only else copy.deepcopy(view)
@@ -4117,12 +4127,30 @@ class ZoteroLibraryCache:
             "bibliographic_items",
             lambda: [
                 item for item in self.items.values()
-                if not (item.get("data") or {}).get("parentItem")
-                and (item.get("data") or {}).get("itemType") != "attachment"
-                and (item.get("data") or {}).get("title")
+                if self._is_bibliographic_item(item, include_untitled=False)
             ],
         )
         return view if read_only else copy.deepcopy(view)
+
+    def bibliographic_items_by_keys(
+        self,
+        keys,
+        *,
+        read_only: bool = False,
+        include_untitled: bool = False,
+    ) -> dict[str, dict]:
+        """Busca direta O(K) de itens bibliográficos por chave no snapshot."""
+        matched: dict[str, dict] = {}
+        seen: set[str] = set()
+        for key in keys:
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            item = self.items.get(key)
+            if item is None or not self._is_bibliographic_item(item, include_untitled=include_untitled):
+                continue
+            matched[key] = item if read_only else copy.deepcopy(item)
+        return matched
 
     def bibliographic_parent_index(self, read_only: bool = False) -> list[dict]:
         """Índice de itens bibliográficos para parent matching, em cache em memória por revisão."""
@@ -13416,10 +13444,13 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
     if missing_parent_keys:
         try:
             cache = get_library_cache(zot)
-            all_parents = cache.bibliographic_items(read_only=False, include_untitled=True)
-            for candidate_parent in all_parents:
-                pkey = candidate_parent.get('key') or candidate_parent.get('data', {}).get('key')
-                if pkey in missing_parent_keys and pkey not in parent_items_by_key:
+            missing_parents = cache.bibliographic_items_by_keys(
+                missing_parent_keys,
+                read_only=False,
+                include_untitled=True,
+            )
+            for pkey, candidate_parent in missing_parents.items():
+                if pkey not in parent_items_by_key:
                     parent_items_by_key[pkey] = candidate_parent
         except Exception as exc:
             logging.debug("[TITULO-REPARO] Não foi possível consultar pais sem título no cache: %s", exc)
