@@ -1331,6 +1331,59 @@ class BibliographicParentIndexCacheTests(LibraryCacheTestCase):
         # even though cleanup mutated the library and triggered a cache refresh before stale-tag clearing.
         self.assertEqual(events, ["build_parent_index", "cleanup"])
 
+    def test_cache_has_snapshot_prefers_method_and_falls_back_to_loaded_flag(self):
+        class WithMethod:
+            def __init__(self, ready: bool):
+                self._ready = ready
+                self._loaded = not ready
+
+            def has_snapshot(self) -> bool:
+                return self._ready
+
+        class LegacyMock:
+            def __init__(self, loaded: bool):
+                self._loaded = loaded
+
+        class BareMock:
+            pass
+
+        self.assertTrue(zsync._cache_has_snapshot(WithMethod(True)))
+        self.assertFalse(zsync._cache_has_snapshot(WithMethod(False)))
+        self.assertTrue(zsync._cache_has_snapshot(LegacyMock(True)))
+        self.assertFalse(zsync._cache_has_snapshot(LegacyMock(False)))
+        self.assertFalse(zsync._cache_has_snapshot(BareMock()))
+
+    def test_get_loaded_library_cache_refreshes_cold_and_skips_warm_when_refresh_false(self):
+        library = FakeLibrary([
+            make_item("A", title="Long Enough Bibliographic Title For Cache Helper", version=10),
+        ])
+        cold_cache = self.cache(library)
+
+        with patch.object(zsync, "get_library_cache", return_value=cold_cache):
+            first = zsync._get_loaded_library_cache(library, refresh=False)
+            self.assertIs(first, cold_cache)
+            self.assertEqual(library.calls.count("version"), 1)
+
+            second = zsync._get_loaded_library_cache(library, refresh=False)
+            self.assertIs(second, cold_cache)
+            self.assertEqual(library.calls.count("version"), 1)
+
+            third = zsync._get_loaded_library_cache(library, refresh=True)
+            self.assertIs(third, cold_cache)
+            self.assertEqual(library.calls.count("version"), 2)
+
+    def test_resolve_bibliographic_parent_index_never_refreshes_cold_cache(self):
+        items = [make_item("A", title="Long Enough Bibliographic Title For Non Refresh", version=10)]
+        library = FakeLibrary(items)
+        cold_cache = self.cache(library)
+        stats = {"library_fetch_mode": "full"}
+
+        with patch.object(zsync, "get_library_cache", return_value=cold_cache), \
+                patch.object(cold_cache, "refresh", side_effect=AssertionError("refresh must not be called")):
+            resolved = zsync._resolve_bibliographic_parent_index(library, stats, items)
+
+        self.assertEqual([entry["key"] for entry in resolved], ["A"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4199,6 +4199,21 @@ def get_library_cache(zot: zotero.Zotero) -> ZoteroLibraryCache:
     return _LIBRARY_CACHE
 
 
+def _cache_has_snapshot(cache: ZoteroLibraryCache) -> bool:
+    """Retorna se o cache já possui snapshot carregado, com fallback para mocks sem has_snapshot."""
+    if hasattr(cache, "has_snapshot"):
+        return bool(cache.has_snapshot())
+    return bool(getattr(cache, "_loaded", False))
+
+
+def _get_loaded_library_cache(zot: zotero.Zotero, *, refresh: bool = True) -> ZoteroLibraryCache:
+    """Obtém o cache da biblioteca e atualiza o snapshot quando solicitado ou ainda frio."""
+    cache = get_library_cache(zot)
+    if refresh or not _cache_has_snapshot(cache):
+        cache.refresh()
+    return cache
+
+
 def index_attachment_items(items: list[dict], stats: dict) -> tuple[list[dict], dict, dict]:
     """Indexa nomes de arquivo sem mutar os itens recebidos; o primeiro nome encontrado (mais recente) vence."""
     existing_filenames: dict = {}
@@ -4282,14 +4297,7 @@ def collect_all_attachments(
     snapshot falhar de qualquer forma, volta à listagem completa pela API.
     """
     try:
-        cache = get_library_cache(zot)
-        has_snapshot = (
-            cache.has_snapshot()
-            if hasattr(cache, "has_snapshot")
-            else bool(getattr(cache, "_loaded", False))
-        )
-        if refresh or not has_snapshot:
-            cache.refresh()
+        cache = _get_loaded_library_cache(zot, refresh=refresh)
         items = cache.attachments(read_only=read_only)
     except Exception as exc:
         logging.warning("[SNAPSHOT] Snapshot indisponível (%s); usando listagem completa de anexos.", exc)
@@ -4354,14 +4362,7 @@ def collect_all_bibliographic_items(
 ) -> list[dict]:
     """Itens bibliográficos top-level, a partir do snapshot incremental, para evitar anexos soltos duplicadores."""
     try:
-        cache = get_library_cache(zot)
-        has_snapshot = (
-            cache.has_snapshot()
-            if hasattr(cache, "has_snapshot")
-            else bool(getattr(cache, "_loaded", False))
-        )
-        if refresh or not has_snapshot:
-            cache.refresh()
+        cache = _get_loaded_library_cache(zot, refresh=refresh)
         if include_untitled:
             try:
                 all_items = cache.bibliographic_items(read_only=read_only, include_untitled=True)
@@ -4388,14 +4389,7 @@ def collect_bibliographic_parent_index(
 ) -> list[dict]:
     """Índice de itens bibliográficos top-level, a partir da visão em cache por revisão."""
     try:
-        cache = get_library_cache(zot)
-        has_snapshot = (
-            cache.has_snapshot()
-            if hasattr(cache, "has_snapshot")
-            else bool(getattr(cache, "_loaded", False))
-        )
-        if refresh or not has_snapshot:
-            cache.refresh()
+        cache = _get_loaded_library_cache(zot, refresh=refresh)
         parent_index = cache.bibliographic_parent_index(read_only=read_only)
         stats['library_fetch_mode'] = cache.last_mode
         return parent_index
@@ -4418,12 +4412,7 @@ def _resolve_bibliographic_parent_index(
     if stats.get('library_fetch_mode') in {'full', 'incremental', 'unchanged'}:
         try:
             cache = get_library_cache(zot)
-            has_snapshot = (
-                cache.has_snapshot()
-                if hasattr(cache, "has_snapshot")
-                else bool(getattr(cache, "_loaded", False))
-            )
-            if has_snapshot and cache.bibliographic_items(read_only=True) is bibliographic_items:
+            if _cache_has_snapshot(cache) and cache.bibliographic_items(read_only=True) is bibliographic_items:
                 return collect_bibliographic_parent_index(
                     zot,
                     stats,
@@ -10642,14 +10631,7 @@ def fetch_zotero_collections(
 ) -> list[dict]:
     """Busca todas as coleções visíveis da biblioteca, a partir do snapshot incremental."""
     try:
-        cache = get_library_cache(zot)
-        has_snapshot = (
-            cache.has_snapshot()
-            if hasattr(cache, "has_snapshot")
-            else bool(getattr(cache, "_loaded", False))
-        )
-        if refresh or not has_snapshot:
-            cache.refresh()
+        cache = _get_loaded_library_cache(zot, refresh=refresh)
         return cache.collections(read_only=read_only)
     except Exception as exc:
         logging.warning("[SNAPSHOT] Snapshot indisponível (%s); usando listagem completa de coleções.", exc)
