@@ -105,13 +105,27 @@ class ReportContentTests(unittest.TestCase):
         items = [article("R1", tags=[zsync.REVIEW_DUPLICATE_TAG]), article("R2", tags=["outra"])]
         self.assertEqual(zsync.build_library_health_report(items, [])["review_tagged_items"], ["R1"])
 
+    def test_items_with_the_title_review_tag(self):
+        items = [
+            article("T2", title=SECRET_TITLE, tags=[zsync.REVIEW_TITLE_TAG]),
+            article("T1", title="Outro titulo qualquer", tags=[zsync.REVIEW_TITLE_TAG, zsync.REVIEW_DUPLICATE_TAG]),
+            article("T3", tags=["outra"]),
+        ]
+        report = zsync.build_library_health_report(items, [])
+        self.assertEqual(report["title_review_tagged_items"], ["T1", "T2"])
+        self.assertEqual(report["review_tagged_items"], ["T1"])
+        markdown = zsync.render_library_health_markdown(report)
+        self.assertIn("| Itens com a tag de revisão de título | 2 | `T1`, `T2` |", markdown)
+        self.assertNotIn(SECRET_TITLE, markdown)
+        self.assertNotIn("Outro titulo qualquer", markdown)
+
 
 class PrivacyTests(unittest.TestCase):
     """O repositório é público: nada que identifique conteúdo pode sair no relatório."""
 
     def setUp(self):
         self.items = [
-            article("A1", title=SECRET_TITLE, collections=["C1"]),
+            article("A1", title=SECRET_TITLE, collections=["C1"], tags=[zsync.REVIEW_TITLE_TAG]),
             article("A2", title=SECRET_TITLE),
             pdf("P1", filename=SECRET_FILE),
         ]

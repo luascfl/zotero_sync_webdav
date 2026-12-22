@@ -1153,6 +1153,10 @@ def build_sync_status_snapshot(
         int(stats.get("blocked_duplicate_risk", 0) or 0),
         int(stats.get("auto_duplicate_cleanup_skipped", 0) or 0),
     )
+    title_review_count = max(
+        int(stats.get("title_review_tags_applied", 0) or 0),
+        int(stats.get("title_review_needed", 0) or 0),
+    )
     snapshot = {
         "schemaVersion": SYNC_STATUS_SCHEMA_VERSION,
         "state": state,
@@ -1170,6 +1174,7 @@ def build_sync_status_snapshot(
             "duplicateBlocks": int(stats.get("blocked_duplicate_risk", 0) or 0),
             "duplicateGroups": int(stats.get("bibliographic_duplicate_groups", 0) or 0),
             "duplicateReview": review_count,
+            "titleReview": title_review_count,
             "pendingImports": len(stats.get("pending_desktop_imports", [])),
             "pending": int(stats.get("pending", 0) or 0),
         },
@@ -5171,6 +5176,10 @@ def build_library_health_report(items: list[dict], collections: list[dict]) -> d
             item['key'] for item in items
             if REVIEW_DUPLICATE_TAG in {tag.get('tag') for tag in (data_of(item).get('tags') or [])}
         ),
+        'title_review_tagged_items': sorted(
+            item['key'] for item in items
+            if REVIEW_TITLE_TAG in {tag.get('tag') for tag in (data_of(item).get('tags') or [])}
+        ),
     }
 
 
@@ -5190,6 +5199,7 @@ def render_library_health_markdown(report: dict, fetch_mode: str | None = None, 
         ('Coleções vazias, sem subcoleções', report['empty_collections']),
         ('Coleções irmãs com o mesmo nome-núcleo', report['sibling_duplicate_collections']),
         ('Itens com a tag de revisão de duplicata', report['review_tagged_items']),
+        ('Itens com a tag de revisão de título', report.get('title_review_tagged_items') or []),
     ]
     lines = [
         '## Saúde da biblioteca Zotero',
