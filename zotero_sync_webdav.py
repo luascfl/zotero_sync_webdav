@@ -54,6 +54,7 @@ import configparser
 import getpass
 import hashlib
 import heapq
+import math
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -5645,9 +5646,71 @@ def bibliographic_item_entry(item: dict) -> dict | None:
     }
 
 
+_PARENT_INDEX_STOPWORDS: frozenset[str] = frozenset({
+    # Portuguese common short function words (accent-stripped)
+    "para", "pela", "pelo", "pelas", "pelos", "como", "mais", "entre",
+    "sobre", "suas", "seus", "esta", "este", "esse", "essa", "isso",
+    "isto", "onde", "quando", "muito", "cada", "sendo", "foram", "pode",
+    "alem", "apos", "ante",
+    # English common short function words
+    "with", "from", "that", "this", "into", "over", "their", "they",
+    "them", "have", "been", "were", "will", "also", "than", "then",
+    "some", "such", "only", "very", "more", "most", "about", "after",
+    "under", "before", "between", "through", "during", "within", "without",
+})
+
+
+def _parent_index_tokens(normalized_title: str) -> list[str]:
+    """Extrai tokens significativos de um título normalizado para o índice invertido."""
+    tokens = normalized_title.split()
+    if not tokens:
+        return []
+    qualifying: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        if len(token) >= 4 and token not in _PARENT_INDEX_STOPWORDS and token not in seen:
+            seen.add(token)
+            qualifying.append(token)
+    if qualifying:
+        return qualifying
+    return list(dict.fromkeys(tokens))
+
+
+class BibliographicParentIndex(list):
+    """Lista de entradas bibliográficas com mapas auxiliares para busca sublinear."""
+
+    def __init__(self, entries: Iterable[dict] = ()) -> None:
+        super().__init__()
+        self.by_exact_title: dict[str, list[dict]] = {}
+        self.by_prefix20: dict[str, list[dict]] = {}
+        self.by_token: dict[str, list[dict]] = {}
+        self.by_length: dict[int, list[dict]] = {}
+        for entry in entries:
+            self._add_entry(entry)
+
+    def _add_entry(self, entry: dict) -> None:
+        super().append(entry)
+        normalized_title = entry.get('normalized_title') or ''
+        if not normalized_title:
+            return
+        self.by_exact_title.setdefault(normalized_title, []).append(entry)
+        if len(normalized_title) >= 20:
+            self.by_prefix20.setdefault(normalized_title[:20], []).append(entry)
+        for token in _parent_index_tokens(normalized_title):
+            self.by_token.setdefault(token, []).append(entry)
+        self.by_length.setdefault(len(normalized_title), []).append(entry)
+
+    def __deepcopy__(self, memo: dict[int, object]) -> BibliographicParentIndex:
+        copied = BibliographicParentIndex()
+        memo[id(self)] = copied
+        for entry in self:
+            copied._add_entry(copy.deepcopy(entry, memo))
+        return copied
+
+
 def build_bibliographic_parent_index(items: list[dict]) -> list[dict]:
     """Cria índice de itens bibliográficos que podem receber anexos novos."""
-    entries: list[dict] = []
+    entries = BibliographicParentIndex()
     seen_keys: set[str] = set()
     for item in items:
         entry = bibliographic_item_entry(item)
@@ -5655,7 +5718,7 @@ def build_bibliographic_parent_index(items: list[dict]) -> list[dict]:
         if not entry or not key or key in seen_keys:
             continue
         seen_keys.add(key)
-        entries.append(entry)
+        entries._add_entry(entry)
     return entries
 
 
@@ -5678,8 +5741,44 @@ def find_parent_candidates_for_pdf(
         for candidate in title_candidates
     ]
 
+    if isinstance(parent_index, BibliographicParentIndex):
+        candidate_entries: list[dict] = []
+        seen_entry_keys: set[object] = set()
+        by_exact_title = parent_index.by_exact_title
+        by_prefix20 = parent_index.by_prefix20
+        by_token = parent_index.by_token
+        by_length = parent_index.by_length
+
+        def _gather(entries: list[dict] | None) -> None:
+            if not entries:
+                return
+            for entry in entries:
+                entry_key = entry.get('key')
+                dedup_key = entry_key if entry_key is not None else id(entry)
+                if dedup_key not in seen_entry_keys:
+                    seen_entry_keys.add(dedup_key)
+                    candidate_entries.append(entry)
+
+        for candidate, _, _ in prepared_candidates:
+            _gather(by_exact_title.get(candidate))
+            _gather(by_prefix20.get(candidate[:20]))
+            tokens = candidate.split()
+            for token in dict.fromkeys(tokens):
+                _gather(by_token.get(token))
+            if len(tokens) == 1:
+                len_c = len(candidate)
+                min_len = max(20, math.floor(len_c * 0.92 / 1.08))
+                max_len = math.ceil(len_c * 1.08 / 0.92)
+                for target_len in range(min_len, max_len + 1):
+                    if (2.0 * min(len_c, target_len) / (len_c + target_len)) >= 0.92:
+                        _gather(by_length.get(target_len))
+
+        entries_to_score: Iterable[dict] = candidate_entries
+    else:
+        entries_to_score = parent_index
+
     matches: list[dict] = []
-    for entry in parent_index:
+    for entry in entries_to_score:
         if '_terminal_sequence_marker' in entry and '_title_char_counts' in entry:
             entry_title = entry.get('normalized_title') or ''
             if len(entry_title) < 20:
