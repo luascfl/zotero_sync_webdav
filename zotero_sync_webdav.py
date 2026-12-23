@@ -7264,6 +7264,241 @@ def patch_item_deleted_flag(zot: zotero.Zotero, item_key: str, version: int | No
     response.raise_for_status()
 
 
+def _supports_batch_trash_post(zot: object) -> bool:
+    """Retorna True quando `zot` expõe transporte HTTP `client.post` e prefixo válido de biblioteca."""
+    client = getattr(zot, "client", None)
+    if not callable(getattr(client, "post", None)):
+        return False
+    endpoint = getattr(zot, "endpoint", None)
+    library_type = getattr(zot, "library_type", None)
+    library_id = getattr(zot, "library_id", None)
+    if not (
+        isinstance(endpoint, str)
+        and endpoint.strip()
+        and isinstance(library_type, str)
+        and library_type.strip()
+        and isinstance(library_id, (str, int))
+        and str(library_id).strip()
+    ):
+        return False
+    default_headers_fn = getattr(zot, "default_headers", None)
+    if callable(default_headers_fn):
+        try:
+            headers = default_headers_fn()
+        except Exception:
+            return False
+        if not isinstance(headers, dict):
+            return False
+    return True
+
+
+def _build_zotero_trash_payload(item: dict | None, key: str) -> tuple[dict | None, int | None]:
+    """Monta payload sanitizado com `deleted: 1` e extrai a versão do item."""
+    if not isinstance(item, dict):
+        return None, None
+    raw_data = dict(item.get("data") or item)
+    if not raw_data.get("key") and key:
+        raw_data["key"] = key
+    version = item.get("version") or raw_data.get("version")
+    if version:
+        raw_data["version"] = version
+    raw_data["deleted"] = 1
+    return sanitize_zotero_update_payload(raw_data), version
+
+
+def _retry_single_item_trash_after_conflict(
+    zot: zotero.Zotero,
+    key: str,
+) -> tuple[bool, object]:
+    """Recarrega um item específico após HTTP 412 e tenta movê-lo à lixeira via PATCH."""
+    try:
+        fresh_item = zot.item(key)
+        if not isinstance(fresh_item, dict):
+            return False, f"Recarga do item {key} após HTTP 412 não retornou dados válidos."
+        fresh_data = fresh_item.get("data") or {}
+        if isinstance(fresh_data, dict) and fresh_data.get("deleted"):
+            return True, None
+        fresh_version = fresh_item.get("version") or (
+            fresh_data.get("version") if isinstance(fresh_data, dict) else None
+        )
+        patch_item_deleted_flag(zot, key, fresh_version)
+        return True, None
+    except Exception as exc:
+        return False, exc
+
+
+def _trash_single_zotero_item_with_retry(
+    zot: zotero.Zotero,
+    key: str,
+    version: int | None,
+) -> tuple[bool, object]:
+    """Move um único item à lixeira via `patch_item_deleted_flag`, com recarga otimista em HTTP 412."""
+    try:
+        if not version:
+            fresh_item = zot.item(key)
+            if not isinstance(fresh_item, dict):
+                raise ValueError(f"versão ausente para o item {key}")
+            fresh_data = fresh_item.get("data") or {}
+            if isinstance(fresh_data, dict) and fresh_data.get("deleted"):
+                return True, None
+            version = fresh_item.get("version") or (
+                fresh_data.get("version") if isinstance(fresh_data, dict) else None
+            )
+        patch_item_deleted_flag(zot, key, version)
+        return True, None
+    except Exception as exc:
+        if _is_zotero_precondition_failed(exc):
+            return _retry_single_item_trash_after_conflict(zot, key)
+        return False, exc
+
+
+def trash_zotero_items_batch(
+    zot: zotero.Zotero,
+    entries: list[dict],
+    *,
+    batch_size: int = WEB_CACHE_BATCH_SIZE,
+) -> dict[str, set[str] | dict[str, object]]:
+    """Move itens Zotero para a lixeira em lotes de até 50 via `POST /items` com `deleted: 1`.
+
+    Não usa `zot.update_items` (pyzotero rejeita `deleted: 1` localmente) nem `zot.delete_item`
+    (exclusão permanente). Em conflito HTTP 412 por item, recarrega com `zot.item` e tenta
+    novamente via `patch_item_deleted_flag`. Em erro de transporte no lote, recorre ao PATCH
+    individual por item.
+    """
+    confirmed: set[str] = set()
+    failed: dict[str, object] = {}
+    if not entries:
+        return {"confirmed": confirmed, "failed": failed}
+
+    effective_batch = min(WEB_CACHE_BATCH_SIZE, max(1, int(batch_size)))
+    if not _supports_batch_trash_post(zot):
+        for entry in entries:
+            key = entry["key"]
+            _, version = _build_zotero_trash_payload(entry.get("item"), key)
+            ok, err = _trash_single_zotero_item_with_retry(zot, key, version)
+            if ok:
+                confirmed.add(key)
+            else:
+                failed[key] = err
+        return {"confirmed": confirmed, "failed": failed}
+
+    for chunk in _chunked(entries, effective_batch):
+        batch_entries: list[dict] = []
+        sanitized_payloads: list[dict] = []
+        for entry in chunk:
+            key = entry["key"]
+            payload, version = _build_zotero_trash_payload(entry.get("item"), key)
+            if payload is None or not version:
+                ok, err = _trash_single_zotero_item_with_retry(zot, key, version)
+                if ok:
+                    confirmed.add(key)
+                else:
+                    failed[key] = err
+                continue
+            batch_entries.append({"key": key, "version": version, "payload": payload})
+            sanitized_payloads.append(payload)
+
+        if not batch_entries:
+            continue
+
+        default_headers_fn = getattr(zot, "default_headers", None)
+        base_headers = default_headers_fn() if callable(default_headers_fn) else {}
+        headers = {
+            **base_headers,
+            "Content-Type": "application/json",
+        }
+        try:
+            response = zot.client.post(
+                f"{zotero_library_prefix(zot)}/items",
+                headers=headers,
+                json=sanitized_payloads,
+            )
+            response.raise_for_status()
+        except Exception as batch_exc:
+            if _is_zotero_precondition_failed(batch_exc):
+                for entry in batch_entries:
+                    key = entry["key"]
+                    ok, err = _retry_single_item_trash_after_conflict(zot, key)
+                    if ok:
+                        confirmed.add(key)
+                    else:
+                        failed[key] = err
+            else:
+                for entry in batch_entries:
+                    key = entry["key"]
+                    ok, err = _trash_single_zotero_item_with_retry(zot, key, entry["version"])
+                    if ok:
+                        confirmed.add(key)
+                    else:
+                        failed[key] = err
+            continue
+
+        resp_json: dict | None = None
+        json_fn = getattr(response, "json", None)
+        if callable(json_fn):
+            try:
+                parsed = json_fn()
+                if isinstance(parsed, dict):
+                    resp_json = parsed
+            except Exception:
+                resp_json = None
+
+        if resp_json is None:
+            for entry in batch_entries:
+                confirmed.add(entry["key"])
+            continue
+
+        successful_map = resp_json.get("successful")
+        if not isinstance(successful_map, dict):
+            successful_map = {}
+        success_map = resp_json.get("success")
+        if not isinstance(success_map, dict):
+            success_map = {}
+        unchanged_map = resp_json.get("unchanged")
+        if not isinstance(unchanged_map, dict):
+            unchanged_map = {}
+        failed_map = resp_json.get("failed")
+        if not isinstance(failed_map, dict):
+            failed_map = {}
+
+        conflict_entries: list[dict] = []
+        for idx, entry in enumerate(batch_entries):
+            key = entry["key"]
+            idx_str = str(idx)
+            succ_obj = successful_map.get(idx_str)
+            if succ_obj is None:
+                succ_obj = successful_map.get(idx)
+            succ_key = success_map.get(idx_str)
+            if succ_key is None:
+                succ_key = success_map.get(idx)
+
+            if succ_obj is not None or succ_key is not None:
+                confirmed.add(key)
+                continue
+
+            if idx_str in unchanged_map or idx in unchanged_map:
+                confirmed.add(key)
+                continue
+
+            fail_detail = failed_map.get(idx_str)
+            if fail_detail is None:
+                fail_detail = failed_map.get(idx)
+            if fail_detail is not None and _is_zotero_batch_item_conflict(fail_detail):
+                conflict_entries.append(entry)
+            else:
+                failed[key] = fail_detail or "Zotero não confirmou envio do item à lixeira no lote."
+
+        for entry in conflict_entries:
+            key = entry["key"]
+            ok, err = _retry_single_item_trash_after_conflict(zot, key)
+            if ok:
+                confirmed.add(key)
+            else:
+                failed[key] = err
+
+    return {"confirmed": confirmed, "failed": failed}
+
+
 def move_item_to_zotero_trash(
     zot: zotero.Zotero,
     item_key: str,
@@ -15698,41 +15933,249 @@ def reconcile_drive_deleted_pdfs(
         return attachments, False
 
     candidate_att_keys = {c["attachment_key"] for c in candidates}
+    candidate_att_by_key = {c["attachment_key"]: c["attachment_item"] for c in candidates}
     trashed_att_keys: set[str] = set()
     trashed_parent_keys: set[str] = set()
 
+    unique_parent_keys = {
+        c["parent_key"]
+        for c in candidates
+        if c.get("parent_key") and c["parent_key"] in parent_items_by_key
+    }
+    cached_children_by_parent: dict[str, list[dict]] | None = None
+    if unique_parent_keys and stats.get("library_fetch_mode") in {"full", "incremental", "unchanged"}:
+        try:
+            cache = get_library_cache(zot)
+            if cache.last_mode in {"full", "incremental", "unchanged"}:
+                cached_children_by_parent = cache.children_for_parents(unique_parent_keys)
+        except Exception as exc:
+            logging.warning(
+                "[DRIVE-DEL] Falha ao ler filhos do snapshot (%s); usando zot.children().",
+                exc,
+            )
+
+    children_by_parent: dict[str, list[dict]] = {}
+    parent_lookup_errors: dict[str, Exception] = {}
+    for parent_key in unique_parent_keys:
+        if cached_children_by_parent is not None and parent_key in cached_children_by_parent:
+            children_by_parent[parent_key] = cached_children_by_parent[parent_key]
+        else:
+            try:
+                children_by_parent[parent_key] = zot.children(parent_key)
+            except Exception as exc:
+                parent_lookup_errors[parent_key] = exc
+
+    empty_parent_plans: dict[str, dict] = {}
+    attachment_only_entries: list[dict] = []
+    seen_candidate_keys: set[str] = set()
+
     for entry in candidates:
         att_key = entry["attachment_key"]
-        if att_key in trashed_att_keys:
+        if att_key in seen_candidate_keys:
             continue
+        seen_candidate_keys.add(att_key)
         parent_key = entry["parent_key"]
-        att_item = entry["attachment_item"]
-        att_version = att_item.get("version") or (att_item.get("data") or {}).get("version")
 
-        try:
-            if parent_key and parent_key in parent_items_by_key and parent_key not in trashed_parent_keys:
-                children = zot.children(parent_key)
-                surviving_children = [
-                    child for child in children
-                    if not (child.get("data") or {}).get("deleted")
-                    and (child.get("key") or (child.get("data") or {}).get("key")) not in candidate_att_keys
-                    and (child.get("key") or (child.get("data") or {}).get("key")) not in trashed_att_keys
-                ]
-                if not surviving_children:
-                    parent_item = parent_items_by_key[parent_key]
-                    parent_title = str((parent_item.get("data") or parent_item).get("title") or "")
-                    trashed_children = move_item_to_zotero_trash(
-                        zot,
-                        parent_key,
-                        action="drive_delete_trash",
-                        reason="deleted_on_drive",
-                        title=parent_title,
-                        children=children,
-                        item=parent_item,
-                    )
+        if parent_key and parent_key in parent_items_by_key:
+            if parent_key in parent_lookup_errors:
+                stats["errors"] = stats.get("errors", 0) + 1
+                logging.warning(
+                    "[DRIVE-DEL] Falha ao mover '%s' (%s) para a lixeira: %s",
+                    entry["filename"],
+                    att_key,
+                    parent_lookup_errors[parent_key],
+                )
+                continue
+
+            if parent_key in empty_parent_plans:
+                empty_parent_plans[parent_key]["att_keys"].append(att_key)
+                continue
+
+            children = children_by_parent.get(parent_key, [])
+            surviving_children = [
+                child for child in children
+                if not (child.get("data") or {}).get("deleted")
+                and (child.get("key") or (child.get("data") or {}).get("key")) not in candidate_att_keys
+            ]
+            if not surviving_children:
+                parent_item = parent_items_by_key[parent_key]
+                parent_title = str((parent_item.get("data") or parent_item).get("title") or "")
+                non_deleted_children: list[dict] = []
+                seen_child_keys: set[str] = set()
+                for child in children:
+                    child_data = child.get("data") or {}
+                    if child_data.get("deleted"):
+                        continue
+                    child_key = child.get("key") or child_data.get("key")
+                    if not child_key or child_key in seen_child_keys:
+                        continue
+                    seen_child_keys.add(child_key)
+                    child_item = child
+                    if not (child.get("version") or child_data.get("version")):
+                        fallback_item = candidate_att_by_key.get(child_key)
+                        if fallback_item is not None:
+                            child_item = fallback_item
+                    non_deleted_children.append({"key": child_key, "item": child_item})
+                empty_parent_plans[parent_key] = {
+                    "parent_key": parent_key,
+                    "parent_item": parent_item,
+                    "parent_title": parent_title,
+                    "first_entry": entry,
+                    "att_keys": [att_key],
+                    "children": children,
+                    "children_to_trash": non_deleted_children,
+                }
+                continue
+
+        attachment_only_entries.append(entry)
+
+    if not _supports_batch_trash_post(zot):
+        for plan in empty_parent_plans.values():
+            parent_key = plan["parent_key"]
+            entry = plan["first_entry"]
+            att_key = entry["attachment_key"]
+            try:
+                trashed_children = move_item_to_zotero_trash(
+                    zot,
+                    parent_key,
+                    action="drive_delete_trash",
+                    reason="deleted_on_drive",
+                    title=plan["parent_title"],
+                    children=plan["children"],
+                    item=plan["parent_item"],
+                )
+                trashed_parent_keys.add(parent_key)
+                trashed_att_keys.update(plan["att_keys"])
+                trashed_att_keys.update(trashed_children)
+                parent_items_by_key.pop(parent_key, None)
+                stats["drive_deleted_trashed_zotero"] += 1
+                logging.info(
+                    "[DRIVE-DEL] '%s' excluído no drive -> pai %s e anexo(s) movidos para a lixeira do Zotero.",
+                    entry["filename"],
+                    parent_key,
+                )
+            except Exception as exc:
+                stats["errors"] = stats.get("errors", 0) + 1
+                logging.warning("[DRIVE-DEL] Falha ao mover '%s' (%s) para a lixeira: %s", entry["filename"], att_key, exc)
+
+        for entry in attachment_only_entries:
+            att_key = entry["attachment_key"]
+            if att_key in trashed_att_keys:
+                continue
+            parent_key = entry["parent_key"]
+            att_item = entry["attachment_item"]
+            att_version = att_item.get("version") or (att_item.get("data") or {}).get("version")
+            try:
+                patch_item_deleted_flag(zot, att_key, att_version)
+                record_duplicate_action(
+                    {
+                        "action": "drive_delete_trash_attachment",
+                        "reason": "deleted_on_drive",
+                        "item_key": att_key,
+                        "parent_key": parent_key or None,
+                        "title": entry["filename"][:200],
+                    }
+                )
+                trashed_att_keys.add(att_key)
+                stats["drive_deleted_trashed_zotero"] += 1
+                logging.info(
+                    "[DRIVE-DEL] '%s' (%s) excluído no drive -> anexo movido para a lixeira do Zotero.",
+                    entry["filename"],
+                    att_key,
+                )
+            except Exception as exc:
+                stats["errors"] = stats.get("errors", 0) + 1
+                logging.warning("[DRIVE-DEL] Falha ao mover '%s' (%s) para a lixeira: %s", entry["filename"], att_key, exc)
+    else:
+        # Phase 1: batch-trash all child attachments of empty parents and all standalone/attachment-only items.
+        phase1_entries: list[dict] = []
+        phase1_seen: set[str] = set()
+        for plan in empty_parent_plans.values():
+            for child_entry in plan["children_to_trash"]:
+                ckey = child_entry["key"]
+                if ckey not in phase1_seen:
+                    phase1_seen.add(ckey)
+                    phase1_entries.append(child_entry)
+        for entry in attachment_only_entries:
+            att_key = entry["attachment_key"]
+            if att_key not in phase1_seen:
+                phase1_seen.add(att_key)
+                phase1_entries.append({"key": att_key, "item": entry["attachment_item"]})
+
+        phase1_result = trash_zotero_items_batch(zot, phase1_entries)
+        phase1_confirmed: set[str] = phase1_result["confirmed"]
+        phase1_failed: dict[str, object] = phase1_result["failed"]
+
+        for entry in attachment_only_entries:
+            att_key = entry["attachment_key"]
+            parent_key = entry["parent_key"]
+            if att_key in phase1_confirmed:
+                record_duplicate_action(
+                    {
+                        "action": "drive_delete_trash_attachment",
+                        "reason": "deleted_on_drive",
+                        "item_key": att_key,
+                        "parent_key": parent_key or None,
+                        "title": entry["filename"][:200],
+                    }
+                )
+                trashed_att_keys.add(att_key)
+                stats["drive_deleted_trashed_zotero"] += 1
+                logging.info(
+                    "[DRIVE-DEL] '%s' (%s) excluído no drive -> anexo movido para a lixeira do Zotero.",
+                    entry["filename"],
+                    att_key,
+                )
+            else:
+                err = phase1_failed.get(att_key, "falha ao mover anexo para a lixeira")
+                stats["errors"] = stats.get("errors", 0) + 1
+                logging.warning("[DRIVE-DEL] Falha ao mover '%s' (%s) para a lixeira: %s", entry["filename"], att_key, err)
+
+        # Phase 2: batch-trash only empty parents whose children were all confirmed trashed in Phase 1.
+        phase2_plans: list[dict] = []
+        phase2_entries: list[dict] = []
+        for plan in empty_parent_plans.values():
+            parent_key = plan["parent_key"]
+            child_keys = [c["key"] for c in plan["children_to_trash"]]
+            confirmed_child_keys = [ck for ck in child_keys if ck in phase1_confirmed]
+            trashed_att_keys.update(confirmed_child_keys)
+            failed_child_keys = [ck for ck in child_keys if ck not in phase1_confirmed]
+            if failed_child_keys:
+                entry = plan["first_entry"]
+                first_failed = failed_child_keys[0]
+                err = phase1_failed.get(first_failed, "falha ao mover anexo filho para a lixeira")
+                stats["errors"] = stats.get("errors", 0) + 1
+                logging.warning(
+                    "[DRIVE-DEL] Falha ao mover '%s' (%s) para a lixeira: %s",
+                    entry["filename"],
+                    first_failed,
+                    err,
+                )
+                continue
+            plan["confirmed_child_keys"] = confirmed_child_keys
+            phase2_plans.append(plan)
+            phase2_entries.append({"key": parent_key, "item": plan["parent_item"]})
+
+        if phase2_entries:
+            phase2_result = trash_zotero_items_batch(zot, phase2_entries)
+            phase2_confirmed: set[str] = phase2_result["confirmed"]
+            phase2_failed: dict[str, object] = phase2_result["failed"]
+
+            for plan in phase2_plans:
+                parent_key = plan["parent_key"]
+                entry = plan["first_entry"]
+                record_base = {
+                    "reason": "deleted_on_drive",
+                    "item_key": parent_key,
+                    "kept_key": None,
+                    "title": plan["parent_title"][:200],
+                    "children_trashed": list(plan["confirmed_child_keys"]),
+                }
+                if parent_key in phase2_confirmed:
+                    record_duplicate_action({**record_base, "action": "drive_delete_trash"})
                     trashed_parent_keys.add(parent_key)
-                    trashed_att_keys.add(att_key)
-                    trashed_att_keys.update(trashed_children)
+                    trashed_att_keys.update(plan["att_keys"])
+                    trashed_att_keys.update(plan["confirmed_child_keys"])
                     parent_items_by_key.pop(parent_key, None)
                     stats["drive_deleted_trashed_zotero"] += 1
                     logging.info(
@@ -15740,28 +16183,16 @@ def reconcile_drive_deleted_pdfs(
                         entry["filename"],
                         parent_key,
                     )
-                    continue
-
-            patch_item_deleted_flag(zot, att_key, att_version)
-            record_duplicate_action(
-                {
-                    "action": "drive_delete_trash_attachment",
-                    "reason": "deleted_on_drive",
-                    "item_key": att_key,
-                    "parent_key": parent_key or None,
-                    "title": entry["filename"][:200],
-                }
-            )
-            trashed_att_keys.add(att_key)
-            stats["drive_deleted_trashed_zotero"] += 1
-            logging.info(
-                "[DRIVE-DEL] '%s' (%s) excluído no drive -> anexo movido para a lixeira do Zotero.",
-                entry["filename"],
-                att_key,
-            )
-        except Exception as exc:
-            stats["errors"] = stats.get("errors", 0) + 1
-            logging.warning("[DRIVE-DEL] Falha ao mover '%s' (%s) para a lixeira: %s", entry["filename"], att_key, exc)
+                else:
+                    record_duplicate_action({**record_base, "action": "drive_delete_trash_partial"})
+                    err = phase2_failed.get(parent_key, "falha ao mover item pai para a lixeira")
+                    stats["errors"] = stats.get("errors", 0) + 1
+                    logging.warning(
+                        "[DRIVE-DEL] Falha ao mover '%s' (%s) para a lixeira: %s",
+                        entry["filename"],
+                        entry["attachment_key"],
+                        err,
+                    )
 
     if not trashed_att_keys:
         return attachments, False
