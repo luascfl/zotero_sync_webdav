@@ -23,6 +23,7 @@ var ATTENTION_METRIC_KEYS = [
 	"duplicateReview",
 	"duplicateGroups",
 	"titleReview",
+	"driveDeleteBlocked",
 ];
 var VISUALLY_HIDDEN_STYLE = "position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); white-space: nowrap; border: 0;";
 var PLUGIN_AUTH_HEADER = "x-zotero-sync-token";
@@ -1543,7 +1544,10 @@ async function handleTaggedReviewButtonClick(statusState, options) {
 }
 
 function buildCompletedWarningGuidance(counts) {
-	if (!hasAttentionCounts(counts)) {
+	let hasAttention = hasAttentionCounts(counts);
+	let driveDeletedTrashed = Number((counts && counts.driveDeletedTrashed) || 0);
+	let driveDeleteBlocked = Number((counts && counts.driveDeleteBlocked) || 0);
+	if (!hasAttention && driveDeletedTrashed <= 0) {
 		return null;
 	}
 	let duplicateReview = Number(counts.duplicateReview || 0);
@@ -1554,6 +1558,22 @@ function buildCompletedWarningGuidance(counts) {
 	let pending = Number(counts.pending || 0);
 	let errors = Number(counts.errors || 0);
 	let parts = [];
+
+	if (driveDeleteBlocked > 0) {
+		parts.push(
+			driveDeleteBlocked == 1
+				? "1 exclusão do Drive foi bloqueada pela trava de segurança; o PDF não foi movido para a lixeira nem baixado novamente. Abra o log diário ou rode 'python3 zotero_sync_webdav.py sync --confirm-bulk-drive-delete' para confirmar."
+				: driveDeleteBlocked + " exclusões do Drive foram bloqueadas pela trava de segurança; os PDFs não foram movidos para a lixeira nem baixados novamente. Abra o log diário ou rode 'python3 zotero_sync_webdav.py sync --confirm-bulk-drive-delete' para confirmar."
+		);
+	}
+
+	if (driveDeletedTrashed > 0) {
+		parts.push(
+			driveDeletedTrashed == 1
+				? "1 item excluído no Drive foi movido para a Lixeira do Zotero e continua recuperável por lá."
+				: driveDeletedTrashed + " itens excluídos no Drive foram movidos para a Lixeira do Zotero e continuam recuperáveis por lá."
+		);
+	}
 
 	if (duplicateReview > 0) {
 		let reviewText = duplicateReview == 1
@@ -1612,7 +1632,9 @@ function buildCompletedWarningGuidance(counts) {
 	}
 
 	return {
-		title: "Atenção após a sincronização",
+		title: hasAttention
+			? "Atenção após a sincronização"
+			: "Itens movidos para a Lixeira do Zotero",
 		helper: parts.join("\n"),
 	};
 }
@@ -2300,6 +2322,8 @@ function buildStatusRenderKey(snapshot, stale, activeNotice) {
 		Number(counts.duplicateReview || 0),
 		Number(counts.duplicateGroups || 0),
 		Number(counts.titleReview || 0),
+		Number(counts.driveDeletedTrashed || 0),
+		Number(counts.driveDeleteBlocked || 0),
 		Boolean(stale),
 		activeNotice ? activeNotice.tone : "",
 		activeNotice ? activeNotice.title : "",
@@ -2367,6 +2391,8 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	let duplicateReviewCount = unavailable ? 0 : Number(counts.duplicateReview || 0);
 	let duplicateGroupsCount = unavailable ? 0 : Number(counts.duplicateGroups || 0);
 	let titleReviewCount = unavailable ? 0 : Number(counts.titleReview || 0);
+	let driveDeletedTrashedCount = unavailable ? 0 : Number(counts.driveDeletedTrashed || 0);
+	let driveDeleteBlockedCount = unavailable ? 0 : Number(counts.driveDeleteBlocked || 0);
 
 	statusState.summarySection.hidden = unavailable;
 	if (!unavailable) {
@@ -2374,12 +2400,16 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		setMetricTone(statusState.metrics.added, null);
 		statusState.metrics.existing.textContent = String(existingCount);
 		setMetricTone(statusState.metrics.existing, null);
+		statusState.metrics.driveDeletedTrashed.textContent = String(driveDeletedTrashedCount);
+		setMetricTone(statusState.metrics.driveDeletedTrashed, null);
 		statusState.metrics.pending.textContent = String(pendingCount);
 		setMetricTone(statusState.metrics.pending, pendingCount > 0 ? "warning" : null);
 		statusState.metrics.pendingImports.textContent = String(pendingImportsCount);
 		setMetricTone(statusState.metrics.pendingImports, pendingImportsCount > 0 ? "warning" : null);
 		statusState.metrics.errors.textContent = String(errorsCount);
 		setMetricTone(statusState.metrics.errors, errorsCount > 0 ? "error" : null);
+		statusState.metrics.driveDeleteBlocked.textContent = String(driveDeleteBlockedCount);
+		setMetricTone(statusState.metrics.driveDeleteBlocked, driveDeleteBlockedCount > 0 ? "warning" : null);
 		statusState.metrics.duplicateBlocks.textContent = String(duplicateBlocksCount);
 		setMetricTone(statusState.metrics.duplicateBlocks, duplicateBlocksCount > 0 ? "warning" : null);
 		statusState.metrics.duplicateReview.textContent = String(duplicateReviewCount);
@@ -2458,7 +2488,7 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	let highlightReviewDuplicates = !urgentLogPriority && hasDuplicateReview;
 	let highlightReviewTitles = !urgentLogPriority && !highlightReviewDuplicates && hasTitleReview;
 	let hasLogDirectedCompletedWarning = snapshot.state == "completed"
-		&& (errorsCount > 0 || pendingCount > 0 || duplicateGroupsCount > 0);
+		&& (errorsCount > 0 || pendingCount > 0 || duplicateGroupsCount > 0 || driveDeleteBlockedCount > 0);
 	let highlightOpenLog = urgentLogPriority
 		|| (!highlightReviewDuplicates && !highlightReviewTitles && hasLogDirectedCompletedWarning);
 	if (statusState.reviewDuplicatesButton) {
@@ -2689,9 +2719,11 @@ function buildStatusWindow(statusState) {
 	statusState.metrics = {
 		added: appendStatusMetric(doc, rowPrimary, "Adicionados"),
 		existing: appendStatusMetric(doc, rowPrimary, "Existentes"),
+		driveDeletedTrashed: appendStatusMetric(doc, rowPrimary, "Movidos p/ lixeira"),
 		pending: appendStatusMetric(doc, rowPrimary, "Pendências"),
 		pendingImports: appendStatusMetric(doc, rowPrimary, "Fila"),
 		errors: appendStatusMetric(doc, rowSecondary, "Erros"),
+		driveDeleteBlocked: appendStatusMetric(doc, rowSecondary, "Exclusões bloqueadas"),
 		duplicateBlocks: appendStatusMetric(doc, rowSecondary, "Bloqueios de duplicata"),
 		duplicateReview: appendStatusMetric(doc, rowSecondary, "Revisões"),
 		duplicateGroups: appendStatusMetric(doc, rowSecondary, "Grupos duplicados"),

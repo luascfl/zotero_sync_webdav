@@ -510,5 +510,41 @@ class DesktopNotificationTests(unittest.TestCase):
                     f"{{'urgency': <byte {expected_byte}>}}",
                 )
 
+    def test_completion_notification_includes_drive_deleted_trash_count_and_recovery_note(self):
+        singular_body = zsync.build_completion_notification_body(
+            {"added": 0, "skipped": 10, "errors": 0, "drive_deleted_trashed_zotero": 1},
+            "/tmp/today.log",
+        )
+        self.assertIn("Lixeira: 1", singular_body)
+        self.assertIn("Movidos para a lixeira do Zotero: 1 item (recuperável na Lixeira do Zotero).", singular_body)
+
+        plural_body = zsync.build_completion_notification_body(
+            {"added": 0, "skipped": 10, "errors": 0, "drive_deleted_trashed_zotero": 3},
+            "/tmp/today.log",
+        )
+        self.assertIn("Lixeira: 3", plural_body)
+        self.assertIn("Movidos para a lixeira do Zotero: 3 itens (recuperáveis na Lixeira do Zotero).", plural_body)
+
+    def test_completion_notification_includes_safety_cap_blocked_guidance(self):
+        body = zsync.build_completion_notification_body(
+            {
+                "added": 0,
+                "skipped": 50,
+                "errors": 0,
+                "pending": 1,
+                "drive_deleted_blocked_safety_cap": 25,
+            },
+            "/tmp/today.log",
+        )
+        self.assertIn("Exclusões bloqueadas: 25", body)
+        self.assertIn("Pendências: 1", body)
+        self.assertIn("25 PDFs ausentes no Drive não foram movidos nem baixados novamente", body)
+        self.assertIn("--confirm-bulk-drive-delete", body)
+        self.assertTrue(
+            zsync.has_noteworthy_sync_activity(
+                {"added": 0, "skipped": 50, "errors": 0, "drive_deleted_blocked_safety_cap": 25}
+            )
+        )
+
 if __name__ == "__main__":
     unittest.main()

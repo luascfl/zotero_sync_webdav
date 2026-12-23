@@ -335,6 +335,24 @@ class PluginPingAndErrorCatalogTests(unittest.TestCase):
         self.assertIn("plugin-ping", action)
         self.assertNotIn("http://127.0.0.1:23119/zoteroSyncRecognize/ping", action)
 
+    def test_confirm_bulk_drive_delete_flag_parses_and_dispatches(self):
+        parser = zsync.build_cli_parser()
+        self.assertFalse(parser.parse_args([]).confirm_bulk_drive_delete)
+        self.assertFalse(parser.parse_args(["sync"]).confirm_bulk_drive_delete)
+        self.assertTrue(parser.parse_args(["--confirm-bulk-drive-delete"]).confirm_bulk_drive_delete)
+        self.assertTrue(parser.parse_args(["sync", "--confirm-bulk-drive-delete"]).confirm_bulk_drive_delete)
+        self.assertTrue(parser.parse_args(["--confirm-bulk-drive-delete", "sync"]).confirm_bulk_drive_delete)
+
+        with mock.patch.object(zsync, "configure_runtime_logging"), \
+                mock.patch.object(zsync, "run_sync_mode") as mock_sync:
+            zsync.main(["sync"])
+        mock_sync.assert_called_once_with(allow_bulk_drive_delete=False)
+
+        with mock.patch.object(zsync, "configure_runtime_logging"), \
+                mock.patch.object(zsync, "run_sync_mode") as mock_sync:
+            zsync.main(["sync", "--confirm-bulk-drive-delete"])
+        mock_sync.assert_called_once_with(allow_bulk_drive_delete=True)
+
 
 if __name__ == "__main__":
     unittest.main()

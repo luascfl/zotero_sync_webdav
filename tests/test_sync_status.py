@@ -429,6 +429,8 @@ class SyncStatusTests(unittest.TestCase):
                 "titleReview": 0,
                 "pendingImports": 1,
                 "pending": 0,
+                "driveDeletedTrashed": 0,
+                "driveDeleteBlocked": 0,
             },
         )
         self.assertEqual(snapshot["lastError"], "Falha ao importar pending.pdf")
@@ -589,14 +591,18 @@ class SyncStatusTests(unittest.TestCase):
                 "duplicateReview": "3",
                 "duplicateGroups": "4",
                 "titleReview": "0",
+                "driveDeletedTrashed": "0",
+                "driveDeleteBlocked": "0",
             },
         )
         for label in (
             "Adicionados",
             "Existentes",
+            "Movidos p/ lixeira",
             "Pendências",
             "Fila",
             "Erros",
+            "Exclusões bloqueadas",
             "Bloqueios de duplicata",
             "Revisões",
             "Grupos duplicados",
@@ -2037,10 +2043,106 @@ class SyncStatusTests(unittest.TestCase):
 
         self.assertEqual(rendered["title"], "Última sincronização concluída")
         self.assertEqual(rendered["metrics"]["titleReview"], "0")
+        self.assertEqual(rendered["metrics"]["driveDeletedTrashed"], "0")
+        self.assertEqual(rendered["metrics"]["driveDeleteBlocked"], "0")
         self.assertNotIn("is-warning", rendered["metricClasses"]["titleReview"])
+        self.assertNotIn("is-warning", rendered["metricClasses"]["driveDeletedTrashed"])
+        self.assertNotIn("is-warning", rendered["metricClasses"]["driveDeleteBlocked"])
         self.assertTrue(rendered["alertHidden"])
         self.assertTrue(rendered["reviewTitlesHidden"])
         self.assertFalse(rendered["reviewTitlesHighlighted"])
+
+    def test_publish_sync_status_writes_drive_trash_and_safety_cap_counts(self):
+        snapshot = zsync.build_sync_status_snapshot(
+            {
+                "added": 0,
+                "skipped": 12,
+                "errors": 0,
+                "pending": 1,
+                "drive_deleted_trashed_zotero": 3,
+                "drive_deleted_blocked_safety_cap": 22,
+            },
+            "completed",
+            "Sincronização finalizada",
+        )
+        self.assertEqual(snapshot["schemaVersion"], 1)
+        self.assertEqual(snapshot["counts"]["driveDeletedTrashed"], 3)
+        self.assertEqual(snapshot["counts"]["driveDeleteBlocked"], 22)
+
+    def test_completed_sync_with_drive_trash_only_shows_count_and_recovery_hint(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            snapshot = {
+                "schemaVersion": 1,
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-22T15:00:00Z",
+                "progress": {"processed": 10, "total": 10},
+                "counts": {
+                    "added": 0,
+                    "existing": 10,
+                    "errors": 0,
+                    "pending": 0,
+                    "pendingImports": 0,
+                    "duplicateBlocks": 0,
+                    "duplicateReview": 0,
+                    "duplicateGroups": 0,
+                    "titleReview": 0,
+                    "driveDeletedTrashed": 2,
+                    "driveDeleteBlocked": 0,
+                },
+            }
+            rendered = self._run_status_harness(
+                home,
+                {"mode": "render", "nowMs": 1797951660000, "snapshot": snapshot},
+            )
+
+        self.assertEqual(rendered["title"], "Última sincronização concluída")
+        self.assertEqual(rendered["metrics"]["driveDeletedTrashed"], "2")
+        self.assertEqual(rendered["metrics"]["driveDeleteBlocked"], "0")
+        self.assertNotIn("is-warning", rendered["metricClasses"]["driveDeletedTrashed"])
+        self.assertFalse(rendered["alertHidden"])
+        self.assertEqual(rendered["alertTitle"], "Itens movidos para a Lixeira do Zotero")
+        self.assertIn("2 itens excluídos no Drive foram movidos para a Lixeira do Zotero", rendered["alertHelper"])
+        self.assertIn("recuperáveis", rendered["alertHelper"])
+        self.assertFalse(rendered["openLogHighlighted"])
+
+    def test_completed_sync_with_safety_cap_block_shows_warning_guidance_and_highlights_log(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            snapshot = {
+                "schemaVersion": 1,
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-22T15:00:00Z",
+                "progress": {"processed": 50, "total": 50},
+                "counts": {
+                    "added": 0,
+                    "existing": 50,
+                    "errors": 0,
+                    "pending": 1,
+                    "pendingImports": 0,
+                    "duplicateBlocks": 0,
+                    "duplicateReview": 0,
+                    "duplicateGroups": 0,
+                    "titleReview": 0,
+                    "driveDeletedTrashed": 0,
+                    "driveDeleteBlocked": 24,
+                },
+            }
+            rendered = self._run_status_harness(
+                home,
+                {"mode": "render", "nowMs": 1797951660000, "snapshot": snapshot},
+            )
+
+        self.assertEqual(rendered["title"], "Sincronização concluída com avisos")
+        self.assertEqual(rendered["metrics"]["driveDeleteBlocked"], "24")
+        self.assertIn("is-warning", rendered["metricClasses"]["driveDeleteBlocked"])
+        self.assertFalse(rendered["alertHidden"])
+        self.assertEqual(rendered["alertTitle"], "Atenção após a sincronização")
+        self.assertIn("24 exclusões do Drive foram bloqueadas pela trava de segurança", rendered["alertHelper"])
+        self.assertIn("--confirm-bulk-drive-delete", rendered["alertHelper"])
+        self.assertTrue(rendered["openLogHighlighted"])
 
     def test_finalize_execution_publishes_failed_sync_outcome_to_status_file(self):
         stats = {"added": 0, "skipped": 0, "errors": 0}
