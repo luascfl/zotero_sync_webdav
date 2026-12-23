@@ -866,6 +866,12 @@ ERROR_CATALOG: dict[str, dict] = {
         "cause": "A coleção mudou desde a leitura ou a versão enviada está desatualizada.",
         "action": "O próximo run lê a versão atual e tenta de novo.",
     },
+    "ZSW-OCR-001": {
+        "severity": "error",
+        "title": "Falha ao sincronizar atalhos da pasta OCR no Drive",
+        "cause": "Um comando rclone (lsjson, deletefile, rmdir, mkdir ou backend shortcut) falhou ao atualizar a pasta OCR no Google Drive.",
+        "action": "Verifique a saúde do remote rclone e as permissões/cota da pasta OCR no Drive e rode o sync novamente.",
+    },
 }
 _SEVERITY_LEVEL = {"error": logging.ERROR, "pending": logging.WARNING, "warning": logging.WARNING}
 _SEVERITY_ORDER = {"error": 0, "pending": 1, "warning": 2}
@@ -5227,6 +5233,26 @@ def sync_drive_no_ocr_shortcut_folder(
     remote_name, base_rel = remote_info
     ocr_rel = f"{base_rel}/{DRIVE_OCR_SHORTCUT_FOLDER_NAME}" if base_rel else DRIVE_OCR_SHORTCUT_FOLDER_NAME
     ocr_remote_path = f"{remote_name}{ocr_rel}"
+
+    def _record_shortcut_error(
+        operation: str,
+        message: str,
+        *,
+        subject: str,
+        **fields,
+    ) -> None:
+        stats["no_ocr_shortcuts_errors"] += 1
+        record_sync_error(stats, message)
+        log_event(
+            "ZSW-OCR-001",
+            "%s",
+            message,
+            subject=subject,
+            in_stats=True,
+            operation=operation,
+            **fields,
+        )
+
     desired = build_drive_ocr_shortcut_plan(
         no_ocr_entries,
         target_folder,
@@ -5246,8 +5272,12 @@ def sync_drive_no_ocr_shortcut_folder(
             timeout=60,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        logging.error("[OCR-SHORTCUTS] Falha ao listar '%s': %s", ocr_remote_path, exc)
-        stats["no_ocr_shortcuts_errors"] += 1
+        _record_shortcut_error(
+            "lsjson",
+            f"[OCR-SHORTCUTS] Falha ao listar '{ocr_remote_path}': {exc}",
+            subject=f"lsjson:{ocr_remote_path}",
+            remote_path=ocr_remote_path,
+        )
         return {"skipped": False, "error": str(exc)}
 
     folder_exists = True
@@ -5256,14 +5286,15 @@ def sync_drive_no_ocr_shortcut_folder(
         if _is_rclone_not_found_stderr(ls_res.stderr):
             folder_exists = False
         else:
-            logging.error(
-                "[OCR-SHORTCUTS] Erro ao listar '%s' (rc=%s): %s",
-                ocr_remote_path,
-                ls_res.returncode,
-                (ls_res.stderr or "").strip(),
+            err_text = (ls_res.stderr or "").strip()
+            _record_shortcut_error(
+                "lsjson",
+                f"[OCR-SHORTCUTS] Erro ao listar '{ocr_remote_path}' (rc={ls_res.returncode}): {err_text}",
+                subject=f"lsjson:{ocr_remote_path}",
+                remote_path=ocr_remote_path,
+                returncode=ls_res.returncode,
             )
-            stats["no_ocr_shortcuts_errors"] += 1
-            return {"skipped": False, "error": (ls_res.stderr or "").strip()}
+            return {"skipped": False, "error": err_text}
     else:
         try:
             parsed = json.loads(ls_res.stdout or "[]")
@@ -5271,8 +5302,12 @@ def sync_drive_no_ocr_shortcut_folder(
                 raise ValueError("lsjson output is not a list")
             existing_entries = [entry for entry in parsed if isinstance(entry, dict)]
         except ValueError as exc:
-            logging.error("[OCR-SHORTCUTS] JSON inválido ao listar '%s': %s", ocr_remote_path, exc)
-            stats["no_ocr_shortcuts_errors"] += 1
+            _record_shortcut_error(
+                "lsjson",
+                f"[OCR-SHORTCUTS] JSON inválido ao listar '{ocr_remote_path}': {exc}",
+                subject=f"lsjson:{ocr_remote_path}",
+                remote_path=ocr_remote_path,
+            )
             return {"skipped": False, "error": str(exc)}
 
     existing_shortcuts: dict[str, str] = {}
@@ -5339,8 +5374,13 @@ def sync_drive_no_ocr_shortcut_folder(
                         stats["no_ocr_shortcuts_removed"] += 1
                     else:
                         delete_errors += 1
-                        stats["no_ocr_shortcuts_errors"] += 1
-                        logging.error("[OCR-SHORTCUTS] Falha ao remover atalho '%s': %s", name, err)
+                        _record_shortcut_error(
+                            "deletefile",
+                            f"[OCR-SHORTCUTS] Falha ao remover atalho '{name}': {err}",
+                            subject=f"deletefile:{ocr_remote_path}/{name}",
+                            remote_path=f"{ocr_remote_path}/{name}",
+                            shortcut=name,
+                        )
         folder_removed = False
         if non_shortcut_entries:
             logging.warning(
@@ -5362,15 +5402,21 @@ def sync_drive_no_ocr_shortcut_folder(
                     stats["no_ocr_folder_removed"] = 1
                     logging.info("[OCR-SHORTCUTS] Nenhum PDF sem OCR; pasta '%s' removida.", ocr_remote_path)
                 else:
-                    stats["no_ocr_shortcuts_errors"] += 1
-                    logging.error(
-                        "[OCR-SHORTCUTS] Falha ao remover pasta '%s': %s",
-                        ocr_remote_path,
-                        (rm_res.stderr or "").strip(),
+                    err_text = (rm_res.stderr or "").strip()
+                    _record_shortcut_error(
+                        "rmdir",
+                        f"[OCR-SHORTCUTS] Falha ao remover pasta '{ocr_remote_path}': {err_text}",
+                        subject=f"rmdir:{ocr_remote_path}",
+                        remote_path=ocr_remote_path,
+                        returncode=rm_res.returncode,
                     )
             except (OSError, subprocess.SubprocessError) as exc:
-                stats["no_ocr_shortcuts_errors"] += 1
-                logging.error("[OCR-SHORTCUTS] Falha ao remover pasta '%s': %s", ocr_remote_path, exc)
+                _record_shortcut_error(
+                    "rmdir",
+                    f"[OCR-SHORTCUTS] Falha ao remover pasta '{ocr_remote_path}': {exc}",
+                    subject=f"rmdir:{ocr_remote_path}",
+                    remote_path=ocr_remote_path,
+                )
         remaining_state = {
             name: meta
             for name, meta in cached_state.items()
@@ -5403,8 +5449,13 @@ def sync_drive_no_ocr_shortcut_folder(
                     stats["no_ocr_shortcuts_removed"] += 1
                 else:
                     failed_remove_names.add(name)
-                    stats["no_ocr_shortcuts_errors"] += 1
-                    logging.error("[OCR-SHORTCUTS] Falha ao remover atalho obsoleto '%s': %s", name, err)
+                    _record_shortcut_error(
+                        "deletefile",
+                        f"[OCR-SHORTCUTS] Falha ao remover atalho obsoleto '{name}': {err}",
+                        subject=f"deletefile:{ocr_remote_path}/{name}",
+                        remote_path=f"{ocr_remote_path}/{name}",
+                        shortcut=name,
+                    )
 
     to_create = [
         (name, relpath)
@@ -5423,17 +5474,23 @@ def sync_drive_no_ocr_shortcut_folder(
                     timeout=60,
                 )
                 if mk_res.returncode != 0:
-                    stats["no_ocr_shortcuts_errors"] += 1
-                    logging.error(
-                        "[OCR-SHORTCUTS] Falha ao criar pasta '%s': %s",
-                        ocr_remote_path,
-                        (mk_res.stderr or "").strip(),
+                    err_text = (mk_res.stderr or "").strip()
+                    _record_shortcut_error(
+                        "mkdir",
+                        f"[OCR-SHORTCUTS] Falha ao criar pasta '{ocr_remote_path}': {err_text}",
+                        subject=f"mkdir:{ocr_remote_path}",
+                        remote_path=ocr_remote_path,
+                        returncode=mk_res.returncode,
                     )
-                    return {"skipped": False, "error": (mk_res.stderr or "").strip()}
+                    return {"skipped": False, "error": err_text}
                 folder_exists = True
             except (OSError, subprocess.SubprocessError) as exc:
-                stats["no_ocr_shortcuts_errors"] += 1
-                logging.error("[OCR-SHORTCUTS] Falha ao criar pasta '%s': %s", ocr_remote_path, exc)
+                _record_shortcut_error(
+                    "mkdir",
+                    f"[OCR-SHORTCUTS] Falha ao criar pasta '{ocr_remote_path}': {exc}",
+                    subject=f"mkdir:{ocr_remote_path}",
+                    remote_path=ocr_remote_path,
+                )
                 return {"skipped": False, "error": str(exc)}
         with ThreadPoolExecutor(max_workers=workers) as executor:
             for name, relpath, ok, err in executor.map(_create_shortcut, to_create):
@@ -5441,8 +5498,14 @@ def sync_drive_no_ocr_shortcut_folder(
                     created_names[name] = relpath
                     stats["no_ocr_shortcuts_created"] += 1
                 else:
-                    stats["no_ocr_shortcuts_errors"] += 1
-                    logging.error("[OCR-SHORTCUTS] Falha ao criar atalho '%s' -> '%s': %s", name, relpath, err)
+                    _record_shortcut_error(
+                        "shortcut",
+                        f"[OCR-SHORTCUTS] Falha ao criar atalho '{name}' -> '{relpath}': {err}",
+                        subject=f"shortcut:{ocr_remote_path}/{name}",
+                        remote_path=f"{ocr_remote_path}/{name}",
+                        shortcut=name,
+                        relpath=relpath,
+                    )
 
     new_state: dict[str, dict] = {}
     for name, relpath in desired.items():
@@ -18954,6 +19017,16 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         stat_lookup=drive_scan.stat_for,
     )
     if shutil.which("pdftotext"):
+        publish_sync_status(
+            stats,
+            "running",
+            "Atualizando atalhos OCR no Drive",
+            phase="ocr_shortcuts",
+            phase_progress=build_phase_progress(
+                "indeterminate",
+                label="Atualizando atalhos OCR no Drive...",
+            ),
+        )
         sync_drive_no_ocr_shortcut_folder(
             TARGET_FOLDER,
             no_ocr_entries,
