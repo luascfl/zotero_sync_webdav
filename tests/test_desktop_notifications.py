@@ -360,6 +360,30 @@ class DesktopNotificationTests(unittest.TestCase):
         self.assertIn("Fila: 2", plural)
         self.assertIn("2 PDFs novos estão na fila. Abra o Zotero para sincronizá-los.", plural)
 
+    def test_build_completion_notification_body_includes_no_ocr_review_and_drive_shortcuts(self):
+        without_shortcuts = zsync.build_completion_notification_body(
+            {"added": 1, "skipped": 2, "errors": 0, "no_ocr_pdfs": 3},
+            None,
+        )
+        self.assertIn("PDFs sem OCR: 3.", without_shortcuts)
+        self.assertIn("Revisar sem OCR", without_shortcuts)
+        self.assertIn(zsync.NO_OCR_TAG, without_shortcuts)
+        self.assertNotIn("pasta 'OCR'", without_shortcuts)
+
+        one_shortcut = zsync.build_completion_notification_body(
+            {"added": 0, "skipped": 2, "errors": 0, "no_ocr_pdfs": 1, "no_ocr_shortcuts_total": 1},
+            None,
+        )
+        self.assertIn("1 atalho disponível na pasta 'OCR' do Drive.", one_shortcut)
+
+        many_shortcuts = zsync.build_completion_notification_body(
+            {"added": 0, "skipped": 2, "errors": 0, "no_ocr_pdfs": 4, "no_ocr_shortcuts_total": 4},
+            "/tmp/today.log",
+        )
+        self.assertIn("PDFs sem OCR: 4.", many_shortcuts)
+        self.assertIn("4 atalhos disponíveis na pasta 'OCR' do Drive.", many_shortcuts)
+        self.assertIn("Clique para abrir o log de hoje.", many_shortcuts)
+
     def test_run_open_zotero_sync_loop_only_notifies_on_first_loop_when_zotero_starts_open(self):
         with patch.object(
             zsync,

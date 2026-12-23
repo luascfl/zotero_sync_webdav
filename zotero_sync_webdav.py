@@ -1387,6 +1387,8 @@ def build_sync_status_snapshot(
             "duplicateGroups": int(stats.get("bibliographic_duplicate_groups", 0) or 0),
             "duplicateReview": review_count,
             "titleReview": title_review_count,
+            "noOcr": int(stats.get("no_ocr_pdfs", 0) or 0),
+            "noOcrShortcuts": int(stats.get("no_ocr_shortcuts_total", 0) or 0),
             "pendingImports": len(stats.get("pending_desktop_imports", [])),
             "pending": int(stats.get("pending", 0) or 0),
         },
@@ -1583,11 +1585,18 @@ def build_completion_notification_body(
             f"Abra o Zotero e pesquise a tag '{REVIEW_TITLE_TAG}'."
         )
     no_ocr_count = int(stats.get('no_ocr_pdfs', 0) or 0)
+    no_ocr_shortcuts = int(stats.get('no_ocr_shortcuts_total', 0) or 0)
     if no_ocr_count > 0:
-        body += (
+        no_ocr_line = (
             f"\nPDFs sem OCR: {no_ocr_count}. "
-            f"Abra o Zotero e pesquise a tag '{NO_OCR_TAG}'."
+            f"Use 'Revisar sem OCR' no Status da sincronização Zotero ou pesquise a tag '{NO_OCR_TAG}'."
         )
+        if no_ocr_shortcuts > 0:
+            shortcut_label = "atalho disponível" if no_ocr_shortcuts == 1 else "atalhos disponíveis"
+            no_ocr_line += (
+                f" {no_ocr_shortcuts} {shortcut_label} na pasta '{DRIVE_OCR_SHORTCUT_FOLDER_NAME}' do Drive."
+            )
+        body += no_ocr_line
     if is_failed:
         error_detail = resolved_outcome.error_message or stats.get("last_error")
         if error_detail:
@@ -7814,6 +7823,10 @@ def build_library_health_report(items: list[dict], collections: list[dict]) -> d
             item['key'] for item in items
             if REVIEW_TITLE_TAG in {tag.get('tag') for tag in (data_of(item).get('tags') or [])}
         ),
+        'no_ocr_tagged_items': sorted(
+            item['key'] for item in items
+            if NO_OCR_TAG in {tag.get('tag') for tag in (data_of(item).get('tags') or [])}
+        ),
     }
 
 
@@ -7834,6 +7847,7 @@ def render_library_health_markdown(report: dict, fetch_mode: str | None = None, 
         ('Coleções irmãs com o mesmo nome-núcleo', report['sibling_duplicate_collections']),
         ('Itens com a tag de revisão de duplicata', report['review_tagged_items']),
         ('Itens com a tag de revisão de título', report.get('title_review_tagged_items') or []),
+        ('Itens com a tag de PDF sem OCR', report.get('no_ocr_tagged_items') or []),
     ]
     lines = [
         '## Saúde da biblioteca Zotero',
