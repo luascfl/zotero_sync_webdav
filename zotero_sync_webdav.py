@@ -3031,12 +3031,11 @@ def plan_institutional_title_repairs(
         if parent_key and attachment_is_pdf(item):
             attachments_by_parent.setdefault(parent_key, []).append(item)
 
-    pdftotext_resolved = False
-    pdftotext_bin: str | None = None
-    pdfinfo_resolved = False
-    pdfinfo_bin: str | None = None
+    use_default_extractor = extract_title_candidate_from_pdf is _EXTRACT_PDF_TITLE_IMPL
+    # Phase 1: collect eligible parents, serve fast paths and cache hits, and queue uncached PDF jobs.
+    parent_entries: list[dict] = []
+    uncached_jobs: list[tuple[str, list[str], bool, str, bool]] = []
 
-    repairs: list[dict] = []
     for parent_key, parent_item in parent_items_by_key.items():
         if parent_key in dismissed_set:
             continue
@@ -3052,6 +3051,7 @@ def plan_institutional_title_repairs(
         chosen_source = ""
         chosen_att_key = ""
         source_url = str(parent_data.get('url') or old_title or '').strip() if bad_reason == "domain_or_url" else ""
+        pdf_candidates: list[tuple] = []
 
         if bad_reason == "pdf_title_prefix":
             stripped = strip_pdf_title_prefix(old_title)
@@ -3091,7 +3091,7 @@ def plan_institutional_title_repairs(
                         local_path = get_latest_pdf_path(key_dir) if key_dir else None
                     if not local_path or not os.path.exists(local_path):
                         continue
-                    if extract_title_candidate_from_pdf is _EXTRACT_PDF_TITLE_IMPL:
+                    if use_default_extractor:
                         if pdf_title_cache is not None:
                             hit, (candidate, source) = _get_cached_pdf_title(
                                 local_path,
@@ -3102,28 +3102,105 @@ def plan_institutional_title_repairs(
                             )
                         else:
                             hit, candidate, source = False, None, ""
-                        if not hit:
-                            if not pdftotext_resolved:
-                                pdftotext_bin = shutil.which("pdftotext")
-                                pdftotext_resolved = True
-                            if allow_pdf_metadata and not pdfinfo_resolved:
-                                pdfinfo_bin = shutil.which("pdfinfo")
-                                pdfinfo_resolved = True
-                            candidate, source = extract_title_candidate_from_pdf(
-                                local_path,
-                                rejected_titles=rejected_titles,
-                                allow_pdf_metadata=allow_pdf_metadata,
-                                source_url=source_url,
-                                pdftotext_bin=pdftotext_bin,
-                                pdfinfo_bin=pdfinfo_bin,
-                                pdf_title_cache=pdf_title_cache,
-                            )
-                    else:
-                        candidate, source = extract_title_candidate_from_pdf(
+                        if hit:
+                            if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
+                                if not pdf_candidates:
+                                    chosen_title = candidate
+                                    chosen_source = source
+                                    chosen_att_key = att_key
+                                else:
+                                    pdf_candidates.append(("hit", att_key, candidate, source))
+                                break
+                            continue
+                    job_idx = len(uncached_jobs)
+                    uncached_jobs.append(
+                        (
                             local_path,
-                            rejected_titles=rejected_titles,
-                            allow_pdf_metadata=allow_pdf_metadata,
+                            rejected_titles,
+                            allow_pdf_metadata,
+                            source_url,
+                            use_default_extractor,
                         )
+                    )
+                    pdf_candidates.append(("job", att_key, job_idx))
+
+        parent_entries.append(
+            {
+                "parent_key": parent_key,
+                "parent_item": parent_item,
+                "parent_attachments": parent_attachments,
+                "bad_reason": bad_reason,
+                "old_title": old_title,
+                "source_url": source_url,
+                "chosen_title": chosen_title,
+                "chosen_source": chosen_source,
+                "chosen_att_key": chosen_att_key,
+                "pdf_candidates": pdf_candidates,
+            }
+        )
+
+    # Phase 2: extract uncached PDFs concurrently with isolated per-call caches.
+    job_results: list[tuple[str | None, str, dict[str, dict] | None]] = []
+    if uncached_jobs:
+        pdftotext_bin: str | None = None
+        pdfinfo_bin: str | None = None
+        if use_default_extractor:
+            pdftotext_bin = shutil.which("pdftotext")
+            if any(job[2] for job in uncached_jobs):
+                pdfinfo_bin = shutil.which("pdfinfo")
+
+        def _extract_title_job(
+            job: tuple[str, list[str], bool, str, bool],
+        ) -> tuple[str | None, str, dict[str, dict] | None]:
+            local_path, rejected_titles, allow_pdf_metadata, source_url, is_default = job
+            if is_default:
+                local_cache: dict[str, dict] | None = {} if pdf_title_cache is not None else None
+                candidate, source = extract_title_candidate_from_pdf(
+                    local_path,
+                    rejected_titles=rejected_titles,
+                    allow_pdf_metadata=allow_pdf_metadata,
+                    source_url=source_url,
+                    pdftotext_bin=pdftotext_bin,
+                    pdfinfo_bin=pdfinfo_bin,
+                    pdf_title_cache=local_cache,
+                )
+                return candidate, source, local_cache
+            candidate, source = extract_title_candidate_from_pdf(
+                local_path,
+                rejected_titles=rejected_titles,
+                allow_pdf_metadata=allow_pdf_metadata,
+            )
+            return candidate, source, None
+
+        with ThreadPoolExecutor(max_workers=OCR_SCAN_WORKERS) as executor:
+            job_results = list(executor.map(_extract_title_job, uncached_jobs))
+
+    # Phase 3: merge caches on the main thread and assemble repairs in deterministic parent order.
+    repairs: list[dict] = []
+    for entry in parent_entries:
+        parent_key = entry["parent_key"]
+        parent_item = entry["parent_item"]
+        parent_attachments = entry["parent_attachments"]
+        bad_reason = entry["bad_reason"]
+        old_title = entry["old_title"]
+        source_url = entry["source_url"]
+        chosen_title = entry["chosen_title"]
+        chosen_source = entry["chosen_source"]
+        chosen_att_key = entry["chosen_att_key"]
+
+        if bad_reason != "pdf_title_prefix":
+            if not chosen_title:
+                for cand in entry["pdf_candidates"]:
+                    if cand[0] == "hit":
+                        _, att_key, candidate, source = cand
+                        chosen_title = candidate
+                        chosen_source = source
+                        chosen_att_key = att_key
+                        break
+                    _, att_key, job_idx = cand
+                    candidate, source, local_cache = job_results[job_idx]
+                    if pdf_title_cache is not None and local_cache:
+                        pdf_title_cache.update(local_cache)
                     if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
                         chosen_title = candidate
                         chosen_source = source
@@ -4204,12 +4281,10 @@ def plan_catalog_card_enrichments(
         if parent_key and attachment_is_pdf(item):
             attachments_by_parent.setdefault(parent_key, []).append(item)
 
-    pdftotext_resolved = False
-    pdftotext_bin: str | None = None
-    pdfinfo_resolved = False
-    pdfinfo_bin: str | None = None
+    # Phase 1: collect eligible fallback parents, serve cache hits, and queue uncached PDF jobs.
+    parent_entries: list[dict] = []
+    uncached_jobs: list[str] = []
 
-    plans: list[dict] = []
     for parent_key, parent_item in parent_items_by_key.items():
         if parent_key in dismissed_set or not is_fallback_unenriched_parent(parent_item):
             continue
@@ -4217,6 +4292,7 @@ def plan_catalog_card_enrichments(
         if not parent_attachments:
             continue
         old_title = str(parent_item.get("data", parent_item).get("title") or "").strip()
+        candidates: list[tuple] = []
         for att in parent_attachments:
             att_key = att.get("key") or att.get("data", {}).get("key") or ""
             att_data = att.get("data", {})
@@ -4232,19 +4308,55 @@ def plan_catalog_card_enrichments(
                 hit, (meta, source) = _get_cached_catalog_card(local_path, catalog_cache)
             else:
                 hit, meta, source = False, None, ""
-            if not hit:
-                if not pdftotext_resolved:
-                    pdftotext_bin = shutil.which("pdftotext")
-                    pdftotext_resolved = True
-                if not pdfinfo_resolved:
-                    pdfinfo_bin = shutil.which("pdfinfo")
-                    pdfinfo_resolved = True
-                meta, source = extract_catalog_card_metadata_from_pdf(
-                    local_path,
-                    pdftotext_bin=pdftotext_bin,
-                    pdfinfo_bin=pdfinfo_bin,
-                    catalog_cache=catalog_cache,
-                )
+            if hit:
+                if meta:
+                    candidates.append(("hit", att_key, meta, source))
+                    break
+                continue
+            job_idx = len(uncached_jobs)
+            uncached_jobs.append(local_path)
+            candidates.append(("job", att_key, job_idx))
+        if candidates:
+            parent_entries.append(
+                {
+                    "parent_key": parent_key,
+                    "old_title": old_title,
+                    "candidates": candidates,
+                }
+            )
+
+    # Phase 2: extract uncached PDFs concurrently with isolated per-call caches.
+    job_results: list[tuple[dict | None, str, dict[str, dict] | None]] = []
+    if uncached_jobs:
+        pdftotext_bin = shutil.which("pdftotext")
+        pdfinfo_bin = shutil.which("pdfinfo")
+
+        def _extract_catalog_job(local_path: str) -> tuple[dict | None, str, dict[str, dict] | None]:
+            local_cache: dict[str, dict] | None = {} if catalog_cache is not None else None
+            meta, source = extract_catalog_card_metadata_from_pdf(
+                local_path,
+                pdftotext_bin=pdftotext_bin,
+                pdfinfo_bin=pdfinfo_bin,
+                catalog_cache=local_cache,
+            )
+            return meta, source, local_cache
+
+        with ThreadPoolExecutor(max_workers=OCR_SCAN_WORKERS) as executor:
+            job_results = list(executor.map(_extract_catalog_job, uncached_jobs))
+
+    # Phase 3: merge caches on the main thread and assemble plans in deterministic parent order.
+    plans: list[dict] = []
+    for entry in parent_entries:
+        parent_key = entry["parent_key"]
+        old_title = entry["old_title"]
+        for cand in entry["candidates"]:
+            if cand[0] == "hit":
+                _, att_key, meta, source = cand
+            else:
+                _, att_key, job_idx = cand
+                meta, source, local_cache = job_results[job_idx]
+                if catalog_cache is not None and local_cache:
+                    catalog_cache.update(local_cache)
             if meta:
                 plans.append(
                     {
