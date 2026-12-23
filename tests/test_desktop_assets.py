@@ -249,6 +249,108 @@ class DesktopRecognizerAssetsTests(unittest.TestCase):
             "/opt/zotero/zotero",
         )
 
+    def test_resolve_zotero_desktop_binary_strips_whitespace_and_expands_tilde(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir(parents=True)
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}, clear=False):
+                resolved = zsync.resolve_zotero_desktop_binary(
+                    configured_binary="  ~/.local/bin/zotero  ",
+                    path_binary="/usr/bin/zotero",
+                )
+            self.assertEqual(resolved, str(fake_home / ".local" / "bin" / "zotero"))
+
+            resolved_with_home = zsync.resolve_zotero_desktop_binary(
+                configured_binary="  ~/apps/zotero  ",
+                path_binary=None,
+                home_dir=fake_home,
+            )
+            self.assertEqual(resolved_with_home, str(fake_home / "apps" / "zotero"))
+
+    def test_resolve_zotero_desktop_binary_ignores_blank_configured_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            local_binary = home / ".local" / "bin" / "zotero"
+            local_binary.parent.mkdir(parents=True)
+            local_binary.touch()
+
+            self.assertEqual(
+                zsync.resolve_zotero_desktop_binary(
+                    configured_binary="   ",
+                    path_binary="/usr/bin/zotero",
+                    home_dir=home,
+                ),
+                "/usr/bin/zotero",
+            )
+            self.assertEqual(
+                zsync.resolve_zotero_desktop_binary(
+                    configured_binary="  \t ",
+                    path_binary=None,
+                    home_dir=home,
+                ),
+                str(local_binary),
+            )
+
+    def test_load_config_refreshes_zotero_desktop_binary_from_zotero_sync_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir(parents=True)
+            config_env = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            config_env.parent.mkdir(parents=True)
+            config_env.write_text(
+                "ZOTERO_LIBRARY_ID=123456\n"
+                "ZOTERO_API_KEY=test-key\n"
+                f'ZOTERO_SYNC_TARGET_FOLDER="{tmp}"\n'
+                "ZOTERO_DESKTOP_BINARY=~/.local/bin/zotero-custom\n",
+                encoding="utf-8",
+            )
+
+            orig_state = (
+                zsync.LIBRARY_ID,
+                zsync.LIBRARY_TYPE,
+                zsync.API_KEY,
+                zsync.TARGET_FOLDER_RAW,
+                zsync.TARGET_FOLDER,
+                zsync.LOCAL_COPY_DIR,
+                zsync.ZOTERO_PROFILE_ROOT,
+                zsync.ZOTERO_MOUNT_UNIT,
+                zsync.ZOTERO_DESKTOP_BINARY,
+                zsync._config_loaded,
+            )
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith(("ZOTERO_", "ZSW_"))
+            }
+            clean_env["HOME"] = str(fake_home)
+            try:
+                zsync._config_loaded = False
+                zsync.ZOTERO_DESKTOP_BINARY = ""
+                with (
+                    mock.patch.dict(os.environ, clean_env, clear=True),
+                    mock.patch.object(zsync, "CONFIG_ENV_FILE", config_env),
+                    mock.patch.object(zsync, "PROJECT_ENV_FILE", Path(tmp) / "missing.env"),
+                    mock.patch.object(zsync.shutil, "which", return_value=None),
+                ):
+                    zsync.load_config()
+                    self.assertEqual(
+                        zsync.ZOTERO_DESKTOP_BINARY,
+                        str(fake_home / ".local" / "bin" / "zotero-custom"),
+                    )
+            finally:
+                (
+                    zsync.LIBRARY_ID,
+                    zsync.LIBRARY_TYPE,
+                    zsync.API_KEY,
+                    zsync.TARGET_FOLDER_RAW,
+                    zsync.TARGET_FOLDER,
+                    zsync.LOCAL_COPY_DIR,
+                    zsync.ZOTERO_PROFILE_ROOT,
+                    zsync.ZOTERO_MOUNT_UNIT,
+                    zsync.ZOTERO_DESKTOP_BINARY,
+                    zsync._config_loaded,
+                ) = orig_state
+
     def test_profile_root_is_available_to_plugin_installer(self):
         self.assertEqual(
             zsync.ZOTERO_PROFILE_ROOT,
