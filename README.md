@@ -1,8 +1,27 @@
 # zotero_sync_webdav
 
-Python automation for Linux that keeps three systems in sync: your **Zotero** library (via the Zotero API and local Zotero Desktop storage), your **Google Drive** PDF folder (mounted via `rclone`), and your **Obsidian** vault (pointing to the same folder).
+![English](https://img.shields.io/badge/lang-English-blue.svg)
+[![Português (Brasil)](https://img.shields.io/badge/lang-Portugu%C3%AAs%20(Brasil)-green.svg)](README.pt-BR.md)
+[![CI](https://img.shields.io/github/actions/workflow/status/luascfl/zotero_sync_webdav/tests.yml?branch=main&label=CI)](https://github.com/luascfl/zotero_sync_webdav/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-> **GitHub repository description:** `Python automation for Linux that syncs Zotero libraries, Google Drive PDFs (via rclone), and an Obsidian vault.`
+Python automation for Linux that keeps three systems in sync: your **Zotero** library (via the Zotero API and local Zotero Desktop storage), your **Google Drive** PDF folder (mounted via `rclone` or another sync folder), and your **Obsidian** vault (pointing to the same folder).
+
+## Table of Contents
+
+- [Architecture](#architecture)
+- [Prerequisites](#prerequisites)
+- [Installation](#installation)
+- [Quick Start with Interactive `bootstrap`](#quick-start-with-interactive-bootstrap)
+- [Zotero Desktop Plugin (`zotero-sync-recognizer.xpi`)](#zotero-desktop-plugin-zotero-sync-recognizerxpi)
+- [Common Usage Examples](#common-usage-examples)
+- [Reference Documentation](#reference-documentation)
+- [Logging and Troubleshooting](#logging-and-troubleshooting)
+- [Testing and Verification](#testing-and-verification)
+- [How to Contribute](#how-to-contribute)
+- [License](#license)
+
+---
 
 ## Architecture
 
@@ -25,49 +44,30 @@ flowchart LR
 | Channel | Used by | Role |
 |---|---|---|
 | WebDAV (e.g. Koofr `/dav/Koofr/zotero`) | Zotero Desktop natively | Delivers complete PDFs to Zotero without FUSE streaming for fast opening. |
-| Google Drive (`zoterodb`) | `zotero_sync_webdav.py` and Obsidian | Collection-mirrored PDF folder hierarchy, Markdown notes, and backup. |
+| Google Drive / Sync Folder (`zoterodb`) | `zotero_sync_webdav.py` and Obsidian | Collection-mirrored PDF folder hierarchy, Markdown notes, and backup. |
 
-Zotero does not read Google Drive directly. `zotero_sync_webdav.py` bridges both sides through the `rclone` mount (`~/Google Drive`), the Zotero Web API, local `~/Zotero/storage/`, and the local Zotero Desktop recognizer plugin.
-
-### What each component stores
-
-- **`~/Zotero/storage/`**: Zotero Desktop's local attachment copies (one folder per attachment key), used for fast reading and SHA-256 content comparison.
-- **WebDAV (Koofr)**: Zotero's native archive format (`KEY.zip` + `KEY.prop`).
-- **`zoterodb` (Unified Obsidian Vault)**: PDFs organized in folders mirroring Zotero collections alongside your Obsidian `.md` notes. The synchronizer only manages `.pdf` files and ignores Markdown files and `.obsidian/`.
-
-### Bidirectional folder and collection sync
-
-Collection identity is tracked by Zotero collection key in `.zotero_folders.json` at the vault root:
-
-| Change since last clean run | Sync behavior |
-|---|---|
-| Collection renamed or moved in Zotero | Renames the corresponding Drive folder in place and reuses hash cache |
-| Folder renamed in Google Drive or Obsidian | Renames the Zotero collection in place, keeping items and subcollections |
-| Collection deleted in Zotero | Removes the folder only if empty (never deletes PDFs) |
-| Folder deleted in Google Drive | Deletes the Zotero collection only if empty and without subcollections |
-
-Safeguards: if none of the ledger folders exist, the mount is treated as unmounted and no structural changes run; ledgers older than 14 days (`ZOTERO_FOLDER_LEDGER_MAX_AGE_DAYS`) are refreshed rather than acted upon; at most 10 collections are deleted per run; every action is logged in `~/.cache/zotero_sync_webdav/duplicate_actions.jsonl`. Set `ZOTERO_FOLDER_SYNC_DRY_RUN=1` to log the folder sync plan without applying changes.
-
-### Data safety
-
-Duplicates and removed PDFs are never permanently deleted immediately. Removed files move to a local hash-verified quarantine (`~/.cache/zotero_sync_webdav/quarantine`, retained for 30 days), and removed Zotero items go to Zotero's built-in trash.
+- **Bidirectional folder and collection sync**: Collection identity is tracked by Zotero collection key in `.zotero_folders.json` at the vault root. Renames/moves propagate in both directions; empty folders or empty collections are cleaned up with safeguards (mount check, 14-day ledger age cap, max 10 deletions per run, and `ZOTERO_FOLDER_SYNC_DRY_RUN=1` preview).
+- **Data safety**: Duplicates and removed PDFs move to a hash-verified local quarantine (`~/.cache/zotero_sync_webdav/quarantine`, retained for 30 days), and removed Zotero items move to Zotero's built-in trash. The synchronizer only manages `.pdf` files and ignores `.md` notes and `.obsidian/`.
 
 ---
 
 ## Prerequisites
 
-- **OS**: Linux with `systemd --user`
+- **OS**: Linux with `systemd --user` (interactive `bootstrap` also supports macOS and Windows path defaults)
 - **Python**: Python **3.12** (tested in CI on Python 3.12)
-- **System tools**:
-  - `rclone` — mounts Google Drive via FUSE
+- **Required system tools**:
   - `pdftotext` (`poppler-utils`) — extracts PDF text previews for title inspection and repair
   - **Zotero Desktop** — required for local PDF import and automatic metadata recognition
+- **Optional system tools**:
+  - `rclone` — optional helper if you mount Google Drive or WebDAV via FUSE
 
 On Debian/Ubuntu:
 
 ```bash
 sudo apt update
-sudo apt install python3 python3-pip rclone poppler-utils
+sudo apt install python3 python3-pip poppler-utils
+# Optional, if mounting Google Drive via rclone:
+sudo apt install rclone
 ```
 
 Install Zotero Desktop from <https://www.zotero.org/download/> and ensure `zotero` is available on your `PATH` (for example, symlink it to `~/.local/bin/zotero` or set `ZOTERO_DESKTOP_BINARY`).
@@ -90,13 +90,7 @@ Install Zotero Desktop from <https://www.zotero.org/download/> and ensure `zoter
    python3 -m pip install -r requirements-dev.txt
    ```
 
-2. Configure your `rclone` Google Drive remote if you have not already:
-
-   ```bash
-   rclone config
-   ```
-
-   Create a remote named `Google Drive` (or choose your own remote name when prompted by `bootstrap`).
+2. *(Optional)* If you use `rclone` to mount Google Drive, configure your remote with `rclone config`.
 
 ---
 
@@ -106,22 +100,22 @@ Run the interactive setup wizard:
 
 ```bash
 python3 zotero_sync_webdav.py bootstrap
+# Re-run later to update settings while preserving unchanged fields:
+python3 zotero_sync_webdav.py bootstrap --reconfigure
 ```
 
 `bootstrap` walks through setup safely and idempotently:
 
-1. **System dependencies**: checks `python3`, `rclone`, `pdftotext`, and `zotero`.
+1. **System dependencies**: checks required tools (`python3`, `pdftotext`, `zotero`) and reports optional `rclone` availability.
 2. **Python dependencies**: checks `pyzotero`, `python-dotenv`, and `tqdm`.
-3. **Google Drive `rclone` mount**: checks `rclone-google-drive.service`. If the unit file is missing, `bootstrap` offers to generate `~/.config/systemd/user/rclone-google-drive.service` from `templates/rclone-google-drive.service.example` (default remote `Google Drive:`, default mount `%h/Google Drive`) without ever overwriting an existing unit file unless you explicitly confirm.
-4. **Zotero credentials (`.env`)**: checks for an existing config file (`~/.config/zotero_sync_webdav/zotero_sync.env`, `./.env`, or `ZOTERO_ENV_FILE`). If none exists, prompts for `ZOTERO_LIBRARY_ID`, `ZOTERO_API_KEY` (masked), and `ZOTERO_SYNC_TARGET_FOLDER`, validates them against the Zotero API, and writes `~/.config/zotero_sync_webdav/zotero_sync.env` with `0600` permissions.
+3. **Sync target folder & optional mount unit**: if `ZOTERO_MOUNT_UNIT` is configured on a `systemd --user` host, checks whether that unit is active; also verifies that `ZOTERO_SYNC_TARGET_FOLDER` is accessible (or defers prompting to step 4 if not yet configured).
+4. **Zotero configuration (`.env`)**: checks for an existing config file (`~/.config/zotero_sync_webdav/zotero_sync.env`, `./.env`, or `ZOTERO_ENV_FILE`). If none exists (or `--reconfigure` is passed), prompts for `ZOTERO_LIBRARY_ID`, `ZOTERO_API_KEY` (masked), and `ZOTERO_SYNC_TARGET_FOLDER`, validates credentials against the Zotero API, and writes `~/.config/zotero_sync_webdav/zotero_sync.env` with `0600` permissions.
 5. **Zotero API verification**: validates connectivity and offers inline credential repair if an existing config fails authentication.
 6. **Systemd autostart & plugin status**: installs `~/.local/bin/run_zotero_sync.sh`, `zotero-sync.service`, `zotero-sync.timer`, and `zotero-sync-watch.service`, and reports the live status of the Zotero Desktop recognizer plugin (`plugin-ping`).
 
-Re-running `bootstrap` on an already configured machine is safe: it skips already valid steps, preserves existing credentials and unit files, and reports only missing items. In non-interactive shells (`stdin` not a TTY), `bootstrap` never hangs on prompts and instead prints exact commands to complete any pending steps.
+Re-running `bootstrap` is safe: it skips already valid steps, preserves existing credentials, and reports only missing items. In non-interactive shells (`stdin` not a TTY), it prints exact commands to finish pending steps instead of blocking on prompts.
 
 ### Manual template-based setup (optional)
-
-If you prefer configuring files manually instead of interactively:
 
 ```bash
 # 1. Create your credentials file (chmod 600)
@@ -130,11 +124,12 @@ cp .env.example ~/.config/zotero_sync_webdav/zotero_sync.env
 chmod 600 ~/.config/zotero_sync_webdav/zotero_sync.env
 # Edit ~/.config/zotero_sync_webdav/zotero_sync.env with your Zotero ID, API key, and target folder
 
-# 2. Install the rclone Google Drive systemd user service
+# 2. (Optional) If mounting Google Drive with rclone + systemd --user, copy and adapt the reference template:
 mkdir -p ~/.config/systemd/user
 cp templates/rclone-google-drive.service.example ~/.config/systemd/user/rclone-google-drive.service
 systemctl --user daemon-reload
 systemctl --user enable --now rclone-google-drive.service
+# Then set ZOTERO_MOUNT_UNIT=rclone-google-drive.service in zotero_sync.env
 
 # 3. Install Zotero Sync autostart units
 python3 zotero_sync_webdav.py setup-autostart
@@ -148,22 +143,17 @@ Never commit real `.env` files or API keys.
 
 Importing new PDFs and triggering Zotero's native metadata recognition uses the bundled Zotero Desktop plugin `zotero-sync-recognizer.xpi`.
 
-### Installing the `.xpi`
-
-1. Open **Zotero Desktop**.
-2. Go to **Tools → Plugins** (or **Tools → Add-ons** in older versions).
-3. Click the gear icon (**⚙**) and select **Install Plugin From File...**.
-4. Choose `zotero-sync-recognizer.xpi` from the repository root and restart Zotero Desktop if prompted.
-
-### Verifying plugin connectivity
-
-With Zotero Desktop running, verify authentication and health:
+1. Open **Zotero Desktop** → **Tools → Plugins** (or **Tools → Add-ons**).
+2. Click the gear icon (**⚙**) → **Install Plugin From File...** and select `zotero-sync-recognizer.xpi` from the repository root.
+3. Restart Zotero Desktop and verify connectivity:
 
 ```bash
 python3 zotero_sync_webdav.py plugin-ping
 ```
 
-A healthy plugin responds with HTTP 200. If you modify files under `zotero_sync_recognizer/`, rebuild the package and its SHA-256 checksum with:
+> **One-time upgrade note:** The plugin ID is `zotero-sync-recognizer@luascfl.github.io`. If you previously installed an older XPI, remove the old **Zotero Sync Recognizer** add-on in Zotero Desktop, reinstall `zotero-sync-recognizer.xpi` (or run `setup-autostart`), and restart Zotero.
+
+If you edit files under `zotero_sync_recognizer/`, rebuild the `.xpi` and verify its checksum:
 
 ```bash
 python3 zotero_sync_webdav.py build-xpi
@@ -172,35 +162,9 @@ sha256sum -c zotero-sync-recognizer.xpi.sha256
 
 ---
 
-## CLI Reference
+## Common Usage Examples
 
 Running `python3 zotero_sync_webdav.py` with no subcommand executes `sync`. Mutating subcommands default to `--dry-run`; pass `--apply` to commit changes.
-
-> **Note:** Several legacy subcommand names are in Portuguese (`diagnostico`, `remove-duplicatas`, `duplicatas-relatorio`, `biblioteca-relatorio`, `explicar`, `eventos`, `reparar-titulos`) and are kept intact for backward compatibility with existing scripts and timers.
-
-| Subcommand | Description | Key flags |
-|---|---|---|
-| `sync` | Run the main Zotero ↔ Google Drive synchronization (default when no subcommand is given) | — |
-| `bootstrap` | Interactive Linux setup wizard: checks dependencies, creates `.env`, installs `rclone` & systemd units, and checks plugin status | — |
-| `setup-autostart` | Generate `~/.local/bin/run_zotero_sync.sh` and install/enable `zotero-sync.service`, `zotero-sync.timer`, and `zotero-sync-watch.service` | `--dry-run` |
-| `watch-zotero` | Resident watcher service that triggers periodic syncs whenever Zotero Desktop is open | — |
-| `plugin-ping` | Check health and token authentication of the Zotero Desktop recognizer plugin (`/zoteroSyncRecognize/ping`) | — |
-| `build-xpi` | Rebuild `zotero-sync-recognizer.xpi` and `zotero-sync-recognizer.xpi.sha256` from `zotero_sync_recognizer/` | — |
-| `diagnostico` | Run read-only diagnostics for duplicate files, missing attachments, and library discrepancies | — |
-| `duplicatas-relatorio` | Read-only report of content-duplicate PDFs and bibliographic duplicate items | — |
-| `remove-duplicatas` | Detect and move duplicate attachments to Zotero trash and clean up empty folders | `--dry-run` (default), `--apply` (deprecated alias `--executar`) |
-| `biblioteca-relatorio` | Read-only, API-only library health report (outputs only counts and item keys, never titles) | — |
-| `recover-orphans` | Materialize orphaned Zotero PDFs that are missing from the mounted Google Drive folder | `--dry-run` (default), `--apply` |
-| `reparar-titulos` | Detect and repair item titles scraped from institutional headers or colophons | `--dry-run` (default), `--apply` |
-| `explicar` | Explain a structured error code (`ZSW-AREA-NNN`), or list the full error catalog when called with no argument | `[codigo]` |
-| `eventos` | Query structured JSONL event logs by error code, run ID, and lookback window | `--codigo`, `--run` (or `ultimo`), `--dias`, `--limite` |
-| `obsidian-verify` | Inspect and validate the local Obsidian configuration | `--kind {auto,snap,deb,windows}`, `--app-dir`, `--strict` |
-| `obsidian-export` | Export Obsidian app and vault `.obsidian` settings to a portable bundle | `--source`, `--app-dir`, `--out` (required), `--force`, `--dry-run`, `--apply` |
-| `obsidian-apply` | Apply an exported Obsidian configuration bundle to this machine | `--target`, `--app-dir`, `--bundle` (required), `--map OLD=NEW`, `--create-missing-vaults`, `--dry-run`, `--apply` |
-| `obsidian-mirror` | Mirror Zotero collections as folders in the unified Obsidian vault | `--dry-run` (default), `--apply` |
-| `obsidian-setup` | Apply an Obsidian bundle and mirror Zotero collections in one command | `--target`, `--app-dir`, `--bundle` (required), `--map`, `--create-missing-vaults`, `--skip-mirror`, `--dry-run`, `--apply` |
-
-### Common usage examples
 
 ```bash
 python3 zotero_sync_webdav.py                             # main sync
@@ -217,126 +181,34 @@ ZOTERO_FOLDER_SYNC_DRY_RUN=1 python3 zotero_sync_webdav.py sync
 
 ---
 
-### Onboarding and Path Overrides (English)
+## Reference Documentation
 
-Run interactive onboarding on any Linux, macOS, or Windows host:
+For complete tables and operational details, see **[`docs/REFERENCE.md`](docs/REFERENCE.md)**:
 
-```bash
-python3 zotero_sync_webdav.py bootstrap
-python3 zotero_sync_webdav.py bootstrap --reconfigure  # update settings while keeping unchanged fields
-```
-
-Supported optional environment variables in `~/.config/zotero_sync_webdav/zotero_sync.env` (or the shell environment):
-
-- `ZOTERO_MOUNT_UNIT`: Optional Linux `systemd --user` mount unit (e.g. `my-drive.service`). Leave empty for local folders, Dropbox, Syncthing, Nextcloud, or manually mounted drives. When unset, `zotero-sync.service` only depends on `network-online.target`.
-- `ZOTERO_STORAGE_DIR`: Overrides the local Zotero attachment storage directory (defaults to `~/Zotero/storage`).
-- `ZOTERO_PROFILE_ROOT`: Overrides the Zotero Desktop profile root (defaults automatically to `~/.zotero/zotero` on Linux, `~/Library/Application Support/Zotero` on macOS, and `%APPDATA%\Zotero\Zotero` on Windows).
-
-### One-Time Upgrade Note: Zotero Desktop Plugin ID
-
-The bundled Zotero Desktop recognizer plugin now uses the project-owned ID `zotero-sync-recognizer@luascfl.github.io` instead of the legacy placeholder ID. If you previously installed an earlier version of the XPI in your Zotero Desktop profile:
-
-1. Open Zotero Desktop -> **Tools** -> **Add-ons** and remove the old **Zotero Sync Recognizer** add-on (or remove the old `zotero-sync-recognizer*.xpi` file from your Zotero profile's `extensions/` directory).
-2. Run `python3 zotero_sync_webdav.py setup-autostart` (or install `zotero-sync-recognizer.xpi` from this repository).
-3. Restart Zotero Desktop so the new `zotero-sync-recognizer@luascfl.github.io` extension loads cleanly.
+- Full 19-subcommand CLI reference table and flags
+- All runtime `ZOTERO_*` environment variables and `.env` precedence order
+- Structured error code severities (`ZSW-AREA-NNN`) and JSONL event queries
+- Read-only weekly Library Health GitHub Action setup (`.github/workflows/library-health.yml`)
 
 ---
 
-## Environment Variables
+## Logging and Troubleshooting
 
-Configuration is loaded in the following precedence order:
-
-1. Explicit file specified by `ZOTERO_ENV_FILE` (if set)
-2. `~/.config/zotero_sync_webdav/zotero_sync.env`
-3. `./.env` in the repository root (fallback for unset keys only)
-
-See `.env.example` for a ready-to-copy template containing all 27 runtime variables:
-
-| Variable | Default | Description |
-|---|---|---|
-| `ZOTERO_LIBRARY_ID` | *(required)* | Numeric Zotero user or group library ID |
-| `ZOTERO_LIBRARY_TYPE` | `user` | Library type: `user` or `group` |
-| `ZOTERO_API_KEY` | *(required)* | Zotero API key with read/write permissions |
-| `ZOTERO_SYNC_TARGET_FOLDER` | *(required for sync)* | Path to the mounted Google Drive sync folder / unified Obsidian vault (e.g. `~/Google Drive/zoterodb`) |
-| `ZOTERO_SYNC_RCLONE_REMOTE` | auto-detected from `/proc/mounts` | Optional explicit `rclone` remote path (e.g. `Google Drive:zoterodb`) for managing the Drive-only `OCR` shortcuts folder |
-| `ZOTERO_ENV_FILE` | *(unset)* | Explicit path to an `.env` file, overriding default config lookup |
-| `ZOTERO_DESKTOP_BINARY` | auto-detected (`PATH` or `~/.local/bin/zotero`) | Path to the Zotero Desktop executable |
-| `ZOTERO_DESKTOP_CONNECTOR_URL` | `http://127.0.0.1:23119` | Base URL for Zotero Desktop's local HTTP connector |
-| `ZOTERO_DESKTOP_RECOGNITION_ENABLED` | `true` (`1`) | Enable/disable automatic PDF metadata recognition via the desktop plugin |
-| `ZOTERO_DESKTOP_RECOGNIZER_PLUGIN_DIR` | auto-detected | Directory containing unpacked `zotero_sync_recognizer` assets |
-| `ZOTERO_DESKTOP_START_TIMEOUT_SECONDS` | `45` | Seconds to wait for Zotero Desktop to start in headless mode |
-| `ZOTERO_DESKTOP_RECOGNIZE_TIMEOUT_SECONDS` | `900` | Timeout (seconds) for a desktop PDF recognition batch request |
-| `ZOTERO_FOLDER_SYNC_DRY_RUN` | `0` | Set to `1` to log folder/collection sync plans without applying changes |
-| `ZOTERO_FOLDER_LEDGER_MAX_AGE_DAYS` | `14` | Max age (days) of `.zotero_folders.json` before refreshing instead of applying diffs |
-| `ZOTERO_SNAPSHOT_FULL_REFRESH_DAYS` | `7` | Days between full refreshes of the local Zotero library snapshot cache |
-| `ZOTERO_HASH_TIMEOUT_SECONDS` | `30` | Base timeout (seconds) for hashing a PDF on the mounted drive |
-| `ZOTERO_HASH_TIMEOUT_MAX_SECONDS` | `300` | Upper bound (seconds) for size-scaled PDF hash timeouts |
-| `ZOTERO_HASH_QUARANTINE_TTL_HOURS` | `6` | Hours to quarantine a file path after repeated hash timeouts |
-| `ZOTERO_CONTENT_PROBE_TIMEOUT_SECONDS` | `60` | Timeout (seconds) for the initial FUSE mount content probe |
-| `ZOTERO_UPLOAD_TIMEOUT_SECONDS` | `900` | Native Pyzotero upload timeout (seconds); `0` disables the timeout |
-| `ZOTERO_MATERIALIZE_DOWNLOAD_WORKERS` | `4` (clamped `1`–`8`) | Parallel download workers when materializing missing PDFs to the drive |
-| `ZOTERO_WEB_CACHE_GROUP_ID` | *(empty / disabled)* | Optional Zotero group ID used as a rolling web-readable PDF cache |
-| `ZOTERO_WEB_CACHE_BUDGET_MIB` | `270` | Storage budget in MiB for the optional web cache group |
-| `ZOTERO_WEB_CACHE_UPLOAD_WORKERS` | `4` (clamped `1`–`8`) | Parallel upload workers for the optional web cache group |
-| `ZOTERO_OPEN_WATCH_POLL_SECONDS` | `5` | Poll interval (seconds) for `watch-zotero` to detect Zotero Desktop opening |
-| `ZOTERO_SYNC_INTERVAL_SECONDS` | `300` | Interval (seconds) between sync runs while Zotero Desktop stays open |
-| `ZOTERO_LOG_RETENTION_DAYS` | `14` | Days to keep archived daily log and event files |
-| `ZOTERO_HTTP_DEBUG` | `0` | Set to `1` to enable verbose `httpx`/`httpcore`/`hpack` debug logging |
-
----
-
-## Logging, Error Codes, and Troubleshooting
-
-Significant failures and pending items are assigned stable codes in the format `ZSW-AREA-NNN`:
-
-| Severity | Meaning | Counts as error |
-|---|---|---|
-| `error` | Failure that marks the run unsuccessful | Yes (affects exit code) |
-| `pending` | Action deferred and retried on the next run | No (shown as pending) |
-| `warning` | Expected or informational condition | No |
-
-Daily human-readable logs live in `~/.cache/zotero_sync_webdav/logs/zotero_sync_today.log` (tagged with an 8-character `run_id`), alongside structured JSONL logs (`events-YYYY-MM-DD.jsonl`).
-
-Inspect codes and recent events with:
+Daily logs live in `~/.cache/zotero_sync_webdav/logs/zotero_sync_today.log` alongside structured JSONL event logs (`events-YYYY-MM-DD.jsonl`). Inspect error codes (`ZSW-AREA-NNN`) and recent runs with:
 
 ```bash
 python3 zotero_sync_webdav.py explicar                     # list full error catalog
 python3 zotero_sync_webdav.py explicar ZSW-HASH-001        # probable cause & remediation
 python3 zotero_sync_webdav.py eventos --run ultimo         # all events from latest run
-python3 zotero_sync_webdav.py eventos --codigo ZSW-HASH-001 --dias 7
 ```
 
-### Common issues
-
-- **Google Drive mount not available (`ZSW-SYS-002` / `ExecStartPre` failure)**:
-  Check the systemd service and restart the mount:
-  ```bash
-  systemctl --user status rclone-google-drive.service
-  systemctl --user restart rclone-google-drive.service
-  ```
-- **Plugin ping fails (HTTP 401 or connection refused)**:
-  Ensure Zotero Desktop is running with `zotero-sync-recognizer.xpi` installed and enabled, then restart Zotero so it reads `~/.config/zotero_sync_webdav/plugin_auth_token`, and re-run `python3 zotero_sync_webdav.py plugin-ping`.
-- **Missing Python dependencies (`pyzotero`, `python-dotenv`, `tqdm`)**:
-  Install pinned dependencies with `python3 -m pip install -r requirements.txt`.
-- **Missing `pdftotext`**:
-  Install `poppler-utils` (`sudo apt install poppler-utils`).
+- **Target folder or mount unavailable (`ZSW-SYS-002`)**: Verify `ZOTERO_SYNC_TARGET_FOLDER` is mounted and accessible; if using an optional systemd mount unit (`ZOTERO_MOUNT_UNIT`), inspect it with `systemctl --user status <unit>`.
+- **Plugin ping fails (HTTP 401 or connection refused)**: Ensure Zotero Desktop is running with `zotero-sync-recognizer.xpi` enabled, restart Zotero so it reads `~/.config/zotero_sync_webdav/plugin_auth_token`, and re-run `plugin-ping`.
+- **Missing Python dependencies or `pdftotext`**: Run `python3 -m pip install -r requirements.txt` and `sudo apt install poppler-utils`.
 
 ---
 
-## Read-Only Library Health GitHub Action
-
-`.github/workflows/library-health.yml` runs every Monday and on manual dispatch (**Actions → Run workflow**). It executes `python3 zotero_sync_webdav.py biblioteca-relatorio` using the Zotero API in **read-only mode** (no Drive access, no mutations, and only counts/keys—never titles or filenames).
-
-To enable it, add two repository secrets under **Settings → Secrets and variables → Actions**:
-
-- `ZOTERO_LIBRARY_ID`: your numeric Zotero user library ID
-- `ZOTERO_API_KEY`: a **read-only** API key created specifically for this workflow at `zotero.org/settings/keys`
-
-If secrets are not configured, the workflow logs a notice and exits cleanly.
-
----
-
-## Testing & Verification
+## Testing and Verification
 
 Run the full offline verification suite (the same entrypoint executed by `.github/workflows/tests.yml` and `.githooks/pre-commit`):
 
@@ -344,21 +216,21 @@ Run the full offline verification suite (the same entrypoint executed by `.githu
 ./scripts/verify.sh
 ```
 
-`scripts/verify.sh` runs:
-1. `ruff check --select E4,E7,E9,F .`
-2. Shell syntax checks (`bash -n`) on scripts and rendered launchers
-3. `py_compile` syntax checks
-4. `node --check zotero_sync_recognizer/bootstrap.js`
-5. `sha256sum -c zotero-sync-recognizer.xpi.sha256`
-6. `python3 -m unittest discover -s tests` (including documentation drift checks verifying all CLI subcommands and `ZOTERO_*` variables remain documented in `README.md` and `.env.example`)
+`scripts/verify.sh` runs `ruff` linting, shell syntax checks (`bash -n`), `py_compile`, `node --check` on the Zotero plugin bootstrap script, `sha256sum -c zotero-sync-recognizer.xpi.sha256`, and `python3 -m unittest discover -s tests` (isolated via `tests/test_000_isolation.py`, including documentation sync checks).
 
-To run unit tests directly:
+---
 
-```bash
-python3 -m unittest discover -s tests
-```
+## How to Contribute
 
-The suite loads `tests/test_000_isolation.py` first to isolate `HOME`, caches, logs, and notifications from your real environment.
+1. Fork the repository and create a feature branch from `main`.
+2. Install runtime and development dependencies:
+   ```bash
+   python3 -m pip install -r requirements.txt -r requirements-dev.txt
+   git config core.hooksPath .githooks
+   ```
+3. Make your changes and update tests and documentation (`README.md`, `README.pt-BR.md`, `docs/REFERENCE.md`, `.env.example`) as needed. Never commit real `.env` files, API keys, or personal paths.
+4. If you modify `zotero_sync_recognizer/`, rebuild the plugin package with `python3 zotero_sync_webdav.py build-xpi`.
+5. Run `./scripts/verify.sh` and confirm all checks pass before opening a Pull Request.
 
 ---
 
