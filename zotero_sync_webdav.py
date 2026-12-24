@@ -5080,20 +5080,7 @@ def build_drive_ocr_shortcut_plan(
     """Map desired shortcut filename -> POSIX relative path inside target_folder."""
     if not no_ocr_entries or not drive_paths:
         return {}
-    if drive_indexes is not None:
-        (
-            drive_name_index,
-            drive_aggressive_index,
-            drive_path_index,
-            drive_path_aggressive_index,
-        ) = drive_indexes
-    else:
-        (
-            drive_name_index,
-            drive_aggressive_index,
-            drive_path_index,
-            drive_path_aggressive_index,
-        ) = build_drive_name_path_indexes(target_folder, drive_paths)
+    resolved_indexes = _resolve_drive_indexes(target_folder, drive_paths, drive_indexes)
 
     att_by_key = build_item_by_key(attachments)
     ocr_prefix = f"{DRIVE_OCR_SHORTCUT_FOLDER_NAME}/"
@@ -5112,22 +5099,18 @@ def build_drive_ocr_shortcut_plan(
         filename = os.path.basename(get_filename_from_item(att) or entry.get("filename") or "")
         if not filename:
             continue
-        expected_loc = attachment_target_location(
+        resolved = _resolve_attachment_drive_path(
             att,
             filename,
+            target_folder,
             parent_items_by_key,
             collection_by_key,
+            resolved_indexes,
         )
-        expected_rel = expected_loc.get("relative_path") or filename
-        matched_drive_path = (
-            drive_path_index.get(normalize_relative_path_key(expected_rel))
-            or drive_path_aggressive_index.get(normalize_relative_path_aggressive_key(expected_rel))
-            or drive_name_index.get(normalize_filename(filename))
-            or drive_aggressive_index.get(normalize_aggressive(filename))
-        )
-        if not matched_drive_path:
+        if resolved is None:
             continue
-        relpath = relpath_from_root(target_folder, matched_drive_path).replace("\\", "/")
+        _, relpath = resolved
+        relpath = relpath.replace("\\", "/")
         if (
             not relpath
             or relpath in {".", ".."}
@@ -13297,6 +13280,50 @@ def build_drive_name_path_indexes(
     return name_index, aggressive_index, path_index, path_aggressive_index
 
 
+def _resolve_drive_indexes(
+    target_folder: str,
+    drive_paths: list[str],
+    drive_indexes: tuple[dict, dict, dict, dict] | None = None,
+) -> tuple[dict, dict, dict, dict]:
+    """Return precomputed Drive indexes or build them from target_folder and drive_paths."""
+    if drive_indexes is not None:
+        return drive_indexes
+    return build_drive_name_path_indexes(target_folder, drive_paths)
+
+
+def _resolve_attachment_drive_path(
+    att: dict,
+    filename: str,
+    target_folder: str,
+    parent_items_by_key: dict[str, dict],
+    collection_by_key: dict[str, dict],
+    drive_indexes: tuple[dict, dict, dict, dict],
+) -> tuple[str, str] | None:
+    """Resolve an attachment's Drive path and root-relative path via four-tier lookup."""
+    (
+        drive_name_index,
+        drive_aggressive_index,
+        drive_path_index,
+        drive_path_aggressive_index,
+    ) = drive_indexes
+    expected_loc = attachment_target_location(
+        att,
+        filename,
+        parent_items_by_key,
+        collection_by_key,
+    )
+    expected_rel = expected_loc.get("relative_path") or filename
+    matched_drive_path = (
+        drive_path_index.get(normalize_relative_path_key(expected_rel))
+        or drive_path_aggressive_index.get(normalize_relative_path_aggressive_key(expected_rel))
+        or drive_name_index.get(normalize_filename(filename))
+        or drive_aggressive_index.get(normalize_aggressive(filename))
+    )
+    if not matched_drive_path:
+        return None
+    return matched_drive_path, relpath_from_root(target_folder, matched_drive_path)
+
+
 def materialize_zotero_attachments_to_drive(
     zot: zotero.Zotero,
     attachments: list[dict],
@@ -15436,20 +15463,7 @@ def build_synced_pdf_ledger_entries(
     stat_lookup: Callable[[str], os.stat_result | None] | None = None,
 ) -> dict[str, dict]:
     """Build ledger entries for PDF attachments currently confirmed present on Drive."""
-    if drive_indexes is not None:
-        (
-            drive_name_index,
-            drive_aggressive_index,
-            drive_path_index,
-            drive_path_aggressive_index,
-        ) = drive_indexes
-    else:
-        (
-            drive_name_index,
-            drive_aggressive_index,
-            drive_path_index,
-            drive_path_aggressive_index,
-        ) = build_drive_name_path_indexes(target_folder, drive_paths)
+    resolved_indexes = _resolve_drive_indexes(target_folder, drive_paths, drive_indexes)
     entries: dict[str, dict] = {}
     for att in attachments:
         if not attachment_is_pdf(att):
@@ -15464,22 +15478,17 @@ def build_synced_pdf_ledger_entries(
         if not filename:
             continue
         parent_key = str(data.get("parentItem") or "").strip()
-        expected_loc = attachment_target_location(
+        resolved = _resolve_attachment_drive_path(
             att,
             filename,
+            target_folder,
             parent_items_by_key,
             collection_by_key,
+            resolved_indexes,
         )
-        expected_rel = expected_loc.get("relative_path") or filename
-        matched_drive_path = (
-            drive_path_index.get(normalize_relative_path_key(expected_rel))
-            or drive_path_aggressive_index.get(normalize_relative_path_aggressive_key(expected_rel))
-            or drive_name_index.get(normalize_filename(filename))
-            or drive_aggressive_index.get(normalize_aggressive(filename))
-        )
-        if not matched_drive_path:
+        if resolved is None:
             continue
-        relpath = relpath_from_root(target_folder, matched_drive_path)
+        matched_drive_path, relpath = resolved
         drive_stat = stat_lookup(matched_drive_path) if stat_lookup is not None else None
         cached_hash = (
             get_cached_hash(matched_drive_path, HASH_CACHE, stat_result=drive_stat)
