@@ -33,6 +33,7 @@ class BootstrapTests(unittest.TestCase):
         rclone_state: str | None = None,
         systemd_available: bool = True,
         has_rclone: bool = False,
+        has_zotero: bool = True,
         missing_py_modules: set[str] | None = None,
         zotero_key_info_side_effect=None,
         is_tty: bool = True,
@@ -92,7 +93,9 @@ class BootstrapTests(unittest.TestCase):
                 return None
             if cmd == "rclone":
                 return "/usr/bin/rclone" if has_rclone else None
-            if cmd in ("python3", "pdftotext", "zotero"):
+            if cmd == "zotero":
+                return "/usr/bin/zotero" if has_zotero else None
+            if cmd in ("python3", "pdftotext"):
                 return f"/usr/bin/{cmd}"
             return None
 
@@ -1050,6 +1053,142 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(self._last_rc, 0)
             self.assertIn("zotero-sync-recognizer.xpi", output_missing)
             self.assertIn("plugin-ping", output_missing)
+
+    def test_bootstrap_succeeds_with_zotero_desktop_binary_when_zotero_off_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            sync_dir = fake_home / "sync_folder"
+            sync_dir.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            custom_bin = fake_home / "opt" / "zotero" / "zotero"
+            custom_bin.parent.mkdir(parents=True)
+            custom_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            custom_bin.chmod(0o755)
+
+            # Configured via zotero_sync.env using a tilde path
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            zsync.write_zotero_env_file(
+                env_file=env_file,
+                library_id="5551234",
+                api_key="secret-key",
+                target_folder=str(sync_dir),
+            )
+            with env_file.open("a", encoding="utf-8") as fh:
+                fh.write("ZOTERO_DESKTOP_BINARY=~/opt/zotero/zotero\n")
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=AssertionError("input() must not be called"),
+                api_key="secret-key",
+                has_zotero=False,
+                timer_initial="active",
+                watcher_initial="enabled",
+            )
+
+            self.assertEqual(self._last_rc, 0)
+            self.assertIn(f"✔ zotero: {custom_bin}", output)
+            self.assertIn("All configured!", output)
+
+    def test_bootstrap_succeeds_with_local_bin_zotero_when_zotero_off_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            sync_dir = fake_home / "sync_folder"
+            sync_dir.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            local_bin = fake_home / ".local" / "bin" / "zotero"
+            local_bin.parent.mkdir(parents=True)
+            local_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            local_bin.chmod(0o755)
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=["5551234", str(sync_dir), ""],
+                api_key="secret-key",
+                has_zotero=False,
+            )
+
+            self.assertEqual(self._last_rc, 0)
+            self.assertIn(f"✔ zotero: {local_bin}", output)
+            self.assertIn("All configured!", output)
+
+    def test_bootstrap_blank_zotero_desktop_binary_falls_back_to_local_bin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            sync_dir = fake_home / "sync_folder"
+            sync_dir.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            local_bin = fake_home / ".local" / "bin" / "zotero"
+            local_bin.parent.mkdir(parents=True)
+            local_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            local_bin.chmod(0o755)
+
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            zsync.write_zotero_env_file(
+                env_file=env_file,
+                library_id="5551234",
+                api_key="secret-key",
+                target_folder=str(sync_dir),
+            )
+            with env_file.open("a", encoding="utf-8") as fh:
+                fh.write("ZOTERO_DESKTOP_BINARY=   \n")
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=AssertionError("input() must not be called"),
+                api_key="secret-key",
+                has_zotero=False,
+                timer_initial="active",
+                watcher_initial="enabled",
+            )
+
+            self.assertEqual(self._last_rc, 0)
+            self.assertIn(f"✔ zotero: {local_bin}", output)
+            self.assertIn("All configured!", output)
+
+    def test_bootstrap_fails_on_invalid_zotero_desktop_binary_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            sync_dir = fake_home / "sync_folder"
+            sync_dir.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            missing_path = fake_home / "does_not_exist" / "zotero"
+            dir_path = fake_home / "zotero_dir"
+            dir_path.mkdir(parents=True)
+            non_exec_file = fake_home / "zotero_non_exec"
+            non_exec_file.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            non_exec_file.chmod(0o644)
+
+            cases = [
+                ("missing", str(missing_path), "NOT FOUND"),
+                ("directory", str(dir_path), "is a directory"),
+                ("non-executable", str(non_exec_file), "NOT EXECUTABLE"),
+            ]
+            for label, bad_path, expected_msg in cases:
+                with self.subTest(case=label):
+                    output = self._run_bootstrap_isolated(
+                        fake_home=fake_home,
+                        fake_cwd=fake_cwd,
+                        inputs=["5551234", str(sync_dir), ""],
+                        api_key="secret-key",
+                        has_zotero=False,
+                        env_overrides={"ZOTERO_DESKTOP_BINARY": bad_path},
+                    )
+                    self.assertEqual(self._last_rc, 1)
+                    self.assertIn(bad_path, output)
+                    self.assertIn(expected_msg, output)
+                    self.assertIn("There are pending items above", output)
+                    self.assertNotIn("All configured!", output)
 
 
 if __name__ == "__main__":

@@ -328,7 +328,7 @@ def resolve_zotero_profile_root(
 
 def load_config() -> None:
     global LIBRARY_ID, LIBRARY_TYPE, API_KEY, TARGET_FOLDER_RAW, TARGET_FOLDER
-    global LOCAL_COPY_DIR, ZOTERO_PROFILE_ROOT, ZOTERO_MOUNT_UNIT
+    global LOCAL_COPY_DIR, ZOTERO_PROFILE_ROOT, ZOTERO_MOUNT_UNIT, ZOTERO_DESKTOP_BINARY
     global WEB_CACHE_GROUP_ID, WEB_CACHE_BUDGET_BYTES, WEB_CACHE_UPLOAD_WORKERS
     global MATERIALIZE_DOWNLOAD_WORKERS, _config_loaded
     if _config_loaded:
@@ -349,6 +349,10 @@ def load_config() -> None:
     LOCAL_COPY_DIR = resolve_zotero_storage_dir(os.environ.get("ZOTERO_STORAGE_DIR"))
     ZOTERO_PROFILE_ROOT = resolve_zotero_profile_root(os.environ.get("ZOTERO_PROFILE_ROOT"))
     ZOTERO_MOUNT_UNIT = os.environ.get("ZOTERO_MOUNT_UNIT", "").replace("\r", "").replace("\n", "").strip()
+    ZOTERO_DESKTOP_BINARY = resolve_zotero_desktop_binary(
+        os.environ.get("ZOTERO_DESKTOP_BINARY"),
+        shutil.which("zotero"),
+    )
     WEB_CACHE_GROUP_ID = os.environ.get("ZOTERO_WEB_CACHE_GROUP_ID", "").strip()
     WEB_CACHE_BUDGET_BYTES = get_env_int(
         "ZOTERO_WEB_CACHE_BUDGET_MIB",
@@ -632,12 +636,60 @@ def resolve_zotero_desktop_binary(
     home_dir: Path | None = None,
 ) -> str:
     """Resolve o binário do Zotero também no PATH reduzido de serviços systemd."""
-    if configured_binary:
-        return configured_binary
-    if path_binary:
-        return path_binary
+    clean_configured = (configured_binary or "").strip()
+    if clean_configured:
+        if home_dir is not None and (
+            clean_configured == "~" or clean_configured.startswith(("~/", "~\\"))
+        ):
+            rel = clean_configured[2:]
+            return str(Path(home_dir) / rel) if rel else str(Path(home_dir))
+        return os.path.expanduser(clean_configured)
+    clean_path = (path_binary or "").strip()
+    if clean_path:
+        return clean_path
     local_binary = (home_dir or Path.home()) / ".local" / "bin" / "zotero"
     return str(local_binary) if local_binary.is_file() else ""
+
+
+def _resolve_bootstrap_zotero_binary(
+    configured_binary: str | None,
+    path_binary: str | None,
+    *,
+    home_dir: Path,
+    which_fn=shutil.which,
+) -> tuple[str | None, str | None]:
+    """Resolve and validate the Zotero Desktop binary for bootstrap Step 1.
+
+    Returns ``(resolved_path, error_detail)``. When ``resolved_path`` is truthy,
+    the dependency is satisfied. Otherwise ``error_detail`` describes why an
+    explicit or fallback candidate was rejected (or ``None`` if simply absent).
+    """
+    clean_configured = (configured_binary or "").strip()
+    clean_path = (path_binary or "").strip()
+    candidate = resolve_zotero_desktop_binary(
+        clean_configured or None,
+        clean_path or None,
+        home_dir=home_dir,
+    )
+    if not candidate:
+        return None, None
+    if not clean_configured and clean_path:
+        return clean_path, None
+
+    which_resolved = which_fn(candidate)
+    if which_resolved:
+        return which_resolved, None
+
+    has_path_sep = os.sep in candidate or (bool(os.altsep) and os.altsep in candidate)
+    if has_path_sep:
+        candidate_path = Path(candidate)
+        if candidate_path.is_dir():
+            return None, f"INVALID ({candidate} is a directory)"
+        if candidate_path.is_file():
+            if os.access(candidate_path, os.X_OK):
+                return str(candidate_path), None
+            return None, f"NOT EXECUTABLE ({candidate})"
+    return None, f"NOT FOUND ({candidate})"
 
 
 
@@ -8465,6 +8517,7 @@ def _resolve_config_env_values(
         "ZOTERO_MOUNT_UNIT",
         "ZOTERO_STORAGE_DIR",
         "ZOTERO_PROFILE_ROOT",
+        "ZOTERO_DESKTOP_BINARY",
     )
     values: dict[str, str] = {}
     for key in env_keys:
@@ -16427,8 +16480,23 @@ def run_bootstrap(*, reconfigure: bool = False) -> int:
     optional_sys_deps = {
         "rclone": i18n.t("bootstrap.system.desc.rclone"),
     }
+    configured_zotero_binary = _sanitize_env_value(env_values.get("ZOTERO_DESKTOP_BINARY", ""))
     missing_sys = []
     for cmd, desc in sys_deps.items():
+        if cmd == "zotero":
+            found, zotero_err = _resolve_bootstrap_zotero_binary(
+                configured_zotero_binary,
+                shutil.which("zotero"),
+                home_dir=home_dir,
+                which_fn=shutil.which,
+            )
+            if found:
+                print(f"  ✔ {cmd}: {found}")
+            else:
+                reason = zotero_err or "NOT FOUND"
+                print(f"  ✗ {cmd}: {reason} — {desc}")
+                missing_sys.append(cmd)
+            continue
         found = shutil.which(cmd)
         if found:
             print(f"  ✔ {cmd}: {found}")
