@@ -1116,6 +1116,277 @@ class DriveOcrShortcutsTest(unittest.TestCase):
             self.assertEqual(fb_calls[1][1], "delete")
             self.assertEqual(sum(1 for c in fb_calls if c[1] == "deletefile"), 2)
 
+    def test_resolve_drive_indexes_reuses_precomputed_or_builds(self):
+        precomputed = ({"a": "/x/a.pdf"}, {"a": "/x/a.pdf"}, {"a": "/x/a.pdf"}, {"a": "/x/a.pdf"})
+        with mock.patch.object(
+            zsync,
+            "build_drive_name_path_indexes",
+            side_effect=AssertionError("Should not rebuild when drive_indexes is provided"),
+        ):
+            self.assertIs(
+                zsync._resolve_drive_indexes("/tmp/root", ["/tmp/root/a.pdf"], precomputed),
+                precomputed,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p1 = root / "Col" / "doc.pdf"
+            p1.parent.mkdir(parents=True)
+            p1.write_bytes(b"%PDF-1.4\n")
+            with mock.patch.object(
+                zsync,
+                "build_drive_name_path_indexes",
+                wraps=zsync.build_drive_name_path_indexes,
+            ) as build_mock:
+                resolved = zsync._resolve_drive_indexes(str(root), [str(p1)], None)
+                build_mock.assert_called_once_with(str(root), [str(p1)])
+                self.assertEqual(len(resolved), 4)
+                self.assertEqual(
+                    resolved[2].get(zsync.normalize_relative_path_key("Col/doc.pdf")),
+                    str(p1),
+                )
+
+    def test_resolve_attachment_drive_path_four_tier_precedence_and_miss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Order matters: PastaA appears first so drive_name_index points to PastaA/shared.pdf.
+            other_shared = root / "PastaA" / "shared.pdf"
+            exact_shared = root / "PastaB" / "shared.pdf"
+            agg_path_other = root / "Outra" / "Relatório: 2026!.pdf"
+            agg_path_target = root / "PastaC" / "Relatorio 2026.pdf"
+            name_only_file = root / "Movido" / "exato.pdf"
+            agg_name_file = root / "Arquivo" / "Texto Final (v2).pdf"
+            for p in (
+                other_shared,
+                exact_shared,
+                agg_path_other,
+                agg_path_target,
+                name_only_file,
+                agg_name_file,
+            ):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"%PDF-1.4\n")
+
+            drive_paths = [
+                str(other_shared),
+                str(exact_shared),
+                str(agg_path_other),
+                str(agg_path_target),
+                str(name_only_file),
+                str(agg_name_file),
+            ]
+            drive_indexes = zsync.build_drive_name_path_indexes(str(root), drive_paths)
+            parents = {
+                "P_EXACT": _make_parent("P_EXACT", ["C_B"]),
+                "P_AGG_PATH": _make_parent("P_AGG_PATH", ["C_C"]),
+                "P_NAME": _make_parent("P_NAME", ["C_D"]),
+                "P_AGG_NAME": _make_parent("P_AGG_NAME", ["C_E"]),
+            }
+            cols = _make_collection_map(
+                {
+                    "C_B": "PastaB",
+                    "C_C": "PastaC",
+                    "C_D": "Esperada",
+                    "C_E": "Esperada",
+                }
+            )
+
+            # Tier 1: exact normalized relative path wins over earlier basename match.
+            att_tier1 = _make_pdf_att("T1", "shared.pdf", "P_EXACT")
+            self.assertEqual(
+                zsync._resolve_attachment_drive_path(
+                    att_tier1, "shared.pdf", str(root), parents, cols, drive_indexes
+                ),
+                (str(exact_shared), "PastaB/shared.pdf"),
+            )
+
+            # Tier 2: aggressive relative path wins over exact filename in another folder.
+            att_tier2 = _make_pdf_att("T2", "Relatório: 2026!.pdf", "P_AGG_PATH")
+            self.assertEqual(
+                zsync._resolve_attachment_drive_path(
+                    att_tier2, "Relatório: 2026!.pdf", str(root), parents, cols, drive_indexes
+                ),
+                (str(agg_path_target), "PastaC/Relatorio 2026.pdf"),
+            )
+
+            # Tier 3: exact normalized filename fallback when moved to another folder.
+            att_tier3 = _make_pdf_att("T3", "exato.pdf", "P_NAME")
+            self.assertEqual(
+                zsync._resolve_attachment_drive_path(
+                    att_tier3, "exato.pdf", str(root), parents, cols, drive_indexes
+                ),
+                (str(name_only_file), "Movido/exato.pdf"),
+            )
+
+            # Tier 4: aggressive filename fallback when moved and accents/punctuation differ.
+            att_tier4 = _make_pdf_att("T4", "Téxto Final [v2].pdf", "P_AGG_NAME")
+            self.assertEqual(
+                zsync._resolve_attachment_drive_path(
+                    att_tier4, "Téxto Final [v2].pdf", str(root), parents, cols, drive_indexes
+                ),
+                (str(agg_name_file), "Arquivo/Texto Final (v2).pdf"),
+            )
+
+            # Miss: returns None when unmatched in all four tiers.
+            att_miss = _make_pdf_att("TMISS", "inexistente.pdf", "P_NAME")
+            self.assertIsNone(
+                zsync._resolve_attachment_drive_path(
+                    att_miss, "inexistente.pdf", str(root), parents, cols, drive_indexes
+                )
+            )
+
+    def test_build_drive_ocr_shortcut_plan_skips_index_build_when_empty(self):
+        with mock.patch.object(
+            zsync,
+            "build_drive_name_path_indexes",
+            side_effect=AssertionError("Should not build indexes on empty input"),
+        ):
+            self.assertEqual(
+                zsync.build_drive_ocr_shortcut_plan([], "/tmp/root", [], {}, {}, ["/tmp/root/a.pdf"]),
+                {},
+            )
+            self.assertEqual(
+                zsync.build_drive_ocr_shortcut_plan(
+                    [{"attachment_key": "A1", "filename": "a.pdf"}],
+                    "/tmp/root",
+                    [_make_pdf_att("A1", "a.pdf")],
+                    {},
+                    {},
+                    [],
+                ),
+                {},
+            )
+
+    def test_build_synced_pdf_ledger_entries_parity_with_shortcut_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_a = root / "PastaA" / "scan.pdf"
+            p_b = root / "PastaB" / "scan.pdf"
+            p_moved = root / "Outro" / "movido.pdf"
+            p_agg = root / "Arquivo" / "Artigo Especial (1).pdf"
+            local_fallback = root / "_local" / "movido.pdf"
+            for p in (p_a, p_b, p_moved, p_agg, local_fallback):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"%PDF-1.4\n")
+
+            deleted_att = _make_pdf_att("DEL1", "scan.pdf", "PAR1")
+            deleted_att["data"]["deleted"] = True
+            non_pdf_att = {
+                "key": "TXT1",
+                "version": 1,
+                "data": {
+                    "key": "TXT1",
+                    "itemType": "attachment",
+                    "contentType": "text/plain",
+                    "filename": "notes.txt",
+                },
+            }
+            attachments = [
+                _make_pdf_att("ATT1", "scan.pdf", "PAR1"),
+                _make_pdf_att("ATT2", "scan.pdf", "PAR2"),
+                _make_pdf_att("ATT3", "movido.pdf", "PAR3"),
+                _make_pdf_att("ATT4", "Artígo Especial [1].pdf", "PAR3"),
+                _make_pdf_att("MISS", "ausente.pdf", "PAR3"),
+                deleted_att,
+                non_pdf_att,
+            ]
+            parents = {
+                "PAR1": _make_parent("PAR1", ["C1"]),
+                "PAR2": _make_parent("PAR2", ["C2"]),
+                "PAR3": _make_parent("PAR3", ["C3"]),
+            }
+            cols = _make_collection_map({"C1": "PastaA", "C2": "PastaB", "C3": "PastaC"})
+            drive_paths = [str(p_a), str(p_b), str(p_moved), str(p_agg)]
+            precomputed = zsync.build_drive_name_path_indexes(str(root), drive_paths)
+
+            no_ocr = [
+                {"attachment_key": key, "filename": att["data"]["filename"]}
+                for att in attachments
+                for key in [att["key"]]
+            ]
+            shortcut_plan = zsync.build_drive_ocr_shortcut_plan(
+                no_ocr,
+                str(root),
+                attachments,
+                parents,
+                cols,
+                drive_paths,
+                drive_indexes=precomputed,
+            )
+
+            fake_hashes = {
+                str(p_a): "hash_a",
+                str(p_b): "hash_b",
+                str(local_fallback): "hash_local_fallback",
+                str(p_agg): "hash_agg",
+            }
+
+            def fake_get_cached_hash(path, _cache, stat_result=None):
+                return fake_hashes.get(path)
+
+            stat_calls = []
+
+            def fake_stat_lookup(path):
+                stat_calls.append(path)
+                if path == str(p_moved):
+                    return None
+                return os.stat(path)
+
+            with mock.patch.object(zsync, "get_cached_hash", side_effect=fake_get_cached_hash):
+                ledger = zsync.build_synced_pdf_ledger_entries(
+                    str(root),
+                    attachments,
+                    parents,
+                    cols,
+                    drive_paths,
+                    {"ATT3": str(local_fallback)},
+                    drive_indexes=precomputed,
+                    stat_lookup=fake_stat_lookup,
+                )
+
+            self.assertEqual(set(ledger.keys()), {"ATT1", "ATT2", "ATT3", "ATT4"})
+            self.assertEqual(
+                {entry["relative_path"] for entry in ledger.values()},
+                set(shortcut_plan.values()),
+            )
+            self.assertEqual(
+                ledger["ATT1"],
+                {
+                    "relative_path": "PastaA/scan.pdf",
+                    "filename": "scan.pdf",
+                    "parent_key": "PAR1",
+                    "hash": "hash_a",
+                },
+            )
+            self.assertEqual(
+                ledger["ATT2"],
+                {
+                    "relative_path": "PastaB/scan.pdf",
+                    "filename": "scan.pdf",
+                    "parent_key": "PAR2",
+                    "hash": "hash_b",
+                },
+            )
+            self.assertEqual(
+                ledger["ATT3"],
+                {
+                    "relative_path": "Outro/movido.pdf",
+                    "filename": "movido.pdf",
+                    "parent_key": "PAR3",
+                    "hash": "hash_local_fallback",
+                },
+            )
+            self.assertEqual(
+                ledger["ATT4"],
+                {
+                    "relative_path": "Arquivo/Artigo Especial (1).pdf",
+                    "filename": "Artígo Especial [1].pdf",
+                    "parent_key": "PAR3",
+                    "hash": "hash_agg",
+                },
+            )
+            self.assertEqual(len(stat_calls), 4)
+
 
 class DriveOcrShortcutErrorPropagationTest(unittest.TestCase):
     def setUp(self):
