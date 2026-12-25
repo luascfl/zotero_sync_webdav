@@ -1408,6 +1408,8 @@ def build_sync_status_snapshot(
             "duplicateGroups": int(stats.get("bibliographic_duplicate_groups", 0) or 0),
             "duplicateReview": review_count,
             "titleReview": title_review_count,
+            "noOcr": int(stats.get("no_ocr_pdfs", 0) or 0),
+            "noOcrShortcuts": int(stats.get("no_ocr_shortcuts_total", 0) or 0),
             "pendingImports": len(stats.get("pending_desktop_imports", [])),
             "pending": int(stats.get("pending", 0) or 0),
         },
@@ -1606,12 +1608,26 @@ def build_completion_notification_body(
             tag=REVIEW_TITLE_TAG,
         )
     no_ocr_count = int(stats.get('no_ocr_pdfs', 0) or 0)
+    no_ocr_shortcuts = int(stats.get('no_ocr_shortcuts_total', 0) or 0)
     if no_ocr_count > 0:
-        body += "\n" + i18n.t(
+        no_ocr_line = "\n" + i18n.t(
             "notify.body.no_ocr",
             count=no_ocr_count,
             tag=NO_OCR_TAG,
         )
+        if no_ocr_shortcuts > 0:
+            if no_ocr_shortcuts == 1:
+                no_ocr_line += " " + i18n.t(
+                    "notify.body.no_ocr_shortcuts_singular",
+                    folder=DRIVE_OCR_SHORTCUT_FOLDER_NAME,
+                )
+            else:
+                no_ocr_line += " " + i18n.t(
+                    "notify.body.no_ocr_shortcuts_plural",
+                    count=no_ocr_shortcuts,
+                    folder=DRIVE_OCR_SHORTCUT_FOLDER_NAME,
+                )
+        body += no_ocr_line
     if is_failed:
         error_detail = resolved_outcome.error_message or stats.get("last_error")
         if error_detail:
@@ -8312,6 +8328,10 @@ def build_library_health_report(items: list[dict], collections: list[dict]) -> d
             item['key'] for item in items
             if REVIEW_TITLE_TAG in {tag.get('tag') for tag in (data_of(item).get('tags') or [])}
         ),
+        'no_ocr_tagged_items': sorted(
+            item['key'] for item in items
+            if NO_OCR_TAG in {tag.get('tag') for tag in (data_of(item).get('tags') or [])}
+        ),
     }
 
 
@@ -8336,6 +8356,7 @@ def render_library_health_markdown(report: dict, fetch_mode: str | None = None, 
         (i18n.t('health.check.sibling_collections'), report['sibling_duplicate_collections']),
         (i18n.t('health.check.review_tagged'), report['review_tagged_items']),
         (i18n.t('health.check.title_review_tagged'), report.get('title_review_tagged_items') or []),
+        (i18n.t('health.check.no_ocr_tagged'), report.get('no_ocr_tagged_items') or []),
     ]
     lines = [
         i18n.t('health.title'),

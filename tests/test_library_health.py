@@ -119,6 +119,32 @@ class ReportContentTests(unittest.TestCase):
         self.assertNotIn(SECRET_TITLE, markdown)
         self.assertNotIn("Outro titulo qualquer", markdown)
 
+    def test_items_with_the_no_ocr_tag(self):
+        items = [
+            article("N2", title=SECRET_TITLE, tags=[zsync.NO_OCR_TAG]),
+            article("N1", title="Outro titulo qualquer", tags=[zsync.NO_OCR_TAG, zsync.REVIEW_TITLE_TAG]),
+            article("N3", tags=["outra"]),
+        ]
+        report = zsync.build_library_health_report(items, [])
+        self.assertEqual(report["no_ocr_tagged_items"], ["N1", "N2"])
+        self.assertEqual(report["title_review_tagged_items"], ["N1"])
+        markdown = zsync.render_library_health_markdown(report)
+        self.assertIn("| Items with no-OCR PDF tag | 2 | `N1`, `N2` |", markdown)
+        self.assertNotIn(SECRET_TITLE, markdown)
+        self.assertNotIn("Outro titulo qualquer", markdown)
+
+        try:
+            zsync.i18n.set_lang("pt")
+            pt_markdown = zsync.render_library_health_markdown(report)
+        finally:
+            zsync.i18n.set_lang(None)
+        self.assertIn("| Itens com a tag de PDF sem OCR | 2 | `N1`, `N2` |", pt_markdown)
+
+        clean_report = zsync.build_library_health_report([article("N3", collections=["C1"])], [collection("C1", "Pasta")])
+        self.assertEqual(clean_report["no_ocr_tagged_items"], [])
+        clean_md = zsync.render_library_health_markdown(clean_report)
+        self.assertNotIn("Items with no-OCR PDF tag", clean_md)
+
 
 class PrivacyTests(unittest.TestCase):
     """O repositório é público: nada que identifique conteúdo pode sair no relatório."""

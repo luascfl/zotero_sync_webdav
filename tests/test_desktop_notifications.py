@@ -360,6 +360,42 @@ class DesktopNotificationTests(unittest.TestCase):
         self.assertIn("Queue: 2", plural)
         self.assertIn("2 new PDFs are queued. Open Zotero to sync them.", plural)
 
+    def test_build_completion_notification_body_includes_no_ocr_review_and_drive_shortcuts(self):
+        without_shortcuts = zsync.build_completion_notification_body(
+            {"added": 1, "skipped": 2, "errors": 0, "no_ocr_pdfs": 3},
+            None,
+        )
+        self.assertIn("PDFs without OCR: 3.", without_shortcuts)
+        self.assertIn("Review no-OCR", without_shortcuts)
+        self.assertIn(zsync.NO_OCR_TAG, without_shortcuts)
+        self.assertNotIn("Drive's 'OCR'", without_shortcuts)
+
+        one_shortcut = zsync.build_completion_notification_body(
+            {"added": 0, "skipped": 2, "errors": 0, "no_ocr_pdfs": 1, "no_ocr_shortcuts_total": 1},
+            None,
+        )
+        self.assertIn("1 shortcut available in Drive's 'OCR' folder.", one_shortcut)
+
+        many_shortcuts = zsync.build_completion_notification_body(
+            {"added": 0, "skipped": 2, "errors": 0, "no_ocr_pdfs": 4, "no_ocr_shortcuts_total": 4},
+            "/tmp/today.log",
+        )
+        self.assertIn("PDFs without OCR: 4.", many_shortcuts)
+        self.assertIn("4 shortcuts available in Drive's 'OCR' folder.", many_shortcuts)
+        self.assertIn("Click to open today's log.", many_shortcuts)
+
+        try:
+            zsync.i18n.set_lang("pt")
+            pt_body = zsync.build_completion_notification_body(
+                {"added": 0, "skipped": 2, "errors": 0, "no_ocr_pdfs": 4, "no_ocr_shortcuts_total": 4},
+                "/tmp/today.log",
+            )
+        finally:
+            zsync.i18n.set_lang(None)
+        self.assertIn("PDFs sem OCR: 4.", pt_body)
+        self.assertIn("Revisar sem OCR", pt_body)
+        self.assertIn("4 atalhos disponíveis na pasta 'OCR' do Drive.", pt_body)
+
     def test_run_open_zotero_sync_loop_only_notifies_on_first_loop_when_zotero_starts_open(self):
         with patch.object(
             zsync,
