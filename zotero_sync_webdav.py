@@ -4975,31 +4975,44 @@ def resolve_rclone_remote_for_path(
     return best_match[1], best_match[2]
 
 
-def load_drive_ocr_shortcut_state(path: str | None = None) -> dict[str, dict]:
-    """Load versioned state mapping Drive OCR shortcut filenames to their target relpaths."""
+def load_drive_ocr_shortcut_state_record(
+    path: str | None = None,
+) -> tuple[dict[str, dict], bool | None]:
+    """Load versioned Drive OCR shortcut state and optional persisted folder_exists flag."""
     target = path or DRIVE_OCR_SHORTCUT_STATE_FILE
     try:
         with open(target, "r", encoding="utf-8") as fh:
             payload = json.load(fh)
     except (OSError, ValueError):
-        return {}
+        return {}, None
     if not isinstance(payload, dict):
-        return {}
+        return {}, None
     if payload.get("version") != DRIVE_OCR_SHORTCUT_STATE_VERSION:
-        return {}
+        return {}, None
     shortcuts = payload.get("shortcuts")
     if not isinstance(shortcuts, dict):
-        return {}
-    return {
+        return {}, None
+    filtered_shortcuts = {
         k: v
         for k, v in shortcuts.items()
         if isinstance(k, str) and isinstance(v, dict)
     }
+    raw_folder_exists = payload.get("folder_exists")
+    folder_exists = raw_folder_exists if isinstance(raw_folder_exists, bool) else None
+    return filtered_shortcuts, folder_exists
+
+
+def load_drive_ocr_shortcut_state(path: str | None = None) -> dict[str, dict]:
+    """Load versioned state mapping Drive OCR shortcut filenames to their target relpaths."""
+    shortcuts, _ = load_drive_ocr_shortcut_state_record(path)
+    return shortcuts
 
 
 def save_drive_ocr_shortcut_state(
     shortcuts: dict[str, dict],
     path: str | None = None,
+    *,
+    folder_exists: bool | None = None,
 ) -> None:
     """Persist versioned Drive OCR shortcut state atomically."""
     target = path or DRIVE_OCR_SHORTCUT_STATE_FILE
@@ -5007,10 +5020,12 @@ def save_drive_ocr_shortcut_state(
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
     tmp_path = f"{target}.tmp.{os.getpid()}"
-    payload = {
+    payload: dict[str, object] = {
         "version": DRIVE_OCR_SHORTCUT_STATE_VERSION,
         "shortcuts": dict(shortcuts or {}),
     }
+    if folder_exists is not None:
+        payload["folder_exists"] = bool(folder_exists)
     try:
         with open(tmp_path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
@@ -5194,6 +5209,11 @@ def sync_drive_no_ocr_shortcut_folder(
         drive_indexes=drive_indexes,
     )
 
+    cached_state, cached_folder_exists = load_drive_ocr_shortcut_state_record(state_path)
+    if not desired and not cached_state and cached_folder_exists is False:
+        stats["no_ocr_shortcuts_total"] = 0
+        return {"skipped": False, "folder_removed": False, "created": 0, "removed": 0}
+
     try:
         ls_res = run_cmd(
             [str(resolved_rclone), "lsjson", "--max-depth", "1", "--no-modtime", "--no-mimetype", ocr_remote_path],
@@ -5259,6 +5279,69 @@ def sync_drive_no_ocr_shortcut_folder(
         except (OSError, subprocess.SubprocessError) as exc:
             return name, False, str(exc)
 
+    def _delete_shortcuts_batch(names: list[str]) -> tuple[bool, str]:
+        if any("\n" in name or "\r" in name for name in names):
+            return False, "newline in shortcut name"
+        payload = "\n".join(names) + "\n"
+        try:
+            res = run_cmd(
+                [
+                    str(resolved_rclone),
+                    "delete",
+                    "--no-traverse",
+                    "--files-from-raw",
+                    "-",
+                    ocr_remote_path,
+                ],
+                input=payload,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            if res.returncode == 0:
+                return True, ""
+            return False, (res.stderr or "").strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, str(exc)
+
+    def _delete_shortcuts_individually(
+        names: list[str],
+        *,
+        error_label: str,
+    ) -> tuple[set[str], set[str]]:
+        removed: set[str] = set()
+        failed: set[str] = set()
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for name, ok, err in executor.map(_delete_shortcut, names):
+                if ok:
+                    removed.add(name)
+                    stats["no_ocr_shortcuts_removed"] += 1
+                else:
+                    failed.add(name)
+                    stats["no_ocr_shortcuts_errors"] += 1
+                    logging.error("[OCR-SHORTCUTS] %s '%s': %s", error_label, name, err)
+        return removed, failed
+
+    def _remove_shortcuts(
+        names: list[str],
+        *,
+        error_label: str,
+    ) -> tuple[set[str], set[str]]:
+        if not names:
+            return set(), set()
+        ok, err = _delete_shortcuts_batch(names)
+        if ok:
+            removed = set(names)
+            stats["no_ocr_shortcuts_removed"] += len(removed)
+            return removed, set()
+        logging.warning(
+            "[OCR-SHORTCUTS] Remoção em lote falhou em '%s' (%s); tentando remoção individual.",
+            ocr_remote_path,
+            err,
+        )
+        return _delete_shortcuts_individually(names, error_label=error_label)
+
     def _create_shortcut(item: tuple[str, str]) -> tuple[str, str, bool, str]:
         name, relpath = item
         src_remote_rel = f"{base_rel}/{relpath}" if base_rel else relpath
@@ -5278,34 +5361,88 @@ def sync_drive_no_ocr_shortcut_folder(
             return name, relpath, False, str(exc)
 
     workers = max(1, int(max_workers or 1))
-    cached_state = load_drive_ocr_shortcut_state(state_path)
 
     if not desired:
         stats["no_ocr_shortcuts_total"] = 0
         if not folder_exists:
-            if cached_state:
-                save_drive_ocr_shortcut_state({}, path=state_path)
+            if cached_state or cached_folder_exists is not False:
+                save_drive_ocr_shortcut_state({}, path=state_path, folder_exists=False)
             return {"skipped": False, "folder_removed": False, "created": 0, "removed": 0}
+
         delete_errors = 0
         removed_names: set[str] = set()
-        if existing_shortcuts:
-            with ThreadPoolExecutor(max_workers=workers) as executor:
-                for name, ok, err in executor.map(_delete_shortcut, sorted(existing_shortcuts)):
-                    if ok:
-                        removed_names.add(name)
-                        stats["no_ocr_shortcuts_removed"] += 1
-                    else:
-                        delete_errors += 1
-                        stats["no_ocr_shortcuts_errors"] += 1
-                        logging.error("[OCR-SHORTCUTS] Falha ao remover atalho '%s': %s", name, err)
         folder_removed = False
         if non_shortcut_entries:
+            if existing_shortcuts:
+                removed_names, failed_names = _remove_shortcuts(
+                    sorted(existing_shortcuts),
+                    error_label="Falha ao remover atalho",
+                )
+                delete_errors = len(failed_names)
             logging.warning(
                 "[OCR-SHORTCUTS] Pasta '%s' contém itens que não são atalhos (%s); pasta mantida.",
                 ocr_remote_path,
                 ", ".join(sorted(non_shortcut_entries)[:5]),
             )
-        elif delete_errors == 0:
+        elif existing_shortcuts:
+            purge_ok = False
+            purge_err = ""
+            try:
+                purge_res = run_cmd(
+                    [str(resolved_rclone), "purge", ocr_remote_path],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=120,
+                )
+                if purge_res.returncode == 0:
+                    purge_ok = True
+                else:
+                    purge_err = (purge_res.stderr or "").strip()
+            except (OSError, subprocess.SubprocessError) as exc:
+                purge_err = str(exc)
+
+            if purge_ok:
+                removed_names = set(existing_shortcuts)
+                stats["no_ocr_shortcuts_removed"] += len(removed_names)
+                folder_removed = True
+                stats["no_ocr_folder_removed"] = 1
+                logging.info("[OCR-SHORTCUTS] Nenhum PDF sem OCR; pasta '%s' removida.", ocr_remote_path)
+            else:
+                logging.warning(
+                    "[OCR-SHORTCUTS] Falha ao executar purge em '%s' (%s); tentando remoção individual.",
+                    ocr_remote_path,
+                    purge_err,
+                )
+                removed_names, failed_names = _delete_shortcuts_individually(
+                    sorted(existing_shortcuts),
+                    error_label="Falha ao remover atalho",
+                )
+                delete_errors = len(failed_names)
+                if delete_errors == 0:
+                    try:
+                        rm_res = run_cmd(
+                            [str(resolved_rclone), "rmdir", ocr_remote_path],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                            timeout=60,
+                        )
+                        if rm_res.returncode == 0:
+                            folder_removed = True
+                            stats["no_ocr_folder_removed"] = 1
+                            logging.info("[OCR-SHORTCUTS] Nenhum PDF sem OCR; pasta '%s' removida.", ocr_remote_path)
+                        else:
+                            stats["no_ocr_shortcuts_errors"] += 1
+                            logging.error(
+                                "[OCR-SHORTCUTS] Falha ao remover pasta '%s': %s",
+                                ocr_remote_path,
+                                (rm_res.stderr or "").strip(),
+                            )
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        stats["no_ocr_shortcuts_errors"] += 1
+                        logging.error("[OCR-SHORTCUTS] Falha ao remover pasta '%s': %s", ocr_remote_path, exc)
+        else:
             try:
                 rm_res = run_cmd(
                     [str(resolved_rclone), "rmdir", ocr_remote_path],
@@ -5328,6 +5465,7 @@ def sync_drive_no_ocr_shortcut_folder(
             except (OSError, subprocess.SubprocessError) as exc:
                 stats["no_ocr_shortcuts_errors"] += 1
                 logging.error("[OCR-SHORTCUTS] Falha ao remover pasta '%s': %s", ocr_remote_path, exc)
+
         remaining_state = {
             name: meta
             for name, meta in cached_state.items()
@@ -5335,8 +5473,13 @@ def sync_drive_no_ocr_shortcut_folder(
         }
         if folder_removed:
             remaining_state = {}
-        if remaining_state != cached_state:
-            save_drive_ocr_shortcut_state(remaining_state, path=state_path)
+        final_folder_exists = not folder_removed
+        if remaining_state != cached_state or final_folder_exists != cached_folder_exists:
+            save_drive_ocr_shortcut_state(
+                remaining_state,
+                path=state_path,
+                folder_exists=final_folder_exists,
+            )
         return {
             "skipped": False,
             "folder_removed": folder_removed,
@@ -5350,18 +5493,10 @@ def sync_drive_no_ocr_shortcut_folder(
         if name not in desired
         or (name in cached_state and cached_state[name].get("relpath") != desired[name])
     )
-    removed_names: set[str] = set()
-    failed_remove_names: set[str] = set()
-    if to_remove:
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            for name, ok, err in executor.map(_delete_shortcut, to_remove):
-                if ok:
-                    removed_names.add(name)
-                    stats["no_ocr_shortcuts_removed"] += 1
-                else:
-                    failed_remove_names.add(name)
-                    stats["no_ocr_shortcuts_errors"] += 1
-                    logging.error("[OCR-SHORTCUTS] Falha ao remover atalho obsoleto '%s': %s", name, err)
+    removed_names, failed_remove_names = _remove_shortcuts(
+        to_remove,
+        error_label="Falha ao remover atalho obsoleto",
+    )
 
     to_create = [
         (name, relpath)
@@ -5410,8 +5545,12 @@ def sync_drive_no_ocr_shortcut_folder(
     for name in failed_remove_names:
         if name in cached_state:
             new_state[name] = cached_state[name]
-    if new_state != cached_state:
-        save_drive_ocr_shortcut_state(new_state, path=state_path)
+    if new_state != cached_state or folder_exists != cached_folder_exists:
+        save_drive_ocr_shortcut_state(
+            new_state,
+            path=state_path,
+            folder_exists=folder_exists,
+        )
 
     stats["no_ocr_shortcuts_total"] = len(new_state)
     logging.info(
