@@ -55,7 +55,7 @@ import getpass
 import hashlib
 import heapq
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -169,6 +169,18 @@ def _unescape_env_value(raw_value: str) -> str:
     return value
 
 
+def _iter_env_file_items(env_file: Path) -> Iterator[tuple[str, str]]:
+    """Itera pares (chave, valor) válidos de um arquivo .env em ordem de linha."""
+    for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key:
+            yield key, _unescape_env_value(value)
+
+
 def load_env_file(env_path: os.PathLike[str] | str, override: bool = False) -> None:
     """Carrega variáveis de ambiente a partir de um arquivo .env simples."""
     if not env_path:
@@ -177,14 +189,8 @@ def load_env_file(env_path: os.PathLike[str] | str, override: bool = False) -> N
     if not env_file.is_file():
         return
     try:
-        for raw_line in env_file.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            key = key.strip()
-            value = _unescape_env_value(value)
-            if key and (override or key not in os.environ):
+        for key, value in _iter_env_file_items(env_file):
+            if override or key not in os.environ:
                 os.environ[key] = value
     except OSError as exc:
         logging.warning("Falha ao carregar variáveis do arquivo %s: %s", env_file, exc)
@@ -8727,15 +8733,7 @@ def _parse_env_file_values(env_file: Path) -> dict[str, str]:
     if not env_file.is_file():
         return values
     try:
-        for raw_line in env_file.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            key = key.strip()
-            value = _unescape_env_value(value)
-            if key:
-                values[key] = value
+        values.update(_iter_env_file_items(env_file))
     except OSError as exc:
         logging.warning("Falha ao ler %s: %s", env_file, exc)
     return values
