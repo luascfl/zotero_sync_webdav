@@ -21,19 +21,19 @@ class DiagnosticReportTests(unittest.TestCase):
 
             self.assertFalse(missing_result["scan_ok"])
             self.assertEqual(missing_result["missing"], [])
-            self.assertEqual(missing_result["errors"], [f"Pasta não encontrada: {missing_folder}"])
+            self.assertEqual(missing_result["errors"], [f"Folder not found: {missing_folder}"])
 
             report_output = io.StringIO()
             with redirect_stdout(report_output):
                 zsync.print_diagnostic_report([], missing_result)
 
             report = report_output.getvalue()
-            self.assertIn(f"Pasta não encontrada: {missing_folder}", report)
+            self.assertIn(f"Folder not found: {missing_folder}", report)
             self.assertIn(
-                "❌ Não foi possível verificar a pasta do drive. O relatório acima não confirma reconciliação com o Zotero.",
+                "❌ Could not verify the Drive folder. The report above does not confirm reconciliation with Zotero.",
                 report,
             )
-            self.assertNotIn("✅ Todos os PDFs da pasta já estão no Zotero.", report)
+            self.assertNotIn("✅ All PDFs in the folder are already in Zotero.", report)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,10 @@
 import contextlib
+import copy
 import hashlib
 import io
 import os
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -575,6 +577,482 @@ class LocalStorageReconciliationTests(unittest.TestCase):
             mock_patch_att.assert_called_once_with(fake_zot, "ATTNOT01", 1)
             self.assertNotIn("PAREMP01", parents)
             self.assertIn("PARNOT01", parents)
+
+
+class _BatchTrashFakeZotero:
+    """Test double simulating Zotero API v3 POST /items and PATCH /items/{key} for trash writes."""
+
+    def __init__(
+        self,
+        items: list[dict],
+        *,
+        conflict_keys_once: set[str] | None = None,
+        fail_keys: set[str] | None = None,
+        post_transport_error: Exception | None = None,
+    ):
+        self.endpoint = "https://api.zotero.org"
+        self.library_type = "users"
+        self.library_id = "999"
+        self.items_by_key = {it["key"]: copy.deepcopy(it) for it in items}
+        self.conflict_keys_once = set(conflict_keys_once or ())
+        self.fail_keys = set(fail_keys or ())
+        self.post_transport_error = post_transport_error
+
+        self.children_calls: list[str] = []
+        self.item_calls: list[str] = []
+        self.post_calls: list[dict] = []
+        self.patch_calls: list[dict] = []
+        self.client = types.SimpleNamespace(post=self._post, patch=self._patch)
+
+    def default_headers(self) -> dict[str, str]:
+        return {"Authorization": "Bearer test-token"}
+
+    def update_items(self, *args, **kwargs):
+        raise AssertionError("zot.update_items must not be called for trash writes")
+
+    def delete_item(self, *args, **kwargs):
+        raise AssertionError("zot.delete_item must not be called for trash writes")
+
+    def children(self, parent_key: str) -> list[dict]:
+        self.children_calls.append(parent_key)
+        return [
+            copy.deepcopy(it)
+            for it in self.items_by_key.values()
+            if (it.get("data") or {}).get("parentItem") == parent_key
+        ]
+
+    def item(self, key: str) -> dict:
+        self.item_calls.append(key)
+        return copy.deepcopy(self.items_by_key[key])
+
+    def _post(self, url: str, headers: dict | None = None, json: list[dict] | None = None):
+        self.post_calls.append({"url": url, "headers": dict(headers or {}), "json": copy.deepcopy(json or [])})
+        if self.post_transport_error is not None:
+            raise self.post_transport_error
+
+        payloads = json or []
+        if len(payloads) > zsync.WEB_CACHE_BATCH_SIZE:
+            raise AssertionError(f"Batch exceeded {zsync.WEB_CACHE_BATCH_SIZE}: {len(payloads)}")
+
+        successful = {}
+        unchanged = {}
+        failed = {}
+        for idx, payload in enumerate(payloads):
+            idx_str = str(idx)
+            bad_fields = set(payload) & zsync.ZOTERO_READONLY_UPDATE_FIELDS
+            if bad_fields:
+                raise AssertionError(f"Readonly fields present in POST /items payload: {sorted(bad_fields)}")
+            if payload.get("deleted") != 1:
+                raise AssertionError(f"Expected deleted=1 in trash payload for {payload.get('key')}")
+
+            key = payload["key"]
+            if key in self.fail_keys:
+                failed[idx_str] = {"code": 400, "message": f"Rejected {key}"}
+                continue
+            if key in self.conflict_keys_once:
+                self.conflict_keys_once.remove(key)
+                stored = self.items_by_key[key]
+                bumped = int(stored.get("version", 1)) + 3
+                stored["version"] = bumped
+                stored["data"]["version"] = bumped
+                failed[idx_str] = {"code": 412, "message": "Item has been modified since specified version"}
+                continue
+
+            stored = self.items_by_key[key]
+            new_ver = int(stored.get("version", 1)) + 1
+            stored["version"] = new_ver
+            stored["data"] = {**payload, "version": new_ver}
+            successful[idx_str] = copy.deepcopy(stored)
+
+        body = {"successful": successful, "unchanged": unchanged, "failed": failed}
+        return types.SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda b=body: copy.deepcopy(b),
+        )
+
+    def _patch(self, url: str, headers: dict | None = None, json: dict | None = None):
+        self.patch_calls.append({"url": url, "headers": dict(headers or {}), "json": copy.deepcopy(json or {})})
+        key = url.rsplit("/", 1)[-1]
+        if key in self.fail_keys:
+            raise RuntimeError(f"PATCH rejected {key}")
+        stored = self.items_by_key[key]
+        sent_ver = int((headers or {}).get("If-Unmodified-Since-Version", "0"))
+        if sent_ver != int(stored.get("version", 1)):
+            raise RuntimeError(f"HTTP 412 Precondition Failed for {key}")
+        new_ver = sent_ver + 1
+        stored["version"] = new_ver
+        stored["data"]["version"] = new_ver
+        stored["data"]["deleted"] = 1
+        return types.SimpleNamespace(raise_for_status=lambda: None)
+
+
+class DriveDeleteBatchTrashTests(unittest.TestCase):
+    def _seed_snapshot(self, zot: _BatchTrashFakeZotero, items: list[dict], mode: str = "full"):
+        cache = zsync.get_library_cache(zot)
+        cache.items = {it["key"]: copy.deepcopy(it) for it in items}
+        cache.last_mode = mode
+        cache._loaded = True
+        return cache
+
+    def test_reconcile_20_deleted_single_attachment_pdfs_uses_snapshot_and_2_post_batches(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ledger_path = str(Path(temp_dir) / "ledger.json")
+            ledger_entries = {}
+            attachments = []
+            parents = {}
+            all_items = []
+            drive_names = {}
+
+            # Keep 500 PDFs on Drive so 20 deletions stay below the 5% safety ratio.
+            for idx in range(500):
+                ak = f"KEEP{idx:04d}"
+                pk = f"PKP{idx:04d}"
+                fn = f"keep_{idx:04d}.pdf"
+                ledger_entries[ak] = {"relative_path": fn, "filename": fn, "parent_key": pk, "hash": f"hk{idx}"}
+                drive_names[fn] = f"/d/{fn}"
+                att = {
+                    "key": ak,
+                    "version": 1,
+                    "data": {
+                        "key": ak,
+                        "version": 1,
+                        "itemType": "attachment",
+                        "contentType": "application/pdf",
+                        "parentItem": pk,
+                        "filename": fn,
+                        "dateAdded": "2026-12-01T00:00:00Z",
+                        "dateModified": "2026-12-20T00:00:00Z",
+                        "lastRead": "2026-12-21T00:00:00Z",
+                    },
+                }
+                par = {
+                    "key": pk,
+                    "version": 1,
+                    "data": {
+                        "key": pk,
+                        "version": 1,
+                        "itemType": "journalArticle",
+                        "title": f"Keep {idx}",
+                        "dateAdded": "2026-12-01T00:00:00Z",
+                        "dateModified": "2026-12-20T00:00:00Z",
+                    },
+                }
+                attachments.append(att)
+                parents[pk] = par
+                all_items.extend([att, par])
+
+            deleted_att_keys = []
+            deleted_par_keys = []
+            for idx in range(20):
+                ak = f"DELA{idx:04d}"
+                pk = f"DELP{idx:04d}"
+                fn = f"del_{idx:04d}.pdf"
+                deleted_att_keys.append(ak)
+                deleted_par_keys.append(pk)
+                ledger_entries[ak] = {"relative_path": fn, "filename": fn, "parent_key": pk, "hash": f"hd{idx}"}
+                att = {
+                    "key": ak,
+                    "version": 2,
+                    "data": {
+                        "key": ak,
+                        "version": 2,
+                        "itemType": "attachment",
+                        "contentType": "application/pdf",
+                        "parentItem": pk,
+                        "filename": fn,
+                        "dateAdded": "2026-12-01T00:00:00Z",
+                        "dateModified": "2026-12-20T00:00:00Z",
+                        "lastRead": "2026-12-21T00:00:00Z",
+                    },
+                }
+                par = {
+                    "key": pk,
+                    "version": 3,
+                    "data": {
+                        "key": pk,
+                        "version": 3,
+                        "itemType": "journalArticle",
+                        "title": f"Deleted {idx}",
+                        "dateAdded": "2026-12-01T00:00:00Z",
+                        "dateModified": "2026-12-20T00:00:00Z",
+                    },
+                }
+                attachments.append(att)
+                parents[pk] = par
+                all_items.extend([att, par])
+
+            zsync.save_synced_pdf_ledger(
+                ledger_entries,
+                path=ledger_path,
+                updated_at="2026-12-22T12:00:00+00:00",
+            )
+            zot = _BatchTrashFakeZotero(all_items)
+            self._seed_snapshot(zot, all_items, mode="full")
+            stats = {"library_fetch_mode": "full"}
+            audit_records = []
+
+            with patch.object(zsync, "record_duplicate_action", side_effect=audit_records.append):
+                remaining, changed = zsync.reconcile_drive_deleted_pdfs(
+                    zot,
+                    attachments,
+                    parents,
+                    drive_names,
+                    drive_names,
+                    drive_names,
+                    drive_names,
+                    {},
+                    stats,
+                    ledger_path=ledger_path,
+                    now=zsync.datetime(2026, 12, 22, 15, 0, 0, tzinfo=zsync.UTC),
+                )
+
+            self.assertTrue(changed)
+            self.assertEqual(zot.children_calls, [])
+            self.assertEqual(zot.patch_calls, [])
+            self.assertEqual(len(zot.post_calls), 2)
+            self.assertEqual(zot.post_calls[0]["url"], "https://api.zotero.org/users/999/items")
+            self.assertEqual(zot.post_calls[1]["url"], "https://api.zotero.org/users/999/items")
+            self.assertEqual([p["key"] for p in zot.post_calls[0]["json"]], deleted_att_keys)
+            self.assertEqual([p["key"] for p in zot.post_calls[1]["json"]], deleted_par_keys)
+            self.assertEqual(stats["drive_deleted_trashed_zotero"], 20)
+            self.assertEqual(stats.get("errors", 0), 0)
+            self.assertEqual(len(remaining), 500)
+            for pk in deleted_par_keys:
+                self.assertNotIn(pk, parents)
+            self.assertEqual(len(audit_records), 20)
+            self.assertTrue(all(rec["action"] == "drive_delete_trash" for rec in audit_records))
+
+    def test_phase1_completes_before_phase2_keeps_noted_parent_and_logs_partial_on_parent_failure(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ledger_path = str(Path(temp_dir) / "ledger.json")
+            zsync.save_synced_pdf_ledger(
+                {
+                    "ATTOK001": {"relative_path": "ok.pdf", "filename": "ok.pdf", "parent_key": "PAROK001", "hash": "h1"},
+                    "ATTPRT01": {"relative_path": "partial.pdf", "filename": "partial.pdf", "parent_key": "PARPRT01", "hash": "h2"},
+                    "ATTNOT01": {"relative_path": "noted.pdf", "filename": "noted.pdf", "parent_key": "PARNOT01", "hash": "h3"},
+                    "ATTCHDFL": {"relative_path": "childfail.pdf", "filename": "childfail.pdf", "parent_key": "PARCHDFL", "hash": "h4"},
+                },
+                path=ledger_path,
+                updated_at="2026-12-22T12:00:00+00:00",
+            )
+            attachments = [
+                {"key": "ATTOK001", "version": 1, "data": {"key": "ATTOK001", "version": 1, "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PAROK001", "filename": "ok.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+                {"key": "ATTPRT01", "version": 1, "data": {"key": "ATTPRT01", "version": 1, "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARPRT01", "filename": "partial.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+                {"key": "ATTNOT01", "version": 1, "data": {"key": "ATTNOT01", "version": 1, "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARNOT01", "filename": "noted.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+                {"key": "ATTCHDFL", "version": 1, "data": {"key": "ATTCHDFL", "version": 1, "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARCHDFL", "filename": "childfail.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+                {"key": "ATTKEEP1", "version": 1, "data": {"key": "ATTKEEP1", "version": 1, "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARKEEP1", "filename": "keep.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+            ]
+            parents = {
+                "PAROK001": {"key": "PAROK001", "version": 2, "data": {"key": "PAROK001", "version": 2, "itemType": "journalArticle", "title": "OK Parent", "dateModified": "2026-12-20T00:00:00Z"}},
+                "PARPRT01": {"key": "PARPRT01", "version": 2, "data": {"key": "PARPRT01", "version": 2, "itemType": "journalArticle", "title": "Partial Parent", "dateModified": "2026-12-20T00:00:00Z"}},
+                "PARNOT01": {"key": "PARNOT01", "version": 2, "data": {"key": "PARNOT01", "version": 2, "itemType": "journalArticle", "title": "Noted Parent", "dateModified": "2026-12-20T00:00:00Z"}},
+                "PARCHDFL": {"key": "PARCHDFL", "version": 2, "data": {"key": "PARCHDFL", "version": 2, "itemType": "journalArticle", "title": "Child Fail Parent", "dateModified": "2026-12-20T00:00:00Z"}},
+                "PARKEEP1": {"key": "PARKEEP1", "version": 2, "data": {"key": "PARKEEP1", "version": 2, "itemType": "journalArticle", "title": "Keep Parent", "dateModified": "2026-12-20T00:00:00Z"}},
+            }
+            note = {"key": "NOTE0001", "version": 1, "data": {"key": "NOTE0001", "version": 1, "itemType": "note", "parentItem": "PARNOT01"}}
+            all_items = list(attachments) + list(parents.values()) + [note]
+
+            zot = _BatchTrashFakeZotero(all_items, fail_keys={"PARPRT01", "ATTCHDFL"})
+            self._seed_snapshot(zot, all_items, mode="incremental")
+            stats = {"library_fetch_mode": "incremental"}
+            audit_records = []
+
+            with patch.object(zsync, "record_duplicate_action", side_effect=audit_records.append):
+                remaining, changed = zsync.reconcile_drive_deleted_pdfs(
+                    zot,
+                    attachments,
+                    parents,
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {},
+                    stats,
+                    ledger_path=ledger_path,
+                    now=zsync.datetime(2026, 12, 22, 15, 0, 0, tzinfo=zsync.UTC),
+                )
+
+            self.assertTrue(changed)
+            self.assertEqual(zot.children_calls, [])
+            self.assertEqual(len(zot.post_calls), 2)
+            # Phase 1 sends all 4 attachments; Phase 2 sends only empty parents whose children succeeded.
+            phase1_keys = [p["key"] for p in zot.post_calls[0]["json"]]
+            phase2_keys = [p["key"] for p in zot.post_calls[1]["json"]]
+            self.assertEqual(set(phase1_keys), {"ATTOK001", "ATTPRT01", "ATTNOT01", "ATTCHDFL"})
+            self.assertEqual(set(phase2_keys), {"PAROK001", "PARPRT01"})
+            self.assertNotIn("PARNOT01", phase2_keys)
+            self.assertNotIn("PARCHDFL", phase2_keys)
+
+            self.assertNotIn("PAROK001", parents)
+            self.assertIn("PARNOT01", parents)
+            self.assertIn("PARPRT01", parents)
+            self.assertIn("PARCHDFL", parents)
+            self.assertEqual([a["key"] for a in remaining], ["ATTCHDFL", "ATTKEEP1"])
+            self.assertEqual(stats["drive_deleted_trashed_zotero"], 2)
+            self.assertEqual(stats["errors"], 2)
+
+            by_action = {rec["action"]: rec for rec in audit_records}
+            self.assertEqual(set(by_action), {"drive_delete_trash", "drive_delete_trash_partial", "drive_delete_trash_attachment"})
+            self.assertEqual(by_action["drive_delete_trash"]["item_key"], "PAROK001")
+            self.assertEqual(by_action["drive_delete_trash"]["children_trashed"], ["ATTOK001"])
+            self.assertEqual(by_action["drive_delete_trash_partial"]["item_key"], "PARPRT01")
+            self.assertEqual(by_action["drive_delete_trash_partial"]["children_trashed"], ["ATTPRT01"])
+            self.assertEqual(by_action["drive_delete_trash_attachment"]["item_key"], "ATTNOT01")
+            self.assertEqual(by_action["drive_delete_trash_attachment"]["parent_key"], "PARNOT01")
+
+    def test_http_412_conflict_in_batch_reloads_item_and_retries_via_patch_without_blocking_others(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ledger_path = str(Path(temp_dir) / "ledger.json")
+            zsync.save_synced_pdf_ledger(
+                {
+                    "ATTCONF1": {"relative_path": "c1.pdf", "filename": "c1.pdf", "parent_key": "PARCONF1", "hash": "h1"},
+                    "ATTOK002": {"relative_path": "c2.pdf", "filename": "c2.pdf", "parent_key": "PAROK002", "hash": "h2"},
+                },
+                path=ledger_path,
+                updated_at="2026-12-22T12:00:00+00:00",
+            )
+            attachments = [
+                {"key": "ATTCONF1", "version": 1, "data": {"key": "ATTCONF1", "version": 1, "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARCONF1", "filename": "c1.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+                {"key": "ATTOK002", "version": 1, "data": {"key": "ATTOK002", "version": 1, "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PAROK002", "filename": "c2.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+                {"key": "ATTKEEP1", "version": 1, "data": {"key": "ATTKEEP1", "version": 1, "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARKEEP1", "filename": "keep.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+            ]
+            parents = {
+                "PARCONF1": {"key": "PARCONF1", "version": 2, "data": {"key": "PARCONF1", "version": 2, "itemType": "journalArticle", "title": "Conflict Parent", "dateModified": "2026-12-20T00:00:00Z"}},
+                "PAROK002": {"key": "PAROK002", "version": 2, "data": {"key": "PAROK002", "version": 2, "itemType": "journalArticle", "title": "Clean Parent", "dateModified": "2026-12-20T00:00:00Z"}},
+                "PARKEEP1": {"key": "PARKEEP1", "version": 2, "data": {"key": "PARKEEP1", "version": 2, "itemType": "journalArticle", "title": "Keep Parent", "dateModified": "2026-12-20T00:00:00Z"}},
+            }
+            all_items = list(attachments) + list(parents.values())
+
+            zot = _BatchTrashFakeZotero(all_items, conflict_keys_once={"ATTCONF1", "PARCONF1"})
+            self._seed_snapshot(zot, all_items, mode="unchanged")
+            stats = {"library_fetch_mode": "unchanged"}
+            audit_records = []
+
+            with (
+                patch.object(zsync, "record_duplicate_action", side_effect=audit_records.append),
+                patch.object(zsync, "patch_item_deleted_flag", wraps=zsync.patch_item_deleted_flag) as spy_patch,
+            ):
+                remaining, changed = zsync.reconcile_drive_deleted_pdfs(
+                    zot,
+                    attachments,
+                    parents,
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {},
+                    stats,
+                    ledger_path=ledger_path,
+                    now=zsync.datetime(2026, 12, 22, 15, 0, 0, tzinfo=zsync.UTC),
+                )
+
+            self.assertTrue(changed)
+            self.assertEqual(zot.item_calls, ["ATTCONF1", "PARCONF1"])
+            self.assertEqual(spy_patch.call_count, 2)
+            self.assertEqual(spy_patch.call_args_list[0].args[1:], ("ATTCONF1", 4))
+            self.assertEqual(spy_patch.call_args_list[1].args[1:], ("PARCONF1", 5))
+            self.assertEqual(stats["drive_deleted_trashed_zotero"], 2)
+            self.assertEqual(stats.get("errors", 0), 0)
+            self.assertEqual([a["key"] for a in remaining], ["ATTKEEP1"])
+            self.assertNotIn("PARCONF1", parents)
+            self.assertNotIn("PAROK002", parents)
+            self.assertEqual(len(audit_records), 2)
+
+    def test_cold_snapshot_falls_back_to_zot_children(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ledger_path = str(Path(temp_dir) / "ledger.json")
+            zsync.save_synced_pdf_ledger(
+                {
+                    "ATTCOLD1": {"relative_path": "cold.pdf", "filename": "cold.pdf", "parent_key": "PARCOLD1", "hash": "h1"},
+                },
+                path=ledger_path,
+                updated_at="2026-12-22T12:00:00+00:00",
+            )
+            attachments = [
+                {"key": "ATTCOLD1", "version": 1, "data": {"key": "ATTCOLD1", "version": 1, "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARCOLD1", "filename": "cold.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+                {"key": "ATTKEEP1", "version": 1, "data": {"key": "ATTKEEP1", "version": 1, "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARKEEP1", "filename": "keep.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+            ]
+            parents = {
+                "PARCOLD1": {"key": "PARCOLD1", "version": 2, "data": {"key": "PARCOLD1", "version": 2, "itemType": "journalArticle", "title": "Cold Parent", "dateModified": "2026-12-20T00:00:00Z"}},
+                "PARKEEP1": {"key": "PARKEEP1", "version": 2, "data": {"key": "PARKEEP1", "version": 2, "itemType": "journalArticle", "title": "Keep Parent", "dateModified": "2026-12-20T00:00:00Z"}},
+            }
+            all_items = list(attachments) + list(parents.values())
+
+            zot = _BatchTrashFakeZotero(all_items)
+            # Cold snapshot: stats has no library_fetch_mode and cache is unloaded.
+            stats = {}
+            with patch.object(zsync, "record_duplicate_action"):
+                remaining, changed = zsync.reconcile_drive_deleted_pdfs(
+                    zot,
+                    attachments,
+                    parents,
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {},
+                    stats,
+                    ledger_path=ledger_path,
+                    now=zsync.datetime(2026, 12, 22, 15, 0, 0, tzinfo=zsync.UTC),
+                )
+
+            self.assertTrue(changed)
+            self.assertEqual(zot.children_calls, ["PARCOLD1"])
+            self.assertEqual(len(zot.post_calls), 2)
+            self.assertEqual(stats["drive_deleted_trashed_zotero"], 1)
+            self.assertEqual([a["key"] for a in remaining], ["ATTKEEP1"])
+
+    def test_post_transport_error_falls_back_to_per_item_patch(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ledger_path = str(Path(temp_dir) / "ledger.json")
+            zsync.save_synced_pdf_ledger(
+                {
+                    "ATTFALL1": {"relative_path": "f1.pdf", "filename": "f1.pdf", "parent_key": "PARFALL1", "hash": "h1"},
+                },
+                path=ledger_path,
+                updated_at="2026-12-22T12:00:00+00:00",
+            )
+            attachments = [
+                {"key": "ATTFALL1", "version": 1, "data": {"key": "ATTFALL1", "version": 1, "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARFALL1", "filename": "f1.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+                {"key": "ATTKEEP1", "version": 1, "data": {"key": "ATTKEEP1", "version": 1, "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARKEEP1", "filename": "keep.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+            ]
+            parents = {
+                "PARFALL1": {"key": "PARFALL1", "version": 2, "data": {"key": "PARFALL1", "version": 2, "itemType": "journalArticle", "title": "Fallback Parent", "dateModified": "2026-12-20T00:00:00Z"}},
+                "PARKEEP1": {"key": "PARKEEP1", "version": 2, "data": {"key": "PARKEEP1", "version": 2, "itemType": "journalArticle", "title": "Keep Parent", "dateModified": "2026-12-20T00:00:00Z"}},
+            }
+            all_items = list(attachments) + list(parents.values())
+
+            zot = _BatchTrashFakeZotero(all_items, post_transport_error=ConnectionError("transient network error"))
+            self._seed_snapshot(zot, all_items, mode="full")
+            stats = {"library_fetch_mode": "full"}
+            audit_records = []
+
+            with patch.object(zsync, "record_duplicate_action", side_effect=audit_records.append):
+                remaining, changed = zsync.reconcile_drive_deleted_pdfs(
+                    zot,
+                    attachments,
+                    parents,
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {},
+                    stats,
+                    ledger_path=ledger_path,
+                    now=zsync.datetime(2026, 12, 22, 15, 0, 0, tzinfo=zsync.UTC),
+                )
+
+            self.assertTrue(changed)
+            self.assertEqual(zot.children_calls, [])
+            self.assertEqual(len(zot.patch_calls), 2)
+            self.assertTrue(zot.patch_calls[0]["url"].endswith("/items/ATTFALL1"))
+            self.assertTrue(zot.patch_calls[1]["url"].endswith("/items/PARFALL1"))
+            self.assertEqual(stats["drive_deleted_trashed_zotero"], 1)
+            self.assertEqual(stats.get("errors", 0), 0)
+            self.assertNotIn("PARFALL1", parents)
+            self.assertEqual([a["key"] for a in remaining], ["ATTKEEP1"])
+            self.assertEqual(len(audit_records), 1)
+            self.assertEqual(audit_records[0]["action"], "drive_delete_trash")
 
 
 if __name__ == "__main__":

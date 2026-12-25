@@ -115,7 +115,7 @@ class ReportContentTests(unittest.TestCase):
         self.assertEqual(report["title_review_tagged_items"], ["T1", "T2"])
         self.assertEqual(report["review_tagged_items"], ["T1"])
         markdown = zsync.render_library_health_markdown(report)
-        self.assertIn("| Itens com a tag de revisão de título | 2 | `T1`, `T2` |", markdown)
+        self.assertIn("| Items with title review tag | 2 | `T1`, `T2` |", markdown)
         self.assertNotIn(SECRET_TITLE, markdown)
         self.assertNotIn("Outro titulo qualquer", markdown)
 
@@ -145,14 +145,14 @@ class RenderTests(unittest.TestCase):
     def test_clean_library_says_nothing_needs_attention(self):
         report = zsync.build_library_health_report([article("A1", collections=["C1"])], [collection("C1", "x")])
         markdown = zsync.render_library_health_markdown(report)
-        self.assertIn("Nenhum.", markdown)
-        self.assertNotIn("Verificação", markdown)
+        self.assertIn("None.", markdown)
+        self.assertNotIn("Check", markdown)
 
     def test_long_key_lists_are_truncated(self):
         items = [pdf(f"S{i:03d}") for i in range(40)]
         markdown = zsync.render_library_health_markdown(
             zsync.build_library_health_report(items, []), max_keys=5)
-        self.assertIn("e mais 35", markdown)
+        self.assertIn("and 35 more", markdown)
         self.assertNotIn("S006", markdown)
 
 
@@ -180,7 +180,7 @@ class ModeTests(unittest.TestCase):
             zsync.run_library_health_mode()
         connect.assert_called_once_with(require_target=False)
         lock.assert_not_called()
-        self.assertIn("Saúde da biblioteca Zotero", output.getvalue())
+        self.assertIn("Zotero library health", output.getvalue())
         self.assertNotIn(SECRET_TITLE, output.getvalue())
 
     def test_api_failure_exits_nonzero_and_reports_only_the_error_type(self):
