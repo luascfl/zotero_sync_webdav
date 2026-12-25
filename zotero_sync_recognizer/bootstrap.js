@@ -5,8 +5,190 @@ var STATUS_WINDOW_NAME = "zotero-sync-recognizer-status";
 var STATUS_POLL_INTERVAL_MS = 2000;
 var STATUS_IDLE_POLL_INTERVAL_MS = 15000;
 var STATUS_STALE_THRESHOLD_MS = 15 * 60 * 1000;
-var STATUS_REFRESH_LABEL = "Atualizar";
-var STATUS_REFRESH_BUSY_LABEL = "Atualizando...";
+var STATUS_REFRESH_LABEL = "Refresh";
+var STATUS_REFRESH_BUSY_LABEL = "Refreshing...";
+var LANGUAGE_PREF_KEY = "extensions.zotero-sync-recognizer.language";
+var DEFAULT_LOCALE = "en";
+var SUPPORTED_LOCALES = ["en", "pt-BR"];
+var PLUGIN_ROOT_URI = "";
+var LOCALE_CATALOGS = {
+	"en": {
+		"alert.last_error": "Last error: {error}",
+		"alert.last_error_helper": "Open the daily log to see details of this failure.",
+		"alert.last_error_stale_helper": "Sync has not updated for more than 15 minutes. Open the daily log to investigate.",
+		"alert.stale_helper": "Open the daily log to check whether sync was interrupted.",
+		"alert.stale_title": "No updates for more than 15 minutes.",
+		"alert.unavailable_helper": "Open the daily log to check whether the synchronizer is running.",
+		"alert.unavailable_title": "The local status file has not been created by the synchronizer yet.",
+		"btn.close": "Close",
+		"btn.dismiss_alert": "Dismiss notice",
+		"btn.open_log": "Open log",
+		"btn.refresh": "Refresh",
+		"btn.refresh_busy": "Refreshing...",
+		"btn.review_duplicates": "Review duplicates",
+		"btn.review_titles": "Review titles",
+		"lang.toggle_aria": "Switch language to Portuguese (Brazil)",
+		"lang.toggle_label": "PT-BR",
+		"menu.status": "Zotero Sync Status",
+		"metric.added": "Added",
+		"metric.drive_delete_blocked": "Blocked deletes",
+		"metric.drive_deleted_trashed": "Moved to trash",
+		"metric.duplicate_blocks": "Duplicate blocks",
+		"metric.duplicate_groups": "Duplicate groups",
+		"metric.duplicate_review": "Reviews",
+		"metric.errors": "Errors",
+		"metric.existing": "Existing",
+		"metric.pending": "Pending",
+		"metric.pending_imports": "Queue",
+		"metric.title_review": "Title reviews",
+		"notice.log_unavailable_helper": "The log file and logs folder do not exist on this computer yet.",
+		"notice.log_unavailable_title": "Daily log unavailable.",
+		"notice.review_duplicates_not_found": "No items found for duplicate review.",
+		"notice.review_duplicates_purpose": "duplicate review",
+		"notice.review_duplicates_unavailable": "Could not open duplicate review in Zotero.",
+		"notice.review_not_found_helper": "No item in the local library currently has the tag '{tag}'.",
+		"notice.review_selected_many": "{count} items selected in Zotero for {purpose}.",
+		"notice.review_selected_one": "1 item selected in Zotero for {purpose}.",
+		"notice.review_titles_not_found": "No items found for title review.",
+		"notice.review_titles_purpose": "title review",
+		"notice.review_titles_unavailable": "Could not open title review in Zotero.",
+		"notice.review_unavailable_helper": "The main Zotero window is currently unavailable. Try again with the library open.",
+		"progress.default_label": "Items processed",
+		"progress.determinate": "{label}: {completed} of {total} ({percent}%)",
+		"progress.no_pdfs": "No PDFs currently processing.",
+		"progress.pdfs": "PDFs processed: {processed} of {total} ({percent}%)",
+		"progress.preparing": "Preparing files for synchronization...",
+		"progress.running_fallback": "Synchronization in progress...",
+		"progress.unavailable": "Open the log if the synchronizer is not running.",
+		"readonly.note": "This window is read-only and never starts a synchronization.",
+		"snapshot.error_invalid": "The local status file contains invalid or incomplete data.",
+		"snapshot.error_missing": "The local status file has not been created by the synchronizer yet.",
+		"snapshot.error_not_found": "Could not locate the local status file.",
+		"snapshot.error_unreadable": "Could not read the local status file.",
+		"stage.unavailable": "The synchronizer has not published a local status yet.",
+		"stage.waiting": "Waiting for the next update.",
+		"status.completed": "Last synchronization completed",
+		"status.completed_warnings": "Synchronization completed with warnings",
+		"status.failed": "Synchronization interrupted",
+		"status.refreshed": "Status refreshed.",
+		"status.running": "Synchronization in progress",
+		"status.stale": "Synchronization possibly interrupted",
+		"status.unavailable": "Status unavailable",
+		"updated.label": "Updated: {timestamp}",
+		"updated.none": "No completed run recorded.",
+		"warning.drive_delete_blocked_many": "{count} Drive deletions were blocked by the safety cap; the PDFs were neither moved to trash nor re-downloaded. Open the daily log or run 'python3 zotero_sync_webdav.py sync --confirm-bulk-drive-delete' to confirm.",
+		"warning.drive_delete_blocked_one": "1 Drive deletion was blocked by the safety cap; the PDF was neither moved to trash nor re-downloaded. Open the daily log or run 'python3 zotero_sync_webdav.py sync --confirm-bulk-drive-delete' to confirm.",
+		"warning.drive_deleted_trashed_many": "{count} items deleted on Drive were moved to Zotero Trash and remain recoverable there.",
+		"warning.drive_deleted_trashed_one": "1 item deleted on Drive was moved to Zotero Trash and remains recoverable there.",
+		"warning.drive_deleted_trashed_title": "Items moved to Zotero Trash",
+		"warning.dup_blocks_many": "{count} duplicate blocks require attention. Click 'Review duplicates' to select the tagged items in Zotero.",
+		"warning.dup_blocks_one": "1 duplicate block requires attention. Click 'Review duplicates' to select the tagged items in Zotero.",
+		"warning.dup_groups_many": "{count} duplicate bibliographic groups detected. Open the daily log or review duplicates in Zotero.",
+		"warning.dup_groups_one": "1 duplicate bibliographic group detected. Open the daily log or review duplicates in Zotero.",
+		"warning.dup_review_blocks_many": " ({count} blocks)",
+		"warning.dup_review_blocks_one": " (1 block)",
+		"warning.dup_review_many": "{count} items need duplicate review{blocks}. Click 'Review duplicates' to select these items in Zotero.",
+		"warning.dup_review_one": "1 item needs duplicate review{blocks}. Click 'Review duplicates' to select these items in Zotero.",
+		"warning.errors_many": "{count} errors recorded during execution. Open the daily log to see details.",
+		"warning.errors_one": "1 error recorded during execution. Open the daily log to see details.",
+		"warning.pending_imports_many": "{count} PDFs remain queued and will be imported automatically while Zotero is open.",
+		"warning.pending_imports_one": "1 PDF remains queued and will be imported automatically while Zotero is open.",
+		"warning.pending_many": "{count} items remain pending for the next cycle or daily log review.",
+		"warning.pending_one": "1 item remains pending for the next cycle or daily log review.",
+		"warning.title": "Attention after synchronization",
+		"warning.title_review_many": "{count} items need title review. Click 'Review titles' to select these items in Zotero.",
+		"warning.title_review_one": "1 item needs title review. Click 'Review titles' to select these items in Zotero.",
+		"window.title": "Zotero Sync Status",
+	},
+	"pt-BR": {
+		"alert.last_error": "Último erro: {error}",
+		"alert.last_error_helper": "Abra o log diário para ver os detalhes desta falha.",
+		"alert.last_error_stale_helper": "A sincronização não atualiza há mais de 15 minutos. Abra o log diário para investigar.",
+		"alert.stale_helper": "Abra o log diário para verificar se a sincronização foi interrompida.",
+		"alert.stale_title": "Sem atualização há mais de 15 minutos.",
+		"alert.unavailable_helper": "Abra o log diário para verificar se o sincronizador está em execução.",
+		"alert.unavailable_title": "O arquivo de status local ainda não foi criado pelo sincronizador.",
+		"btn.close": "Fechar",
+		"btn.dismiss_alert": "Dispensar aviso",
+		"btn.open_log": "Abrir log",
+		"btn.refresh": "Atualizar",
+		"btn.refresh_busy": "Atualizando...",
+		"btn.review_duplicates": "Revisar duplicatas",
+		"btn.review_titles": "Revisar títulos",
+		"lang.toggle_aria": "Mudar idioma para inglês (English)",
+		"lang.toggle_label": "EN",
+		"menu.status": "Status da sincronização Zotero",
+		"metric.added": "Adicionados",
+		"metric.drive_delete_blocked": "Exclusões bloqueadas",
+		"metric.drive_deleted_trashed": "Movidos p/ lixeira",
+		"metric.duplicate_blocks": "Bloqueios de duplicata",
+		"metric.duplicate_groups": "Grupos duplicados",
+		"metric.duplicate_review": "Revisões",
+		"metric.errors": "Erros",
+		"metric.existing": "Existentes",
+		"metric.pending": "Pendências",
+		"metric.pending_imports": "Fila",
+		"metric.title_review": "Revisões de título",
+		"notice.log_unavailable_helper": "O arquivo de log e a pasta de logs ainda não existem neste computador.",
+		"notice.log_unavailable_title": "Log diário indisponível.",
+		"notice.review_duplicates_not_found": "Nenhum item encontrado para revisão de duplicatas.",
+		"notice.review_duplicates_purpose": "revisão de duplicatas",
+		"notice.review_duplicates_unavailable": "Não foi possível abrir a revisão de duplicatas no Zotero.",
+		"notice.review_not_found_helper": "Nenhum item na biblioteca local possui a tag '{tag}' no momento.",
+		"notice.review_selected_many": "{count} itens selecionados no Zotero para {purpose}.",
+		"notice.review_selected_one": "1 item selecionado no Zotero para {purpose}.",
+		"notice.review_titles_not_found": "Nenhum item encontrado para revisão de títulos.",
+		"notice.review_titles_purpose": "revisão de títulos",
+		"notice.review_titles_unavailable": "Não foi possível abrir a revisão de títulos no Zotero.",
+		"notice.review_unavailable_helper": "A janela principal do Zotero não está disponível no momento. Tente novamente com a biblioteca aberta.",
+		"progress.default_label": "Itens processados",
+		"progress.determinate": "{label}: {completed} de {total} ({percent}%)",
+		"progress.no_pdfs": "Nenhum PDF em processamento.",
+		"progress.pdfs": "PDFs processados: {processed} de {total} ({percent}%)",
+		"progress.preparing": "Preparando arquivos para sincronização...",
+		"progress.running_fallback": "Sincronização em andamento...",
+		"progress.unavailable": "Abra o log se o sincronizador não estiver em execução.",
+		"readonly.note": "Esta janela é somente leitura e nunca inicia uma sincronização.",
+		"snapshot.error_invalid": "O arquivo de status local contém dados inválidos ou incompletos.",
+		"snapshot.error_missing": "O arquivo de status local ainda não foi criado pelo sincronizador.",
+		"snapshot.error_not_found": "Não foi possível localizar o arquivo de status local.",
+		"snapshot.error_unreadable": "Não foi possível ler o arquivo de status local.",
+		"stage.unavailable": "O sincronizador ainda não publicou um status local.",
+		"stage.waiting": "Aguardando próxima atualização.",
+		"status.completed": "Última sincronização concluída",
+		"status.completed_warnings": "Sincronização concluída com avisos",
+		"status.failed": "Sincronização interrompida",
+		"status.refreshed": "Status atualizado.",
+		"status.running": "Sincronização em andamento",
+		"status.stale": "Sincronização possivelmente interrompida",
+		"status.unavailable": "Status indisponível",
+		"updated.label": "Atualizado: {timestamp}",
+		"updated.none": "Sem execução concluída registrada.",
+		"warning.drive_delete_blocked_many": "{count} exclusões do Drive foram bloqueadas pela trava de segurança; os PDFs não foram movidos para a lixeira nem baixados novamente. Abra o log diário ou rode 'python3 zotero_sync_webdav.py sync --confirm-bulk-drive-delete' para confirmar.",
+		"warning.drive_delete_blocked_one": "1 exclusão do Drive foi bloqueada pela trava de segurança; o PDF não foi movido para a lixeira nem baixado novamente. Abra o log diário ou rode 'python3 zotero_sync_webdav.py sync --confirm-bulk-drive-delete' para confirmar.",
+		"warning.drive_deleted_trashed_many": "{count} itens excluídos no Drive foram movidos para a Lixeira do Zotero e continuam recuperáveis por lá.",
+		"warning.drive_deleted_trashed_one": "1 item excluído no Drive foi movido para a Lixeira do Zotero e continua recuperável por lá.",
+		"warning.drive_deleted_trashed_title": "Itens movidos para a Lixeira do Zotero",
+		"warning.dup_blocks_many": "{count} bloqueios de duplicata exigem atenção. Clique em 'Revisar duplicatas' para selecionar os itens marcados no Zotero.",
+		"warning.dup_blocks_one": "1 bloqueio de duplicata exige atenção. Clique em 'Revisar duplicatas' para selecionar os itens marcados no Zotero.",
+		"warning.dup_groups_many": "{count} grupos bibliográficos duplicados detectados. Abra o log diário ou revise duplicatas no Zotero.",
+		"warning.dup_groups_one": "1 grupo bibliográfico duplicado detectado. Abra o log diário ou revise duplicatas no Zotero.",
+		"warning.dup_review_blocks_many": " ({count} bloqueios)",
+		"warning.dup_review_blocks_one": " (1 bloqueio)",
+		"warning.dup_review_many": "{count} itens precisam de revisão de duplicata{blocks}. Clique em 'Revisar duplicatas' para selecionar esses itens no Zotero.",
+		"warning.dup_review_one": "1 item precisa de revisão de duplicata{blocks}. Clique em 'Revisar duplicatas' para selecionar esses itens no Zotero.",
+		"warning.errors_many": "{count} erros registrados durante a execução. Abra o log diário para ver os detalhes.",
+		"warning.errors_one": "1 erro registrado durante a execução. Abra o log diário para ver os detalhes.",
+		"warning.pending_imports_many": "{count} PDFs seguem na fila e serão importados automaticamente com o Zotero aberto.",
+		"warning.pending_imports_one": "1 PDF segue na fila e será importado automaticamente com o Zotero aberto.",
+		"warning.pending_many": "{count} itens continuam pendentes para o próximo ciclo ou consulta no log diário.",
+		"warning.pending_one": "1 item continua pendente para o próximo ciclo ou consulta no log diário.",
+		"warning.title": "Atenção após a sincronização",
+		"warning.title_review_many": "{count} itens precisam de revisão de título. Clique em 'Revisar títulos' para selecionar esses itens no Zotero.",
+		"warning.title_review_one": "1 item precisa de revisão de título. Clique em 'Revisar títulos' para selecionar esses itens no Zotero.",
+		"window.title": "Status da sincronização Zotero",
+	},
+};
 var STATUS_SNAPSHOT_REL_PATH = "/.cache/zotero_sync_webdav/sync_status.json";
 var STATUS_LOG_DIR_REL_PATH = "/.cache/zotero_sync_webdav/logs";
 var STATUS_TODAY_LOG_REL_PATH = "/.cache/zotero_sync_webdav/logs/zotero_sync_today.log";
@@ -37,6 +219,147 @@ var GENERIC_ORIGINAL_TITLE_RE = /^(?:pdf|untitled|sem\s+t[ií]tulo|documento?|do
 
 function log(msg) {
 	Zotero.debug("Zotero Sync Recognizer: " + msg);
+}
+
+function normalizeLocale(value) {
+	if (typeof value != "string") {
+		return DEFAULT_LOCALE;
+	}
+	let cleaned = value.trim().toLowerCase().replace(/_/g, "-");
+	if (cleaned === "pt" || cleaned === "pt-br") {
+		return "pt-BR";
+	}
+	if (cleaned === "en" || cleaned.startsWith("en-")) {
+		return "en";
+	}
+	return DEFAULT_LOCALE;
+}
+
+function getPreferredLocale() {
+	if (typeof Zotero != "undefined" && Zotero && Zotero.Prefs && typeof Zotero.Prefs.get == "function") {
+		try {
+			let saved = Zotero.Prefs.get(LANGUAGE_PREF_KEY, true);
+			if (typeof saved == "string" && saved.trim()) {
+				return normalizeLocale(saved);
+			}
+		}
+		catch (_e) {
+			// Ignore preference lookup errors and fall back to English.
+		}
+	}
+	return DEFAULT_LOCALE;
+}
+
+function updateAllStatusMenuLabels() {
+	if (typeof Zotero == "undefined" || !Zotero || typeof Zotero.getMainWindows != "function") {
+		return;
+	}
+	try {
+		for (let win of Zotero.getMainWindows()) {
+			let doc = win && win.document;
+			let menuItem = doc && typeof doc.getElementById == "function"
+				? doc.getElementById(STATUS_MENU_ID)
+				: null;
+			if (menuItem && typeof menuItem.setAttribute == "function") {
+				menuItem.setAttribute("label", t("menu.status"));
+			}
+		}
+	}
+	catch (_e) {
+		// Ignore menu update errors outside full Zotero chrome.
+	}
+}
+
+function setPreferredLocale(locale) {
+	let normalized = normalizeLocale(locale);
+	if (typeof Zotero != "undefined" && Zotero && Zotero.Prefs && typeof Zotero.Prefs.set == "function") {
+		try {
+			Zotero.Prefs.set(LANGUAGE_PREF_KEY, normalized, true);
+		}
+		catch (_e) {
+			// Ignore preference write errors when Zotero.Prefs is unavailable.
+		}
+	}
+	LAST_FORMATTED_TIMESTAMP_KEY = null;
+	LAST_FORMATTED_TIMESTAMP_VALUE = "";
+	updateAllStatusMenuLabels();
+	for (let statusState of STATUS_WINDOWS.values()) {
+		if (statusState && statusState.window && !statusState.window.closed) {
+			applyStatusWindowLocale(statusState);
+			if (statusState.lastSnapshot) {
+				renderStatusWindow(statusState, statusState.lastSnapshot, Date.now());
+			}
+		}
+	}
+	return normalized;
+}
+
+function t(key, params = null, locale = null) {
+	let resolved = locale ? normalizeLocale(locale) : getPreferredLocale();
+	let catalog = LOCALE_CATALOGS[resolved] || LOCALE_CATALOGS[DEFAULT_LOCALE];
+	let fallback = LOCALE_CATALOGS[DEFAULT_LOCALE] || {};
+	let template = Object.prototype.hasOwnProperty.call(catalog, key)
+		? catalog[key]
+		: (Object.prototype.hasOwnProperty.call(fallback, key) ? fallback[key] : key);
+	if (!params || typeof params != "object") {
+		return template;
+	}
+	return String(template).replace(/\{([a-zA-Z0-9_]+)\}/g, (match, name) => (
+		Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : match
+	));
+}
+
+async function readBundledJsonFile(url) {
+	if (!url) {
+		return null;
+	}
+	try {
+		let raw = "";
+		if (typeof Zotero != "undefined" && Zotero && Zotero.File && typeof Zotero.File.getContentsFromURL == "function") {
+			raw = await Zotero.File.getContentsFromURL(url);
+		}
+		else if (typeof fetch == "function") {
+			let response = await fetch(url);
+			if (!response || !response.ok) {
+				return null;
+			}
+			raw = await response.text();
+		}
+		else {
+			return null;
+		}
+		let parsed = JSON.parse(raw);
+		return parsed && typeof parsed == "object" && !Array.isArray(parsed) ? parsed : null;
+	}
+	catch (_e) {
+		return null;
+	}
+}
+
+async function loadBundledLocales(rootURI) {
+	if (!rootURI || typeof rootURI != "string") {
+		return;
+	}
+	PLUGIN_ROOT_URI = rootURI.endsWith("/") ? rootURI : rootURI + "/";
+	let updated = false;
+	for (let locale of SUPPORTED_LOCALES) {
+		let loaded = await readBundledJsonFile(PLUGIN_ROOT_URI + "locales/" + locale + ".json");
+		if (loaded) {
+			LOCALE_CATALOGS[locale] = Object.assign({}, LOCALE_CATALOGS[locale], loaded);
+			updated = true;
+		}
+	}
+	if (updated) {
+		updateAllStatusMenuLabels();
+		for (let statusState of STATUS_WINDOWS.values()) {
+			if (statusState && statusState.window && !statusState.window.closed) {
+				applyStatusWindowLocale(statusState);
+				if (statusState.lastSnapshot) {
+					renderStatusWindow(statusState, statusState.lastSnapshot, Date.now());
+				}
+			}
+		}
+	}
 }
 
 function respondJSON(sendResponseCallback, status, payload) {
@@ -1350,12 +1673,12 @@ function classifySnapshotReadError(error) {
 	if (isMissing) {
 		return {
 			reason: "missing",
-			message: "O arquivo de status local ainda não foi criado pelo sincronizador.",
+			message: t("snapshot.error_missing"),
 		};
 	}
 	return {
 		reason: "unreadable",
-		message: "Não foi possível ler o arquivo de status local.",
+		message: t("snapshot.error_unreadable"),
 	};
 }
 
@@ -1370,7 +1693,7 @@ async function readSyncStatusSnapshot(cache = null) {
 		return {
 			state: "unavailable",
 			reason: "unreadable",
-			message: "Não foi possível localizar o arquivo de status local.",
+			message: t("snapshot.error_not_found"),
 		};
 	}
 
@@ -1383,7 +1706,7 @@ async function readSyncStatusSnapshot(cache = null) {
 			cache.raw = null;
 			cache.snapshot = null;
 		}
-		log("falha ao ler arquivo de status local: " + (error && error.message ? error.message : error));
+		log("failed to read local status file: " + (error && error.message ? error.message : error));
 		let classified = classifySnapshotReadError(error);
 		return {
 			state: "unavailable",
@@ -1398,11 +1721,11 @@ async function readSyncStatusSnapshot(cache = null) {
 
 	try {
 		if (typeof raw != "string") {
-			throw new Error("Conteúdo de status não textual.");
+			throw new Error("Non-text status content.");
 		}
 		let snapshot = JSON.parse(raw);
 		if (!snapshot || typeof snapshot != "object" || Array.isArray(snapshot)) {
-			throw new Error("O arquivo de status não contém um objeto JSON.");
+			throw new Error("Status file does not contain a JSON object.");
 		}
 		if (hasCache) {
 			cache.raw = raw;
@@ -1415,11 +1738,11 @@ async function readSyncStatusSnapshot(cache = null) {
 			cache.raw = null;
 			cache.snapshot = null;
 		}
-		log("falha ao interpretar arquivo de status local: " + (error && error.message ? error.message : error));
+		log("failed to parse local status file: " + (error && error.message ? error.message : error));
 		return {
 			state: "unavailable",
 			reason: "invalid",
-			message: "O arquivo de status local contém dados inválidos ou incompletos.",
+			message: t("snapshot.error_invalid"),
 		};
 	}
 }
@@ -1503,12 +1826,12 @@ async function handleTaggedReviewButtonClick(statusState, options) {
 				? {
 					tone: "warning",
 					title: options.notFoundTitle,
-					helper: "Nenhum item na biblioteca local possui a tag '" + options.tagName + "' no momento.",
+					helper: t("notice.review_not_found_helper", { tag: options.tagName }),
 				}
 				: {
 					tone: "warning",
 					title: options.unavailableTitle,
-					helper: "A janela principal do Zotero não está disponível no momento. Tente novamente com a biblioteca aberta.",
+					helper: t("notice.review_unavailable_helper"),
 				};
 			showTransientNotice(
 				statusState,
@@ -1529,8 +1852,8 @@ async function handleTaggedReviewButtonClick(statusState, options) {
 				}
 			}
 			let selectedMessage = outcome.count == 1
-				? "1 item selecionado no Zotero para " + options.reviewPurpose + "."
-				: outcome.count + " itens selecionados no Zotero para " + options.reviewPurpose + ".";
+				? t("notice.review_selected_one", { purpose: options.reviewPurpose })
+				: t("notice.review_selected_many", { count: outcome.count, purpose: options.reviewPurpose });
 			statusState.lastPoliteAnnouncement = updateLiveRegion(
 				statusState.statusLiveRegion,
 				statusState.lastPoliteAnnouncement,
@@ -1562,98 +1885,102 @@ function buildCompletedWarningGuidance(counts) {
 	if (driveDeleteBlocked > 0) {
 		parts.push(
 			driveDeleteBlocked == 1
-				? "1 exclusão do Drive foi bloqueada pela trava de segurança; o PDF não foi movido para a lixeira nem baixado novamente. Abra o log diário ou rode 'python3 zotero_sync_webdav.py sync --confirm-bulk-drive-delete' para confirmar."
-				: driveDeleteBlocked + " exclusões do Drive foram bloqueadas pela trava de segurança; os PDFs não foram movidos para a lixeira nem baixados novamente. Abra o log diário ou rode 'python3 zotero_sync_webdav.py sync --confirm-bulk-drive-delete' para confirmar."
+				? t("warning.drive_delete_blocked_one")
+				: t("warning.drive_delete_blocked_many", { count: driveDeleteBlocked })
 		);
 	}
 
 	if (driveDeletedTrashed > 0) {
 		parts.push(
 			driveDeletedTrashed == 1
-				? "1 item excluído no Drive foi movido para a Lixeira do Zotero e continua recuperável por lá."
-				: driveDeletedTrashed + " itens excluídos no Drive foram movidos para a Lixeira do Zotero e continuam recuperáveis por lá."
+				? t("warning.drive_deleted_trashed_one")
+				: t("warning.drive_deleted_trashed_many", { count: driveDeletedTrashed })
 		);
 	}
 
 	if (duplicateReview > 0) {
-		let reviewText = duplicateReview == 1
-			? "1 item precisa de revisão de duplicata"
-			: duplicateReview + " itens precisam de revisão de duplicata";
+		let blocksText = "";
 		if (duplicateBlocks > 0) {
-			reviewText += duplicateBlocks == 1
-				? " (1 bloqueio)"
-				: " (" + duplicateBlocks + " bloqueios)";
+			blocksText = duplicateBlocks == 1
+				? t("warning.dup_review_blocks_one")
+				: t("warning.dup_review_blocks_many", { count: duplicateBlocks });
 		}
-		parts.push(reviewText + ". Clique em 'Revisar duplicatas' para selecionar esses itens no Zotero.");
+		parts.push(
+			duplicateReview == 1
+				? t("warning.dup_review_one", { blocks: blocksText })
+				: t("warning.dup_review_many", { count: duplicateReview, blocks: blocksText })
+		);
 	}
 	else if (duplicateBlocks > 0) {
-		let blockText = duplicateBlocks == 1
-			? "1 bloqueio de duplicata exige atenção."
-			: duplicateBlocks + " bloqueios de duplicata exigem atenção.";
-		parts.push(blockText + " Clique em 'Revisar duplicatas' para selecionar os itens marcados no Zotero.");
+		parts.push(
+			duplicateBlocks == 1
+				? t("warning.dup_blocks_one")
+				: t("warning.dup_blocks_many", { count: duplicateBlocks })
+		);
 	}
 	else if (duplicateGroups > 0) {
 		parts.push(
 			duplicateGroups == 1
-				? "1 grupo bibliográfico duplicado detectado. Abra o log diário ou revise duplicatas no Zotero."
-				: duplicateGroups + " grupos bibliográficos duplicados detectados. Abra o log diário ou revise duplicatas no Zotero."
+				? t("warning.dup_groups_one")
+				: t("warning.dup_groups_many", { count: duplicateGroups })
 		);
 	}
 
 	if (titleReview > 0) {
-		let titleText = titleReview == 1
-			? "1 item precisa de revisão de título"
-			: titleReview + " itens precisam de revisão de título";
-		parts.push(titleText + ". Clique em 'Revisar títulos' para selecionar esses itens no Zotero.");
+		parts.push(
+			titleReview == 1
+				? t("warning.title_review_one")
+				: t("warning.title_review_many", { count: titleReview })
+		);
 	}
 
 	if (pendingImports > 0) {
 		parts.push(
 			pendingImports == 1
-				? "1 PDF segue na fila e será importado automaticamente com o Zotero aberto."
-				: pendingImports + " PDFs seguem na fila e serão importados automaticamente com o Zotero aberto."
+				? t("warning.pending_imports_one")
+				: t("warning.pending_imports_many", { count: pendingImports })
 		);
 	}
 
 	if (pending > 0) {
 		parts.push(
 			pending == 1
-				? "1 item continua pendente para o próximo ciclo ou consulta no log diário."
-				: pending + " itens continuam pendentes para o próximo ciclo ou consulta no log diário."
+				? t("warning.pending_one")
+				: t("warning.pending_many", { count: pending })
 		);
 	}
 
 	if (errors > 0) {
 		parts.push(
 			errors == 1
-				? "1 erro registrado durante a execução. Abra o log diário para ver os detalhes."
-				: errors + " erros registrados durante a execução. Abra o log diário para ver os detalhes."
+				? t("warning.errors_one")
+				: t("warning.errors_many", { count: errors })
 		);
 	}
 
 	return {
 		title: hasAttention
-			? "Atenção após a sincronização"
-			: "Itens movidos para a Lixeira do Zotero",
+			? t("warning.title")
+			: t("warning.drive_deleted_trashed_title"),
 		helper: parts.join("\n"),
 	};
 }
 
 function statusTitle(state, stale = false, hasAttention = false) {
 	if (state == "running" && stale) {
-		return "Sincronização possivelmente interrompida";
+		return t("status.stale");
 	}
 	switch (state) {
 		case "running":
-			return "Sincronização em andamento";
+			return t("status.running");
 		case "completed":
 			return hasAttention
-				? "Sincronização concluída com avisos"
-				: "Última sincronização concluída";
+				? t("status.completed_warnings")
+				: t("status.completed");
 		case "failed":
-			return "Sincronização interrompida";
+			return t("status.failed");
 		default:
-			return "Status indisponível";
+			return t("status.unavailable");
 	}
 }
 
@@ -1662,14 +1989,15 @@ var LAST_FORMATTED_TIMESTAMP_VALUE = "";
 
 function formatTimestamp(value) {
 	if (!value) {
-		return "Sem execução concluída registrada.";
+		return t("updated.none");
 	}
-	if (value === LAST_FORMATTED_TIMESTAMP_KEY) {
+	let cacheKey = getPreferredLocale() + "|" + value;
+	if (cacheKey === LAST_FORMATTED_TIMESTAMP_KEY) {
 		return LAST_FORMATTED_TIMESTAMP_VALUE;
 	}
 	let timestamp = new Date(value);
-	let formatted = isNaN(timestamp.getTime()) ? value : timestamp.toLocaleString();
-	LAST_FORMATTED_TIMESTAMP_KEY = value;
+	let formatted = isNaN(timestamp.getTime()) ? value : timestamp.toLocaleString(getPreferredLocale());
+	LAST_FORMATTED_TIMESTAMP_KEY = cacheKey;
 	LAST_FORMATTED_TIMESTAMP_VALUE = formatted;
 	return formatted;
 }
@@ -1744,6 +2072,19 @@ function getStatusWindowStyles() {
 		"  flex-direction: column;",
 		"  gap: 4px;",
 		"  min-width: 0;",
+		"}",
+		".status-header-top {",
+		"  display: flex;",
+		"  align-items: flex-start;",
+		"  justify-content: space-between;",
+		"  gap: 10px;",
+		"  min-width: 0;",
+		"}",
+		".status-lang-toggle {",
+		"  flex-shrink: 0;",
+		"  padding: 3px 9px;",
+		"  font-size: 0.82rem;",
+		"  font-weight: 600;",
 		"}",
 		".status-title {",
 		"  font-size: 1.25rem;",
@@ -2221,7 +2562,7 @@ function resolveStatusProgress(snapshot) {
 		return {
 			indeterminate: false,
 			percent: 0,
-			text: "Abra o log se o sincronizador não estiver em execução.",
+			text: t("progress.unavailable"),
 		};
 	}
 	let progress = snapshot && snapshot.progress ? snapshot.progress : {};
@@ -2238,7 +2579,7 @@ function resolveStatusProgress(snapshot) {
 		if (mode == "indeterminate") {
 			let fallbackLabel = snapshot.stage
 				? snapshot.stage + "..."
-				: "Sincronização em andamento...";
+				: t("progress.running_fallback");
 			return {
 				indeterminate: true,
 				percent: 0,
@@ -2252,16 +2593,21 @@ function resolveStatusProgress(snapshot) {
 			let phaseTotal = Number.isFinite(rawTotal) ? Math.max(0, rawTotal) : 0;
 			if (phaseTotal > 0) {
 				let phasePercent = Math.min(100, Math.max(0, Math.round((phaseCompleted / phaseTotal) * 100)));
-				let labelPrefix = label || "Itens processados";
+				let labelPrefix = label || t("progress.default_label");
 				return {
 					indeterminate: false,
 					percent: phasePercent,
-					text: labelPrefix + ": " + phaseCompleted + " de " + phaseTotal + " (" + phasePercent + "%)",
+					text: t("progress.determinate", {
+						label: labelPrefix,
+						completed: phaseCompleted,
+						total: phaseTotal,
+						percent: phasePercent,
+					}),
 				};
 			}
 			let fallbackLabel = snapshot.stage
 				? snapshot.stage + "..."
-				: "Preparando arquivos para sincronização...";
+				: t("progress.preparing");
 			return {
 				indeterminate: true,
 				percent: 0,
@@ -2276,15 +2622,15 @@ function resolveStatusProgress(snapshot) {
 		return {
 			indeterminate: true,
 			percent: 0,
-			text: "Preparando arquivos para sincronização...",
+			text: t("progress.preparing"),
 		};
 	}
 	return {
 		indeterminate: false,
 		percent,
 		text: total > 0
-			? "PDFs processados: " + processed + " de " + total + " (" + percent + "%)"
-			: "Nenhum PDF em processamento.",
+			? t("progress.pdfs", { processed, total, percent })
+			: t("progress.no_pdfs"),
 	};
 }
 
@@ -2295,6 +2641,7 @@ function buildStatusRenderKey(snapshot, stale, activeNotice) {
 		: {};
 	let counts = snapshot && snapshot.counts ? snapshot.counts : {};
 	return JSON.stringify([
+		getPreferredLocale(),
 		snapshot && snapshot.state ? snapshot.state : "",
 		snapshot && snapshot.reason ? snapshot.reason : "",
 		snapshot && snapshot.message ? snapshot.message : "",
@@ -2356,8 +2703,8 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	let completedWarning = snapshot.state == "completed" ? buildCompletedWarningGuidance(counts) : null;
 	let titleText = statusTitle(snapshot.state, stale, hasAttention);
 	let stageText = unavailable
-		? "O sincronizador ainda não publicou um status local."
-		: (snapshot.stage || "Aguardando próxima atualização.");
+		? t("stage.unavailable")
+		: (snapshot.stage || t("stage.waiting"));
 	let progressText = resolvedProgress.text;
 
 	statusState.title.textContent = titleText;
@@ -2436,8 +2783,8 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		statusState.alertBox.className = snapshot.reason == "missing"
 			? "status-alert is-warning"
 			: "status-alert is-error";
-		statusState.alertTitle.textContent = snapshot.message || "O arquivo de status local ainda não foi criado pelo sincronizador.";
-		statusState.alertHelper.textContent = "Abra o log diário para verificar se o sincronizador está em execução.";
+		statusState.alertTitle.textContent = snapshot.message || t("alert.unavailable_title");
+		statusState.alertHelper.textContent = t("alert.unavailable_helper");
 		if (statusState.alertDismissButton) {
 			statusState.alertDismissButton.hidden = true;
 		}
@@ -2445,10 +2792,10 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	else if (snapshot.lastError) {
 		statusState.alertBox.hidden = false;
 		statusState.alertBox.className = "status-alert is-error";
-		statusState.alertTitle.textContent = "Último erro: " + snapshot.lastError;
+		statusState.alertTitle.textContent = t("alert.last_error", { error: snapshot.lastError });
 		statusState.alertHelper.textContent = stale
-			? "A sincronização não atualiza há mais de 15 minutos. Abra o log diário para investigar."
-			: "Abra o log diário para ver os detalhes desta falha.";
+			? t("alert.last_error_stale_helper")
+			: t("alert.last_error_helper");
 		if (statusState.alertDismissButton) {
 			statusState.alertDismissButton.hidden = true;
 		}
@@ -2456,8 +2803,8 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	else if (stale) {
 		statusState.alertBox.hidden = false;
 		statusState.alertBox.className = "status-alert is-warning";
-		statusState.alertTitle.textContent = "Sem atualização há mais de 15 minutos.";
-		statusState.alertHelper.textContent = "Abra o log diário para verificar se a sincronização foi interrompida.";
+		statusState.alertTitle.textContent = t("alert.stale_title");
+		statusState.alertHelper.textContent = t("alert.stale_helper");
 		if (statusState.alertDismissButton) {
 			statusState.alertDismissButton.hidden = true;
 		}
@@ -2481,7 +2828,9 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	}
 
 	statusState.readonlyNote.hidden = !unavailable;
-	statusState.updated.textContent = "Atualizado: " + formatTimestamp(snapshot.updatedAt || snapshot.completedAt);
+	statusState.updated.textContent = t("updated.label", {
+		timestamp: formatTimestamp(snapshot.updatedAt || snapshot.completedAt),
+	});
 	let hasDuplicateReview = !unavailable && (duplicateReviewCount > 0 || duplicateBlocksCount > 0);
 	let hasTitleReview = !unavailable && titleReviewCount > 0;
 	let urgentLogPriority = stale || failed || Boolean(snapshot.lastError);
@@ -2510,7 +2859,7 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	let alertMessage = "";
 	if (failed) {
 		alertMessage = snapshot.lastError
-			? titleText + ". Último erro: " + snapshot.lastError
+			? titleText + ". " + t("alert.last_error", { error: snapshot.lastError })
 			: titleText + ". " + stageText;
 	}
 	else {
@@ -2524,10 +2873,10 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 			? titleText + ". " + stageText
 			: politeParts.filter(Boolean).join(". ");
 		if (!unavailable && snapshot.lastError) {
-			alertMessage = "Último erro: " + snapshot.lastError;
+			alertMessage = t("alert.last_error", { error: snapshot.lastError });
 		}
 		else if (stale) {
-			alertMessage = titleText + ". Sem atualização há mais de 15 minutos.";
+			alertMessage = titleText + ". " + t("alert.stale_title");
 		}
 	}
 	if (activeNotice) {
@@ -2625,7 +2974,7 @@ async function refreshStatusWindow(statusState, options = {}) {
 	}
 	statusState.refreshing = true;
 	if (manual && statusState.refreshButton) {
-		statusState.refreshButton.textContent = STATUS_REFRESH_BUSY_LABEL;
+		statusState.refreshButton.textContent = t("btn.refresh_busy");
 		if (typeof statusState.refreshButton.setAttribute == "function") {
 			statusState.refreshButton.setAttribute("aria-disabled", "true");
 			statusState.refreshButton.setAttribute("aria-busy", "true");
@@ -2637,12 +2986,12 @@ async function refreshStatusWindow(statusState, options = {}) {
 		let changed = renderStatusWindow(statusState, snapshot, nowMs);
 		updateStatusPollingInterval(statusState, snapshot, changed, { manual, nowMs });
 		if (manual && statusState.statusLiveRegion) {
-			statusState.statusLiveRegion.textContent = "Status atualizado.";
+			statusState.statusLiveRegion.textContent = t("status.refreshed");
 		}
 	}
 	finally {
 		if (manual && statusState.refreshButton) {
-			statusState.refreshButton.textContent = STATUS_REFRESH_LABEL;
+			statusState.refreshButton.textContent = t("btn.refresh");
 			if (typeof statusState.refreshButton.removeAttribute == "function") {
 				statusState.refreshButton.removeAttribute("aria-disabled");
 				statusState.refreshButton.removeAttribute("aria-busy");
@@ -2667,16 +3016,83 @@ function stopStatusPolling(statusState) {
 	}
 }
 
+function applyStatusWindowLocale(statusState) {
+	if (!statusState || !statusState.window || !statusState.window.document) {
+		return;
+	}
+	let doc = statusState.window.document;
+	let locale = getPreferredLocale();
+	if (doc.documentElement) {
+		doc.documentElement.lang = locale;
+	}
+	doc.title = t("window.title");
+	let metricKeyMap = {
+		added: "metric.added",
+		existing: "metric.existing",
+		driveDeletedTrashed: "metric.drive_deleted_trashed",
+		pending: "metric.pending",
+		pendingImports: "metric.pending_imports",
+		errors: "metric.errors",
+		driveDeleteBlocked: "metric.drive_delete_blocked",
+		duplicateBlocks: "metric.duplicate_blocks",
+		duplicateReview: "metric.duplicate_review",
+		duplicateGroups: "metric.duplicate_groups",
+		titleReview: "metric.title_review",
+	};
+	if (statusState.metrics) {
+		for (let [metricName, i18nKey] of Object.entries(metricKeyMap)) {
+			let valueEl = statusState.metrics[metricName];
+			let container = valueEl && valueEl.parentNode;
+			let labelEl = container && container.firstChild;
+			if (labelEl) {
+				labelEl.textContent = t(i18nKey) + ": ";
+			}
+		}
+	}
+	if (statusState.alertDismissButton && typeof statusState.alertDismissButton.setAttribute == "function") {
+		statusState.alertDismissButton.setAttribute("aria-label", t("btn.dismiss_alert"));
+	}
+	if (statusState.readonlyNote) {
+		statusState.readonlyNote.textContent = t("readonly.note");
+	}
+	if (statusState.openLogButton) {
+		statusState.openLogButton.textContent = t("btn.open_log");
+	}
+	if (statusState.reviewDuplicatesButton) {
+		statusState.reviewDuplicatesButton.textContent = t("btn.review_duplicates");
+	}
+	if (statusState.reviewTitlesButton) {
+		statusState.reviewTitlesButton.textContent = t("btn.review_titles");
+	}
+	if (statusState.refreshButton) {
+		statusState.refreshButton.textContent = statusState.refreshing
+			? t("btn.refreshing")
+			: t("btn.refresh");
+	}
+	if (statusState.closeButton) {
+		statusState.closeButton.textContent = t("btn.close");
+	}
+	if (statusState.langToggleButton) {
+		statusState.langToggleButton.textContent = t("lang.toggle_label");
+		if (typeof statusState.langToggleButton.setAttribute == "function") {
+			statusState.langToggleButton.setAttribute("aria-label", t("lang.toggle_aria"));
+			statusState.langToggleButton.setAttribute("data-locale", locale);
+		}
+	}
+	statusState.lastRenderKey = null;
+}
+
 function buildStatusWindow(statusState) {
 	let doc = statusState.window.document;
 	let body = doc.body;
 	if (!body) {
-		throw new Error("Janela de status sem corpo de documento.");
+		throw new Error("Status window is missing document body.");
 	}
+	let activeLocale = getPreferredLocale();
 	if (doc.documentElement) {
-		doc.documentElement.lang = "pt-BR";
+		doc.documentElement.lang = activeLocale;
 	}
-	doc.title = "Status da sincronização Zotero";
+	doc.title = t("window.title");
 	while (body.firstChild) {
 		body.firstChild.remove();
 	}
@@ -2695,8 +3111,31 @@ function buildStatusWindow(statusState) {
 	let main = appendStatusElement(doc, body, "main", "", "status-main");
 	statusState.main = main;
 	let header = appendStatusElement(doc, main, "header", "", "status-header");
-	statusState.title = appendStatusElement(doc, header, "h1", "", "status-title");
+	let headerTop = appendStatusElement(doc, header, "div", "", "status-header-top");
+	statusState.title = appendStatusElement(doc, headerTop, "h1", "", "status-title");
 	statusState.title.id = STATUS_TITLE_ID;
+	statusState.langToggleButton = appendStatusElement(
+		doc,
+		headerTop,
+		"button",
+		t("lang.toggle_label"),
+		"status-btn status-lang-toggle"
+	);
+	statusState.langToggleButton.type = "button";
+	if (typeof statusState.langToggleButton.setAttribute == "function") {
+		statusState.langToggleButton.setAttribute("aria-label", t("lang.toggle_aria"));
+		statusState.langToggleButton.setAttribute("data-locale", activeLocale);
+	}
+	statusState.langToggleButton.addEventListener("click", () => {
+		let nextLocale = getPreferredLocale() === "en" ? "pt-BR" : "en";
+		setPreferredLocale(nextLocale);
+		if (!STATUS_WINDOWS.has(statusState.window)) {
+			applyStatusWindowLocale(statusState);
+			if (statusState.lastSnapshot) {
+				renderStatusWindow(statusState, statusState.lastSnapshot, Date.now());
+			}
+		}
+	});
 	if (typeof main.setAttribute == "function") {
 		main.setAttribute("tabindex", "0");
 		main.setAttribute("aria-labelledby", statusState.title.id);
@@ -2717,17 +3156,17 @@ function buildStatusWindow(statusState) {
 	let rowPrimary = appendStatusElement(doc, statusState.summarySection, "div", "", "status-summary-row");
 	let rowSecondary = appendStatusElement(doc, statusState.summarySection, "div", "", "status-summary-row");
 	statusState.metrics = {
-		added: appendStatusMetric(doc, rowPrimary, "Adicionados"),
-		existing: appendStatusMetric(doc, rowPrimary, "Existentes"),
-		driveDeletedTrashed: appendStatusMetric(doc, rowPrimary, "Movidos p/ lixeira"),
-		pending: appendStatusMetric(doc, rowPrimary, "Pendências"),
-		pendingImports: appendStatusMetric(doc, rowPrimary, "Fila"),
-		errors: appendStatusMetric(doc, rowSecondary, "Erros"),
-		driveDeleteBlocked: appendStatusMetric(doc, rowSecondary, "Exclusões bloqueadas"),
-		duplicateBlocks: appendStatusMetric(doc, rowSecondary, "Bloqueios de duplicata"),
-		duplicateReview: appendStatusMetric(doc, rowSecondary, "Revisões"),
-		duplicateGroups: appendStatusMetric(doc, rowSecondary, "Grupos duplicados"),
-		titleReview: appendStatusMetric(doc, rowSecondary, "Revisões de título"),
+		added: appendStatusMetric(doc, rowPrimary, t("metric.added")),
+		existing: appendStatusMetric(doc, rowPrimary, t("metric.existing")),
+		driveDeletedTrashed: appendStatusMetric(doc, rowPrimary, t("metric.drive_deleted_trashed")),
+		pending: appendStatusMetric(doc, rowPrimary, t("metric.pending")),
+		pendingImports: appendStatusMetric(doc, rowPrimary, t("metric.pending_imports")),
+		errors: appendStatusMetric(doc, rowSecondary, t("metric.errors")),
+		driveDeleteBlocked: appendStatusMetric(doc, rowSecondary, t("metric.drive_delete_blocked")),
+		duplicateBlocks: appendStatusMetric(doc, rowSecondary, t("metric.duplicate_blocks")),
+		duplicateReview: appendStatusMetric(doc, rowSecondary, t("metric.duplicate_review")),
+		duplicateGroups: appendStatusMetric(doc, rowSecondary, t("metric.duplicate_groups")),
+		titleReview: appendStatusMetric(doc, rowSecondary, t("metric.title_review")),
 	};
 
 	statusState.alertBox = appendStatusElement(doc, main, "div", "", "status-alert is-error");
@@ -2739,7 +3178,7 @@ function buildStatusWindow(statusState) {
 	statusState.alertDismissButton.type = "button";
 	statusState.alertDismissButton.hidden = true;
 	if (typeof statusState.alertDismissButton.setAttribute == "function") {
-		statusState.alertDismissButton.setAttribute("aria-label", "Dispensar aviso");
+		statusState.alertDismissButton.setAttribute("aria-label", t("btn.dismiss_alert"));
 	}
 	statusState.alertDismissButton.addEventListener("click", () => {
 		dismissTransientNotice(statusState, Date.now());
@@ -2749,7 +3188,7 @@ function buildStatusWindow(statusState) {
 		doc,
 		main,
 		"p",
-		"Esta janela é somente leitura e nunca inicia uma sincronização.",
+		t("readonly.note"),
 		"status-readonly-note"
 	);
 	statusState.readonlyNote.hidden = true;
@@ -2789,7 +3228,7 @@ function buildStatusWindow(statusState) {
 
 	let footer = appendStatusElement(doc, body, "footer", "", "status-footer");
 	let footerLeft = appendStatusElement(doc, footer, "div", "", "status-footer-left");
-	statusState.openLogButton = appendStatusElement(doc, footerLeft, "button", "Abrir log", "status-btn");
+	statusState.openLogButton = appendStatusElement(doc, footerLeft, "button", t("btn.open_log"), "status-btn");
 	statusState.openLogButton.type = "button";
 	statusState.openLogButton.addEventListener("click", () => {
 		let outcome = openSyncLog();
@@ -2799,8 +3238,8 @@ function buildStatusWindow(statusState) {
 				statusState,
 				{
 					tone: "warning",
-					title: "Log diário indisponível.",
-					helper: "O arquivo de log e a pasta de logs ainda não existem neste computador.",
+					title: t("notice.log_unavailable_title"),
+					helper: t("notice.log_unavailable_helper"),
 				},
 				statusState.openLogButton,
 				nowMs
@@ -2818,41 +3257,41 @@ function buildStatusWindow(statusState) {
 		}
 	});
 
-	statusState.reviewDuplicatesButton = appendStatusElement(doc, footerLeft, "button", "Revisar duplicatas", "status-btn");
+	statusState.reviewDuplicatesButton = appendStatusElement(doc, footerLeft, "button", t("btn.review_duplicates"), "status-btn");
 	statusState.reviewDuplicatesButton.type = "button";
 	statusState.reviewDuplicatesButton.hidden = true;
 	statusState.reviewDuplicatesButton.addEventListener("click", async () => {
 		await handleTaggedReviewButtonClick(statusState, {
 			busyKey: "reviewingDuplicates",
 			tagName: REVIEW_DUPLICATE_TAG,
-			notFoundTitle: "Nenhum item encontrado para revisão de duplicatas.",
-			unavailableTitle: "Não foi possível abrir a revisão de duplicatas no Zotero.",
-			reviewPurpose: "revisão de duplicatas",
+			notFoundTitle: t("notice.review_duplicates_not_found"),
+			unavailableTitle: t("notice.review_duplicates_unavailable"),
+			reviewPurpose: t("notice.review_duplicates_purpose"),
 			triggerButton: statusState.reviewDuplicatesButton,
 		});
 	});
 
-	statusState.reviewTitlesButton = appendStatusElement(doc, footerLeft, "button", "Revisar títulos", "status-btn");
+	statusState.reviewTitlesButton = appendStatusElement(doc, footerLeft, "button", t("btn.review_titles"), "status-btn");
 	statusState.reviewTitlesButton.type = "button";
 	statusState.reviewTitlesButton.hidden = true;
 	statusState.reviewTitlesButton.addEventListener("click", async () => {
 		await handleTaggedReviewButtonClick(statusState, {
 			busyKey: "reviewingTitles",
 			tagName: REVIEW_TITLE_TAG,
-			notFoundTitle: "Nenhum item encontrado para revisão de títulos.",
-			unavailableTitle: "Não foi possível abrir a revisão de títulos no Zotero.",
-			reviewPurpose: "revisão de títulos",
+			notFoundTitle: t("notice.review_titles_not_found"),
+			unavailableTitle: t("notice.review_titles_unavailable"),
+			reviewPurpose: t("notice.review_titles_purpose"),
 			triggerButton: statusState.reviewTitlesButton,
 		});
 	});
 
-	statusState.refreshButton = appendStatusElement(doc, footerLeft, "button", STATUS_REFRESH_LABEL, "status-btn");
+	statusState.refreshButton = appendStatusElement(doc, footerLeft, "button", t("btn.refresh"), "status-btn");
 	statusState.refreshButton.type = "button";
 	statusState.refreshButton.addEventListener("click", () => {
 		refreshStatusWindow(statusState, { manual: true });
 	});
 
-	statusState.closeButton = appendStatusElement(doc, footer, "button", "Fechar", "status-btn");
+	statusState.closeButton = appendStatusElement(doc, footer, "button", t("btn.close"), "status-btn");
 	statusState.closeButton.type = "button";
 	statusState.closeButton.addEventListener("click", () => statusState.window.close());
 	if (typeof doc.addEventListener == "function") {
@@ -2933,7 +3372,7 @@ function installStatusMenu(win) {
 	}
 	let item = createXULElement(doc, "menuitem");
 	item.id = STATUS_MENU_ID;
-	item.setAttribute("label", "Status da sincronização Zotero");
+	item.setAttribute("label", t("menu.status"));
 	item.addEventListener("command", () => openStatusWindow(win));
 	toolsPopup.appendChild(item);
 }
@@ -3074,7 +3513,14 @@ function removeEndpoints() {
 
 function install() {}
 
-function startup() {
+function startup(data) {
+	if (data && data.rootURI) {
+		loadBundledLocales(data.rootURI).catch(e => {
+			if (typeof Zotero != "undefined" && Zotero && typeof Zotero.logError == "function") {
+				Zotero.logError(e);
+			}
+		});
+	}
 	ensurePluginAuthToken().catch(e => {
 		Zotero.logError(e);
 	});

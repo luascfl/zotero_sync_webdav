@@ -343,8 +343,8 @@ vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: boo
 			reviewTitlesLabel: statusState.reviewTitlesButton ? statusState.reviewTitlesButton.textContent : "",
 			reviewTitlesHighlighted: statusState.reviewTitlesButton ? statusState.reviewTitlesButton.classList.contains("is-highlighted") : false,
 			reviewTitlesDataHighlighted: statusState.reviewTitlesButton ? statusState.reviewTitlesButton.getAttribute("data-highlighted") : null,
-			hasRefreshButton: Boolean(statusState.refreshButton && statusState.refreshButton.textContent === "Atualizar"),
-			hasCloseButton: Boolean(statusState.closeButton && statusState.closeButton.textContent === "Fechar"),
+			hasRefreshButton: Boolean(statusState.refreshButton && statusState.refreshButton.textContent === "Refresh"),
+			hasCloseButton: Boolean(statusState.closeButton && statusState.closeButton.textContent === "Close"),
 			focusedButton: focusedElement ? focusedElement.textContent : null,
 			mainWindowFocusCount,
 			selectedItemsCalls,
@@ -494,7 +494,7 @@ class SyncStatusTests(unittest.TestCase):
             missing = self._run_status_harness(home, {"mode": "readSnapshot"})["snapshot"]
             self.assertEqual(missing["state"], "unavailable")
             self.assertEqual(missing["reason"], "missing")
-            self.assertIn("ainda não foi criado", missing["message"])
+            self.assertIn("has not been created", missing["message"])
             self.assertNotIn("ENOENT", missing["message"])
 
             status_file = home / ".cache" / "zotero_sync_webdav" / "sync_status.json"
@@ -504,7 +504,7 @@ class SyncStatusTests(unittest.TestCase):
             invalid = self._run_status_harness(home, {"mode": "readSnapshot"})["snapshot"]
             self.assertEqual(invalid["state"], "unavailable")
             self.assertEqual(invalid["reason"], "invalid")
-            self.assertIn("dados inválidos", invalid["message"])
+            self.assertIn("invalid or incomplete data", invalid["message"])
             self.assertNotIn("SyntaxError", invalid["message"])
 
             status_file.write_text("[]", encoding="utf-8")
@@ -518,7 +518,7 @@ class SyncStatusTests(unittest.TestCase):
             )["snapshot"]
             self.assertEqual(unreadable["state"], "unavailable")
             self.assertEqual(unreadable["reason"], "unreadable")
-            self.assertIn("Não foi possível ler", unreadable["message"])
+            self.assertIn("Could not read", unreadable["message"])
             self.assertNotIn("EACCES", unreadable["message"])
 
     def test_open_sync_log_launches_today_log_or_reveals_logs_directory(self):
@@ -577,7 +577,7 @@ class SyncStatusTests(unittest.TestCase):
                 {"mode": "render", "snapshot": snapshot, "clickClose": True},
             )
 
-        self.assertEqual(rendered["title"], "Sincronização interrompida")
+        self.assertEqual(rendered["title"], "Synchronization interrupted")
         self.assertFalse(rendered["summaryHidden"])
         self.assertEqual(
             rendered["metrics"],
@@ -596,21 +596,21 @@ class SyncStatusTests(unittest.TestCase):
             },
         )
         for label in (
-            "Adicionados",
-            "Existentes",
-            "Movidos p/ lixeira",
-            "Pendências",
-            "Fila",
-            "Erros",
-            "Exclusões bloqueadas",
-            "Bloqueios de duplicata",
-            "Revisões",
-            "Grupos duplicados",
-            "Revisões de título",
+            "Added",
+            "Existing",
+            "Moved to trash",
+            "Pending",
+            "Queue",
+            "Errors",
+            "Blocked deletes",
+            "Duplicate blocks",
+            "Reviews",
+            "Duplicate groups",
+            "Title reviews",
         ):
             self.assertIn(label, rendered["summaryText"])
         self.assertFalse(rendered["alertHidden"])
-        self.assertIn("Último erro: Falha ao importar pending.pdf", rendered["alertTitle"])
+        self.assertIn("Last error: Falha ao importar pending.pdf", rendered["alertTitle"])
         self.assertTrue(rendered["hasRefreshButton"])
         self.assertTrue(rendered["hasCloseButton"])
         self.assertFalse(rendered["openLogDisabled"])
@@ -801,7 +801,7 @@ class SyncStatusTests(unittest.TestCase):
                     // Dismiss button metadata & WCAG 4.1.2 / single role="alert" invariant.
                     assert.strictEqual(statusState.alertDismissButton.tagName, "BUTTON");
                     assert.strictEqual(statusState.alertDismissButton.type, "button");
-                    assert.strictEqual(statusState.alertDismissButton.getAttribute("aria-label"), "Dispensar aviso");
+                    assert.strictEqual(statusState.alertDismissButton.getAttribute("aria-label"), "Dismiss notice");
                     assert.strictEqual(statusState.alertBox.getAttribute("role"), null);
 
                     // Edge case: trigger and dismiss before first snapshot loads (lastSnapshot === null).
@@ -809,7 +809,7 @@ class SyncStatusTests(unittest.TestCase):
                     statusState.openLogButton.click();
                     assert.strictEqual(statusState.alertBox.hidden, false);
                     assert.strictEqual(statusState.alertDismissButton.hidden, false);
-                    assert(statusState.alertLiveRegion.textContent.includes("Log diário indisponível."));
+                    assert(statusState.alertLiveRegion.textContent.includes("Daily log unavailable."));
 
                     focusedElement = statusState.alertDismissButton;
                     statusState.alertDismissButton.click();
@@ -828,8 +828,8 @@ class SyncStatusTests(unittest.TestCase):
                     statusState.openLogButton.click();
                     assert.strictEqual(statusState.alertBox.hidden, false);
                     assert.strictEqual(statusState.alertDismissButton.hidden, false);
-                    assert.strictEqual(statusState.alertTitle.textContent, "Log diário indisponível.");
-                    assert(statusState.alertLiveRegion.textContent.includes("Log diário indisponível."));
+                    assert.strictEqual(statusState.alertTitle.textContent, "Daily log unavailable.");
+                    assert(statusState.alertLiveRegion.textContent.includes("Daily log unavailable."));
                     const writesAfterClick = statusState.alertLiveRegion.textWrites.length;
 
                     // Update snapshot metrics and run polling cycles well past 8000ms: notice must persist without re-announcing.
@@ -845,14 +845,14 @@ class SyncStatusTests(unittest.TestCase):
                     assert.strictEqual(statusState.metrics.added.textContent, "3");
                     assert.strictEqual(statusState.alertBox.hidden, false);
                     assert.strictEqual(statusState.alertDismissButton.hidden, false);
-                    assert.strictEqual(statusState.alertTitle.textContent, "Log diário indisponível.");
+                    assert.strictEqual(statusState.alertTitle.textContent, "Daily log unavailable.");
                     assert.strictEqual(statusState.alertLiveRegion.textWrites.length, writesAfterClick);
 
                     currentNowMs += 10000;
                     await pollFn();
                     assert.strictEqual(statusState.alertBox.hidden, false);
                     assert.strictEqual(statusState.alertDismissButton.hidden, false);
-                    assert.strictEqual(statusState.alertTitle.textContent, "Log diário indisponível.");
+                    assert.strictEqual(statusState.alertTitle.textContent, "Daily log unavailable.");
                     assert.strictEqual(statusState.alertLiveRegion.textWrites.length, writesAfterClick);
 
                     // Dismissing when openLogButton is hidden falls back to focusing refreshButton.
@@ -884,7 +884,7 @@ class SyncStatusTests(unittest.TestCase):
                     statusState.openLogButton.click();
                     assert.strictEqual(statusState.alertBox.hidden, false);
                     assert.strictEqual(statusState.alertDismissButton.hidden, false);
-                    assert.strictEqual(statusState.alertTitle.textContent, "Log diário indisponível.");
+                    assert.strictEqual(statusState.alertTitle.textContent, "Daily log unavailable.");
 
                     focusedElement = statusState.alertDismissButton;
                     statusState.alertDismissButton.click();
@@ -905,7 +905,7 @@ class SyncStatusTests(unittest.TestCase):
                     statusState.openLogButton.click();
                     assert.strictEqual(statusState.alertBox.hidden, false);
                     assert.strictEqual(statusState.alertDismissButton.hidden, false);
-                    assert.strictEqual(statusState.alertTitle.textContent, "Log diário indisponível.");
+                    assert.strictEqual(statusState.alertTitle.textContent, "Daily log unavailable.");
 
                     fs.writeFileSync(statusPath, JSON.stringify({
                         state: "running",
@@ -924,7 +924,7 @@ class SyncStatusTests(unittest.TestCase):
                     statusState.openLogButton.click();
                     assert.strictEqual(statusState.alertBox.hidden, false);
                     assert.strictEqual(statusState.alertDismissButton.hidden, false);
-                    assert.strictEqual(statusState.alertTitle.textContent, "Log diário indisponível.");
+                    assert.strictEqual(statusState.alertTitle.textContent, "Daily log unavailable.");
 
                     fs.mkdirSync(logsDir, { recursive: true });
                     currentNowMs += 1000;
@@ -1076,7 +1076,7 @@ class SyncStatusTests(unittest.TestCase):
 
                 assert.strictEqual(statusState.refreshButton.disabled, false);
                 assert.strictEqual(statusState.refreshButton.getAttribute("aria-disabled"), null);
-                assert.strictEqual(statusState.refreshButton.textContent, "Atualizar");
+                assert.strictEqual(statusState.refreshButton.textContent, "Refresh");
                 assert.strictEqual(statusState.refreshButton.getAttribute("aria-busy"), null);
 
                 // Focus Atualizar and click while read is pending -> busy state active, focus preserved.
@@ -1088,7 +1088,7 @@ class SyncStatusTests(unittest.TestCase):
                 assert.strictEqual(readCount, readsBeforeClick + 1);
                 assert.strictEqual(statusState.refreshButton.disabled, false);
                 assert.strictEqual(statusState.refreshButton.getAttribute("aria-disabled"), "true");
-                assert.strictEqual(statusState.refreshButton.textContent, "Atualizando...");
+                assert.strictEqual(statusState.refreshButton.textContent, "Refreshing...");
                 assert.strictEqual(statusState.refreshButton.getAttribute("aria-busy"), "true");
                 assert.strictEqual(doc.activeElement, statusState.refreshButton);
 
@@ -1104,10 +1104,10 @@ class SyncStatusTests(unittest.TestCase):
                 await new Promise(r => setImmediate(r));
                 assert.strictEqual(statusState.refreshButton.disabled, false);
                 assert.strictEqual(statusState.refreshButton.getAttribute("aria-disabled"), null);
-                assert.strictEqual(statusState.refreshButton.textContent, "Atualizar");
+                assert.strictEqual(statusState.refreshButton.textContent, "Refresh");
                 assert.strictEqual(statusState.refreshButton.getAttribute("aria-busy"), null);
                 assert.strictEqual(doc.activeElement, statusState.refreshButton);
-                assert.strictEqual(statusState.statusLiveRegion.textContent, "Status atualizado.");
+                assert.strictEqual(statusState.statusLiveRegion.textContent, "Status refreshed.");
 
                 // Background poll with unchanged snapshot must not toggle busy or re-announce.
                 const writesBeforePoll = statusState.statusLiveRegion.textWrites.length;
@@ -1123,7 +1123,7 @@ class SyncStatusTests(unittest.TestCase):
                 assert.strictEqual(statusState.refreshButton.disabled, false);
                 assert.strictEqual(statusState.refreshButton.getAttribute("aria-disabled"), null);
                 assert.strictEqual(statusState.refreshButton.getAttribute("aria-busy"), null);
-                assert.strictEqual(statusState.refreshButton.textContent, "Atualizar");
+                assert.strictEqual(statusState.refreshButton.textContent, "Refresh");
                 assert.strictEqual(doc.activeElement, statusState.refreshButton);
             })().catch(err => {
                 console.error(err);
@@ -1167,12 +1167,12 @@ class SyncStatusTests(unittest.TestCase):
                 {"mode": "render", "snapshot": snapshot, "nowMs": now_ms},
             )
 
-        self.assertEqual(rendered["title"], "Sincronização em andamento")
+        self.assertEqual(rendered["title"], "Synchronization in progress")
         self.assertFalse(rendered["progressHidden"])
         self.assertFalse(rendered["progressHasValueAttr"])
         self.assertEqual(
             rendered["progressLabel"],
-            "Preparando arquivos para sincronização...",
+            "Preparing files for synchronization...",
         )
         self.assertNotIn("0%", rendered["progressLabel"])
         self.assertNotIn("Nenhum PDF em processamento.", rendered["progressLabel"])
@@ -1195,9 +1195,9 @@ class SyncStatusTests(unittest.TestCase):
                 {"mode": "render", "snapshot": snapshot, "nowMs": now_ms},
             )
 
-        self.assertEqual(rendered["title"], "Sincronização possivelmente interrompida")
+        self.assertEqual(rendered["title"], "Synchronization possibly interrupted")
         self.assertFalse(rendered["alertHidden"])
-        self.assertIn("15 minutos", rendered["alertTitle"])
+        self.assertIn("15 minutes", rendered["alertTitle"])
         self.assertIn("log", rendered["alertHelper"].lower())
         self.assertTrue(rendered["openLogHighlighted"])
         self.assertEqual(rendered["openLogDataHighlighted"], "true")
@@ -1217,7 +1217,7 @@ class SyncStatusTests(unittest.TestCase):
                 {"mode": "render", "snapshot": snapshot, "clickOpenLog": True},
             )
 
-        self.assertEqual(rendered["title"], "Status indisponível")
+        self.assertEqual(rendered["title"], "Status unavailable")
         self.assertTrue(rendered["progressHidden"])
         self.assertTrue(rendered["summaryHidden"])
         self.assertFalse(rendered["alertHidden"])
@@ -1249,7 +1249,7 @@ class SyncStatusTests(unittest.TestCase):
             }
             rendered = self._run_status_harness(home, {"mode": "render", "snapshot": snapshot})
 
-        self.assertEqual(rendered["title"], "Última sincronização concluída")
+        self.assertEqual(rendered["title"], "Last synchronization completed")
         self.assertTrue(rendered["alertHidden"])
         self.assertTrue(rendered["alertDismissHidden"])
         self.assertEqual(rendered["alertTitle"], "")
@@ -1257,7 +1257,7 @@ class SyncStatusTests(unittest.TestCase):
         for key, cls in rendered["metricClasses"].items():
             self.assertNotIn("is-warning", cls, f"metric {key} should be neutral")
             self.assertNotIn("is-error", cls, f"metric {key} should be neutral")
-        self.assertIn("Última sincronização concluída", rendered["politeAnnouncement"])
+        self.assertIn("Last synchronization completed", rendered["politeAnnouncement"])
         self.assertNotIn("Atenção após a sincronização", rendered["politeAnnouncement"])
         self.assertEqual(rendered["alertAnnouncement"], "")
 
@@ -1282,16 +1282,16 @@ class SyncStatusTests(unittest.TestCase):
             }
             rendered = self._run_status_harness(home, {"mode": "render", "snapshot": snapshot})
 
-        self.assertEqual(rendered["title"], "Sincronização concluída com avisos")
+        self.assertEqual(rendered["title"], "Synchronization completed with warnings")
         self.assertFalse(rendered["alertHidden"])
         self.assertEqual(rendered["alertClass"], "status-alert is-warning")
         self.assertTrue(rendered["alertDismissHidden"])
-        self.assertEqual(rendered["alertTitle"], "Atenção após a sincronização")
-        self.assertIn("3 itens precisam de revisão de duplicata (1 bloqueio)", rendered["alertHelper"])
-        self.assertIn("Revisar duplicatas", rendered["alertHelper"])
+        self.assertEqual(rendered["alertTitle"], "Attention after synchronization")
+        self.assertIn("3 items need duplicate review (1 block)", rendered["alertHelper"])
+        self.assertIn("Review duplicates", rendered["alertHelper"])
         self.assertNotIn("pesquise a tag", rendered["alertHelper"])
         self.assertFalse(rendered["reviewDuplicatesHidden"])
-        self.assertEqual(rendered["reviewDuplicatesLabel"], "Revisar duplicatas")
+        self.assertEqual(rendered["reviewDuplicatesLabel"], "Review duplicates")
         self.assertTrue(rendered["reviewDuplicatesHighlighted"])
         self.assertEqual(rendered["reviewDuplicatesDataHighlighted"], "true")
         self.assertFalse(rendered["openLogHighlighted"])
@@ -1302,8 +1302,8 @@ class SyncStatusTests(unittest.TestCase):
         for neutral_key in ("added", "existing", "pending", "pendingImports", "errors"):
             self.assertNotIn("is-warning", rendered["metricClasses"][neutral_key])
             self.assertNotIn("is-error", rendered["metricClasses"][neutral_key])
-        self.assertIn("Sincronização concluída com avisos", rendered["politeAnnouncement"])
-        self.assertIn("Revisar duplicatas", rendered["politeAnnouncement"])
+        self.assertIn("Synchronization completed with warnings", rendered["politeAnnouncement"])
+        self.assertIn("Review duplicates", rendered["politeAnnouncement"])
         self.assertEqual(rendered["alertAnnouncement"], "")
 
     def test_completed_sync_with_queued_and_pending_items_shows_queue_guidance(self):
@@ -1327,13 +1327,13 @@ class SyncStatusTests(unittest.TestCase):
             }
             rendered = self._run_status_harness(home, {"mode": "render", "snapshot": snapshot})
 
-        self.assertEqual(rendered["title"], "Sincronização concluída com avisos")
+        self.assertEqual(rendered["title"], "Synchronization completed with warnings")
         self.assertFalse(rendered["alertHidden"])
         self.assertEqual(rendered["alertClass"], "status-alert is-warning")
         self.assertTrue(rendered["alertDismissHidden"])
-        self.assertIn("2 PDFs seguem na fila", rendered["alertHelper"])
-        self.assertIn("Zotero aberto", rendered["alertHelper"])
-        self.assertIn("1 item continua pendente", rendered["alertHelper"])
+        self.assertIn("2 PDFs remain queued", rendered["alertHelper"])
+        self.assertIn("Zotero is open", rendered["alertHelper"])
+        self.assertIn("1 item remains pending", rendered["alertHelper"])
         self.assertIn("is-warning", rendered["metricClasses"]["pendingImports"])
         self.assertIn("is-warning", rendered["metricClasses"]["pending"])
         self.assertNotIn("is-warning", rendered["metricClasses"]["duplicateReview"])
@@ -1360,13 +1360,13 @@ class SyncStatusTests(unittest.TestCase):
             rendered = self._run_status_harness(
                 home, {"mode": "render", "snapshot": combined_snapshot}
             )
-            self.assertEqual(rendered["title"], "Sincronização concluída com avisos")
+            self.assertEqual(rendered["title"], "Synchronization completed with warnings")
             self.assertFalse(rendered["alertHidden"])
             self.assertEqual(rendered["alertClass"], "status-alert is-warning")
             self.assertTrue(rendered["alertDismissHidden"])
-            self.assertIn("Revisar duplicatas", rendered["alertHelper"])
+            self.assertIn("Review duplicates", rendered["alertHelper"])
             self.assertNotIn("pesquise a tag", rendered["alertHelper"])
-            self.assertIn("2 PDFs seguem na fila", rendered["alertHelper"])
+            self.assertIn("2 PDFs remain queued", rendered["alertHelper"])
             self.assertFalse(rendered["reviewDuplicatesHidden"])
             self.assertTrue(rendered["reviewDuplicatesHighlighted"])
             self.assertFalse(rendered["openLogHighlighted"])
@@ -1394,10 +1394,10 @@ class SyncStatusTests(unittest.TestCase):
             rendered_err = self._run_status_harness(
                 home, {"mode": "render", "snapshot": errors_snapshot}
             )
-            self.assertEqual(rendered_err["title"], "Sincronização concluída com avisos")
+            self.assertEqual(rendered_err["title"], "Synchronization completed with warnings")
             self.assertIn("is-error", rendered_err["metricClasses"]["errors"])
             self.assertNotIn("is-warning", rendered_err["metricClasses"]["errors"])
-            self.assertIn("2 erros registrados", rendered_err["alertHelper"])
+            self.assertIn("2 errors recorded", rendered_err["alertHelper"])
 
             groups_only_snapshot = {
                 "state": "completed",
@@ -1413,9 +1413,9 @@ class SyncStatusTests(unittest.TestCase):
             rendered_groups = self._run_status_harness(
                 home, {"mode": "render", "snapshot": groups_only_snapshot}
             )
-            self.assertEqual(rendered_groups["title"], "Sincronização concluída com avisos")
+            self.assertEqual(rendered_groups["title"], "Synchronization completed with warnings")
             self.assertIn("is-warning", rendered_groups["metricClasses"]["duplicateGroups"])
-            self.assertIn("2 grupos bibliográficos duplicados", rendered_groups["alertHelper"])
+            self.assertIn("2 duplicate bibliographic groups", rendered_groups["alertHelper"])
 
     def test_higher_priority_alerts_take_precedence_over_completed_warning(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1434,7 +1434,7 @@ class SyncStatusTests(unittest.TestCase):
             )
             self.assertFalse(rendered_err["alertHidden"])
             self.assertEqual(rendered_err["alertClass"], "status-alert is-error")
-            self.assertIn("Último erro: Falha temporária no WebDAV", rendered_err["alertTitle"])
+            self.assertIn("Last error: Falha temporária no WebDAV", rendered_err["alertTitle"])
             self.assertTrue(rendered_err["alertDismissHidden"])
 
             # 2. activeNotice (missing log click) takes precedence over completed warning, and is dismissible
@@ -1450,7 +1450,7 @@ class SyncStatusTests(unittest.TestCase):
                 {"mode": "render", "snapshot": completed_with_warnings, "clickOpenLog": True},
             )
             self.assertFalse(rendered_notice["alertHidden"])
-            self.assertEqual(rendered_notice["alertTitle"], "Log diário indisponível.")
+            self.assertEqual(rendered_notice["alertTitle"], "Daily log unavailable.")
             self.assertFalse(rendered_notice["alertDismissHidden"])
 
             # 3. stale running run with attention counts keeps stale alert precedence
@@ -1465,8 +1465,8 @@ class SyncStatusTests(unittest.TestCase):
                 home,
                 {"mode": "render", "snapshot": stale_with_attention, "nowMs": 1797420000000},
             )
-            self.assertEqual(rendered_stale["title"], "Sincronização possivelmente interrompida")
-            self.assertIn("15 minutos", rendered_stale["alertTitle"])
+            self.assertEqual(rendered_stale["title"], "Synchronization possibly interrupted")
+            self.assertIn("15 minutes", rendered_stale["alertTitle"])
             self.assertTrue(rendered_stale["alertDismissHidden"])
 
             # 4. unavailable state keeps unavailable alert precedence
@@ -1479,7 +1479,7 @@ class SyncStatusTests(unittest.TestCase):
             rendered_unavail = self._run_status_harness(
                 home, {"mode": "render", "snapshot": unavailable_snapshot}
             )
-            self.assertEqual(rendered_unavail["title"], "Status indisponível")
+            self.assertEqual(rendered_unavail["title"], "Status unavailable")
             self.assertIn("ainda não foi criado", rendered_unavail["alertTitle"])
             self.assertTrue(rendered_unavail["alertDismissHidden"])
 
@@ -1566,7 +1566,7 @@ class SyncStatusTests(unittest.TestCase):
             self.assertEqual(blocks_only["reviewDuplicatesDataHighlighted"], "true")
             self.assertFalse(blocks_only["openLogHighlighted"])
             self.assertIsNone(blocks_only["openLogDataHighlighted"])
-            self.assertIn("Revisar duplicatas", blocks_only["alertHelper"])
+            self.assertIn("Review duplicates", blocks_only["alertHelper"])
             self.assertNotIn("pesquise a tag", blocks_only["alertHelper"])
 
             # 4. Shown and highlighted during active running sync with duplicateReview > 0
@@ -1725,7 +1725,7 @@ class SyncStatusTests(unittest.TestCase):
             self.assertEqual(rendered["selectedItemsCalls"], [[101, 202]])
             self.assertEqual(rendered["selectedItemCalls"], [])
             self.assertTrue(rendered["alertDismissHidden"])
-            self.assertIn("2 itens selecionados no Zotero", rendered["politeAnnouncement"])
+            self.assertIn("2 items selected in Zotero", rendered["politeAnnouncement"])
             self.assertEqual(rendered["alertAnnouncement"], "")
 
             # ZoteroPane.selectItem fallback path
@@ -1743,7 +1743,7 @@ class SyncStatusTests(unittest.TestCase):
             self.assertEqual(fallback["mainWindowFocusCount"], 1)
             self.assertEqual(fallback["selectedItemsCalls"], [])
             self.assertEqual(fallback["selectedItemCalls"], [303])
-            self.assertIn("1 item selecionado no Zotero", fallback["politeAnnouncement"])
+            self.assertIn("1 item selected in Zotero", fallback["politeAnnouncement"])
 
     def test_review_duplicates_click_empty_search_and_unavailable_pane_show_dismissible_notices(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1785,9 +1785,9 @@ class SyncStatusTests(unittest.TestCase):
                     "clickDismiss": True,
                 },
             )
-            self.assertEqual(dismissed["focusedButton"], "Revisar duplicatas")
+            self.assertEqual(dismissed["focusedButton"], "Review duplicates")
             self.assertTrue(dismissed["alertDismissHidden"])
-            self.assertEqual(dismissed["alertTitle"], "Atenção após a sincronização")
+            self.assertEqual(dismissed["alertTitle"], "Attention after synchronization")
 
             # Unavailable main Zotero pane -> dismissible warning notice
             unavailable_pane = self._run_status_harness(
@@ -1804,8 +1804,8 @@ class SyncStatusTests(unittest.TestCase):
             self.assertFalse(unavailable_pane["alertHidden"])
             self.assertEqual(unavailable_pane["alertClass"], "status-alert is-warning")
             self.assertFalse(unavailable_pane["alertDismissHidden"])
-            self.assertIn("janela principal do Zotero", unavailable_pane["alertHelper"])
-            self.assertIn("janela principal do Zotero", unavailable_pane["alertAnnouncement"])
+            self.assertIn("main Zotero window", unavailable_pane["alertHelper"])
+            self.assertIn("main Zotero window", unavailable_pane["alertAnnouncement"])
 
     def test_publish_sync_status_writes_title_review_count(self):
         cases = [
@@ -1861,17 +1861,17 @@ class SyncStatusTests(unittest.TestCase):
                 {"mode": "render", "nowMs": now_ms, "snapshot": snapshot},
             )
 
-        self.assertEqual(rendered["title"], "Sincronização concluída com avisos")
+        self.assertEqual(rendered["title"], "Synchronization completed with warnings")
         self.assertEqual(rendered["metrics"]["titleReview"], "2")
         self.assertIn("is-warning", rendered["metricClasses"]["titleReview"])
         self.assertFalse(rendered["alertHidden"])
         self.assertEqual(rendered["alertClass"], "status-alert is-warning")
-        self.assertEqual(rendered["alertTitle"], "Atenção após a sincronização")
-        self.assertIn("2 itens precisam de revisão de título", rendered["alertHelper"])
-        self.assertIn("Revisar títulos", rendered["alertHelper"])
+        self.assertEqual(rendered["alertTitle"], "Attention after synchronization")
+        self.assertIn("2 items need title review", rendered["alertHelper"])
+        self.assertIn("Review titles", rendered["alertHelper"])
         self.assertTrue(rendered["reviewDuplicatesHidden"])
         self.assertFalse(rendered["reviewTitlesHidden"])
-        self.assertEqual(rendered["reviewTitlesLabel"], "Revisar títulos")
+        self.assertEqual(rendered["reviewTitlesLabel"], "Review titles")
         self.assertTrue(rendered["reviewTitlesHighlighted"])
         self.assertEqual(rendered["reviewTitlesDataHighlighted"], "true")
         self.assertFalse(rendered["openLogHighlighted"])
@@ -1894,9 +1894,9 @@ class SyncStatusTests(unittest.TestCase):
                 home,
                 {"mode": "render", "nowMs": now_ms, "snapshot": snapshot},
             )
-            self.assertEqual(rendered["title"], "Sincronização concluída com avisos")
-            self.assertIn("1 item precisa de revisão de duplicata", rendered["alertHelper"])
-            self.assertIn("1 item precisa de revisão de título", rendered["alertHelper"])
+            self.assertEqual(rendered["title"], "Synchronization completed with warnings")
+            self.assertIn("1 item needs duplicate review", rendered["alertHelper"])
+            self.assertIn("1 item needs title review", rendered["alertHelper"])
             self.assertEqual(len(rendered["alertHelper"].splitlines()), 2)
             self.assertFalse(rendered["reviewDuplicatesHidden"])
             self.assertFalse(rendered["reviewTitlesHidden"])
@@ -1963,7 +1963,7 @@ class SyncStatusTests(unittest.TestCase):
             self.assertEqual(rendered["mainWindowFocusCount"], 1)
             self.assertEqual(rendered["selectedItemsCalls"], [[501, 602]])
             self.assertTrue(rendered["alertDismissHidden"])
-            self.assertIn("2 itens selecionados no Zotero para revisão de títulos.", rendered["politeAnnouncement"])
+            self.assertIn("2 items selected in Zotero for title review.", rendered["politeAnnouncement"])
             self.assertEqual(rendered["alertAnnouncement"], "")
 
             # Empty search results -> dismissible warning notice mentioning REVIEW_TITLE_TAG
@@ -1995,9 +1995,9 @@ class SyncStatusTests(unittest.TestCase):
                     "clickDismiss": True,
                 },
             )
-            self.assertEqual(dismissed["focusedButton"], "Revisar títulos")
+            self.assertEqual(dismissed["focusedButton"], "Review titles")
             self.assertTrue(dismissed["alertDismissHidden"])
-            self.assertEqual(dismissed["alertTitle"], "Atenção após a sincronização")
+            self.assertEqual(dismissed["alertTitle"], "Attention after synchronization")
 
             # Unavailable main Zotero pane -> dismissible warning notice
             unavailable_pane = self._run_status_harness(
@@ -2014,7 +2014,7 @@ class SyncStatusTests(unittest.TestCase):
             self.assertFalse(unavailable_pane["alertHidden"])
             self.assertEqual(unavailable_pane["alertClass"], "status-alert is-warning")
             self.assertFalse(unavailable_pane["alertDismissHidden"])
-            self.assertIn("janela principal do Zotero", unavailable_pane["alertHelper"])
+            self.assertIn("main Zotero window", unavailable_pane["alertHelper"])
 
     def test_snapshot_without_title_review_field_defaults_safely_to_zero(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -2041,7 +2041,7 @@ class SyncStatusTests(unittest.TestCase):
                 {"mode": "render", "nowMs": 1797420660000, "snapshot": legacy_snapshot},
             )
 
-        self.assertEqual(rendered["title"], "Última sincronização concluída")
+        self.assertEqual(rendered["title"], "Last synchronization completed")
         self.assertEqual(rendered["metrics"]["titleReview"], "0")
         self.assertEqual(rendered["metrics"]["driveDeletedTrashed"], "0")
         self.assertEqual(rendered["metrics"]["driveDeleteBlocked"], "0")
@@ -2097,14 +2097,14 @@ class SyncStatusTests(unittest.TestCase):
                 {"mode": "render", "nowMs": 1797951660000, "snapshot": snapshot},
             )
 
-        self.assertEqual(rendered["title"], "Última sincronização concluída")
+        self.assertEqual(rendered["title"], "Last synchronization completed")
         self.assertEqual(rendered["metrics"]["driveDeletedTrashed"], "2")
         self.assertEqual(rendered["metrics"]["driveDeleteBlocked"], "0")
         self.assertNotIn("is-warning", rendered["metricClasses"]["driveDeletedTrashed"])
         self.assertFalse(rendered["alertHidden"])
-        self.assertEqual(rendered["alertTitle"], "Itens movidos para a Lixeira do Zotero")
-        self.assertIn("2 itens excluídos no Drive foram movidos para a Lixeira do Zotero", rendered["alertHelper"])
-        self.assertIn("recuperáveis", rendered["alertHelper"])
+        self.assertEqual(rendered["alertTitle"], "Items moved to Zotero Trash")
+        self.assertIn("2 items deleted on Drive were moved to Zotero Trash", rendered["alertHelper"])
+        self.assertIn("recoverable", rendered["alertHelper"])
         self.assertFalse(rendered["openLogHighlighted"])
 
     def test_completed_sync_with_safety_cap_block_shows_warning_guidance_and_highlights_log(self):
@@ -2135,12 +2135,12 @@ class SyncStatusTests(unittest.TestCase):
                 {"mode": "render", "nowMs": 1797951660000, "snapshot": snapshot},
             )
 
-        self.assertEqual(rendered["title"], "Sincronização concluída com avisos")
+        self.assertEqual(rendered["title"], "Synchronization completed with warnings")
         self.assertEqual(rendered["metrics"]["driveDeleteBlocked"], "24")
         self.assertIn("is-warning", rendered["metricClasses"]["driveDeleteBlocked"])
         self.assertFalse(rendered["alertHidden"])
-        self.assertEqual(rendered["alertTitle"], "Atenção após a sincronização")
-        self.assertIn("24 exclusões do Drive foram bloqueadas pela trava de segurança", rendered["alertHelper"])
+        self.assertEqual(rendered["alertTitle"], "Attention after synchronization")
+        self.assertIn("24 Drive deletions were blocked by the safety cap", rendered["alertHelper"])
         self.assertIn("--confirm-bulk-drive-delete", rendered["alertHelper"])
         self.assertTrue(rendered["openLogHighlighted"])
 
@@ -2332,7 +2332,7 @@ class StatusWindowAccessibilityTests(unittest.TestCase):
                 await new Promise((r) => setImmediate(r));
 
                 // 1. Document language (WCAG 3.1.1 / H57).
-                assert.strictEqual(doc.documentElement.lang, "pt-BR");
+                assert.strictEqual(doc.documentElement.lang, "en");
 
                 // 1b. Focusable main scroll region with heading label and visible focus ring (WCAG 2.1.1 / 2.4.3 / 2.4.7).
                 assert(statusState.main, "statusState.main must be set");
@@ -2417,7 +2417,7 @@ class StatusWindowAccessibilityTests(unittest.TestCase):
                 // 5. Initial unavailable state hides progress and announces once in polite region.
                 assert.strictEqual(statusState.progress.hidden, true);
                 assert.strictEqual(statusState.statusLiveRegion.textWrites.length, 1);
-                assert(statusState.statusLiveRegion.textContent.includes("Status indisponível"));
+                assert(statusState.statusLiveRegion.textContent.includes("Status unavailable"));
                 assert.strictEqual(statusState.alertLiveRegion.textWrites.length, 0);
 
                 // Unchanged poll for unavailable must not rewrite live regions.
@@ -2481,7 +2481,7 @@ class StatusWindowAccessibilityTests(unittest.TestCase):
                 ];
                 await pollCallback();
                 assert.strictEqual(statusState.statusLiveRegion.textWrites.length, 4);
-                assert(statusState.statusLiveRegion.textContent.includes("Última sincronização concluída"));
+                assert(statusState.statusLiveRegion.textContent.includes("Last synchronization completed"));
                 assert.strictEqual(statusState.alertLiveRegion.textContent, "");
                 assert.strictEqual(statusState.alertLiveRegion.textWrites.length, 2);
 
@@ -2503,7 +2503,7 @@ class StatusWindowAccessibilityTests(unittest.TestCase):
                 ];
                 await pollCallback();
                 assert.strictEqual(statusState.alertLiveRegion.textWrites.length, 3);
-                assert(statusState.alertLiveRegion.textContent.includes("Sincronização interrompida"));
+                assert(statusState.alertLiveRegion.textContent.includes("Synchronization interrupted"));
                 assert(statusState.alertLiveRegion.textContent.includes("Falha ao importar pending.pdf"));
 
                 // Repeat poll in failed state does not re-announce.
@@ -2696,7 +2696,7 @@ class StatusWindowReflowTests(unittest.TestCase):
 
             const closeButton = statusState.closeButton;
             assert(closeButton, "Fechar button must exist");
-            assert.strictEqual(closeButton.textContent, "Fechar");
+            assert.strictEqual(closeButton.textContent, "Close");
             closeButton.listeners.click();
             assert.strictEqual(closed, true, "clicking Fechar must close the status window");
             """
@@ -2720,7 +2720,7 @@ class StatusWindowReflowTests(unittest.TestCase):
         ext_dir = repo_root / "zotero_sync_recognizer"
 
         with zipfile.ZipFile(xpi_path, "r") as archive:
-            self.assertEqual(sorted(archive.namelist()), ["bootstrap.js", "manifest.json"])
+            self.assertEqual(sorted(archive.namelist()), ["bootstrap.js", "locales/en.json", "locales/pt-BR.json", "manifest.json"])
             self.assertEqual(archive.read("bootstrap.js"), (ext_dir / "bootstrap.js").read_bytes())
             self.assertEqual(archive.read("manifest.json"), (ext_dir / "manifest.json").read_bytes())
 
@@ -3028,10 +3028,10 @@ window.addEventListener("load", () => {{
                     self.assertLessEqual(btn["right"], width, f"{vid}: button {btn['text']} horizontally clipped")
                     self.assertGreaterEqual(btn["top"], 0)
                     self.assertLessEqual(btn["bottom"], height, f"{vid}: button {btn['text']} vertically clipped")
-                open_log_btn = next(b for b in item["buttons"] if b["text"] == "Abrir log")
+                open_log_btn = next(b for b in item["buttons"] if b["text"] == "Open log")
                 self.assertTrue(open_log_btn["highlighted"])
                 self.assertEqual(open_log_btn["dataHighlighted"], "true")
-                review_btn = next(b for b in item["buttons"] if b["text"] == "Revisar duplicatas")
+                review_btn = next(b for b in item["buttons"] if b["text"] == "Review duplicates")
                 self.assertFalse(review_btn["highlighted"])
                 self.assertIsNone(review_btn["dataHighlighted"])
 
@@ -3155,7 +3155,7 @@ window.addEventListener("load", () => {{
             item = metrics[vid]
             with self.subTest(viewport=vid):
                 self.assertFalse(item["before"]["hidden"])
-                self.assertEqual(item["before"]["ariaLabel"], "Dispensar aviso")
+                self.assertEqual(item["before"]["ariaLabel"], "Dismiss notice")
                 self.assertGreaterEqual(item["before"]["width"], 24, f"{vid}: dismiss button width < 24px ({item})")
                 self.assertGreaterEqual(item["before"]["height"], 24, f"{vid}: dismiss button height < 24px ({item})")
                 self.assertLessEqual(
@@ -3531,7 +3531,7 @@ class StatusWindowPollingOptimizationTests(unittest.TestCase):
                     assert.strictEqual(activeTimer.ms, 2000);
                     await new Promise(r => setImmediate(r));
                     assert.strictEqual(activeTimer.ms, 2000);
-                    assert.strictEqual(statusState.statusLiveRegion.textContent, "Status atualizado.");
+                    assert.strictEqual(statusState.statusLiveRegion.textContent, "Status refreshed.");
 
                     // Unchanged idle tick backs off to 15,000ms again.
                     currentNowMs += 2000;
@@ -3572,7 +3572,7 @@ class StatusWindowPollingOptimizationTests(unittest.TestCase):
                     currentNowMs += 15000;
                     await activeTimer.fn();
                     assert.strictEqual(activeTimer.ms, 2000);
-                    assert.strictEqual(statusState.title.textContent, "Sincronização em andamento");
+                    assert.strictEqual(statusState.title.textContent, "Synchronization in progress");
                     assert.strictEqual(statusState.alertBox.hidden, true);
 
                     // Even with identical raw JSON, crossing the 15-min stale threshold triggers a re-render.
@@ -3581,7 +3581,7 @@ class StatusWindowPollingOptimizationTests(unittest.TestCase):
                     await activeTimer.fn();
                     assert.strictEqual(jsonParseCalls, parsesBeforeStale, "stale check must reuse cached parsed JSON");
                     assert.strictEqual(activeTimer.ms, 2000, "running state stays at 2000ms");
-                    assert.strictEqual(statusState.title.textContent, "Sincronização possivelmente interrompida");
+                    assert.strictEqual(statusState.title.textContent, "Synchronization possibly interrupted");
                     assert.strictEqual(statusState.alertBox.hidden, false);
 
                     // Hiding document pauses polling; restoring visibility refreshes and resumes polling.
@@ -3599,7 +3599,7 @@ class StatusWindowPollingOptimizationTests(unittest.TestCase):
                     doc.dispatchVisibilityChange();
                     await new Promise(r => setImmediate(r));
                     assert(activeTimer !== null && activeTimer.ms === 2000, "polling must resume on visibility restore");
-                    assert.strictEqual(statusState.title.textContent, "Sincronização interrompida");
+                    assert.strictEqual(statusState.title.textContent, "Synchronization interrupted");
 
                     // Unchanged failed state backs off to 15,000ms.
                     currentNowMs += 2000;
@@ -4091,7 +4091,7 @@ class PhaseScopedStatusProgressTests(unittest.TestCase):
                         home,
                         {"mode": "render", "snapshot": snapshot, "nowMs": now_ms},
                     )
-                    self.assertEqual(rendered["title"], "Sincronização em andamento")
+                    self.assertEqual(rendered["title"], "Synchronization in progress")
                     self.assertEqual(rendered["stage"], stage)
                     self.assertFalse(rendered["progressHidden"])
                     self.assertFalse(rendered["progressHasValueAttr"])
@@ -4216,12 +4216,12 @@ class PhaseScopedStatusProgressTests(unittest.TestCase):
                         };
                         const changed = sandbox.renderStatusWindow(statusState, snap, nowMs);
                         assert.strictEqual(changed, true, `step ${step.completed} should re-render`);
-                        assert.strictEqual(statusState.title.textContent, "Sincronização em andamento");
+                        assert.strictEqual(statusState.title.textContent, "Synchronization in progress");
                         assert.strictEqual(statusState.progress.hasAttribute("value"), true);
                         assert.strictEqual(statusState.progress.value, step.pct);
                         assert.strictEqual(
                             statusState.progressLabel.textContent,
-                            `Anexos baixados: ${step.completed} de 25 (${step.pct}%)`
+                            `Anexos baixados: ${step.completed} of 25 (${step.pct}%)`
                         );
                         assert.strictEqual(statusState.alertBox.hidden, true);
                     }
@@ -4260,9 +4260,9 @@ class PhaseScopedStatusProgressTests(unittest.TestCase):
                     // 3. Genuine >15-minute hang during post-scan phase still triggers stale warning.
                     const hangNow = Date.parse(fixedTs) + 16 * 60 * 1000;
                     assert.strictEqual(sandbox.renderStatusWindow(statusState, snapB, hangNow), true);
-                    assert.strictEqual(statusState.title.textContent, "Sincronização possivelmente interrompida");
+                    assert.strictEqual(statusState.title.textContent, "Synchronization possibly interrupted");
                     assert.strictEqual(statusState.alertBox.hidden, false);
-                    assert.strictEqual(statusState.alertTitle.textContent, "Sem atualização há mais de 15 minutos.");
+                    assert.strictEqual(statusState.alertTitle.textContent, "No updates for more than 15 minutes.");
                     assert.strictEqual(statusState.openLogButton.classList.contains("is-highlighted"), true);
 
                     // 4. Clean transition to terminal completed state.
@@ -4277,10 +4277,10 @@ class PhaseScopedStatusProgressTests(unittest.TestCase):
                         counts: { added: 2, existing: 38 },
                     };
                     assert.strictEqual(sandbox.renderStatusWindow(statusState, completedSnap, hangNow + 2000), true);
-                    assert.strictEqual(statusState.title.textContent, "Última sincronização concluída");
+                    assert.strictEqual(statusState.title.textContent, "Last synchronization completed");
                     assert.strictEqual(statusState.progress.hasAttribute("value"), true);
                     assert.strictEqual(statusState.progress.value, 100);
-                    assert.strictEqual(statusState.progressLabel.textContent, "PDFs processados: 40 de 40 (100%)");
+                    assert.strictEqual(statusState.progressLabel.textContent, "PDFs processed: 40 of 40 (100%)");
                     assert.strictEqual(statusState.alertBox.hidden, true);
                 })().catch(err => {
                     console.error(err);
@@ -4317,10 +4317,10 @@ class PhaseScopedStatusProgressTests(unittest.TestCase):
                 {"mode": "render", "snapshot": legacy_snapshot, "nowMs": now_ms},
             )
 
-        self.assertEqual(rendered["title"], "Sincronização em andamento")
+        self.assertEqual(rendered["title"], "Synchronization in progress")
         self.assertEqual(rendered["stage"], "Processando PDF 12 de 40")
         self.assertTrue(rendered["progressHasValueAttr"])
         self.assertEqual(rendered["progressValue"], 30)
-        self.assertEqual(rendered["progressLabel"], "PDFs processados: 12 de 40 (30%)")
+        self.assertEqual(rendered["progressLabel"], "PDFs processed: 12 of 40 (30%)")
         self.assertTrue(rendered["alertHidden"])
 
