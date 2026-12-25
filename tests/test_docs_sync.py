@@ -59,31 +59,37 @@ def extract_cli_subcommands() -> set[str]:
 
 
 class DocumentationSyncTests(unittest.TestCase):
-    """Ensure README.md, .env.example, templates, and LICENSE stay in sync with code."""
+    """Ensure README.md, README.pt-BR.md, docs/REFERENCE.md, .env.example, templates, and LICENSE stay in sync with code."""
+
+    @staticmethod
+    def _combined_docs_text() -> str:
+        readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        reference_text = (REPO_ROOT / "docs" / "REFERENCE.md").read_text(encoding="utf-8")
+        return f"{readme_text}\n{reference_text}"
 
     def test_all_cli_subcommands_are_documented_in_readme(self):
-        readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        docs_text = self._combined_docs_text()
         subcommands = extract_cli_subcommands()
         self.assertGreaterEqual(len(subcommands), 19)
 
-        missing = sorted(cmd for cmd in subcommands if f"`{cmd}`" not in readme_text)
+        missing = sorted(cmd for cmd in subcommands if f"`{cmd}`" not in docs_text)
         self.assertEqual(
             missing,
             [],
-            f"CLI subcommands missing from README.md: {missing}",
+            f"CLI subcommands missing from README.md / docs/REFERENCE.md: {missing}",
         )
 
     def test_all_runtime_zotero_env_vars_are_documented_in_readme_and_env_example(self):
-        readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        docs_text = self._combined_docs_text()
         env_example_text = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
         env_vars = extract_runtime_zotero_env_vars(REPO_ROOT / "zotero_sync_webdav.py")
         self.assertGreaterEqual(len(env_vars), 27)
 
-        missing_in_readme = sorted(var for var in env_vars if var not in readme_text)
+        missing_in_docs = sorted(var for var in env_vars if var not in docs_text)
         self.assertEqual(
-            missing_in_readme,
+            missing_in_docs,
             [],
-            f"Runtime ZOTERO_* env vars missing from README.md: {missing_in_readme}",
+            f"Runtime ZOTERO_* env vars missing from README.md / docs/REFERENCE.md: {missing_in_docs}",
         )
 
         missing_in_env_example = sorted(
@@ -96,6 +102,26 @@ class DocumentationSyncTests(unittest.TestCase):
             [],
             f"Runtime ZOTERO_* env vars missing from .env.example: {missing_in_env_example}",
         )
+
+    def test_bilingual_readmes_and_reference_docs_exist_and_cross_link(self):
+        readme_en_path = REPO_ROOT / "README.md"
+        readme_pt_path = REPO_ROOT / "README.pt-BR.md"
+        reference_path = REPO_ROOT / "docs" / "REFERENCE.md"
+
+        for path in (readme_en_path, readme_pt_path, reference_path):
+            self.assertTrue(path.is_file(), f"Missing required documentation file: {path}")
+            self.assertGreater(path.stat().st_size, 0, f"Documentation file must not be empty: {path}")
+
+        readme_en_text = readme_en_path.read_text(encoding="utf-8")
+        readme_pt_text = readme_pt_path.read_text(encoding="utf-8")
+        reference_text = reference_path.read_text(encoding="utf-8")
+
+        self.assertIn("README.pt-BR.md", readme_en_text)
+        self.assertIn("docs/REFERENCE.md", readme_en_text)
+        self.assertIn("README.md", readme_pt_text)
+        self.assertIn("docs/REFERENCE.md", readme_pt_text)
+        self.assertIn("../README.md", reference_text)
+        self.assertIn("../README.pt-BR.md", reference_text)
 
     def test_required_templates_and_license_exist_without_secrets_or_personal_paths(self):
         license_path = REPO_ROOT / "LICENSE"

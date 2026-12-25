@@ -26,6 +26,7 @@ var LOCALE_CATALOGS = {
 		"btn.refresh": "Refresh",
 		"btn.refresh_busy": "Refreshing...",
 		"btn.review_duplicates": "Review duplicates",
+		"btn.review_no_ocr": "Review no-OCR",
 		"btn.review_titles": "Review titles",
 		"lang.toggle_aria": "Switch language to Portuguese (Brazil)",
 		"lang.toggle_label": "PT-BR",
@@ -38,6 +39,7 @@ var LOCALE_CATALOGS = {
 		"metric.duplicate_review": "Reviews",
 		"metric.errors": "Errors",
 		"metric.existing": "Existing",
+		"metric.no_ocr": "No OCR",
 		"metric.pending": "Pending",
 		"metric.pending_imports": "Queue",
 		"metric.title_review": "Title reviews",
@@ -46,6 +48,9 @@ var LOCALE_CATALOGS = {
 		"notice.review_duplicates_not_found": "No items found for duplicate review.",
 		"notice.review_duplicates_purpose": "duplicate review",
 		"notice.review_duplicates_unavailable": "Could not open duplicate review in Zotero.",
+		"notice.review_no_ocr_not_found": "No items found for no-OCR PDF review.",
+		"notice.review_no_ocr_purpose": "no-OCR PDF review",
+		"notice.review_no_ocr_unavailable": "Could not open no-OCR PDF review in Zotero.",
 		"notice.review_not_found_helper": "No item in the local library currently has the tag '{tag}'.",
 		"notice.review_selected_many": "{count} items selected in Zotero for {purpose}.",
 		"notice.review_selected_one": "1 item selected in Zotero for {purpose}.",
@@ -91,6 +96,10 @@ var LOCALE_CATALOGS = {
 		"warning.dup_review_one": "1 item needs duplicate review{blocks}. Click 'Review duplicates' to select these items in Zotero.",
 		"warning.errors_many": "{count} errors recorded during execution. Open the daily log to see details.",
 		"warning.errors_one": "1 error recorded during execution. Open the daily log to see details.",
+		"warning.no_ocr_many": "{count} PDFs without searchable text (no OCR). Click 'Review no-OCR' to select these items in Zotero.",
+		"warning.no_ocr_one": "1 PDF without searchable text (no OCR). Click 'Review no-OCR' to select these items in Zotero.",
+		"warning.no_ocr_shortcuts_many": "{count} shortcuts available in Drive's 'OCR' folder.",
+		"warning.no_ocr_shortcuts_one": "1 shortcut available in Drive's 'OCR' folder.",
 		"warning.pending_imports_many": "{count} PDFs remain queued and will be imported automatically while Zotero is open.",
 		"warning.pending_imports_one": "1 PDF remains queued and will be imported automatically while Zotero is open.",
 		"warning.pending_many": "{count} items remain pending for the next cycle or daily log review.",
@@ -114,6 +123,7 @@ var LOCALE_CATALOGS = {
 		"btn.refresh": "Atualizar",
 		"btn.refresh_busy": "Atualizando...",
 		"btn.review_duplicates": "Revisar duplicatas",
+		"btn.review_no_ocr": "Revisar sem OCR",
 		"btn.review_titles": "Revisar títulos",
 		"lang.toggle_aria": "Mudar idioma para inglês (English)",
 		"lang.toggle_label": "EN",
@@ -126,6 +136,7 @@ var LOCALE_CATALOGS = {
 		"metric.duplicate_review": "Revisões",
 		"metric.errors": "Erros",
 		"metric.existing": "Existentes",
+		"metric.no_ocr": "Sem OCR",
 		"metric.pending": "Pendências",
 		"metric.pending_imports": "Fila",
 		"metric.title_review": "Revisões de título",
@@ -134,6 +145,9 @@ var LOCALE_CATALOGS = {
 		"notice.review_duplicates_not_found": "Nenhum item encontrado para revisão de duplicatas.",
 		"notice.review_duplicates_purpose": "revisão de duplicatas",
 		"notice.review_duplicates_unavailable": "Não foi possível abrir a revisão de duplicatas no Zotero.",
+		"notice.review_no_ocr_not_found": "Nenhum item encontrado para revisão de PDFs sem OCR.",
+		"notice.review_no_ocr_purpose": "revisão de PDFs sem OCR",
+		"notice.review_no_ocr_unavailable": "Não foi possível abrir a revisão de PDFs sem OCR no Zotero.",
 		"notice.review_not_found_helper": "Nenhum item na biblioteca local possui a tag '{tag}' no momento.",
 		"notice.review_selected_many": "{count} itens selecionados no Zotero para {purpose}.",
 		"notice.review_selected_one": "1 item selecionado no Zotero para {purpose}.",
@@ -179,6 +193,10 @@ var LOCALE_CATALOGS = {
 		"warning.dup_review_one": "1 item precisa de revisão de duplicata{blocks}. Clique em 'Revisar duplicatas' para selecionar esses itens no Zotero.",
 		"warning.errors_many": "{count} erros registrados durante a execução. Abra o log diário para ver os detalhes.",
 		"warning.errors_one": "1 erro registrado durante a execução. Abra o log diário para ver os detalhes.",
+		"warning.no_ocr_many": "{count} PDFs sem texto pesquisável (sem OCR). Clique em 'Revisar sem OCR' para selecionar esses itens no Zotero.",
+		"warning.no_ocr_one": "1 PDF sem texto pesquisável (sem OCR). Clique em 'Revisar sem OCR' para selecionar esses itens no Zotero.",
+		"warning.no_ocr_shortcuts_many": "{count} atalhos disponíveis na pasta 'OCR' do Drive.",
+		"warning.no_ocr_shortcuts_one": "1 atalho disponível na pasta 'OCR' do Drive.",
 		"warning.pending_imports_many": "{count} PDFs seguem na fila e serão importados automaticamente com o Zotero aberto.",
 		"warning.pending_imports_one": "1 PDF segue na fila e será importado automaticamente com o Zotero aberto.",
 		"warning.pending_many": "{count} itens continuam pendentes para o próximo ciclo ou consulta no log diário.",
@@ -197,6 +215,7 @@ var STATUS_TITLE_ID = "zotero-sync-status-title";
 var STATUS_PROGRESS_LABEL_ID = "zotero-sync-progress-label";
 var REVIEW_DUPLICATE_TAG = "zotero-sync: revisar duplicata";
 var REVIEW_TITLE_TAG = "zotero-sync: revisar titulo";
+var NO_OCR_TAG = "zotero-sync: sem ocr";
 var ATTENTION_METRIC_KEYS = [
 	"pending",
 	"pendingImports",
@@ -206,6 +225,7 @@ var ATTENTION_METRIC_KEYS = [
 	"duplicateGroups",
 	"titleReview",
 	"driveDeleteBlocked",
+	"noOcr",
 ];
 var VISUALLY_HIDDEN_STYLE = "position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); white-space: nowrap; border: 0;";
 var PLUGIN_AUTH_HEADER = "x-zotero-sync-token";
@@ -1812,6 +1832,10 @@ async function openTitleReviewInZotero() {
 	return openTaggedReviewInZotero(REVIEW_TITLE_TAG);
 }
 
+async function openNoOcrReviewInZotero() {
+	return openTaggedReviewInZotero(NO_OCR_TAG);
+}
+
 async function handleTaggedReviewButtonClick(statusState, options) {
 	let busyKey = options.busyKey;
 	if (statusState[busyKey]) {
@@ -1877,6 +1901,8 @@ function buildCompletedWarningGuidance(counts) {
 	let duplicateBlocks = Number(counts.duplicateBlocks || 0);
 	let duplicateGroups = Number(counts.duplicateGroups || 0);
 	let titleReview = Number(counts.titleReview || 0);
+	let noOcr = Number(counts.noOcr || 0);
+	let noOcrShortcuts = Number(counts.noOcrShortcuts || 0);
 	let pendingImports = Number(counts.pendingImports || 0);
 	let pending = Number(counts.pending || 0);
 	let errors = Number(counts.errors || 0);
@@ -1932,6 +1958,20 @@ function buildCompletedWarningGuidance(counts) {
 				? t("warning.title_review_one")
 				: t("warning.title_review_many", { count: titleReview })
 		);
+	}
+
+	if (noOcr > 0) {
+		let noOcrGuidance = noOcr == 1
+			? t("warning.no_ocr_one")
+			: t("warning.no_ocr_many", { count: noOcr });
+		if (noOcrShortcuts > 0) {
+			noOcrGuidance += " " + (
+				noOcrShortcuts == 1
+					? t("warning.no_ocr_shortcuts_one")
+					: t("warning.no_ocr_shortcuts_many", { count: noOcrShortcuts })
+			);
+		}
+		parts.push(noOcrGuidance);
 	}
 
 	if (pendingImports > 0) {
@@ -2671,6 +2711,8 @@ function buildStatusRenderKey(snapshot, stale, activeNotice) {
 		Number(counts.titleReview || 0),
 		Number(counts.driveDeletedTrashed || 0),
 		Number(counts.driveDeleteBlocked || 0),
+		Number(counts.noOcr || 0),
+		Number(counts.noOcrShortcuts || 0),
 		Boolean(stale),
 		activeNotice ? activeNotice.tone : "",
 		activeNotice ? activeNotice.title : "",
@@ -2740,6 +2782,7 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	let titleReviewCount = unavailable ? 0 : Number(counts.titleReview || 0);
 	let driveDeletedTrashedCount = unavailable ? 0 : Number(counts.driveDeletedTrashed || 0);
 	let driveDeleteBlockedCount = unavailable ? 0 : Number(counts.driveDeleteBlocked || 0);
+	let noOcrCount = unavailable ? 0 : Number(counts.noOcr || 0);
 
 	statusState.summarySection.hidden = unavailable;
 	if (!unavailable) {
@@ -2765,6 +2808,8 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		setMetricTone(statusState.metrics.duplicateGroups, duplicateGroupsCount > 0 ? "warning" : null);
 		statusState.metrics.titleReview.textContent = String(titleReviewCount);
 		setMetricTone(statusState.metrics.titleReview, titleReviewCount > 0 ? "warning" : null);
+		statusState.metrics.noOcr.textContent = String(noOcrCount);
+		setMetricTone(statusState.metrics.noOcr, noOcrCount > 0 ? "warning" : null);
 	}
 
 	if (activeNotice) {
@@ -2833,13 +2878,15 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	});
 	let hasDuplicateReview = !unavailable && (duplicateReviewCount > 0 || duplicateBlocksCount > 0);
 	let hasTitleReview = !unavailable && titleReviewCount > 0;
+	let hasNoOcrReview = !unavailable && noOcrCount > 0;
 	let urgentLogPriority = stale || failed || Boolean(snapshot.lastError);
 	let highlightReviewDuplicates = !urgentLogPriority && hasDuplicateReview;
 	let highlightReviewTitles = !urgentLogPriority && !highlightReviewDuplicates && hasTitleReview;
+	let highlightReviewNoOcr = !urgentLogPriority && !highlightReviewDuplicates && !highlightReviewTitles && hasNoOcrReview;
 	let hasLogDirectedCompletedWarning = snapshot.state == "completed"
 		&& (errorsCount > 0 || pendingCount > 0 || duplicateGroupsCount > 0 || driveDeleteBlockedCount > 0);
 	let highlightOpenLog = urgentLogPriority
-		|| (!highlightReviewDuplicates && !highlightReviewTitles && hasLogDirectedCompletedWarning);
+		|| (!highlightReviewDuplicates && !highlightReviewTitles && !highlightReviewNoOcr && hasLogDirectedCompletedWarning);
 	if (statusState.reviewDuplicatesButton) {
 		statusState.reviewDuplicatesButton.hidden = !hasDuplicateReview;
 		statusState.reviewDuplicatesButton.disabled = false;
@@ -2849,6 +2896,11 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		statusState.reviewTitlesButton.hidden = !hasTitleReview;
 		statusState.reviewTitlesButton.disabled = false;
 		setButtonHighlighted(statusState.reviewTitlesButton, highlightReviewTitles);
+	}
+	if (statusState.reviewNoOcrButton) {
+		statusState.reviewNoOcrButton.hidden = !hasNoOcrReview;
+		statusState.reviewNoOcrButton.disabled = false;
+		setButtonHighlighted(statusState.reviewNoOcrButton, highlightReviewNoOcr);
 	}
 	if (statusState.openLogButton) {
 		statusState.openLogButton.disabled = false;
@@ -3038,6 +3090,7 @@ function applyStatusWindowLocale(statusState) {
 		duplicateReview: "metric.duplicate_review",
 		duplicateGroups: "metric.duplicate_groups",
 		titleReview: "metric.title_review",
+		noOcr: "metric.no_ocr",
 	};
 	if (statusState.metrics) {
 		for (let [metricName, i18nKey] of Object.entries(metricKeyMap)) {
@@ -3063,6 +3116,9 @@ function applyStatusWindowLocale(statusState) {
 	}
 	if (statusState.reviewTitlesButton) {
 		statusState.reviewTitlesButton.textContent = t("btn.review_titles");
+	}
+	if (statusState.reviewNoOcrButton) {
+		statusState.reviewNoOcrButton.textContent = t("btn.review_no_ocr");
 	}
 	if (statusState.refreshButton) {
 		statusState.refreshButton.textContent = statusState.refreshing
@@ -3167,6 +3223,7 @@ function buildStatusWindow(statusState) {
 		duplicateReview: appendStatusMetric(doc, rowSecondary, t("metric.duplicate_review")),
 		duplicateGroups: appendStatusMetric(doc, rowSecondary, t("metric.duplicate_groups")),
 		titleReview: appendStatusMetric(doc, rowSecondary, t("metric.title_review")),
+		noOcr: appendStatusMetric(doc, rowSecondary, t("metric.no_ocr")),
 	};
 
 	statusState.alertBox = appendStatusElement(doc, main, "div", "", "status-alert is-error");
@@ -3216,6 +3273,7 @@ function buildStatusWindow(statusState) {
 	statusState.lastNoticeTriggerButton = null;
 	statusState.reviewingDuplicates = false;
 	statusState.reviewingTitles = false;
+	statusState.reviewingNoOcr = false;
 	statusState.lastSnapshot = null;
 	statusState.lastRenderKey = null;
 	statusState.snapshotCache = { raw: null, snapshot: null };
@@ -3282,6 +3340,20 @@ function buildStatusWindow(statusState) {
 			unavailableTitle: t("notice.review_titles_unavailable"),
 			reviewPurpose: t("notice.review_titles_purpose"),
 			triggerButton: statusState.reviewTitlesButton,
+		});
+	});
+
+	statusState.reviewNoOcrButton = appendStatusElement(doc, footerLeft, "button", t("btn.review_no_ocr"), "status-btn");
+	statusState.reviewNoOcrButton.type = "button";
+	statusState.reviewNoOcrButton.hidden = true;
+	statusState.reviewNoOcrButton.addEventListener("click", async () => {
+		await handleTaggedReviewButtonClick(statusState, {
+			busyKey: "reviewingNoOcr",
+			tagName: NO_OCR_TAG,
+			notFoundTitle: t("notice.review_no_ocr_not_found"),
+			unavailableTitle: t("notice.review_no_ocr_unavailable"),
+			reviewPurpose: t("notice.review_no_ocr_purpose"),
+			triggerButton: statusState.reviewNoOcrButton,
 		});
 	});
 

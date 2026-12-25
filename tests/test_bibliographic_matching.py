@@ -3,6 +3,8 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -5440,6 +5442,423 @@ class BibliographicMatchingTests(unittest.TestCase):
         body = zsync.build_completion_notification_body({"added": 0, "skipped": 5, "no_ocr_pdfs": 3}, None)
         self.assertIn("PDFs without OCR: 3", body)
         self.assertIn(zsync.NO_OCR_TAG, body)
+
+    def test_plan_catalog_card_enrichments_parallel_extraction_order_cache_and_warm_cache(self):
+        main_thread = threading.current_thread()
+
+        class MainThreadOnlyDict(dict):
+            def __setitem__(self, key, value):
+                if threading.current_thread() is not main_thread:
+                    raise AssertionError("catalog_cache mutated from worker thread")
+                super().__setitem__(key, value)
+
+            def update(self, *args, **kwargs):
+                if threading.current_thread() is not main_thread:
+                    raise AssertionError("catalog_cache updated from worker thread")
+                super().update(*args, **kwargs)
+
+        def _cip_text(title: str) -> str:
+            return (
+                "FICHA CATALOGRÁFICA\n"
+                "May, Rollo.\n"
+                f"M42c {title} / Rollo May. — Rio de Janeiro : Nova Fronteira, 1982.\n"
+                "I. Criatividade I. Título. CDD — 153.35\n"
+            )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage = Path(temp_dir) / "storage"
+            parent_items = {}
+            attachments = []
+            expected_titles = {}
+
+            # 6 standard uncached parents + 1 multi-attachment parent + 1 timeout parent
+            keys = ["PCAT0000", "PCAT0001", "PCAT0002", "PCAT0003", "PCAT0004", "PCAT0005", "PMULTI01", "PERR0001"]
+            for pkey in keys:
+                parent_items[pkey] = {
+                    "key": pkey,
+                    "version": 1,
+                    "data": {
+                        "key": pkey,
+                        "itemType": "document",
+                        "title": pkey.lower(),
+                        "libraryCatalog": "",
+                        "creators": [],
+                        "date": "",
+                        "publisher": "",
+                    },
+                }
+
+            pdf_map = {}
+            for idx in range(6):
+                pkey = f"PCAT000{idx}"
+                akey = f"ACAT000{idx}"
+                adir = storage / akey
+                adir.mkdir(parents=True)
+                pdf = adir / f"book_{idx}.pdf"
+                pdf.write_bytes(b"%PDF-1.4\n")
+                title = f"Livro Paralelo {idx}"
+                expected_titles[pkey] = title
+                pdf_map[str(pdf)] = (title, 0.04 if idx < 3 else 0.01)
+                attachments.append(
+                    {
+                        "key": akey,
+                        "data": {
+                            "key": akey,
+                            "parentItem": pkey,
+                            "itemType": "attachment",
+                            "linkMode": "imported_file",
+                            "contentType": "application/pdf",
+                            "filename": f"book_{idx}.pdf",
+                        },
+                    }
+                )
+
+            # Multi-attachment parent: first attachment matches, second should not be cached
+            for suffix, title in [("AMULTI01", "Primeiro Anexo Valido"), ("AMULTI02", "Segundo Anexo Ignorado")]:
+                adir = storage / suffix
+                adir.mkdir(parents=True)
+                pdf = adir / f"{suffix.lower()}.pdf"
+                pdf.write_bytes(b"%PDF-1.4\n")
+                pdf_map[str(pdf)] = (title, 0.02)
+                attachments.append(
+                    {
+                        "key": suffix,
+                        "data": {
+                            "key": suffix,
+                            "parentItem": "PMULTI01",
+                            "itemType": "attachment",
+                            "linkMode": "imported_file",
+                            "contentType": "application/pdf",
+                            "filename": f"{suffix.lower()}.pdf",
+                        },
+                    }
+                )
+            expected_titles["PMULTI01"] = "Primeiro Anexo Valido"
+            trailing_multi_path = zsync._normalize_cache_path(str(storage / "AMULTI02" / "amulti02.pdf"))
+
+            # Timeout parent: pdftotext fails and must NOT write to catalog_cache
+            err_dir = storage / "AERR0001"
+            err_dir.mkdir(parents=True)
+            err_pdf = err_dir / "broken.pdf"
+            err_pdf.write_bytes(b"%PDF-1.4\n")
+            err_norm = zsync._normalize_cache_path(str(err_pdf))
+            attachments.append(
+                {
+                    "key": "AERR0001",
+                    "data": {
+                        "key": "AERR0001",
+                        "parentItem": "PERR0001",
+                        "itemType": "attachment",
+                        "linkMode": "imported_file",
+                        "contentType": "application/pdf",
+                        "filename": "broken.pdf",
+                    },
+                }
+            )
+
+            lock = threading.Lock()
+            in_flight = 0
+            max_in_flight = 0
+
+            def fake_run(cmd, **_kwargs):
+                nonlocal in_flight, max_in_flight
+                with lock:
+                    in_flight += 1
+                    if in_flight > max_in_flight:
+                        max_in_flight = in_flight
+                try:
+                    pdf_arg = cmd[-2]
+                    if pdf_arg == str(err_pdf):
+                        time.sleep(0.02)
+                        raise subprocess.TimeoutExpired(cmd, 10)
+                    title, delay = pdf_map[pdf_arg]
+                    time.sleep(delay)
+                    return subprocess.CompletedProcess(cmd, 0, stdout=_cip_text(title), stderr="")
+                finally:
+                    with lock:
+                        in_flight -= 1
+
+            cache = MainThreadOnlyDict()
+            which_calls = []
+
+            def fake_which(name):
+                which_calls.append(name)
+                return f"/usr/bin/{name}"
+
+            with (
+                unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage)),
+                unittest.mock.patch.object(zsync.shutil, "which", side_effect=fake_which),
+                unittest.mock.patch.object(zsync.subprocess, "run", side_effect=fake_run),
+            ):
+                plans = zsync.plan_catalog_card_enrichments(
+                    attachments,
+                    parent_items,
+                    catalog_cache=cache,
+                )
+
+            self.assertGreater(max_in_flight, 1)
+            self.assertLessEqual(max_in_flight, zsync.OCR_SCAN_WORKERS)
+            self.assertEqual(which_calls, ["pdftotext", "pdfinfo"])
+            self.assertEqual(
+                [p["parent_key"] for p in plans],
+                ["PCAT0000", "PCAT0001", "PCAT0002", "PCAT0003", "PCAT0004", "PCAT0005", "PMULTI01"],
+            )
+            for p in plans:
+                self.assertEqual(p["new_title"], expected_titles[p["parent_key"]])
+            multi_plan = next(p for p in plans if p["parent_key"] == "PMULTI01")
+            self.assertEqual(multi_plan["attachment_key"], "AMULTI01")
+            self.assertNotIn(trailing_multi_path, cache)
+            self.assertNotIn(err_norm, cache)
+            self.assertEqual(len(cache), 7)
+
+            # Warm-cache run: zero subprocess calls and zero ThreadPoolExecutor creation
+            warm_parents = {k: v for k, v in parent_items.items() if k != "PERR0001"}
+            warm_attachments = [a for a in attachments if a["key"] != "AERR0001"]
+            with (
+                unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage)),
+                unittest.mock.patch.object(
+                    zsync,
+                    "ThreadPoolExecutor",
+                    side_effect=AssertionError("ThreadPoolExecutor must not be created on warm cache"),
+                ),
+                unittest.mock.patch.object(
+                    zsync.subprocess,
+                    "run",
+                    side_effect=AssertionError("subprocess.run must not be called on warm cache"),
+                ),
+            ):
+                warm_plans = zsync.plan_catalog_card_enrichments(
+                    warm_attachments,
+                    warm_parents,
+                    catalog_cache=cache,
+                )
+            self.assertEqual(warm_plans, plans)
+
+    def test_plan_institutional_title_repairs_parallel_extraction_order_cache_and_fallbacks(self):
+        main_thread = threading.current_thread()
+
+        class MainThreadOnlyDict(dict):
+            def __setitem__(self, key, value):
+                if threading.current_thread() is not main_thread:
+                    raise AssertionError("pdf_title_cache mutated from worker thread")
+                super().__setitem__(key, value)
+
+            def update(self, *args, **kwargs):
+                if threading.current_thread() is not main_thread:
+                    raise AssertionError("pdf_title_cache updated from worker thread")
+                super().update(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage = Path(temp_dir) / "storage"
+            parent_items = {}
+            attachments = []
+            pdf_map = {}
+
+            # 1. Fast-path pdf_title_prefix parent
+            parent_items["PPREFIX1"] = {
+                "key": "PPREFIX1",
+                "version": 1,
+                "data": {
+                    "key": "PPREFIX1",
+                    "itemType": "journalArticle",
+                    "title": "(PDF) Prefixo Rapido de Teste",
+                    "creators": [],
+                },
+            }
+
+            # 2. 6 uncached PDF fallback parents
+            for idx in range(6):
+                pkey = f"PTIT000{idx}"
+                akey = f"ATIT000{idx}"
+                adir = storage / akey
+                adir.mkdir(parents=True)
+                pdf = adir / f"example.edu-doc-{idx}.pdf"
+                pdf.write_bytes(b"%PDF-1.4\n")
+                title = f"Remote Team Management Guide Part {idx}"
+                pdf_map[str(pdf)] = (f"{title}\n\nContents\n", 0.04 if idx < 3 else 0.01)
+                parent_items[pkey] = {
+                    "key": pkey,
+                    "version": 1,
+                    "data": {
+                        "key": pkey,
+                        "itemType": "webpage",
+                        "title": f"example.edu/uploads/doc-{idx}.pdf?native-view#",
+                        "url": f"https://example.edu/uploads/doc-{idx}.pdf?native-view#",
+                        "creators": [],
+                    },
+                }
+                attachments.append(
+                    {
+                        "key": akey,
+                        "data": {
+                            "key": akey,
+                            "parentItem": pkey,
+                            "itemType": "attachment",
+                            "linkMode": "imported_file",
+                            "contentType": "application/pdf",
+                            "filename": f"example.edu-doc-{idx}.pdf",
+                        },
+                    }
+                )
+
+            # 3. Multi-attachment parent: first attachment matches, second is trailing and not cached
+            parent_items["PMULTI01"] = {
+                "key": "PMULTI01",
+                "version": 1,
+                "data": {
+                    "key": "PMULTI01",
+                    "itemType": "webpage",
+                    "title": "example.edu/uploads/multi-doc.pdf?native-view#",
+                    "url": "https://example.edu/uploads/multi-doc.pdf?native-view#",
+                    "creators": [],
+                },
+            }
+            for akey, text in [
+                ("AMULTI01", "Primary Multi Attachment Study Guide\n\nContents\n"),
+                ("AMULTI02", "Secondary Ignored Attachment Guide\n\nContents\n"),
+            ]:
+                adir = storage / akey
+                adir.mkdir(parents=True)
+                pdf = adir / f"example.edu-{akey.lower()}.pdf"
+                pdf.write_bytes(b"%PDF-1.4\n")
+                pdf_map[str(pdf)] = (text, 0.02)
+                attachments.append(
+                    {
+                        "key": akey,
+                        "data": {
+                            "key": akey,
+                            "parentItem": "PMULTI01",
+                            "itemType": "attachment",
+                            "linkMode": "imported_file",
+                            "contentType": "application/pdf",
+                            "filename": f"example.edu-{akey.lower()}.pdf",
+                        },
+                    }
+                )
+            trailing_multi_path = zsync._normalize_cache_path(
+                str(storage / "AMULTI02" / "example.edu-amulti02.pdf")
+            )
+
+            # 4. url_pdf_slug fallback when PDF extraction yields no title (e.g. timeout)
+            parent_items["PSLUG001"] = {
+                "key": "PSLUG001",
+                "version": 1,
+                "data": {
+                    "key": "PSLUG001",
+                    "itemType": "webpage",
+                    "title": "example.edu/uploads/learning-design-toolkit-v2.pdf?native-view#",
+                    "url": "https://example.edu/uploads/Learning-Design-Toolkit-v2.pdf?native-view#",
+                    "creators": [],
+                },
+            }
+            slug_dir = storage / "ASLUG001"
+            slug_dir.mkdir(parents=True)
+            slug_pdf = slug_dir / "example.edu-learning-design.pdf"
+            slug_pdf.write_bytes(b"%PDF-1.4\n")
+            slug_norm = zsync._normalize_cache_path(str(slug_pdf))
+            attachments.append(
+                {
+                    "key": "ASLUG001",
+                    "data": {
+                        "key": "ASLUG001",
+                        "parentItem": "PSLUG001",
+                        "itemType": "attachment",
+                        "linkMode": "imported_file",
+                        "contentType": "application/pdf",
+                        "filename": "example.edu-learning-design.pdf",
+                    },
+                }
+            )
+
+            lock = threading.Lock()
+            in_flight = 0
+            max_in_flight = 0
+
+            def fake_run(cmd, **_kwargs):
+                nonlocal in_flight, max_in_flight
+                with lock:
+                    in_flight += 1
+                    if in_flight > max_in_flight:
+                        max_in_flight = in_flight
+                try:
+                    if cmd[0].endswith("pdftotext"):
+                        pdf_arg = cmd[-2]
+                        if pdf_arg == str(slug_pdf):
+                            time.sleep(0.02)
+                            raise subprocess.TimeoutExpired(cmd, 10)
+                        text, delay = pdf_map[pdf_arg]
+                        time.sleep(delay)
+                        return subprocess.CompletedProcess(cmd, 0, stdout=text, stderr="")
+                    if cmd[0].endswith("pdfinfo"):
+                        pdf_arg = cmd[-1]
+                        if pdf_arg == str(slug_pdf):
+                            raise subprocess.TimeoutExpired(cmd, 10)
+                        return subprocess.CompletedProcess(cmd, 0, stdout="Pages: 10\n", stderr="")
+                    raise AssertionError(f"Unexpected command: {cmd}")
+                finally:
+                    with lock:
+                        in_flight -= 1
+
+            cache = MainThreadOnlyDict()
+            which_calls = []
+
+            def fake_which(name):
+                which_calls.append(name)
+                return f"/usr/bin/{name}"
+
+            with (
+                unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage)),
+                unittest.mock.patch.object(zsync.shutil, "which", side_effect=fake_which),
+                unittest.mock.patch.object(zsync.subprocess, "run", side_effect=fake_run),
+            ):
+                repairs = zsync.plan_institutional_title_repairs(
+                    attachments,
+                    parent_items,
+                    include_pdf_fallback=True,
+                    pdf_title_cache=cache,
+                )
+
+            self.assertGreater(max_in_flight, 1)
+            self.assertLessEqual(max_in_flight, zsync.OCR_SCAN_WORKERS)
+            self.assertEqual(which_calls, ["pdftotext", "pdfinfo"])
+            self.assertEqual(
+                [r["parent_key"] for r in repairs],
+                ["PPREFIX1", "PTIT0000", "PTIT0001", "PTIT0002", "PTIT0003", "PTIT0004", "PTIT0005", "PMULTI01", "PSLUG001"],
+            )
+            by_key = {r["parent_key"]: r for r in repairs}
+            self.assertEqual(by_key["PPREFIX1"]["source"], "strip_pdf_prefix")
+            self.assertEqual(by_key["PMULTI01"]["attachment_key"], "AMULTI01")
+            self.assertEqual(by_key["PMULTI01"]["new_title"], "Primary Multi Attachment Study Guide")
+            self.assertEqual(by_key["PSLUG001"]["source"], "url_pdf_slug")
+            self.assertEqual(by_key["PSLUG001"]["new_title"], "Learning Design Toolkit v2")
+            self.assertEqual(by_key["PSLUG001"]["attachment_key"], "ASLUG001")
+            self.assertNotIn(trailing_multi_path, cache)
+            self.assertNotIn(slug_norm, cache)
+            self.assertEqual(len(cache), 7)
+
+            # Warm-cache run: zero subprocess calls and zero ThreadPoolExecutor creation
+            warm_parents = {k: v for k, v in parent_items.items() if k != "PSLUG001"}
+            warm_attachments = [a for a in attachments if a["key"] != "ASLUG001"]
+            with (
+                unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage)),
+                unittest.mock.patch.object(
+                    zsync,
+                    "ThreadPoolExecutor",
+                    side_effect=AssertionError("ThreadPoolExecutor must not be created on warm cache"),
+                ),
+                unittest.mock.patch.object(
+                    zsync.subprocess,
+                    "run",
+                    side_effect=AssertionError("subprocess.run must not be called on warm cache"),
+                ),
+            ):
+                warm_repairs = zsync.plan_institutional_title_repairs(
+                    warm_attachments,
+                    warm_parents,
+                    include_pdf_fallback=True,
+                    pdf_title_cache=cache,
+                )
+            self.assertEqual(warm_repairs, [r for r in repairs if r["parent_key"] != "PSLUG001"])
 
     def test_shared_cache_helpers_atomic_write_error_cleanup_and_warning_prefixes(self):
         with tempfile.TemporaryDirectory() as temp_dir:
