@@ -224,6 +224,7 @@ class DriveOcrShortcutsTest(unittest.TestCase):
                 commands.append(list(cmd))
                 op = cmd[1]
                 if op == "lsjson":
+                    self.assertEqual(cmd[-2], "--")
                     if not remote_exists["value"]:
                         return subprocess.CompletedProcess(
                             cmd, 3, stdout="", stderr="ERROR : directory not found"
@@ -232,10 +233,12 @@ class DriveOcrShortcutsTest(unittest.TestCase):
                         cmd, 0, stdout=json.dumps(list(remote_entries.values())), stderr=""
                     )
                 if op == "mkdir":
+                    self.assertEqual(cmd[2], "--")
                     remote_exists["value"] = True
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
                 if op == "backend" and cmd[2] == "shortcut":
-                    dst_name = os.path.basename(cmd[5])
+                    self.assertEqual(cmd[3], "--")
+                    dst_name = os.path.basename(cmd[6])
                     remote_entries[dst_name] = {
                         "Name": dst_name,
                         "IsDir": False,
@@ -243,19 +246,23 @@ class DriveOcrShortcutsTest(unittest.TestCase):
                     }
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
                 if op == "deletefile":
-                    dst_name = os.path.basename(cmd[2])
+                    self.assertEqual(cmd[2], "--")
+                    dst_name = os.path.basename(cmd[3])
                     remote_entries.pop(dst_name, None)
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
                 if op == "delete":
+                    self.assertEqual(cmd[-2], "--")
                     for raw_name in (kwargs.get("input") or "").splitlines():
                         if raw_name:
                             remote_entries.pop(raw_name, None)
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
                 if op == "purge":
+                    self.assertEqual(cmd[2], "--")
                     remote_entries.clear()
                     remote_exists["value"] = False
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
                 if op == "rmdir":
+                    self.assertEqual(cmd[2], "--")
                     if not remote_entries:
                         remote_exists["value"] = False
                         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -331,8 +338,9 @@ class DriveOcrShortcutsTest(unittest.TestCase):
             self.assertEqual(stats3["no_ocr_shortcuts_removed"], 2)
             self.assertEqual(stats3["no_ocr_shortcuts_created"], 1)
             recreate_cmds = [c for c in commands if c[1] == "backend"]
-            self.assertEqual(recreate_cmds[0][4], "zoterodb/ColC/a.pdf")
-            self.assertEqual(recreate_cmds[0][5], "zoterodb/OCR/a.pdf")
+            self.assertEqual(recreate_cmds[0][3], "--")
+            self.assertEqual(recreate_cmds[0][5], "zoterodb/ColC/a.pdf")
+            self.assertEqual(recreate_cmds[0][6], "zoterodb/OCR/a.pdf")
 
             # 4) Real non-shortcut file placed in OCR/ must never be deleted and keeps folder.
             remote_entries["manual.txt"] = {"Name": "manual.txt", "IsDir": False, "ID": "real_file_id"}
@@ -411,6 +419,248 @@ class DriveOcrShortcutsTest(unittest.TestCase):
         )
         self.assertEqual(r2, {"skipped": True, "reason": "not_rclone_mount"})
         self.assertEqual(called, [])
+
+    def test_resolve_rclone_remote_rejects_leading_hyphen_and_control_chars(self):
+        invalid_overrides = [
+            "-bad:sub",
+            "--config=/tmp/evil:",
+            "bad\tname:sub",
+            "bad\nname:sub",
+            "bad\rname:sub",
+            "bad\x00name:sub",
+            "bad\x7fname:sub",
+            "bad\t:sub",
+        ]
+        for override in invalid_overrides:
+            with self.subTest(override=override):
+                with self.assertLogs(level="WARNING") as cm:
+                    self.assertIsNone(
+                        zsync.resolve_rclone_remote_for_path(
+                            "/anywhere",
+                            remote_override=override,
+                        )
+                    )
+                self.assertTrue(any("ZOTERO_SYNC_RCLONE_REMOTE" in msg for msg in cm.output))
+
+        # Valid remotes with spaces remain accepted.
+        self.assertEqual(
+            zsync.resolve_rclone_remote_for_path(
+                "/anywhere",
+                remote_override="Google Drive:",
+            ),
+            ("Google Drive:", ""),
+        )
+
+        # Invalid remote names in /proc/mounts are also rejected.
+        bad_mounts = (
+            "-evil: /home/lucas/Evil fuse.rclone rw 0 0\n"
+            r"Bad\011Remote: /home/lucas/Tab fuse.rclone rw 0 0"
+            "\n"
+        )
+        with self.assertLogs(level="WARNING"):
+            self.assertIsNone(
+                zsync.resolve_rclone_remote_for_path(
+                    "/home/lucas/Evil/zoterodb",
+                    mounts_text=bad_mounts,
+                )
+            )
+        with self.assertLogs(level="WARNING"):
+            self.assertIsNone(
+                zsync.resolve_rclone_remote_for_path(
+                    "/home/lucas/Tab/zoterodb",
+                    mounts_text=bad_mounts,
+                )
+            )
+
+    def test_leading_hyphen_drive_paths_cannot_inject_rclone_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive_root = root / "drive"
+            drive_root.mkdir()
+            f1 = drive_root / "--dry-run.pdf"
+            f2 = drive_root / "--log-file=canary" / "paper.pdf"
+            f2.parent.mkdir(parents=True)
+            f1.write_bytes(b"%PDF-1.4\n")
+            f2.write_bytes(b"%PDF-1.4\n")
+
+            log_path = root / "rclone_calls.jsonl"
+            stub_rclone = root / "stub_rclone.py"
+            stub_rclone.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                f"with open({str(log_path)!r}, 'a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "if sys.argv[1] == 'lsjson':\n"
+                "    sys.stderr.write('ERROR : directory not found\\n')\n"
+                "    sys.exit(3)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            stub_rclone.chmod(0o755)
+
+            attachments = [
+                _make_pdf_att("ATT1", "--dry-run.pdf"),
+                _make_pdf_att("ATT2", "paper.pdf"),
+            ]
+            no_ocr_entries = [
+                {"attachment_key": "ATT1", "filename": "--dry-run.pdf"},
+                {"attachment_key": "ATT2", "filename": "paper.pdf"},
+            ]
+            state_file = str(root / "state.json")
+            stats = {}
+            result = zsync.sync_drive_no_ocr_shortcut_folder(
+                str(drive_root),
+                no_ocr_entries,
+                attachments,
+                {},
+                {},
+                [str(f1), str(f2)],
+                stats,
+                rclone_bin=str(stub_rclone),
+                remote_override="Google Drive:",
+                state_path=state_file,
+                max_workers=1,
+            )
+            self.assertFalse(result["skipped"])
+            self.assertEqual(result["created"], 2)
+
+            recorded = [
+                json.loads(line)
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertTrue(recorded)
+            shortcut_calls = [argv for argv in recorded if argv[:2] == ["backend", "shortcut"]]
+            self.assertEqual(len(shortcut_calls), 2)
+            for argv in shortcut_calls:
+                self.assertIn("--", argv)
+                sep_idx = argv.index("--")
+                self.assertEqual(sep_idx, 2)
+                for idx, token in enumerate(argv):
+                    if token != "--" and token.startswith("-"):
+                        self.assertGreater(idx, sep_idx)
+
+            lsjson_calls = [argv for argv in recorded if argv[0] == "lsjson"]
+            mkdir_calls = [argv for argv in recorded if argv[0] == "mkdir"]
+            self.assertEqual(len(lsjson_calls), 1)
+            self.assertEqual(lsjson_calls[0][-2:], ["--", "Google Drive:OCR"])
+            self.assertEqual(len(mkdir_calls), 1)
+            self.assertEqual(mkdir_calls[0], ["mkdir", "--", "Google Drive:OCR"])
+
+    def test_lsjson_traversal_and_invalid_names_are_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = str(root / "state.json")
+            p1 = root / "valid.pdf"
+            p1.write_bytes(b"%PDF-1.4\n")
+            commands: list[tuple[list[str], str | None]] = []
+
+            lsjson_payload = [
+                {"Name": "../victim.pdf", "IsDir": False, "ID": "t1\ts1"},
+                {"Name": "sub/nested.pdf", "IsDir": False, "ID": "t2\ts2"},
+                {"Name": "sub\\nested.pdf", "IsDir": False, "ID": "t3\ts3"},
+                {"Name": ".", "IsDir": False, "ID": "t4\ts4"},
+                {"Name": "..", "IsDir": False, "ID": "t5\ts5"},
+                {"Name": "-flag.pdf", "IsDir": False, "ID": "t6\ts6"},
+                {"Name": "", "IsDir": False, "ID": "t7\ts7"},
+                {"Name": "stale.pdf", "IsDir": False, "ID": "t8\ts8"},
+            ]
+
+            def fake_run_purge_fallback(cmd, **kwargs):
+                commands.append((list(cmd), kwargs.get("input")))
+                op = cmd[1]
+                if op == "lsjson":
+                    self.assertEqual(cmd[-2], "--")
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps(lsjson_payload), stderr=""
+                    )
+                if op == "purge":
+                    self.assertEqual(cmd[2], "--")
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="purge failed")
+                if op == "deletefile":
+                    self.assertEqual(cmd[2], "--")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if op == "rmdir":
+                    self.assertEqual(cmd[2], "--")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            stats = {}
+            with self.assertLogs(level="WARNING"):
+                result = zsync.sync_drive_no_ocr_shortcut_folder(
+                    str(root),
+                    [],
+                    [],
+                    {},
+                    {},
+                    [str(p1)],
+                    stats,
+                    rclone_bin="/usr/bin/rclone",
+                    remote_override="Google Drive:",
+                    state_path=state_path,
+                    run_cmd=fake_run_purge_fallback,
+                    max_workers=1,
+                )
+            self.assertEqual(result["removed"], 1)
+            purge_cmds = [c for c, _ in commands if c[1] == "purge"]
+            self.assertEqual(purge_cmds, [["/usr/bin/rclone", "purge", "--", "Google Drive:OCR"]])
+            delete_cmds = [c for c, _ in commands if c[1] == "deletefile"]
+            self.assertEqual(delete_cmds, [["/usr/bin/rclone", "deletefile", "--", "Google Drive:OCR/stale.pdf"]])
+            rmdir_cmds = [c for c, _ in commands if c[1] == "rmdir"]
+            self.assertEqual(rmdir_cmds, [["/usr/bin/rclone", "rmdir", "--", "Google Drive:OCR"]])
+
+            # Also verify batched delete stdin only receives safe shortcut names.
+            batch_commands: list[tuple[list[str], str | None]] = []
+            batch_payload = lsjson_payload + [
+                {"Name": "manual.txt", "IsDir": False, "ID": "real_file_id"},
+            ]
+
+            def fake_run_batch(cmd, **kwargs):
+                batch_commands.append((list(cmd), kwargs.get("input")))
+                op = cmd[1]
+                if op == "lsjson":
+                    self.assertEqual(cmd[-2], "--")
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps(batch_payload), stderr=""
+                    )
+                if op == "delete":
+                    self.assertEqual(cmd[-2], "--")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            batch_stats = {}
+            with self.assertLogs(level="WARNING"):
+                batch_result = zsync.sync_drive_no_ocr_shortcut_folder(
+                    str(root),
+                    [],
+                    [],
+                    {},
+                    {},
+                    [str(p1)],
+                    batch_stats,
+                    rclone_bin="/usr/bin/rclone",
+                    remote_override="Google Drive:",
+                    state_path=str(root / "state_batch.json"),
+                    run_cmd=fake_run_batch,
+                    max_workers=1,
+                )
+            self.assertEqual(batch_result["removed"], 1)
+            batch_delete_calls = [(c, inp) for c, inp in batch_commands if c[1] == "delete"]
+            self.assertEqual(
+                batch_delete_calls,
+                [(
+                    [
+                        "/usr/bin/rclone",
+                        "delete",
+                        "--no-traverse",
+                        "--files-from-raw",
+                        "-",
+                        "--",
+                        "Google Drive:OCR",
+                    ],
+                    "stale.pdf\n",
+                )],
+            )
 
     def test_drive_ocr_shortcut_state_record_persists_folder_exists_and_preserves_loader(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -509,6 +759,7 @@ class DriveOcrShortcutsTest(unittest.TestCase):
                 "1",
                 "--no-modtime",
                 "--no-mimetype",
+                "--",
                 "Google Drive:zoterodb/OCR",
             ]])
             self.assertEqual(zsync.load_drive_ocr_shortcut_state_record(state_path), ({}, False))
@@ -633,7 +884,7 @@ class DriveOcrShortcutsTest(unittest.TestCase):
             )
             self.assertEqual(len(calls), 2)
             self.assertEqual([c[1] for c in calls], ["lsjson", "purge"])
-            self.assertEqual(calls[1], ["/usr/bin/rclone", "purge", "Google Drive:zoterodb/OCR"])
+            self.assertEqual(calls[1], ["/usr/bin/rclone", "purge", "--", "Google Drive:zoterodb/OCR"])
             self.assertEqual(res, {"skipped": False, "folder_removed": True, "created": 0, "removed": 100})
             self.assertEqual(stats["no_ocr_shortcuts_removed"], 100)
             self.assertEqual(stats["no_ocr_folder_removed"], 1)
@@ -666,7 +917,8 @@ class DriveOcrShortcutsTest(unittest.TestCase):
                 if op == "purge":
                     return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="purge failed")
                 if op == "deletefile":
-                    name = os.path.basename(cmd[2])
+                    self.assertEqual(cmd[2], "--")
+                    name = os.path.basename(cmd[3])
                     if name == "fail.pdf":
                         return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="permission denied")
                     fb_entries.pop(name, None)
@@ -778,6 +1030,7 @@ class DriveOcrShortcutsTest(unittest.TestCase):
                     "--no-traverse",
                     "--files-from-raw",
                     "-",
+                    "--",
                     "Google Drive:zoterodb/OCR",
                 ],
             )
@@ -818,7 +1071,8 @@ class DriveOcrShortcutsTest(unittest.TestCase):
                 if op == "delete":
                     return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="batch delete failed")
                 if op == "deletefile":
-                    name = os.path.basename(cmd[2])
+                    self.assertEqual(cmd[2], "--")
+                    name = os.path.basename(cmd[3])
                     if name == "obsolete_fail.pdf":
                         return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="locked")
                     fb_remote.pop(name, None)

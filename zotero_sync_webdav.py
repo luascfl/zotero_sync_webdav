@@ -5031,6 +5031,27 @@ def _unescape_proc_mount_field(value: str) -> str:
     return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), value)
 
 
+def _is_valid_rclone_remote_prefix(remote_prefix: str) -> bool:
+    """Return True if an rclone remote name (without ':') is safe for CLI usage."""
+    if not remote_prefix or remote_prefix.startswith("-"):
+        return False
+    return not any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or (ch.isspace() and ch != " ")
+        for ch in remote_prefix
+    )
+
+
+def _is_safe_rclone_shortcut_name(name: str) -> bool:
+    """Return True if an lsjson shortcut entry name is a safe single path segment."""
+    if not name or name in {".", ".."}:
+        return False
+    if "/" in name or "\\" in name:
+        return False
+    if name.startswith("-"):
+        return False
+    return True
+
+
 def resolve_rclone_remote_for_path(
     target_folder: str,
     *,
@@ -5048,8 +5069,9 @@ def resolve_rclone_remote_for_path(
             logging.warning("[OCR-SHORTCUTS] ZOTERO_SYNC_RCLONE_REMOTE inválido: %r", override)
             return None
         remote_prefix, subpath = override.split(":", 1)
-        remote_prefix = remote_prefix.strip()
-        if not remote_prefix:
+        remote_prefix = remote_prefix.strip(" ")
+        if not _is_valid_rclone_remote_prefix(remote_prefix):
+            logging.warning("[OCR-SHORTCUTS] ZOTERO_SYNC_RCLONE_REMOTE inválido: %r", override)
             return None
         return f"{remote_prefix}:", subpath.strip("/")
 
@@ -5090,8 +5112,9 @@ def resolve_rclone_remote_for_path(
             else:
                 continue
             remote_prefix, mount_subpath = source.split(":", 1)
-            remote_prefix = remote_prefix.strip()
-            if not remote_prefix:
+            remote_prefix = remote_prefix.strip(" ")
+            if not _is_valid_rclone_remote_prefix(remote_prefix):
+                logging.warning("[OCR-SHORTCUTS] Remoto rclone inválido em mount: %r", source)
                 continue
             combined_parts = [
                 part for part in (mount_subpath.strip("/"), extra_rel.strip("/")) if part
@@ -5366,7 +5389,7 @@ def sync_drive_no_ocr_shortcut_folder(
 
     try:
         ls_res = run_cmd(
-            [str(resolved_rclone), "lsjson", "--max-depth", "1", "--no-modtime", "--no-mimetype", ocr_remote_path],
+            [str(resolved_rclone), "lsjson", "--max-depth", "1", "--no-modtime", "--no-mimetype", "--", ocr_remote_path],
             capture_output=True,
             text=True,
             check=False,
@@ -5415,7 +5438,9 @@ def sync_drive_no_ocr_shortcut_folder(
     non_shortcut_entries: list[str] = []
     for entry in existing_entries:
         name = str(entry.get("Name") or "")
-        if not name:
+        if not _is_safe_rclone_shortcut_name(name):
+            if name:
+                logging.warning("[OCR-SHORTCUTS] Ignorando entrada lsjson com nome inválido: %r", name)
             continue
         entry_id = str(entry.get("ID") or "")
         if not entry.get("IsDir") and "\t" in entry_id:
@@ -5424,9 +5449,11 @@ def sync_drive_no_ocr_shortcut_folder(
             non_shortcut_entries.append(name)
 
     def _delete_shortcut(name: str) -> tuple[str, bool, str]:
+        if not _is_safe_rclone_shortcut_name(name):
+            return name, False, f"invalid shortcut name: {name!r}"
         try:
             res = run_cmd(
-                [str(resolved_rclone), "deletefile", f"{ocr_remote_path}/{name}"],
+                [str(resolved_rclone), "deletefile", "--", f"{ocr_remote_path}/{name}"],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -5439,8 +5466,8 @@ def sync_drive_no_ocr_shortcut_folder(
             return name, False, str(exc)
 
     def _delete_shortcuts_batch(names: list[str]) -> tuple[bool, str]:
-        if any("\n" in name or "\r" in name for name in names):
-            return False, "newline in shortcut name"
+        if any("\n" in name or "\r" in name or not _is_safe_rclone_shortcut_name(name) for name in names):
+            return False, "invalid shortcut name"
         payload = "\n".join(names) + "\n"
         try:
             res = run_cmd(
@@ -5450,6 +5477,7 @@ def sync_drive_no_ocr_shortcut_folder(
                     "--no-traverse",
                     "--files-from-raw",
                     "-",
+                    "--",
                     ocr_remote_path,
                 ],
                 input=payload,
@@ -5512,7 +5540,7 @@ def sync_drive_no_ocr_shortcut_folder(
         dst_remote_rel = f"{ocr_rel}/{name}"
         try:
             res = run_cmd(
-                [str(resolved_rclone), "backend", "shortcut", remote_name, src_remote_rel, dst_remote_rel],
+                [str(resolved_rclone), "backend", "shortcut", "--", remote_name, src_remote_rel, dst_remote_rel],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -5553,7 +5581,7 @@ def sync_drive_no_ocr_shortcut_folder(
             purge_err = ""
             try:
                 purge_res = run_cmd(
-                    [str(resolved_rclone), "purge", ocr_remote_path],
+                    [str(resolved_rclone), "purge", "--", ocr_remote_path],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -5586,7 +5614,7 @@ def sync_drive_no_ocr_shortcut_folder(
                 if delete_errors == 0:
                     try:
                         rm_res = run_cmd(
-                            [str(resolved_rclone), "rmdir", ocr_remote_path],
+                            [str(resolved_rclone), "rmdir", "--", ocr_remote_path],
                             capture_output=True,
                             text=True,
                             check=False,
@@ -5615,7 +5643,7 @@ def sync_drive_no_ocr_shortcut_folder(
         else:
             try:
                 rm_res = run_cmd(
-                    [str(resolved_rclone), "rmdir", ocr_remote_path],
+                    [str(resolved_rclone), "rmdir", "--", ocr_remote_path],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -5683,7 +5711,7 @@ def sync_drive_no_ocr_shortcut_folder(
         if not folder_exists:
             try:
                 mk_res = run_cmd(
-                    [str(resolved_rclone), "mkdir", ocr_remote_path],
+                    [str(resolved_rclone), "mkdir", "--", ocr_remote_path],
                     capture_output=True,
                     text=True,
                     check=False,
