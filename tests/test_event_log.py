@@ -55,8 +55,8 @@ class CatalogTests(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             zsync.run_explain_mode("zsw-hash-001")
-        self.assertIn("Causa:", out.getvalue())
-        self.assertIn("Ação:", out.getvalue())
+        self.assertIn("Cause:", out.getvalue())
+        self.assertIn("Action:", out.getvalue())
         with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
             zsync.run_explain_mode("ZSW-NADA-999")
         listing = io.StringIO()
@@ -135,13 +135,13 @@ class OutcomeTests(EventCase):
         summary = zsync.render_run_events_summary()
         self.assertLess(summary.index("ZSW-HASH-001"), summary.index("ZSW-HASH-002"))
         self.assertIn(zsync.RUN.run_id, summary)
-        self.assertIn("explicar", summary)
+        self.assertIn("explain", summary)
 
     def test_completion_notification_and_status_show_pending(self):
         body = zsync.build_completion_notification_body({"added": 0, "skipped": 5, "pending": 3, "errors": 0}, None)
-        self.assertIn("Pendências: 3", body)
+        self.assertIn("Pending: 3", body)
         clean = zsync.build_completion_notification_body({"added": 0, "skipped": 5}, None)
-        self.assertNotIn("Pendências", clean)
+        self.assertNotIn("Pending", clean)
         snapshot = zsync.build_sync_status_snapshot({"pending": 3}, "running", "x")
         self.assertEqual(snapshot["counts"]["pending"], 3)
 
@@ -249,7 +249,7 @@ class QueryTests(EventCase):
         self.assertIn("timeout em a", by_code)
         self.assertIn("timeout em b", by_code)
         self.assertNotIn("conflito x", by_code)
-        self.assertIn("2 evento(s)", by_code)
+        self.assertIn("2 event(s)", by_code)
         by_run = self.query(run=first)
         self.assertIn("conflito x", by_run)
         self.assertNotIn("timeout em b", by_run)
@@ -261,8 +261,8 @@ class QueryTests(EventCase):
         self.assertNotIn("timeout em a", last)
         limited = self.query(limit=1)
         self.assertEqual(limited.count("ZSW-HASH-001"), 1)
-        self.assertIn("-- 3 evento(s) (mostrando os últimos 1)", limited)
-        self.assertEqual(self.query(code="ZSW-COLL-001").strip(), "-- 0 evento(s)")
+        self.assertIn("-- 3 event(s) (showing last 1)", limited)
+        self.assertEqual(self.query(code="ZSW-COLL-001").strip(), "-- 0 event(s)")
 
 
 class RetentionTests(EventCase):
@@ -297,7 +297,7 @@ class RetentionTests(EventCase):
             path = zsync.prepare_daily_log_file()
         self.assertEqual((self.log_dir / "zotero_sync_2026-10-10.log").read_text(encoding="utf-8"),
                          "falha da madrugada\n")
-        self.assertIn("Log diário", Path(path).read_text(encoding="utf-8"))
+        self.assertIn("daily log", Path(path).read_text(encoding="utf-8"))
         self.assertNotIn("madrugada", Path(path).read_text(encoding="utf-8"))
 
     def test_same_day_log_is_appended_not_archived(self):

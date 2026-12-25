@@ -1,0 +1,489 @@
+"""Tests for EN/PT JSON locale catalogs, CLI language resolution, aliases, and plugin toggle."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import re
+import shutil
+import string
+import subprocess
+import tempfile
+import textwrap
+import unittest
+import zipfile
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+import zotero_i18n as i18n
+import zotero_storage_quota_audit as quota_audit
+import zotero_sync_webdav as zsync
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+LOCALES_DIR = REPO_ROOT / "locales"
+PLUGIN_DIR = REPO_ROOT / "zotero_sync_recognizer"
+PLUGIN_LOCALES_DIR = PLUGIN_DIR / "locales"
+PLUGIN_BOOTSTRAP_PATH = PLUGIN_DIR / "bootstrap.js"
+
+
+def _extract_python_placeholders(template: str) -> set[str]:
+    formatter = string.Formatter()
+    return {
+        field_name
+        for _, field_name, _, _ in formatter.parse(template)
+        if field_name is not None
+    }
+
+
+def _extract_js_placeholders(template: str) -> set[str]:
+    return set(re.findall(r"\{([a-zA-Z0-9_]+)\}", template))
+
+
+class LocaleCatalogParityTests(unittest.TestCase):
+    """Ensure EN and PT locale catalogs stay in sync for keys and placeholders."""
+
+    def test_python_locale_catalogs_have_identical_keys_and_placeholders(self):
+        en = json.loads((LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
+        pt = json.loads((LOCALES_DIR / "pt.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(set(en.keys()), set(pt.keys()))
+        self.assertGreater(len(en), 100)
+
+        for key in sorted(en.keys()):
+            with self.subTest(key=key):
+                self.assertIsInstance(en[key], str)
+                self.assertIsInstance(pt[key], str)
+                self.assertTrue(en[key].strip(), f"Empty en value for {key}")
+                self.assertTrue(pt[key].strip(), f"Empty pt value for {key}")
+                self.assertEqual(
+                    _extract_python_placeholders(en[key]),
+                    _extract_python_placeholders(pt[key]),
+                    f"Placeholder mismatch for key {key}",
+                )
+
+    def test_all_python_i18n_keys_exist_in_catalogs(self):
+        en = json.loads((LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
+        pattern = re.compile(r'i18n\.t\(\s*["\']([^"\']+)["\']')
+        missing: list[str] = []
+        for path in (REPO_ROOT / "zotero_sync_webdav.py", REPO_ROOT / "zotero_storage_quota_audit.py"):
+            source = path.read_text(encoding="utf-8")
+            for key in pattern.findall(source):
+                if key not in en:
+                    missing.append(f"{path.name}: {key}")
+        self.assertEqual(missing, [])
+
+    def test_plugin_locale_catalogs_have_identical_keys_and_placeholders(self):
+        en = json.loads((PLUGIN_LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
+        pt = json.loads((PLUGIN_LOCALES_DIR / "pt-BR.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(set(en.keys()), set(pt.keys()))
+        self.assertGreater(len(en), 40)
+
+        for key in sorted(en.keys()):
+            with self.subTest(key=key):
+                self.assertIsInstance(en[key], str)
+                self.assertIsInstance(pt[key], str)
+                self.assertTrue(en[key].strip(), f"Empty en value for {key}")
+                self.assertTrue(pt[key].strip(), f"Empty pt-BR value for {key}")
+                self.assertEqual(
+                    _extract_js_placeholders(en[key]),
+                    _extract_js_placeholders(pt[key]),
+                    f"Plugin placeholder mismatch for key {key}",
+                )
+
+    @unittest.skipUnless(shutil.which("node"), "node is required to inspect bootstrap.js LOCALE_CATALOGS")
+    def test_bootstrap_builtin_locale_catalogs_match_bundled_json_files(self):
+        en_file = json.loads((PLUGIN_LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
+        pt_file = json.loads((PLUGIN_LOCALES_DIR / "pt-BR.json").read_text(encoding="utf-8"))
+
+        script = textwrap.dedent(
+            """
+            const fs = require("fs");
+            const vm = require("vm");
+            const src = fs.readFileSync(process.argv[1], "utf8");
+            const ctx = { console, setTimeout, clearTimeout, setInterval, clearInterval, URL };
+            vm.createContext(ctx);
+            vm.runInContext(src, ctx);
+            process.stdout.write(JSON.stringify(ctx.LOCALE_CATALOGS));
+            """
+        )
+        proc = subprocess.run(
+            ["node", "-e", script, str(PLUGIN_BOOTSTRAP_PATH)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        builtin = json.loads(proc.stdout)
+        self.assertEqual(builtin["en"], en_file)
+        self.assertEqual(builtin["pt-BR"], pt_file)
+
+
+class LanguageResolutionTests(unittest.TestCase):
+    """Verify --lang > ZOTERO_LANG > default 'en' resolution and fallback."""
+
+    def tearDown(self):
+        i18n.set_lang(None)
+
+    def test_normalize_and_validate_lang(self):
+        self.assertEqual(i18n.normalize_lang(None), "en")
+        self.assertEqual(i18n.normalize_lang(""), "en")
+        self.assertEqual(i18n.normalize_lang("EN"), "en")
+        self.assertEqual(i18n.normalize_lang("en-US"), "en")
+        self.assertEqual(i18n.normalize_lang("pt"), "pt")
+        self.assertEqual(i18n.normalize_lang("pt-BR"), "pt")
+        self.assertEqual(i18n.normalize_lang("PT_br"), "pt")
+        self.assertEqual(i18n.normalize_lang("fr"), "en")
+
+        self.assertEqual(i18n.validate_lang_arg("pt-BR"), "pt")
+        self.assertEqual(i18n.validate_lang_arg("EN"), "en")
+        with self.assertRaises(argparse.ArgumentTypeError):
+            i18n.validate_lang_arg("es")
+
+    def test_precedence_cli_over_env_over_default(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ZOTERO_LANG", None)
+            self.assertEqual(i18n.resolve_lang(), "en")
+            self.assertEqual(i18n.resolve_lang("pt-BR"), "pt")
+
+        with mock.patch.dict(os.environ, {"ZOTERO_LANG": "pt-BR"}, clear=False):
+            self.assertEqual(i18n.resolve_lang(), "pt")
+            self.assertEqual(i18n.resolve_lang("en"), "en")
+
+    def test_extract_lang_from_argv(self):
+        self.assertIsNone(i18n.extract_lang_from_argv(["diagnose"]))
+        self.assertEqual(i18n.extract_lang_from_argv(["--lang", "pt-BR", "diagnose"]), "pt")
+        self.assertEqual(i18n.extract_lang_from_argv(["diagnose", "--lang=pt"]), "pt")
+
+    def test_t_falls_back_to_english_for_missing_pt_key(self):
+        fake_en = {"only.en": "Hello {name}"}
+        fake_pt: dict[str, str] = {}
+        with mock.patch.object(
+            i18n,
+            "load_catalog",
+            side_effect=lambda lang: fake_en if lang == "en" else fake_pt,
+        ):
+            self.assertEqual(i18n.t("only.en", lang="pt", name="World"), "Hello World")
+            self.assertEqual(i18n.t("missing.key", lang="pt"), "missing.key")
+
+
+class CliLocalizationAndAliasTests(unittest.TestCase):
+    """Verify English defaults, Portuguese toggle, and backward-compatible CLI aliases."""
+
+    def tearDown(self):
+        i18n.set_lang(None)
+
+    def test_canonical_english_subcommands_and_portuguese_aliases(self):
+        parser = zsync.build_cli_parser()
+        pairs = [
+            ("diagnose", "diagnostico"),
+            ("remove-duplicates", "remove-duplicatas"),
+            ("duplicates-report", "duplicatas-relatorio"),
+            ("library-health", "biblioteca-relatorio"),
+            ("explain", "explicar"),
+            ("events", "eventos"),
+            ("repair-titles", "reparar-titulos"),
+        ]
+        for english, portuguese in pairs:
+            with self.subTest(english=english, portuguese=portuguese):
+                en_args = parser.parse_args([english])
+                pt_args = parser.parse_args([portuguese])
+                self.assertEqual(en_args.command, english)
+                self.assertEqual(pt_args.command, portuguese)
+
+    def test_events_accepts_english_and_portuguese_flags(self):
+        parser = zsync.build_cli_parser()
+        en_args = parser.parse_args(
+            ["events", "--code", "ZSW-HASH-001", "--run", "latest", "--days", "7", "--limit", "10"]
+        )
+        pt_args = parser.parse_args(
+            ["eventos", "--codigo", "ZSW-HASH-001", "--run", "ultimo", "--dias", "7", "--limite", "10"]
+        )
+        self.assertEqual(en_args.code, "ZSW-HASH-001")
+        self.assertEqual(en_args.run, "latest")
+        self.assertEqual(en_args.days, 7)
+        self.assertEqual(en_args.limit, 10)
+        self.assertEqual(pt_args.code, "ZSW-HASH-001")
+        self.assertEqual(pt_args.run, "ultimo")
+        self.assertEqual(pt_args.days, 7)
+        self.assertEqual(pt_args.limit, 10)
+
+    def test_help_and_explain_respect_lang_flag_and_env(self):
+        out_en = io.StringIO()
+        with redirect_stdout(out_en):
+            zsync.main(["explain", "ZSW-HASH-001"])
+        self.assertIn("ZSW-HASH-001", out_en.getvalue())
+        self.assertIn("Cause:", out_en.getvalue())
+        self.assertIn("Action:", out_en.getvalue())
+
+        out_pt = io.StringIO()
+        with redirect_stdout(out_pt):
+            zsync.main(["--lang", "pt-BR", "explain", "ZSW-HASH-001"])
+        self.assertIn("ZSW-HASH-001", out_pt.getvalue())
+        self.assertIn("Causa:", out_pt.getvalue())
+        self.assertIn("Ação:", out_pt.getvalue())
+
+        out_env = io.StringIO()
+        with mock.patch.dict(os.environ, {"ZOTERO_LANG": "pt"}, clear=False), redirect_stdout(out_env):
+            zsync.main(["explicar", "ZSW-HASH-001"])
+        self.assertIn("Causa:", out_env.getvalue())
+
+        # --lang en overrides ZOTERO_LANG=pt
+        out_override = io.StringIO()
+        with mock.patch.dict(os.environ, {"ZOTERO_LANG": "pt"}, clear=False), redirect_stdout(out_override):
+            zsync.main(["explain", "ZSW-HASH-001", "--lang", "en"])
+        self.assertIn("Cause:", out_override.getvalue())
+
+    def test_events_latest_and_ultimo_work_in_both_languages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(zsync, "LOG_DIR", tmp):
+                zsync.RUN.reset()
+                with self.assertLogs(level="WARNING"):
+                    zsync.log_event("ZSW-HASH-001", "first run event", subject="a")
+                zsync.RUN.reset()
+                with self.assertLogs(level="WARNING"):
+                    zsync.log_event("ZSW-HASH-001", "second run event", subject="b")
+
+                out_en = io.StringIO()
+                with redirect_stdout(out_en):
+                    zsync.main(["events", "--run", "latest"])
+                self.assertIn("second run event", out_en.getvalue())
+                self.assertNotIn("first run event", out_en.getvalue())
+                self.assertIn("1 event(s)", out_en.getvalue())
+
+                out_pt = io.StringIO()
+                with redirect_stdout(out_pt):
+                    zsync.main(["--lang", "pt", "eventos", "--run", "ultimo"])
+                self.assertIn("second run event", out_pt.getvalue())
+                self.assertIn("1 evento(s)", out_pt.getvalue())
+
+    def test_invalid_lang_flag_exits_with_code_2(self):
+        with self.assertRaises(SystemExit) as ctx:
+            zsync.main(["--lang", "es", "explain"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_quota_audit_localizes_text_while_preserving_json_schema(self):
+        fake_settings = {"protocol": "webdav", "url": "https://example.com/dav", "prefs_path": None}
+        fake_attachments = [
+            {
+                "key": "ABCD1234",
+                "data": {
+                    "key": "ABCD1234",
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "filename": "paper.pdf",
+                    "title": "paper.pdf",
+                    "contentType": "application/pdf",
+                    "parentItem": "P1",
+                },
+            }
+        ]
+        fake_parents = [{"key": "P1", "data": {"key": "P1", "itemType": "journalArticle", "title": "Paper"}}]
+        with (
+            mock.patch.object(quota_audit, "get_desktop_storage_settings", return_value=fake_settings),
+            mock.patch.object(zsync, "connect_zotero_client", return_value=object()),
+            mock.patch.object(zsync, "collect_all_attachments", return_value=(fake_attachments, {}, {})),
+            mock.patch.object(zsync, "collect_all_bibliographic_items", return_value=fake_parents),
+            mock.patch.object(quota_audit, "resolve_attachment_local_path", return_value=None),
+        ):
+            out_en = io.StringIO()
+            with redirect_stdout(out_en):
+                quota_audit.main([])
+            self.assertIn("Zotero storage audit report", out_en.getvalue())
+
+            out_pt = io.StringIO()
+            with redirect_stdout(out_pt):
+                quota_audit.main(["--lang", "pt-BR"])
+            self.assertIn("Relatório de armazenamento do Zotero", out_pt.getvalue())
+
+            out_json = io.StringIO()
+            with redirect_stdout(out_json):
+                quota_audit.main(["--lang", "pt", "--json"])
+            parsed = json.loads(out_json.getvalue())
+            self.assertEqual(set(parsed.keys()), {"summary", "top_managed_attachments"})
+            self.assertIn("managed_backend_total_bytes", parsed["summary"])
+            self.assertIn("mode_breakdown", parsed["summary"])
+
+
+class PluginLocalizationToggleTests(unittest.TestCase):
+    """Verify plugin status window EN default, PT-BR toggle, Zotero.Prefs persistence, and XPI bundle."""
+
+    @unittest.skipUnless(shutil.which("node"), "node is required to test bootstrap.js localization")
+    def test_status_window_defaults_to_en_and_toggles_to_pt_br_with_prefs_persistence(self):
+        script = textwrap.dedent(
+            """
+            const assert = require("assert");
+            const fs = require("fs");
+            const vm = require("vm");
+
+            function makeElement(tagName, doc) {
+                const attrs = {};
+                const classes = new Set();
+                const listeners = {};
+                const el = {
+                    tagName,
+                    ownerDocument: doc,
+                    children: [],
+                    style: {},
+                    hidden: false,
+                    disabled: false,
+                    textContent: "",
+                    id: "",
+                    value: 0,
+                    classList: {
+                        add: (...c) => c.forEach((x) => classes.add(x)),
+                        remove: (...c) => c.forEach((x) => classes.delete(x)),
+                        contains: (c) => classes.has(c),
+                        toggle: (c, force) => {
+                            if (force === undefined) {
+                                if (classes.has(c)) { classes.delete(c); return false; }
+                                classes.add(c); return true;
+                            }
+                            if (force) classes.add(c); else classes.delete(c);
+                            return Boolean(force);
+                        },
+                    },
+                    set className(v) {
+                        classes.clear();
+                        String(v || "").split(/\\s+/).filter(Boolean).forEach((c) => classes.add(c));
+                    },
+                    get className() { return Array.from(classes).join(" "); },
+                    setAttribute(k, v) { attrs[k] = String(v); if (k === "id") this.id = String(v); },
+                    getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+                    removeAttribute(k) { delete attrs[k]; },
+                    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k); },
+                    appendChild(child) { this.children.push(child); return child; },
+                    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+                    click() { (listeners.click || []).forEach((fn) => fn({ preventDefault() {} })); },
+                    focus() {},
+                };
+                return el;
+            }
+
+            function makeDoc() {
+                const doc = {
+                    title: "",
+                    documentElement: { lang: "" },
+                    head: null,
+                    body: null,
+                    createElement(tag) { return makeElement(tag, doc); },
+                    createElementNS(_ns, tag) { return makeElement(tag, doc); },
+                    getElementById() { return null; },
+                };
+                doc.head = makeElement("head", doc);
+                doc.body = makeElement("body", doc);
+                return doc;
+            }
+
+            const prefsStore = new Map();
+            const zoteroStub = {
+                Prefs: {
+                    get(key, global) { return prefsStore.get(key); },
+                    set(key, val, global) { prefsStore.set(key, val); },
+                },
+                logError() {},
+                debug() {},
+            };
+
+            const src = fs.readFileSync(process.argv[1], "utf8");
+            const ctx = {
+                console,
+                Zotero: zoteroStub,
+                setTimeout,
+                clearTimeout,
+                setInterval: () => 1,
+                clearInterval() {},
+                URL,
+            };
+            vm.createContext(ctx);
+            vm.runInContext(src, ctx);
+
+            const snapshot = {
+                schemaVersion: 1,
+                state: "completed",
+                stage: "Synchronization finished",
+                updatedAt: "2026-12-22T10:00:00Z",
+                progress: { processed: 5, total: 5 },
+                counts: { added: 1, existing: 4, pending: 0, pendingImports: 0, errors: 0 },
+            };
+
+            // 1. Default locale is English.
+            (async () => {
+                const doc1 = makeDoc();
+                const state1 = { window: { document: doc1, close() {}, addEventListener() {} }, refreshing: false };
+                ctx.buildStatusWindow(state1);
+                await new Promise((r) => setImmediate(r));
+                ctx.renderStatusWindow(state1, snapshot, Date.parse("2026-12-22T10:01:00Z"));
+                assert.strictEqual(doc1.documentElement.lang, "en");
+                assert.strictEqual(state1.refreshButton.textContent, "Refresh");
+                assert.strictEqual(state1.closeButton.textContent, "Close");
+                assert.strictEqual(state1.openLogButton.textContent, "Open log");
+                assert.strictEqual(state1.title.textContent, "Last synchronization completed");
+                assert.strictEqual(state1.langToggleButton.textContent, "PT-BR");
+
+                // 2. Clicking language toggle switches to pt-BR and persists pref.
+                state1.langToggleButton.click();
+                assert.strictEqual(prefsStore.get("extensions.zotero-sync-recognizer.language"), "pt-BR");
+                assert.strictEqual(doc1.documentElement.lang, "pt-BR");
+                assert.strictEqual(state1.refreshButton.textContent, "Atualizar");
+                assert.strictEqual(state1.closeButton.textContent, "Fechar");
+                assert.strictEqual(state1.openLogButton.textContent, "Abrir log");
+                assert.strictEqual(state1.title.textContent, "Última sincronização concluída");
+                assert.strictEqual(state1.langToggleButton.textContent, "EN");
+
+                // 3. New status window respects persisted pt-BR preference.
+                const doc2 = makeDoc();
+                const state2 = { window: { document: doc2, close() {}, addEventListener() {} }, refreshing: false };
+                ctx.buildStatusWindow(state2);
+                await new Promise((r) => setImmediate(r));
+                ctx.renderStatusWindow(state2, snapshot, Date.parse("2026-12-22T10:01:00Z"));
+                assert.strictEqual(doc2.documentElement.lang, "pt-BR");
+                assert.strictEqual(state2.title.textContent, "Última sincronização concluída");
+
+                // 4. Clicking toggle again switches back to en and persists pref.
+                state2.langToggleButton.click();
+                assert.strictEqual(prefsStore.get("extensions.zotero-sync-recognizer.language"), "en");
+                assert.strictEqual(doc2.documentElement.lang, "en");
+                assert.strictEqual(state2.title.textContent, "Last synchronization completed");
+            })().catch((err) => {
+                console.error(err);
+                process.exit(1);
+            });
+            """
+        )
+        proc = subprocess.run(
+            ["node", "-e", script, str(PLUGIN_BOOTSTRAP_PATH)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Plugin localization toggle harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+
+    def test_xpi_bundles_locale_catalogs(self):
+        xpi_path = REPO_ROOT / "zotero-sync-recognizer.xpi"
+        with zipfile.ZipFile(xpi_path, "r") as archive:
+            self.assertEqual(
+                archive.namelist(),
+                ["manifest.json", "bootstrap.js", "locales/en.json", "locales/pt-BR.json"],
+            )
+
+
+class WorkflowLocalizationTests(unittest.TestCase):
+    """Verify the library-health workflow uses English copy and the canonical command."""
+
+    def test_library_health_workflow_uses_canonical_command_and_english_text(self):
+        workflow = (REPO_ROOT / ".github" / "workflows" / "library-health.yml").read_text(encoding="utf-8")
+        self.assertIn("python zotero_sync_webdav.py library-health", workflow)
+        self.assertNotIn("biblioteca-relatorio", workflow)
+        self.assertIn("Zotero library health", workflow)
+
+
+if __name__ == "__main__":
+    unittest.main()

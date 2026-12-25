@@ -26,7 +26,7 @@ class StorageQuotaAuditTests(unittest.TestCase):
         self.assertEqual(audit.human_size(512), "512 B")
         self.assertEqual(audit.human_size(2048), "2.0 KB")
         self.assertEqual(audit.human_size(1024 * 1024), "1.0 MB")
-        self.assertEqual(audit.human_size(None), "desconhecido")
+        self.assertEqual(audit.human_size(None), "unknown")
 
     def test_managed_attachment_backend_uses_webdav_setting(self):
         settings = {"protocol": "webdav"}

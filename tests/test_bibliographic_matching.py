@@ -2543,7 +2543,7 @@ class BibliographicMatchingTests(unittest.TestCase):
             self.assertTrue(zsync.has_noteworthy_sync_activity(stats))
             body = zsync.build_completion_notification_body(stats, None)
             self.assertIn(zsync.REVIEW_TITLE_TAG, body)
-            self.assertIn("Revisar títulos: 1", body)
+            self.assertIn("Review titles: 1", body)
 
             # Second run is idempotent: no redundant batch writes.
             stats2 = {}
@@ -5309,7 +5309,7 @@ class BibliographicMatchingTests(unittest.TestCase):
         self.assertTrue(zsync.has_noteworthy_sync_activity({"no_ocr_tags_applied": 1}))
         self.assertTrue(zsync.has_noteworthy_sync_activity({"no_ocr_tags_removed": 1}))
         body = zsync.build_completion_notification_body({"added": 0, "skipped": 5, "no_ocr_pdfs": 3}, None)
-        self.assertIn("PDFs sem OCR: 3", body)
+        self.assertIn("PDFs without OCR: 3", body)
         self.assertIn(zsync.NO_OCR_TAG, body)
 
 
