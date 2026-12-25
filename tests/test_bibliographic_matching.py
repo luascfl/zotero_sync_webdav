@@ -336,6 +336,135 @@ class BibliographicMatchingTests(unittest.TestCase):
         self.assertEqual(mock_norm.call_count, 0)
         self.assertEqual(mock_sm.call_count, 0)
 
+    def test_indexed_parent_matching_matches_plain_list_linear_scan_parity(self):
+        items = [
+            make_item(
+                "EXACT1",
+                "Oficinas de identidade com adolescentes: relato de experiência de um projeto de extensão",
+                date_added="2025-01-01T00:00:00Z",
+            ),
+            make_item(
+                "EXACT2",
+                "Oficinas de identidade com adolescentes: relato de experiência de um projeto de extensão",
+                date_added="2025-02-01T00:00:00Z",
+            ),
+            make_item(
+                "PREFIX1",
+                "A situação atual dos cursos de licenciatura no Brasil frente à hegemonia da educação mercantil e empresarial",
+                date_added="2025-01-03T00:00:00Z",
+            ),
+            make_item(
+                "SUBSTR1",
+                "Compreender o Behaviorismo Comportamento, Cultura e Evolução",
+                date_added="2025-01-04T00:00:00Z",
+            ),
+            make_item(
+                "SHORTTOK",
+                "the art of war and the way of the sea for all",
+                date_added="2025-01-05T00:00:00Z",
+            ),
+            make_item(
+                "FUZZY1",
+                "psicologia clinica e analise institucional contemporanea",
+                date_added="2025-01-06T00:00:00Z",
+            ),
+            make_item(
+                "SINGLETOK",
+                "electroencephalographicalstudy",
+                date_added="2025-01-07T00:00:00Z",
+            ),
+            make_item(
+                "SEQ1",
+                "Historia da psicologia social no Brasil parte 1",
+                date_added="2025-01-08T00:00:00Z",
+            ),
+            make_item(
+                "SEQ2",
+                "Historia da psicologia social no Brasil parte 2",
+                date_added="2025-01-09T00:00:00Z",
+            ),
+            make_item(
+                "UNREL1",
+                "Economia politica internacional e desenvolvimento regional",
+                date_added="2025-01-10T00:00:00Z",
+            ),
+        ]
+        indexed = zsync.build_bibliographic_parent_index(items)
+        plain_list = list(indexed)
+        self.assertIsInstance(indexed, zsync.BibliographicParentIndex)
+        self.assertIs(type(plain_list), list)
+
+        test_filenames = [
+            # Exact match with duplicate items
+            "Oficinas de identidade com adolescentes relato de experiência de um projeto de extensão.pdf",
+            # Truncated prefix match
+            "A situação atual dos cursos de licenciatura no Brasil frente à hegemonia da - Diniz-Pereira 2015 (1).pdf",
+            # Word-bounded substring match with leading citation
+            "Baum (2019) Compreender o Behaviorismo Comportamento, Cultura e Evolução - 3ª ed.-30-41.pdf",
+            # Fallback short/stopword-only title with extra leading word
+            "intro the art of war and the way of the sea for all.pdf",
+            # Multi-word fuzzy typo above threshold
+            "psicologia clinica e analise instituciomal contemporanea.pdf",
+            # Single-token fuzzy typo above threshold (length 30, 1 substitution -> ratio 0.9667 >= 0.92)
+            "electroencephalographicalstudx.pdf",
+            # Terminal sequence marker conflict (must match SEQ2 only, never SEQ1)
+            "Historia da psicologia social no Brasil parte 2.pdf",
+            # Unmatched filename
+            "Astronomia observacional de galaxias distantes e materia escura.pdf",
+        ]
+
+        for filename in test_filenames:
+            with self.subTest(filename=filename):
+                indexed_matches = zsync.find_parent_candidates_for_pdf(filename, indexed)
+                linear_matches = zsync.find_parent_candidates_for_pdf(filename, plain_list)
+                self.assertEqual(indexed_matches, linear_matches)
+
+                indexed_sel = zsync.select_parent_for_new_attachment(filename, indexed)
+                linear_sel = zsync.select_parent_for_new_attachment(filename, plain_list)
+                self.assertEqual(indexed_sel, linear_sel)
+
+    def test_large_library_parent_matching_avoids_full_scan_for_unmatched_and_exact_pdfs(self):
+        items = [
+            make_item(
+                f"UNQ{i:04d}",
+                f"alpha{i:04d} beta{i:04d} gamma{i:04d} delta{i:04d}",
+                date_added=f"2025-01-{(i % 28) + 1:02d}T00:00:00Z",
+            )
+            for i in range(500)
+        ]
+        items.append(
+            make_item(
+                "UNQ0123_DUP",
+                "alpha0123 beta0123 gamma0123 delta0123",
+                date_added="2025-02-01T00:00:00Z",
+            )
+        )
+        index = zsync.build_bibliographic_parent_index(items)
+
+        with unittest.mock.patch.object(
+            zsync,
+            "_title_match_score_normalized",
+            wraps=zsync._title_match_score_normalized,
+        ) as mock_score:
+            unmatched = zsync.find_parent_candidates_for_pdf(
+                "Biologia marinha abissal e bioluminescencia pelagica.pdf",
+                index,
+            )
+            self.assertEqual(unmatched, [])
+            self.assertEqual(mock_score.call_count, 0)
+
+        with unittest.mock.patch.object(
+            zsync,
+            "_title_match_score_normalized",
+            wraps=zsync._title_match_score_normalized,
+        ) as mock_score:
+            exact_matches = zsync.find_parent_candidates_for_pdf(
+                "alpha0123 beta0123 gamma0123 delta0123.pdf",
+                index,
+            )
+            self.assertEqual([m["key"] for m in exact_matches], ["UNQ0123", "UNQ0123_DUP"])
+            self.assertLess(mock_score.call_count, 10)
+
     def test_copy_variant_never_beats_clean_name(self):
         preferred = zsync.choose_non_copy_canonical_name(
             "Cópia de Arquivo X.pdf",
@@ -2545,7 +2674,7 @@ class BibliographicMatchingTests(unittest.TestCase):
             self.assertTrue(zsync.has_noteworthy_sync_activity(stats))
             body = zsync.build_completion_notification_body(stats, None)
             self.assertIn(zsync.REVIEW_TITLE_TAG, body)
-            self.assertIn("Revisar títulos: 1", body)
+            self.assertIn("Review titles: 1", body)
 
             # Second run is idempotent: no redundant batch writes.
             stats2 = {}
@@ -5311,7 +5440,7 @@ class BibliographicMatchingTests(unittest.TestCase):
         self.assertTrue(zsync.has_noteworthy_sync_activity({"no_ocr_tags_applied": 1}))
         self.assertTrue(zsync.has_noteworthy_sync_activity({"no_ocr_tags_removed": 1}))
         body = zsync.build_completion_notification_body({"added": 0, "skipped": 5, "no_ocr_pdfs": 3}, None)
-        self.assertIn("PDFs sem OCR: 3", body)
+        self.assertIn("PDFs without OCR: 3", body)
         self.assertIn(zsync.NO_OCR_TAG, body)
 
     def test_plan_catalog_card_enrichments_parallel_extraction_order_cache_and_warm_cache(self):
@@ -5730,6 +5859,99 @@ class BibliographicMatchingTests(unittest.TestCase):
                     pdf_title_cache=cache,
                 )
             self.assertEqual(warm_repairs, [r for r in repairs if r["parent_key"] != "PSLUG001"])
+
+    def test_shared_cache_helpers_atomic_write_error_cleanup_and_warning_prefixes(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cases = [
+                (
+                    zsync.save_pdf_title_cache,
+                    {"/tmp/a.pdf": {"size": 1}},
+                    os.path.join(temp_dir, "sub1", "title_cache.json"),
+                    "[TITULO-REPARO]",
+                ),
+                (
+                    zsync.save_ocr_status_cache,
+                    {"/tmp/a.pdf": {"size": 1, "has_ocr": True}},
+                    os.path.join(temp_dir, "sub2", "ocr_cache.json"),
+                    "[OCR-AUDIT]",
+                ),
+                (
+                    zsync.save_catalog_card_cache,
+                    {"/tmp/a.pdf": {"size": 1, "metadata": None, "source": ""}},
+                    os.path.join(temp_dir, "sub3", "catalog_cache.json"),
+                    "[FICHA-CAT]",
+                ),
+                (
+                    zsync.save_title_review_state,
+                    {"tagged": {"K1": "t"}, "dismissed": {}},
+                    os.path.join(temp_dir, "sub4", "review_state.json"),
+                    "[TITULO-REVISAO]",
+                ),
+            ]
+            for saver, payload, target, prefix in cases:
+                tmp_path = f"{target}.tmp.{os.getpid()}"
+                with (
+                    unittest.mock.patch.object(zsync.os, "replace", side_effect=OSError("disk full")),
+                    self.assertLogs(level="WARNING") as captured,
+                ):
+                    saver(payload, path=target)
+                self.assertFalse(os.path.exists(tmp_path))
+                self.assertFalse(os.path.exists(target))
+                self.assertTrue(any(prefix in msg and "disk full" in msg for msg in captured.output))
+
+    def test_load_versioned_json_cache_rejects_bool_version_and_filters_entries(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bool_ver_path = Path(temp_dir) / "bool_ver.json"
+            bool_ver_path.write_text(
+                json.dumps({"version": True, "entries": {"/tmp/a.pdf": {"has_ocr": True}}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(zsync.load_ocr_status_cache(str(bool_ver_path)), {})
+
+            mixed_entries_path = Path(temp_dir) / "mixed.json"
+            mixed_entries_path.write_text(
+                json.dumps({
+                    "version": zsync.OCR_STATUS_CACHE_VERSION,
+                    "entries": {
+                        "/tmp/valid.pdf": {"size": 10, "mtime_ns": 1, "has_ocr": True},
+                        "/tmp/invalid.pdf": "not-a-dict",
+                    },
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                zsync.load_ocr_status_cache(str(mixed_entries_path)),
+                {"/tmp/valid.pdf": {"size": 10, "mtime_ns": 1, "has_ocr": True}},
+            )
+
+    def test_stat_cache_entry_helpers_and_catalog_metadata_shallow_copy(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = Path(temp_dir) / "sample.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4 sample")
+            file_stat = os.stat(pdf_path)
+
+            cache: dict[str, dict] = {}
+            original_meta = {"title": "Livro Teste"}
+            zsync._store_cached_catalog_card(
+                cache,
+                str(pdf_path),
+                file_stat,
+                metadata=original_meta,
+                source="catalog_card",
+            )
+            original_meta["title"] = "Mutated"
+
+            hit, (cached_meta, source) = zsync._get_cached_catalog_card(str(pdf_path), cache)
+            self.assertTrue(hit)
+            self.assertEqual(source, "catalog_card")
+            self.assertEqual(cached_meta, {"title": "Livro Teste"})
+            cached_meta["title"] = "MutatedAgain"
+            hit2, (cached_meta2, _) = zsync._get_cached_catalog_card(str(pdf_path), cache)
+            self.assertTrue(hit2)
+            self.assertEqual(cached_meta2, {"title": "Livro Teste"})
+
+            pdf_path.write_bytes(b"%PDF-1.4 sample resized")
+            self.assertIsNone(zsync._get_stat_matched_cache_entry(str(pdf_path), cache))
 
 
 if __name__ == "__main__":

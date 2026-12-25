@@ -89,22 +89,22 @@ class DesktopNotificationTests(unittest.TestCase):
             "Zotero Sync",
             "text-x-log",
             "open-log",
-            "Abrir log",
+            "Open log",
         ])
         self.assertEqual(command[-2:], ["xdg-open", log_path])
-        self.assertIn("Clique para abrir o log de hoje.", command[10])
+        self.assertIn("Click to open today's log.", command[10])
 
     def test_pending_queue_body_uses_singular_and_plural_wording(self):
         cases = [
             (
                 "singular",
                 1,
-                "1 PDF novo está na fila. Abra o Zotero para sincronizá-lo.",
+                "1 new PDF is queued. Open Zotero to sync it.",
             ),
             (
                 "plural",
                 2,
-                "2 PDFs novos estão na fila. Abra o Zotero para sincronizá-los.",
+                "2 new PDFs are queued. Open Zotero to sync them.",
             ),
         ]
 
@@ -119,10 +119,10 @@ class DesktopNotificationTests(unittest.TestCase):
         progress_body = zsync.build_first_open_sync_notification_body()
         stage_body = "Etapa: Coletando anexos do Zotero."
 
-        self.assertEqual(zsync.SYNC_PROGRESS_NOTIFICATION_SUMMARY, "Sync em andamento")
+        self.assertEqual(zsync.SYNC_PROGRESS_NOTIFICATION_SUMMARY, "Sync in progress")
         self.assertEqual(
             progress_body,
-            "Zotero aberto detectado. Primeira sync iniciada.",
+            "Open Zotero detected. Initial sync started.",
         )
         self.assertNotEqual(
             zsync.SYNC_PROGRESS_NOTIFICATION_SUMMARY,
@@ -137,7 +137,7 @@ class DesktopNotificationTests(unittest.TestCase):
             zsync.send_sync_progress_notification(stage_body)
 
         mock_notify.assert_called_once_with(
-            "Sync em andamento",
+            "Sync in progress",
             "Etapa: Coletando anexos do Zotero.",
             icon="zotero",
         )
@@ -176,7 +176,7 @@ class DesktopNotificationTests(unittest.TestCase):
             self.assertIn("- alpha.pdf", pending_log.read_text(encoding="utf-8"))
             log_text = log_path.read_text(encoding="utf-8")
             self.assertIn("Resumo da sync", log_text)
-            self.assertIn("--- Execução finalizada:", log_text)
+            self.assertIn("--- Execution finished:", log_text)
             snapshot = json.loads(status_file.read_text(encoding="utf-8"))
             self.assertEqual(snapshot["state"], "completed")
             self.assertEqual(snapshot["counts"]["pendingImports"], 1)
@@ -297,7 +297,7 @@ class DesktopNotificationTests(unittest.TestCase):
 
         mock_notify.assert_called_once_with(
             zsync.COMPLETION_NOTIFICATION_SUMMARY,
-            "Adicionados: 0 • Existentes: 5",
+            "Added: 0 • Existing: 5",
             icon="text-x-log",
             desktop_hint=None,
             urgency="normal",
@@ -336,8 +336,8 @@ class DesktopNotificationTests(unittest.TestCase):
         mock_notify.assert_called_once_with(
             zsync.COMPLETION_NOTIFICATION_SUMMARY,
             (
-                "Adicionados: 0 • Existentes: 4 • Fila: 2\n"
-                "2 PDFs novos estão na fila. Abra o Zotero para sincronizá-los."
+                "Added: 0 • Existing: 4 • Queue: 2\n"
+                "2 new PDFs are queued. Open Zotero to sync them."
             ),
             icon="text-x-log",
             desktop_hint=None,
@@ -349,16 +349,16 @@ class DesktopNotificationTests(unittest.TestCase):
             {"added": 1, "skipped": 2, "errors": 0, "pending_desktop_imports": ["a.pdf"]},
             "/tmp/today.log",
         )
-        self.assertIn("Fila: 1", singular)
-        self.assertIn("1 PDF novo está na fila. Abra o Zotero para sincronizá-lo.", singular)
-        self.assertIn("Clique para abrir o log de hoje.", singular)
+        self.assertIn("Queue: 1", singular)
+        self.assertIn("1 new PDF is queued. Open Zotero to sync it.", singular)
+        self.assertIn("Click to open today's log.", singular)
 
         plural = zsync.build_completion_notification_body(
             {"added": 0, "skipped": 2, "errors": 0, "pending_desktop_imports": ["a.pdf", "b.pdf"]},
             None,
         )
-        self.assertIn("Fila: 2", plural)
-        self.assertIn("2 PDFs novos estão na fila. Abra o Zotero para sincronizá-los.", plural)
+        self.assertIn("Queue: 2", plural)
+        self.assertIn("2 new PDFs are queued. Open Zotero to sync them.", plural)
 
     def test_run_open_zotero_sync_loop_only_notifies_on_first_loop_when_zotero_starts_open(self):
         with patch.object(
@@ -395,8 +395,8 @@ class DesktopNotificationTests(unittest.TestCase):
     def test_send_completion_notification_uses_sync_concluido_summary(self):
         stats = {"added": 3, "skipped": 1, "errors": 0}
 
-        self.assertEqual(zsync.COMPLETION_NOTIFICATION_SUMMARY, "Sync concluído")
-        self.assertEqual(zsync.FAILURE_NOTIFICATION_SUMMARY, "Sync falhou")
+        self.assertEqual(zsync.COMPLETION_NOTIFICATION_SUMMARY, "Sync completed")
+        self.assertEqual(zsync.FAILURE_NOTIFICATION_SUMMARY, "Sync failed")
         self.assertNotEqual(
             zsync.COMPLETION_NOTIFICATION_SUMMARY,
             zsync.PENDING_QUEUE_NOTIFICATION_SUMMARY,
@@ -410,8 +410,8 @@ class DesktopNotificationTests(unittest.TestCase):
             zsync.send_completion_notification(stats, None)
 
         mock_notify.assert_called_once_with(
-            "Sync concluído",
-            "Adicionados: 3 • Existentes: 1",
+            "Sync completed",
+            "Added: 3 • Existing: 1",
             icon="text-x-log",
             desktop_hint=None,
             urgency="normal",
@@ -430,7 +430,7 @@ class DesktopNotificationTests(unittest.TestCase):
 
         mock_notify.assert_called_once_with(
             zsync.FAILURE_NOTIFICATION_SUMMARY,
-            "Adicionados: 3 • Existentes: 1 • Erros: 2\nErro: Mount WebDAV indisponível",
+            "Added: 3 • Existing: 1 • Errors: 2\nError: Mount WebDAV indisponível",
             icon="text-x-log",
             desktop_hint=None,
             urgency="critical",
@@ -455,8 +455,8 @@ class DesktopNotificationTests(unittest.TestCase):
         mock_notify.assert_not_called()
         command = mock_popen.call_args.args[0]
         self.assertEqual(command[9], zsync.FAILURE_NOTIFICATION_SUMMARY)
-        self.assertIn("Erro: API timeout", command[10])
-        self.assertIn("Clique para abrir o log de hoje.", command[10])
+        self.assertIn("Error: API timeout", command[10])
+        self.assertIn("Click to open today's log.", command[10])
         self.assertEqual(command[11], "critical")
         self.assertEqual(command[-2:], ["xdg-open", log_path])
 
