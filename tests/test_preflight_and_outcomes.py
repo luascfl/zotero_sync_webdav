@@ -59,7 +59,7 @@ class PreflightChecksTests(unittest.TestCase):
         self._with_config(target="/tmp/does-not-exist-xyz-preflight-test")
         try:
             errors = zsync.preflight_checks()
-            self.assertTrue(any("não encontrada" in e or "não é diretório" in e for e in errors))
+            self.assertTrue(any("not found" in e or "not a directory" in e for e in errors))
         finally:
             self._restore()
 
@@ -209,10 +209,10 @@ class RunSyncModeFailureContractTests(unittest.TestCase):
                 )
             log_text = log_file.read_text(encoding="utf-8")
 
-        self._assert_explicit_failure(code, snapshot, mock_notify, "Pré-requisitos indisponíveis")
+        self._assert_explicit_failure(code, snapshot, mock_notify, "Prerequisites unavailable")
         self.assertEqual(snapshot["counts"]["errors"], 2)
         self.assertEqual(snapshot["lastError"], pf_errors[0])
-        self.assertIn("Preflight falhou", log_text)
+        self.assertIn("Preflight failed", log_text)
         self.assertIn(pf_errors[0], log_text)
         self.assertEqual(mock_log_event.call_count, 2)
         for err, call_obj in zip(pf_errors, mock_log_event.call_args_list):
@@ -231,7 +231,7 @@ class RunSyncModeFailureContractTests(unittest.TestCase):
                     "completion": False,
                 },
             )
-        self._assert_explicit_failure(code, snapshot, mock_notify, "Pré-requisitos indisponíveis")
+        self._assert_explicit_failure(code, snapshot, mock_notify, "Prerequisites unavailable")
         self.assertEqual(snapshot["lastError"], pf_errors[0])
 
     def _assert_explicit_failure(self, exit_code, snapshot, mock_notify, expected_stage_substr):
@@ -281,7 +281,7 @@ class RunSyncModeFailureContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as parent_dir:
             missing_dir = os.path.join(parent_dir, "unmounted_drive")
             code, snapshot, mock_notify = self._run_sync_and_capture(missing_dir, {})
-        self._assert_explicit_failure(code, snapshot, mock_notify, "Pasta alvo")
+        self._assert_explicit_failure(code, snapshot, mock_notify, "Target folder")
 
     def test_abort_5_mount_probe_failure(self):
         with tempfile.TemporaryDirectory() as drive_dir:

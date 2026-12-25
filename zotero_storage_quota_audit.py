@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""Audita onde os anexos do Zotero provavelmente ocupam espaço.
+"""Audit where Zotero attachments likely consume storage space.
 
-Escopo:
-- Lê a biblioteca via API do Zotero.
-- Classifica anexos por `linkMode`.
-- Estima o espaço consumido a partir da cópia local conhecida em `~/Zotero/storage`
-  ou do path absoluto de `linked_file` quando existir.
-- Lê a configuração local do Zotero Desktop para distinguir o backend de sync de
-  arquivos configurado (`webdav`, `zotero`, etc.).
-- Destaca os maiores anexos importados segundo o backend configurado.
+Scope:
+- Reads the library via the Zotero API.
+- Classifies attachments by `linkMode`.
+- Estimates consumed space from the known local copy under `~/Zotero/storage`
+  or the absolute `linked_file` path when available.
+- Reads local Zotero Desktop preferences to identify the configured file sync
+  backend (`webdav`, `zotero`, etc.).
+- Highlights the largest imported attachments under the configured backend.
 
-Observação:
-- `imported_file` e `imported_url` são anexos gerenciados pelo Zotero.
-- Se o Zotero Desktop estiver configurado para `webdav`, eles devem ser tratados
-  principalmente como ocupação do backend WebDAV, não da quota do zotero.org.
-- `linked_file` e `linked_url` são referências locais/externas e não entram na
-  soma de anexos gerenciados pelo Zotero.
+Notes:
+- `imported_file` and `imported_url` are Zotero-managed attachments.
+- When Zotero Desktop is configured for `webdav`, they primarily count against
+  the WebDAV backend rather than zotero.org storage quota.
+- `linked_file` and `linked_url` are local/external references and are excluded
+  from the Zotero-managed attachment total.
 """
 
 from __future__ import annotations
@@ -24,8 +24,10 @@ import argparse
 import json
 import os
 import re
-from collections.abc import Iterable
+import sys
+from collections.abc import Iterable, Sequence
 
+import zotero_i18n as i18n
 import zotero_sync_webdav as zsync
 
 REMOTE_STORAGE_LINK_MODES = {"imported_file", "imported_url"}
@@ -89,9 +91,9 @@ def managed_attachment_backend(link_mode: str, storage_settings: dict) -> str:
 
 
 def human_size(num_bytes: int | None) -> str:
-    """Converte bytes em string curta legível."""
+    """Format byte counts into a short human-readable string."""
     if num_bytes is None:
-        return "desconhecido"
+        return i18n.t("audit.unknown_size")
     value = float(num_bytes)
     units = ["B", "KB", "MB", "GB", "TB"]
     for unit in units:
@@ -104,17 +106,17 @@ def human_size(num_bytes: int | None) -> str:
 
 
 def attachment_link_mode(item: dict) -> str:
-    """Retorna linkMode normalizado do anexo."""
+    """Return the normalized linkMode of an attachment."""
     return str(item.get("data", {}).get("linkMode") or "").strip().lower()
 
 
 def counts_toward_remote_storage(item: dict) -> bool:
-    """Indica se o anexo provavelmente consome a quota remota do Zotero."""
+    """Return whether the attachment likely counts toward remote Zotero storage."""
     return attachment_link_mode(item) in REMOTE_STORAGE_LINK_MODES
 
 
 def resolve_attachment_local_path(item: dict) -> str | None:
-    """Resolve o path local de um anexo dentro dos diretórios permitidos, se existir."""
+    """Resolve the local path of an attachment within allowed directories, if it exists."""
     data = item.get("data", {})
     raw_path = str(data.get("path") or "").strip()
     path = zsync.get_attachment_file_path(item)
@@ -134,7 +136,7 @@ def resolve_attachment_local_path(item: dict) -> str | None:
 
 
 def build_attachment_audit_row(item: dict, parent_items_by_key: dict[str, dict], storage_settings: dict) -> dict:
-    """Monta uma linha auditável para um anexo."""
+    """Build an auditable row for a single attachment."""
     data = item.get("data", {})
     key = item.get("key") or data.get("key") or ""
     parent_key = data.get("parentItem") or ""
@@ -163,7 +165,7 @@ def build_attachment_audit_row(item: dict, parent_items_by_key: dict[str, dict],
 
 
 def summarize_rows(rows: Iterable[dict], storage_settings: dict) -> dict:
-    """Resume o inventário de anexos por tipo e backend configurado."""
+    """Summarize the attachment inventory by linkMode and configured backend."""
     rows = list(rows)
     managed_backend_name = managed_attachment_backend("imported_file", storage_settings)
     summary = {
@@ -224,97 +226,146 @@ def summarize_rows(rows: Iterable[dict], storage_settings: dict) -> dict:
 
 
 def top_managed_rows(rows: Iterable[dict], limit: int) -> list[dict]:
-    """Retorna os maiores anexos gerenciados pelo Zotero."""
+    """Return the largest Zotero-managed attachments."""
     eligible = [row for row in rows if row["counts_toward_remote_storage"] and row["size_bytes"] is not None]
     eligible.sort(key=lambda row: row["size_bytes"], reverse=True)
     return eligible[:limit]
 
 
 def print_human_report(summary: dict, rows: list[dict], top_limit: int) -> None:
-    """Imprime relatório legível para terminal."""
+    """Print a human-readable terminal report."""
     settings = summary["desktop_storage_settings"]
-    print("Relatório de armazenamento do Zotero")
-    print(f"- anexos totais: {summary['attachment_total']}")
+    url_suffix = f" ({settings['url']})" if settings.get("url") else ""
+    print(i18n.t("audit.report.title"))
+    print(i18n.t("audit.report.total_attachments", count=summary["attachment_total"]))
     print(
-        f"- backend de sync de arquivos no Zotero Desktop: {settings['protocol']}"
-        + (f" ({settings['url']})" if settings.get('url') else "")
+        i18n.t(
+            "audit.report.desktop_backend",
+            protocol=settings["protocol"],
+            url_suffix=url_suffix,
+        )
     )
     print(
-        f"- anexos imported_* estimados sob backend {summary['managed_backend_name']}: "
-        f"{human_size(summary['managed_backend_total_bytes'])}"
+        i18n.t(
+            "audit.report.imported_estimated",
+            backend=summary["managed_backend_name"],
+            size=human_size(summary["managed_backend_total_bytes"]),
+        )
     )
     print(
-        f"- anexos imported_* com tamanho conhecido: {summary['managed_backend_known_size_count']}"
+        i18n.t(
+            "audit.report.imported_known",
+            count=summary["managed_backend_known_size_count"],
+        )
     )
     print(
-        f"- anexos imported_* sem cópia local mensurável: {summary['managed_backend_missing_local_count']}"
+        i18n.t(
+            "audit.report.imported_missing",
+            count=summary["managed_backend_missing_local_count"],
+        )
     )
     print()
-    print("Por linkMode:")
+    print(i18n.t("audit.link_mode.header"))
     for mode, bucket in sorted(summary["mode_breakdown"].items()):
+        display_mode = i18n.t("audit.empty_mode") if mode == "<vazio>" else mode
         print(
-            f"- {mode}: {bucket['count']} anexos | backend={bucket['managed_backend']} | "
-            f"tamanho conhecido={bucket['known_size_count']} | "
-            f"sem cópia local={bucket['missing_local_count']} | "
-            f"total={human_size(bucket['total_size_bytes'])}"
+            i18n.t(
+                "audit.link_mode.row",
+                mode=display_mode,
+                count=bucket["count"],
+                backend=bucket["managed_backend"],
+                known=bucket["known_size_count"],
+                missing=bucket["missing_local_count"],
+                total=human_size(bucket["total_size_bytes"]),
+            )
         )
 
     print()
-    print("Por backend estimado:")
+    print(i18n.t("audit.backend.header"))
     for backend, bucket in sorted(summary["backend_breakdown"].items()):
         print(
-            f"- {backend}: {bucket['count']} anexos | tamanho conhecido={bucket['known_size_count']} | "
-            f"sem cópia local={bucket['missing_local_count']} | total={human_size(bucket['total_size_bytes'])}"
+            i18n.t(
+                "audit.backend.row",
+                backend=backend,
+                count=bucket["count"],
+                known=bucket["known_size_count"],
+                missing=bucket["missing_local_count"],
+                total=human_size(bucket["total_size_bytes"]),
+            )
         )
 
     top_rows = top_managed_rows(rows, top_limit)
     if not top_rows:
         print()
-        print("Nenhum anexo gerenciado pelo Zotero com tamanho local conhecido foi encontrado.")
+        print(i18n.t("audit.no_managed_attachments"))
         return
 
     print()
-    print(f"Top {len(top_rows)} anexos gerenciados pelo Zotero por tamanho:")
+    print(i18n.t("audit.top.header", count=len(top_rows)))
     for row in top_rows:
         label = row["parent_title"] or row["title"] or row["filename"] or row["key"]
         print(
-            f"- {human_size(row['size_bytes'])} | key={row['key']} | mode={row['link_mode']} | "
-            f"backend={row['managed_backend']} | arquivo={row['filename'] or '<sem nome>'} | pai={label}"
+            i18n.t(
+                "audit.top.row",
+                size=human_size(row["size_bytes"]),
+                key=row["key"],
+                mode=row["link_mode"],
+                backend=row["managed_backend"],
+                filename=row["filename"] or i18n.t("audit.unnamed"),
+                parent=label,
+            )
         )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Audita quais anexos provavelmente consomem a quota do Zotero"
+        description=i18n.t("audit.cli.description")
     )
-    parser.add_argument("--top", type=int, default=25, help="Número de anexos maiores a mostrar")
-    parser.add_argument("--json", action="store_true", help="Emite JSON em vez de texto")
+    parser.add_argument(
+        "--lang",
+        type=i18n.validate_lang_arg,
+        default=None,
+        metavar="LANG",
+        help=i18n.t("audit.cli.help.lang"),
+    )
+    parser.add_argument("--top", type=int, default=25, help=i18n.t("audit.cli.help.top"))
+    parser.add_argument("--json", action="store_true", help=i18n.t("audit.cli.help.json"))
     return parser
 
 
-def main() -> None:
-    parser = build_parser()
-    args = parser.parse_args()
+def main(argv: Sequence[str] | None = None) -> None:
+    raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
+    previous_lang = i18n.get_explicit_lang()
+    pre_lang = i18n.extract_lang_from_argv(raw_argv)
+    if pre_lang is not None:
+        i18n.set_lang(pre_lang)
+    try:
+        parser = build_parser()
+        args = parser.parse_args(raw_argv)
+        if args.lang is not None:
+            i18n.set_lang(args.lang)
 
-    storage_settings = get_desktop_storage_settings()
-    zot = zsync.connect_zotero_client(require_target=False)
-    stats: dict = {}
-    attachments, _, _ = zsync.collect_all_attachments(zot, stats, read_only=True, include_indexes=False)
-    parents = zsync.build_item_by_key(
-        zsync.collect_all_bibliographic_items(zot, stats, refresh=False, read_only=True)
-    )
-    rows = [build_attachment_audit_row(item, parents, storage_settings) for item in attachments]
-    summary = summarize_rows(rows, storage_settings)
+        storage_settings = get_desktop_storage_settings()
+        zot = zsync.connect_zotero_client(require_target=False)
+        stats: dict = {}
+        attachments, _, _ = zsync.collect_all_attachments(zot, stats, read_only=True, include_indexes=False)
+        parents = zsync.build_item_by_key(
+            zsync.collect_all_bibliographic_items(zot, stats, refresh=False, read_only=True)
+        )
+        rows = [build_attachment_audit_row(item, parents, storage_settings) for item in attachments]
+        summary = summarize_rows(rows, storage_settings)
 
-    if args.json:
-        payload = {
-            "summary": summary,
-            "top_managed_attachments": top_managed_rows(rows, args.top),
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return
+        if args.json:
+            payload = {
+                "summary": summary,
+                "top_managed_attachments": top_managed_rows(rows, args.top),
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return
 
-    print_human_report(summary, rows, args.top)
+        print_human_report(summary, rows, args.top)
+    finally:
+        i18n.set_lang(previous_lang)
 
 
 if __name__ == "__main__":

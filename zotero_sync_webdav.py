@@ -54,8 +54,9 @@ import configparser
 import getpass
 import hashlib
 import heapq
+import math
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -79,20 +80,22 @@ import unicodedata
 import urllib.error
 import urllib.request
 import zipfile
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import unquote, urlparse, urlsplit
+
+import zotero_i18n as i18n
 
 if TYPE_CHECKING:
     from pyzotero import zotero
 
 
 def _handle_missing_dependency(package_name: str, exc: ModuleNotFoundError) -> NoReturn:
-    """Informa dependência Python ausente sem traceback opaco e encerra com código 1."""
+    """Report a missing Python dependency without an opaque traceback and exit with code 1."""
     print(
-        f"Erro: dependência Python obrigatória ausente: '{package_name}'. "
-        "Instale as dependências com: python3 -m pip install -r requirements.txt",
+        i18n.t("common.missing_dependency", package=package_name),
         file=sys.stderr,
     )
     raise SystemExit(1) from exc
@@ -167,6 +170,18 @@ def _unescape_env_value(raw_value: str) -> str:
     return value
 
 
+def _iter_env_file_items(env_file: Path) -> Iterator[tuple[str, str]]:
+    """Itera pares (chave, valor) válidos de um arquivo .env em ordem de linha."""
+    for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key:
+            yield key, _unescape_env_value(value)
+
+
 def load_env_file(env_path: os.PathLike[str] | str, override: bool = False) -> None:
     """Carrega variáveis de ambiente a partir de um arquivo .env simples."""
     if not env_path:
@@ -175,14 +190,8 @@ def load_env_file(env_path: os.PathLike[str] | str, override: bool = False) -> N
     if not env_file.is_file():
         return
     try:
-        for raw_line in env_file.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            key = key.strip()
-            value = _unescape_env_value(value)
-            if key and (override or key not in os.environ):
+        for key, value in _iter_env_file_items(env_file):
+            if override or key not in os.environ:
                 os.environ[key] = value
     except OSError as exc:
         logging.warning("Falha ao carregar variáveis do arquivo %s: %s", env_file, exc)
@@ -320,7 +329,7 @@ def resolve_zotero_profile_root(
 
 def load_config() -> None:
     global LIBRARY_ID, LIBRARY_TYPE, API_KEY, TARGET_FOLDER_RAW, TARGET_FOLDER
-    global LOCAL_COPY_DIR, ZOTERO_PROFILE_ROOT, ZOTERO_MOUNT_UNIT
+    global LOCAL_COPY_DIR, ZOTERO_PROFILE_ROOT, ZOTERO_MOUNT_UNIT, ZOTERO_DESKTOP_BINARY
     global WEB_CACHE_GROUP_ID, WEB_CACHE_BUDGET_BYTES, WEB_CACHE_UPLOAD_WORKERS
     global MATERIALIZE_DOWNLOAD_WORKERS, _config_loaded
     if _config_loaded:
@@ -341,6 +350,10 @@ def load_config() -> None:
     LOCAL_COPY_DIR = resolve_zotero_storage_dir(os.environ.get("ZOTERO_STORAGE_DIR"))
     ZOTERO_PROFILE_ROOT = resolve_zotero_profile_root(os.environ.get("ZOTERO_PROFILE_ROOT"))
     ZOTERO_MOUNT_UNIT = os.environ.get("ZOTERO_MOUNT_UNIT", "").replace("\r", "").replace("\n", "").strip()
+    ZOTERO_DESKTOP_BINARY = resolve_zotero_desktop_binary(
+        os.environ.get("ZOTERO_DESKTOP_BINARY"),
+        shutil.which("zotero"),
+    )
     WEB_CACHE_GROUP_ID = os.environ.get("ZOTERO_WEB_CACHE_GROUP_ID", "").strip()
     WEB_CACHE_BUDGET_BYTES = get_env_int(
         "ZOTERO_WEB_CACHE_BUDGET_MIB",
@@ -522,9 +535,9 @@ ZOTERO_ITEM_TYPE_EXTRA_FIELDS = {
     }),
 }
 ZOTERO_READONLY_UPDATE_FIELDS = {"lastRead", "dateAdded", "dateModified", "library"}
-PENDING_QUEUE_NOTIFICATION_SUMMARY = "Zotero fechado"
-COMPLETION_NOTIFICATION_SUMMARY = "Sync concluído"
-FAILURE_NOTIFICATION_SUMMARY = "Sync falhou"
+PENDING_QUEUE_NOTIFICATION_SUMMARY = i18n.t("notify.summary.pending_queue")
+COMPLETION_NOTIFICATION_SUMMARY = i18n.t("notify.summary.completed")
+FAILURE_NOTIFICATION_SUMMARY = i18n.t("notify.summary.failed")
 NOTIFICATION_URGENCY_BYTES = {
     "low": 0,
     "normal": 1,
@@ -533,7 +546,7 @@ NOTIFICATION_URGENCY_BYTES = {
 
 LOG_DIR = os.path.join(CACHE_DIR, "logs")
 LOG_FILE_NAME = "zotero_sync_today.log"
-SYNC_PROGRESS_NOTIFICATION_SUMMARY = "Sync em andamento"
+SYNC_PROGRESS_NOTIFICATION_SUMMARY = i18n.t("notify.summary.progress")
 PENDING_IMPORTS_LOG_FILE_NAME = "zotero_pending_imports_today.log"
 PENDING_IMPORTS_LOG_DATE_FILE = os.path.join(LOG_DIR, ".last_pending_imports_log_date")
 LOG_DATE_FILE = os.path.join(LOG_DIR, ".last_log_date")
@@ -624,12 +637,60 @@ def resolve_zotero_desktop_binary(
     home_dir: Path | None = None,
 ) -> str:
     """Resolve o binário do Zotero também no PATH reduzido de serviços systemd."""
-    if configured_binary:
-        return configured_binary
-    if path_binary:
-        return path_binary
+    clean_configured = (configured_binary or "").strip()
+    if clean_configured:
+        if home_dir is not None and (
+            clean_configured == "~" or clean_configured.startswith(("~/", "~\\"))
+        ):
+            rel = clean_configured[2:]
+            return str(Path(home_dir) / rel) if rel else str(Path(home_dir))
+        return os.path.expanduser(clean_configured)
+    clean_path = (path_binary or "").strip()
+    if clean_path:
+        return clean_path
     local_binary = (home_dir or Path.home()) / ".local" / "bin" / "zotero"
     return str(local_binary) if local_binary.is_file() else ""
+
+
+def _resolve_bootstrap_zotero_binary(
+    configured_binary: str | None,
+    path_binary: str | None,
+    *,
+    home_dir: Path,
+    which_fn=shutil.which,
+) -> tuple[str | None, str | None]:
+    """Resolve and validate the Zotero Desktop binary for bootstrap Step 1.
+
+    Returns ``(resolved_path, error_detail)``. When ``resolved_path`` is truthy,
+    the dependency is satisfied. Otherwise ``error_detail`` describes why an
+    explicit or fallback candidate was rejected (or ``None`` if simply absent).
+    """
+    clean_configured = (configured_binary or "").strip()
+    clean_path = (path_binary or "").strip()
+    candidate = resolve_zotero_desktop_binary(
+        clean_configured or None,
+        clean_path or None,
+        home_dir=home_dir,
+    )
+    if not candidate:
+        return None, None
+    if not clean_configured and clean_path:
+        return clean_path, None
+
+    which_resolved = which_fn(candidate)
+    if which_resolved:
+        return which_resolved, None
+
+    has_path_sep = os.sep in candidate or (bool(os.altsep) and os.altsep in candidate)
+    if has_path_sep:
+        candidate_path = Path(candidate)
+        if candidate_path.is_dir():
+            return None, f"INVALID ({candidate} is a directory)"
+        if candidate_path.is_file():
+            if os.access(candidate_path, os.X_OK):
+                return str(candidate_path), None
+            return None, f"NOT EXECUTABLE ({candidate})"
+    return None, f"NOT FOUND ({candidate})"
 
 
 
@@ -779,94 +840,51 @@ def probe_pdf_content_read(
     return True
 
 
-# --- Eventos com código, run_id e log unificado ----------------------------------------
+# --- Coded events, run_id, and unified log ---------------------------------------------
 #
-# Cada falha ou pendência relevante tem um código estável (ZSW-<ÁREA>-<NNN>) descrito em
-# ERROR_CATALOG. `log_event` escreve a linha legível no log do dia e uma linha estruturada em
-# events-AAAA-MM-DD.jsonl, ambas com o run_id do sync, e conta o evento para o relatório final,
-# a notificação e o código de saída. Severidades:
-#   error   falha que torna o run ruim e entra em `Erros`;
-#   pending algo ficou sem fazer e será tentado de novo; não é erro, mas o run não fica "limpo";
-#   warning situação esperada ou informativa.
+# Each relevant failure or pending condition has a stable code (ZSW-<AREA>-<NNN>) defined in
+# ERROR_CATALOG. `log_event` writes a human-readable line to today's log and a structured line to
+# events-YYYY-MM-DD.jsonl, both tagged with the sync run_id, and counts the event for the final
+# summary, desktop notification, and exit code. Severities:
+#   error   failure that makes the run fail and increments `Errors`;
+#   pending unfinished item that will be retried; not an error, but the run is not clean;
+#   warning expected or informational situation.
 
-ERROR_CATALOG: dict[str, dict] = {
-    "ZSW-HASH-001": {
-        "severity": "error",
-        "title": "Timeout while computing PDF SHA-256 hash",
-        "cause": "Reading the file from the configured sync target folder timed out. The first occurrence is "
-                 "recorded as pending in case of a transient mount or I/O stall; it becomes an error if the "
-                 "same file times out again after quarantine. The timeout doubles on each retry up to "
-                 "ZOTERO_HASH_TIMEOUT_MAX_SECONDS.",
-        "action": "On the first occurrence, wait for the next retry with a longer timeout. If it became an error, "
-                  "verify your sync folder or storage mount health (and ZOTERO_MOUNT_UNIT if configured) and test "
-                  "reading the file manually with sha256sum.",
-    },
-    "ZSW-HASH-002": {
-        "severity": "pending",
-        "title": "PDF pulado porque está na quarentena de timeout",
-        "cause": "O arquivo estourou o tempo de leitura há pouco e ainda está dentro das "
-                 "ZOTERO_HASH_QUARANTINE_TTL_HOURS horas de espera. Não entra na reconciliação neste run.",
-        "action": "Aguarde a próxima tentativa. Enquanto houver pendências desse tipo, o run não é limpo.",
-    },
-    "ZSW-HASH-003": {
-        "severity": "pending",
-        "title": "Não foi possível ler o arquivo para calcular o hash",
-        "cause": "Erro de E/S ao abrir ou ler o PDF (arquivo removido durante o run, permissão ou mount com falha).",
-        "action": "Confira se o arquivo existe e se o mount está saudável; o próximo run tenta de novo.",
-    },
-    "ZSW-DESK-001": {
-        "severity": "error",
-        "title": "Falha ao importar o PDF pelo Zotero Desktop",
-        "cause": "O plugin recognizer não respondeu ou recusou a importação.",
-        "action": "Confira se o Zotero está aberto ou em headless e teste o plugin com "
-                  "'python3 zotero_sync_webdav.py plugin-ping'.",
-    },
-    "ZSW-SYS-001": {
-        "severity": "warning",
-        "title": "Outro sync já está em execução",
-        "cause": "O lock do sync está ocupado, em geral pelo timer de 2 horas enquanto o watcher tenta rodar.",
-        "action": "Nenhuma. É esperado; o ciclo é adiado.",
-    },
-    "ZSW-SYS-002": {
-        "severity": "error",
-        "title": "Sync prerequisite unavailable",
-        "cause": "Preflight failed: missing configuration, unavailable target folder, or non-writable local Zotero storage.",
-        "action": "Check the preflight error in the log. Verify ZOTERO_SYNC_TARGET_FOLDER is mounted and readable "
-                  "(restart your configured ZOTERO_MOUNT_UNIT service if applicable) and retry.",
-    },
-    "ZSW-SYS-003": {
-        "severity": "warning",
-        "title": "Sync terminou com erro dentro do watcher",
-        "cause": "O sync encerrou com código diferente de zero (erros ou pré-requisito). O watcher segue vivo.",
-        "action": "Veja os eventos do mesmo run com: zotero_sync_webdav.py eventos --run ultimo.",
-    },
-    "ZSW-FOLD-001": {
-        "severity": "pending",
-        "title": "Conflito entre pasta do drive e coleção do Zotero",
-        "cause": "Renomear tocaria numa pasta de destino que já tem conteúdo, ou o par pasta e coleção é ambíguo.",
-        "action": "Decida qual pasta vale e mova os arquivos à mão; nada foi sobrescrito.",
-    },
-    "ZSW-FOLD-003": {
-        "severity": "error",
-        "title": "Target folder appears unmounted or empty: folder sync blocked",
-        "cause": "None of the previously tracked collection folders exist in the sync target folder. Proceeding "
-                 "would risk deleting Zotero collections unintentionally.",
-        "action": "Verify that ZOTERO_SYNC_TARGET_FOLDER is mounted and accessible (restart your configured "
-                  "ZOTERO_MOUNT_UNIT service if applicable), then run sync again.",
-    },
-    "ZSW-COLL-001": {
-        "severity": "pending",
-        "title": "Não foi possível alinhar a coleção de um item ao drive",
-        "cause": "A API recusou a atualização do item (versão antiga, chave inválida ou rede).",
-        "action": "O próximo run tenta de novo. Se repetir para o mesmo item, abra-o no Zotero.",
-    },
-    "ZSW-COLL-002": {
-        "severity": "pending",
-        "title": "A API recusou apagar uma coleção vazia",
-        "cause": "A coleção mudou desde a leitura ou a versão enviada está desatualizada.",
-        "action": "O próximo run lê a versão atual e tenta de novo.",
-    },
+_ERROR_CATALOG_SEVERITIES: dict[str, str] = {
+    "ZSW-HASH-001": "error",
+    "ZSW-HASH-002": "pending",
+    "ZSW-HASH-003": "pending",
+    "ZSW-DESK-001": "error",
+    "ZSW-SYS-001": "warning",
+    "ZSW-SYS-002": "error",
+    "ZSW-SYS-003": "warning",
+    "ZSW-FOLD-001": "pending",
+    "ZSW-FOLD-003": "error",
+    "ZSW-COLL-001": "pending",
+    "ZSW-COLL-002": "pending",
 }
+
+
+class _LocalizedErrorCatalog(Mapping[str, dict[str, str]]):
+    """Mapping view over ERROR_CATALOG backed by the active JSON locale catalog."""
+
+    def __getitem__(self, code: str) -> dict[str, str]:
+        severity = _ERROR_CATALOG_SEVERITIES[code]
+        return {
+            "severity": severity,
+            "title": i18n.t(f"error.{code}.title"),
+            "cause": i18n.t(f"error.{code}.cause"),
+            "action": i18n.t(f"error.{code}.action"),
+        }
+
+    def __iter__(self):
+        return iter(_ERROR_CATALOG_SEVERITIES)
+
+    def __len__(self) -> int:
+        return len(_ERROR_CATALOG_SEVERITIES)
+
+
+ERROR_CATALOG: Mapping[str, dict[str, str]] = _LocalizedErrorCatalog()
 _SEVERITY_LEVEL = {"error": logging.ERROR, "pending": logging.WARNING, "warning": logging.WARNING}
 _SEVERITY_ORDER = {"error": 0, "pending": 1, "warning": 2}
 LOG_RETENTION_DAYS = max(1, get_env_int("ZOTERO_LOG_RETENTION_DAYS", 14))
@@ -983,14 +1001,14 @@ def apply_run_events_to_stats(stats: dict) -> None:
 
 
 def render_run_events_summary() -> str:
-    """Bloco do relatório final com os eventos com código do run, por gravidade."""
+    """Render the final report block with coded events from the current run, ordered by severity."""
     if not RUN.counts:
         return ""
-    lines = ["", f"Eventos com código (run {RUN.run_id}):"]
+    lines = [i18n.t("events.summary_header", run_id=RUN.run_id)]
     for code in sorted(RUN.counts, key=lambda c: (_SEVERITY_ORDER[ERROR_CATALOG[c]["severity"]], c)):
         entry = ERROR_CATALOG[code]
         lines.append(f"- {code} x{RUN.counts[code]} [{entry['severity']}] {entry['title']}")
-    lines.append("Causa e ação: python3 zotero_sync_webdav.py explicar <código>")
+    lines.append(i18n.t("events.summary_footer"))
     return "\n".join(lines)
 
 
@@ -1020,24 +1038,24 @@ def purge_old_logs(retention_days: int = LOG_RETENTION_DAYS, today: datetime | N
 
 
 def run_explain_mode(code: str | None) -> None:
-    """Imprime a causa e a ação de um código, ou o catálogo inteiro sem argumento."""
+    """Print the cause and action for an error code, or list the full catalog."""
     if not code:
-        print("Catálogo de códigos (use: explicar <código>)\n")
+        print(i18n.t("explain.catalog_header"))
         for known in sorted(ERROR_CATALOG, key=lambda c: (_SEVERITY_ORDER[ERROR_CATALOG[c]["severity"]], c)):
             entry = ERROR_CATALOG[known]
             print(f"{known}  [{entry['severity']}]  {entry['title']}")
         return
     entry = ERROR_CATALOG.get(code.upper())
     if not entry:
-        print(f"Código desconhecido: {code}. Rode 'explicar' sem argumento para ver o catálogo.")
+        print(i18n.t("explain.unknown_code", code=code))
         raise SystemExit(1)
     print(f"{code.upper()}  [{entry['severity']}]\n{entry['title']}\n")
-    print(f"Causa: {entry['cause']}\n")
-    print(f"Ação: {entry['action']}")
+    print(i18n.t("explain.cause_label", cause=entry["cause"]))
+    print(i18n.t("explain.action_label", action=entry["action"]))
 
 
 def run_events_mode(code: str | None, run: str | None, days: int, limit: int) -> None:
-    """Consulta o log estruturado por código, por run ('ultimo' para o mais recente) e período."""
+    """Query the structured event log by code, run ('latest'/'ultimo' for most recent), and window."""
     today = datetime.now().date()
     files = []
     for offset in range(max(1, days)):
@@ -1045,14 +1063,14 @@ def run_events_mode(code: str | None, run: str | None, days: int, limit: int) ->
         if os.path.exists(path):
             files.append(path)
     rows: list[dict] = []
-    for path in reversed(files):  # do mais antigo ao mais novo
+    for path in reversed(files):  # oldest to newest
         with open(path, encoding="utf-8") as handle:
             for line in handle:
                 try:
                     rows.append(json.loads(line))
                 except ValueError:
                     continue
-    if run == "ultimo" and rows:
+    if run and run.strip().lower() in ("latest", "ultimo") and rows:
         run = rows[-1]["run_id"]
     selected = [
         row for row in rows
@@ -1061,16 +1079,18 @@ def run_events_mode(code: str | None, run: str | None, days: int, limit: int) ->
     for row in selected[-limit:]:
         print(f"{row['ts'][:19]} {row['run_id']} {row['severity']:<7} {row['code']} {row['message']}")
     shown = min(len(selected), limit)
-    footer = f"-- {len(selected)} evento(s)" + (f", run {run}" if run else "")
-    print(footer + (f" (mostrando os últimos {shown})" if shown < len(selected) else ""))
+    footer = i18n.t("events.footer", count=len(selected)) + (
+        i18n.t("events.footer_run", run_id=run) if run else ""
+    )
+    print(footer + (i18n.t("events.footer_shown", shown=shown) if shown < len(selected) else ""))
 
 
 def prepare_daily_log_file() -> str | None:
-    """Garante um log diário único e retorna o caminho."""
+    """Ensure a single daily log file exists and return its path."""
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
     except OSError as exc:
-        print(f"[LOG] Não foi possível preparar pasta de logs: {exc}")
+        print(i18n.t("log.prepare_dir_error", error=exc))
         return None
 
     today_str = datetime.now().strftime("%Y-%m-%d")
@@ -1086,23 +1106,23 @@ def prepare_daily_log_file() -> str | None:
 
     log_path = os.path.join(LOG_DIR, LOG_FILE_NAME)
     if needs_reset and os.path.exists(log_path):
-        # O log do dia anterior vira zotero_sync_AAAA-MM-DD.log em vez de ser sobrescrito; purge_old_logs
-        # o apaga depois de LOG_RETENTION_DAYS. Uma falha da madrugada continua legível no dia seguinte.
+        # Archive yesterday's log as zotero_sync_YYYY-MM-DD.log instead of overwriting;
+        # purge_old_logs removes it after LOG_RETENTION_DAYS.
         try:
             previous_day = Path(LOG_DATE_FILE).read_text(encoding="utf-8").strip()
             datetime.strptime(previous_day, "%Y-%m-%d")
             os.replace(log_path, os.path.join(LOG_DIR, f"zotero_sync_{previous_day}.log"))
         except (OSError, ValueError):
-            pass  # sem data confiável, mantém o comportamento antigo: o arquivo é recriado
+            pass
     mode = "w" if needs_reset else "a"
     try:
         with open(log_path, mode, encoding="utf-8") as fh:
             if needs_reset:
-                fh.write(f"# Log diário do Zotero Sync - {today_str}\n\n")
-            fh.write(f"--- Execução iniciada: {datetime.now().isoformat()} ---\n")
+                fh.write(i18n.t("log.daily_header", date=today_str))
+            fh.write(i18n.t("log.run_started", timestamp=datetime.now().isoformat()))
         Path(LOG_DATE_FILE).write_text(today_str, encoding="utf-8")
     except OSError as exc:
-        print(f"[LOG] Não foi possível inicializar o log diário: {exc}")
+        print(i18n.t("log.init_error", error=exc))
         return None
 
     return log_path
@@ -1136,7 +1156,7 @@ def configure_runtime_logging(enable_file_log: bool = True) -> str | None:
                 file_handler = logging.FileHandler(log_path, encoding="utf-8")
                 handlers.append(file_handler)
             except OSError as exc:
-                print(f"[LOG] Não foi possível anexar handler de arquivo: {exc}")
+                print(i18n.t("log.file_handler_error", error=exc))
         for handler in handlers:
             handler.addFilter(_RunIdFilter())
 
@@ -1267,20 +1287,20 @@ def send_desktop_notification(
 
 
 def build_pending_queue_notification_body(pending_count: int) -> str:
-    """Monta texto da notificação quando Zotero Desktop está fechado."""
+    """Build desktop notification text when Zotero Desktop is closed."""
     if pending_count == 1:
-        return "1 PDF novo está na fila. Abra o Zotero para sincronizá-lo."
-    return f"{pending_count} PDFs novos estão na fila. Abra o Zotero para sincronizá-los."
+        return i18n.t("notify.body.pending_queue_singular")
+    return i18n.t("notify.body.pending_queue_plural", count=pending_count)
 
 
 def build_first_open_sync_notification_body() -> str:
-    """Monta texto da primeira sync disparada ao abrir o Zotero."""
-    return "Zotero aberto detectado. Primeira sync iniciada."
+    """Build desktop notification text for the first sync triggered on opening Zotero."""
+    return i18n.t("notify.body.first_open_sync")
 
 
 def send_sync_progress_notification(body: str) -> None:
-    """Envia notificação de progresso de sync."""
-    send_desktop_notification(SYNC_PROGRESS_NOTIFICATION_SUMMARY, body, icon="zotero")
+    """Send a sync progress desktop notification."""
+    send_desktop_notification(i18n.t("notify.summary.progress"), body, icon="zotero")
 
 
 def update_pending_import_queue_files(pending: list[str]) -> None:
@@ -1492,7 +1512,7 @@ def derive_sync_outcome(
     if is_failed:
         resolved_state = "failed"
     last_error = str(stats["last_error"]) if stats.get("last_error") else None
-    default_stage = "Sincronização falhou" if is_failed else "Sincronização finalizada"
+    default_stage = i18n.t("sync.stage.failed") if is_failed else i18n.t("sync.stage.completed")
     return SyncOutcome(
         terminal_state=resolved_state,
         exit_code=1 if is_failed else 0,
@@ -1545,23 +1565,23 @@ def build_completion_notification_body(
     log_path: str | None,
     outcome: SyncOutcome | None = None,
 ) -> str:
-    """Monta o corpo da notificação de conclusão."""
+    """Build the completion desktop notification body."""
     resolved_outcome = outcome or derive_sync_outcome(stats)
     is_failed = (
         resolved_outcome.terminal_state == "failed"
         or int(stats.get("errors", 0) or 0) > 0
     )
     body_parts = [
-        f"Adicionados: {stats.get('added', 0)}",
-        f"Existentes: {stats.get('skipped', 0)}",
+        i18n.t("notify.body.added", count=stats.get("added", 0)),
+        i18n.t("notify.body.existing", count=stats.get("skipped", 0)),
     ]
     if stats.get('errors', 0) > 0:
-        body_parts.append(f"Erros: {stats.get('errors', 0)}")
+        body_parts.append(i18n.t("notify.body.errors", count=stats.get("errors", 0)))
     if int(stats.get('pending', 0) or 0) > 0:
-        body_parts.append(f"Pendências: {stats.get('pending', 0)}")
+        body_parts.append(i18n.t("notify.body.pending", count=stats.get("pending", 0)))
     pending_count = len(stats.get('pending_desktop_imports', []))
     if pending_count > 0:
-        body_parts.append(f"Fila: {pending_count}")
+        body_parts.append(i18n.t("notify.body.queue", count=pending_count))
     review_count = max(
         int(stats.get('review_tags_applied', 0) or 0),
         int(stats.get('blocked_duplicate_risk', 0) or 0),
@@ -1571,38 +1591,48 @@ def build_completion_notification_body(
     if pending_count > 0:
         body += f"\n{build_pending_queue_notification_body(pending_count)}"
     if review_count > 0:
-        body += (
-            f"\nRevisar duplicatas: {review_count}. "
-            f"Abra o Zotero e pesquise a tag '{REVIEW_DUPLICATE_TAG}'."
+        body += "\n" + i18n.t(
+            "notify.body.review_duplicates",
+            count=review_count,
+            tag=REVIEW_DUPLICATE_TAG,
         )
     title_review_count = max(
         int(stats.get('title_review_tags_applied', 0) or 0),
         int(stats.get('title_review_needed', 0) or 0),
     )
     if title_review_count > 0:
-        body += (
-            f"\nRevisar títulos: {title_review_count}. "
-            f"Abra o Zotero e pesquise a tag '{REVIEW_TITLE_TAG}'."
+        body += "\n" + i18n.t(
+            "notify.body.review_titles",
+            count=title_review_count,
+            tag=REVIEW_TITLE_TAG,
         )
     no_ocr_count = int(stats.get('no_ocr_pdfs', 0) or 0)
     no_ocr_shortcuts = int(stats.get('no_ocr_shortcuts_total', 0) or 0)
     if no_ocr_count > 0:
-        no_ocr_line = (
-            f"\nPDFs sem OCR: {no_ocr_count}. "
-            f"Use 'Revisar sem OCR' no Status da sincronização Zotero ou pesquise a tag '{NO_OCR_TAG}'."
+        no_ocr_line = "\n" + i18n.t(
+            "notify.body.no_ocr",
+            count=no_ocr_count,
+            tag=NO_OCR_TAG,
         )
         if no_ocr_shortcuts > 0:
-            shortcut_label = "atalho disponível" if no_ocr_shortcuts == 1 else "atalhos disponíveis"
-            no_ocr_line += (
-                f" {no_ocr_shortcuts} {shortcut_label} na pasta '{DRIVE_OCR_SHORTCUT_FOLDER_NAME}' do Drive."
-            )
+            if no_ocr_shortcuts == 1:
+                no_ocr_line += " " + i18n.t(
+                    "notify.body.no_ocr_shortcuts_singular",
+                    folder=DRIVE_OCR_SHORTCUT_FOLDER_NAME,
+                )
+            else:
+                no_ocr_line += " " + i18n.t(
+                    "notify.body.no_ocr_shortcuts_plural",
+                    count=no_ocr_shortcuts,
+                    folder=DRIVE_OCR_SHORTCUT_FOLDER_NAME,
+                )
         body += no_ocr_line
     if is_failed:
         error_detail = resolved_outcome.error_message or stats.get("last_error")
         if error_detail:
-            body += f"\nErro: {error_detail}"
+            body += "\n" + i18n.t("notify.body.error_detail", detail=error_detail)
     if log_path:
-        body += "\nClique para abrir o log de hoje."
+        body += "\n" + i18n.t("notify.body.click_open_log")
     return body
 
 
@@ -1611,13 +1641,13 @@ def send_completion_notification(
     log_path: str | None,
     outcome: SyncOutcome | None = None,
 ) -> None:
-    """Envia notificação sobre a execução e abre o log quando acionada."""
+    """Send a completion desktop notification and open the log when clicked."""
     resolved_outcome = outcome or derive_sync_outcome(stats)
     is_failed = (
         resolved_outcome.terminal_state == "failed"
         or int(stats.get("errors", 0) or 0) > 0
     )
-    summary = FAILURE_NOTIFICATION_SUMMARY if is_failed else COMPLETION_NOTIFICATION_SUMMARY
+    summary = i18n.t("notify.summary.failed") if is_failed else i18n.t("notify.summary.completed")
     urgency = "critical" if is_failed else resolved_outcome.notification_urgency
     body = build_completion_notification_body(stats, log_path, outcome=resolved_outcome)
     if log_path and send_desktop_notification_action(
@@ -1625,7 +1655,7 @@ def send_completion_notification(
         body,
         "text-x-log",
         "open-log",
-        "Abrir log",
+        i18n.t("notify.action.open_log"),
         ["xdg-open", os.path.abspath(log_path)],
         urgency=urgency,
     ):
@@ -1682,7 +1712,7 @@ def finalize_execution(
                     fh.write("\n")
                     fh.write(summary_text)
                     fh.write("\n")
-                fh.write(f"--- Execução finalizada: {datetime.now().isoformat()} ---\n")
+                fh.write(i18n.t("log.run_finished", timestamp=datetime.now().isoformat()))
         except OSError as exc:
             logging.warning("[LOG] Não foi possível gravar o resumo no log diário: %s", exc)
 
@@ -2615,9 +2645,28 @@ def _normalize_rejected_title_keys(rejected_titles: Iterable[str]) -> list[str]:
     )
 
 
-def load_pdf_title_cache(path: str | None = None) -> dict[str, dict]:
-    """Load versioned PDF title extraction cache from disk."""
-    target = path or PDF_TITLE_CACHE_FILE
+def _write_json_atomic(target: str, payload: Any, *, error_message: str) -> None:
+    """Persist JSON payload atomically via a PID-suffixed temp file."""
+    parent_dir = os.path.dirname(target)
+    tmp_path = f"{target}.tmp.{os.getpid()}"
+    try:
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        os.replace(tmp_path, target)
+    except OSError as exc:
+        logging.warning(error_message, target, exc)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def _load_versioned_json_cache(path: str | None, *, default_path: str, version: int) -> dict[str, dict]:
+    """Load a versioned JSON cache mapping string keys to dict entries."""
+    target = path or default_path
     try:
         with open(target, "r", encoding="utf-8") as fh:
             payload = json.load(fh)
@@ -2625,92 +2674,74 @@ def load_pdf_title_cache(path: str | None = None) -> dict[str, dict]:
         return {}
     if not isinstance(payload, dict):
         return {}
-    if payload.get("version") != PDF_TITLE_CACHE_VERSION:
+    raw_version = payload.get("version")
+    if isinstance(raw_version, bool) or not isinstance(raw_version, int) or raw_version != version:
         return {}
     entries = payload.get("entries")
     if not isinstance(entries, dict):
         return {}
-    return {
-        k: v
-        for k, v in entries.items()
-        if isinstance(k, str) and isinstance(v, dict)
-    }
+    return {k: v for k, v in entries.items() if isinstance(k, str) and isinstance(v, dict)}
 
 
-def save_pdf_title_cache(
-    cache: dict[str, dict],
-    path: str | None = None,
+def _save_versioned_json_cache(
+    cache: dict[str, dict], path: str | None, *, default_path: str, version: int, error_message: str,
 ) -> None:
-    """Persist versioned PDF title extraction cache atomically."""
-    target = path or PDF_TITLE_CACHE_FILE
-    parent_dir = os.path.dirname(target)
-    if parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
-    tmp_path = f"{target}.tmp.{os.getpid()}"
-    payload = {
-        "version": PDF_TITLE_CACHE_VERSION,
-        "entries": dict(cache or {}),
-    }
+    """Persist a versioned JSON cache atomically."""
+    _write_json_atomic(
+        path or default_path,
+        {"version": version, "entries": dict(cache or {})},
+        error_message=error_message,
+    )
+
+
+def _get_stat_matched_cache_entry(
+    file_path: str, cache: dict[str, dict], *, stat_result: os.stat_result | None = None,
+) -> dict | None:
+    """Return cached entry when file_path exists in cache and matches size and mtime_ns."""
+    cache_key = _normalize_cache_path(file_path)
+    entry = cache.get(cache_key)
+    if not isinstance(entry, dict):
+        return None
     try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
-        os.replace(tmp_path, target)
-    except OSError as exc:
-        logging.warning("[TITULO-REPARO] Falha ao salvar cache de títulos de PDF em '%s': %s", target, exc)
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except OSError:
-            pass
+        file_stat = stat_result or os.stat(cache_key)
+    except OSError:
+        return None
+    if entry.get("size") != file_stat.st_size or entry.get("mtime_ns") != getattr(file_stat, "st_mtime_ns", None):
+        return None
+    return entry
+
+
+def _store_stat_cache_entry(
+    cache: dict[str, dict], cache_key: str, file_stat: os.stat_result, **fields: Any,
+) -> None:
+    """Store a cache entry annotated with file size and mtime_ns metadata."""
+    cache[_normalize_cache_path(cache_key)] = {"size": file_stat.st_size, "mtime_ns": file_stat.st_mtime_ns, **fields}
+
+
+def load_pdf_title_cache(path: str | None = None) -> dict[str, dict]:
+    """Load versioned PDF title extraction cache from disk."""
+    return _load_versioned_json_cache(path, default_path=PDF_TITLE_CACHE_FILE, version=PDF_TITLE_CACHE_VERSION)
+
+
+def save_pdf_title_cache(cache: dict[str, dict], path: str | None = None) -> None:
+    """Persist versioned PDF title extraction cache atomically."""
+    _save_versioned_json_cache(
+        cache, path, default_path=PDF_TITLE_CACHE_FILE, version=PDF_TITLE_CACHE_VERSION,
+        error_message="[TITULO-REPARO] Falha ao salvar cache de títulos de PDF em '%s': %s",
+    )
 
 
 def load_ocr_status_cache(path: str | None = None) -> dict[str, dict]:
     """Load versioned PDF OCR status cache from disk."""
-    target = path or OCR_STATUS_CACHE_FILE
-    try:
-        with open(target, "r", encoding="utf-8") as fh:
-            payload = json.load(fh)
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(payload, dict):
-        return {}
-    if payload.get("version") != OCR_STATUS_CACHE_VERSION:
-        return {}
-    entries = payload.get("entries")
-    if not isinstance(entries, dict):
-        return {}
-    return {
-        k: v
-        for k, v in entries.items()
-        if isinstance(k, str) and isinstance(v, dict)
-    }
+    return _load_versioned_json_cache(path, default_path=OCR_STATUS_CACHE_FILE, version=OCR_STATUS_CACHE_VERSION)
 
 
-def save_ocr_status_cache(
-    cache: dict[str, dict],
-    path: str | None = None,
-) -> None:
+def save_ocr_status_cache(cache: dict[str, dict], path: str | None = None) -> None:
     """Persist versioned PDF OCR status cache atomically."""
-    target = path or OCR_STATUS_CACHE_FILE
-    parent_dir = os.path.dirname(target)
-    if parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
-    tmp_path = f"{target}.tmp.{os.getpid()}"
-    payload = {
-        "version": OCR_STATUS_CACHE_VERSION,
-        "entries": dict(cache or {}),
-    }
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
-        os.replace(tmp_path, target)
-    except OSError as exc:
-        logging.warning("[OCR-AUDIT] Falha ao salvar cache de OCR em '%s': %s", target, exc)
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except OSError:
-            pass
+    _save_versioned_json_cache(
+        cache, path, default_path=OCR_STATUS_CACHE_FILE, version=OCR_STATUS_CACHE_VERSION,
+        error_message="[OCR-AUDIT] Falha ao salvar cache de OCR em '%s': %s",
+    )
 
 
 def _get_cached_ocr_status(
@@ -2720,18 +2751,8 @@ def _get_cached_ocr_status(
     stat_result: os.stat_result | None = None,
 ) -> tuple[bool, bool | None]:
     """Return (hit, has_ocr) when cached entry matches file size and mtime_ns."""
-    cache_key = _normalize_cache_path(pdf_path)
-    entry = ocr_cache.get(cache_key)
-    if not isinstance(entry, dict):
-        return False, None
-    try:
-        stat = stat_result or os.stat(cache_key)
-    except OSError:
-        return False, None
-    if (
-        entry.get("size") != stat.st_size
-        or entry.get("mtime_ns") != getattr(stat, "st_mtime_ns", None)
-    ):
+    entry = _get_stat_matched_cache_entry(pdf_path, ocr_cache, stat_result=stat_result)
+    if entry is None:
         return False, None
     has_ocr = entry.get("has_ocr")
     if not isinstance(has_ocr, bool):
@@ -2745,11 +2766,7 @@ def _store_cached_ocr_status(
     stat: os.stat_result,
     has_ocr: bool,
 ) -> None:
-    ocr_cache[cache_key] = {
-        "size": stat.st_size,
-        "mtime_ns": stat.st_mtime_ns,
-        "has_ocr": bool(has_ocr),
-    }
+    _store_stat_cache_entry(ocr_cache, cache_key, stat, has_ocr=bool(has_ocr))
 
 
 def text_has_usable_ocr(text: str, *, min_words: int = NO_OCR_MIN_WORDS) -> bool:
@@ -2834,18 +2851,11 @@ def _get_cached_pdf_title(
     stat_result: os.stat_result | None = None,
 ) -> tuple[bool, tuple[str | None, str]]:
     """Return (hit, (candidate_title, source)) when cached entry matches file metadata and options."""
-    cache_key = _normalize_cache_path(pdf_path)
-    entry = pdf_title_cache.get(cache_key)
-    if not isinstance(entry, dict):
-        return False, (None, "")
-    try:
-        stat = stat_result or os.stat(cache_key)
-    except OSError:
+    entry = _get_stat_matched_cache_entry(pdf_path, pdf_title_cache, stat_result=stat_result)
+    if entry is None:
         return False, (None, "")
     if (
-        entry.get("size") != stat.st_size
-        or entry.get("mtime_ns") != getattr(stat, "st_mtime_ns", None)
-        or entry.get("allow_pdf_metadata") is not bool(allow_pdf_metadata)
+        entry.get("allow_pdf_metadata") is not bool(allow_pdf_metadata)
         or entry.get("rejected_titles") != rejected_key
         or entry.get("source_url", "") != str(source_url or "")
     ):
@@ -2868,15 +2878,16 @@ def _store_cached_pdf_title(
     source: str,
     source_url: str = "",
 ) -> None:
-    pdf_title_cache[cache_key] = {
-        "size": stat.st_size,
-        "mtime_ns": stat.st_mtime_ns,
-        "allow_pdf_metadata": bool(allow_pdf_metadata),
-        "rejected_titles": list(rejected_key),
-        "source_url": str(source_url or ""),
-        "title": title,
-        "source": source,
-    }
+    _store_stat_cache_entry(
+        pdf_title_cache,
+        cache_key,
+        stat,
+        allow_pdf_metadata=bool(allow_pdf_metadata),
+        rejected_titles=list(rejected_key),
+        source_url=str(source_url or ""),
+        title=title,
+        source=source,
+    )
 
 
 def extract_title_candidate_from_pdf(
@@ -4030,45 +4041,15 @@ def apply_catalog_metadata_to_item_data(item_data: dict, metadata: dict) -> dict
 
 def load_catalog_card_cache(path: str | None = None) -> dict[str, dict]:
     """Load versioned ficha catalográfica / journal-ISSN extraction cache."""
-    target = path or CATALOG_CARD_CACHE_FILE
-    try:
-        with open(target, "r", encoding="utf-8") as fh:
-            payload = json.load(fh)
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(payload, dict) or payload.get("version") != CATALOG_CARD_CACHE_VERSION:
-        return {}
-    entries = payload.get("entries")
-    if not isinstance(entries, dict):
-        return {}
-    return {
-        k: v for k, v in entries.items()
-        if isinstance(k, str) and isinstance(v, dict)
-    }
+    return _load_versioned_json_cache(path, default_path=CATALOG_CARD_CACHE_FILE, version=CATALOG_CARD_CACHE_VERSION)
 
 
 def save_catalog_card_cache(cache: dict[str, dict], path: str | None = None) -> None:
     """Persist versioned catalog-card extraction cache atomically."""
-    target = path or CATALOG_CARD_CACHE_FILE
-    parent_dir = os.path.dirname(target)
-    if parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
-    tmp_path = f"{target}.tmp.{os.getpid()}"
-    payload = {
-        "version": CATALOG_CARD_CACHE_VERSION,
-        "entries": dict(cache or {}),
-    }
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
-        os.replace(tmp_path, target)
-    except OSError as exc:
-        logging.warning("[FICHA-CAT] Falha ao salvar cache em '%s': %s", target, exc)
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except OSError:
-            pass
+    _save_versioned_json_cache(
+        cache, path, default_path=CATALOG_CARD_CACHE_FILE, version=CATALOG_CARD_CACHE_VERSION,
+        error_message="[FICHA-CAT] Falha ao salvar cache em '%s': %s",
+    )
 
 
 def _get_cached_catalog_card(
@@ -4077,15 +4058,8 @@ def _get_cached_catalog_card(
     *,
     stat_result: os.stat_result | None = None,
 ) -> tuple[bool, tuple[dict | None, str]]:
-    cache_key = _normalize_cache_path(pdf_path)
-    entry = catalog_cache.get(cache_key)
-    if not isinstance(entry, dict):
-        return False, (None, "")
-    try:
-        stat = stat_result or os.stat(cache_key)
-    except OSError:
-        return False, (None, "")
-    if entry.get("size") != stat.st_size or entry.get("mtime_ns") != getattr(stat, "st_mtime_ns", None):
+    entry = _get_stat_matched_cache_entry(pdf_path, catalog_cache, stat_result=stat_result)
+    if entry is None:
         return False, (None, "")
     meta = entry.get("metadata")
     source = entry.get("source")
@@ -4102,12 +4076,13 @@ def _store_cached_catalog_card(
     metadata: dict | None,
     source: str,
 ) -> None:
-    catalog_cache[cache_key] = {
-        "size": stat.st_size,
-        "mtime_ns": stat.st_mtime_ns,
-        "metadata": dict(metadata) if isinstance(metadata, dict) else None,
-        "source": source,
-    }
+    _store_stat_cache_entry(
+        catalog_cache,
+        cache_key,
+        stat,
+        metadata=dict(metadata) if isinstance(metadata, dict) else None,
+        source=source,
+    )
 
 
 def extract_catalog_card_metadata_from_pdf(
@@ -4450,25 +4425,15 @@ def save_title_review_state(
 ) -> None:
     """Persist manual title review tag/dismissal state atomically."""
     target = path or TITLE_REVIEW_STATE_FILE
-    parent_dir = os.path.dirname(target)
-    if parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
-    tmp_path = f"{target}.tmp.{os.getpid()}"
     payload = {
         "tagged": dict(state.get("tagged") or {}),
         "dismissed": dict(state.get("dismissed") or {}),
     }
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
-        os.replace(tmp_path, target)
-    except OSError as exc:
-        logging.warning("[TITULO-REVISAO] Falha ao salvar estado em '%s': %s", target, exc)
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except OSError:
-            pass
+    _write_json_atomic(
+        target,
+        payload,
+        error_message="[TITULO-REVISAO] Falha ao salvar estado em '%s': %s",
+    )
 
 
 def reconcile_title_review_dismissals(
@@ -5027,31 +4992,44 @@ def resolve_rclone_remote_for_path(
     return best_match[1], best_match[2]
 
 
-def load_drive_ocr_shortcut_state(path: str | None = None) -> dict[str, dict]:
-    """Load versioned state mapping Drive OCR shortcut filenames to their target relpaths."""
+def load_drive_ocr_shortcut_state_record(
+    path: str | None = None,
+) -> tuple[dict[str, dict], bool | None]:
+    """Load versioned Drive OCR shortcut state and optional persisted folder_exists flag."""
     target = path or DRIVE_OCR_SHORTCUT_STATE_FILE
     try:
         with open(target, "r", encoding="utf-8") as fh:
             payload = json.load(fh)
     except (OSError, ValueError):
-        return {}
+        return {}, None
     if not isinstance(payload, dict):
-        return {}
+        return {}, None
     if payload.get("version") != DRIVE_OCR_SHORTCUT_STATE_VERSION:
-        return {}
+        return {}, None
     shortcuts = payload.get("shortcuts")
     if not isinstance(shortcuts, dict):
-        return {}
-    return {
+        return {}, None
+    filtered_shortcuts = {
         k: v
         for k, v in shortcuts.items()
         if isinstance(k, str) and isinstance(v, dict)
     }
+    raw_folder_exists = payload.get("folder_exists")
+    folder_exists = raw_folder_exists if isinstance(raw_folder_exists, bool) else None
+    return filtered_shortcuts, folder_exists
+
+
+def load_drive_ocr_shortcut_state(path: str | None = None) -> dict[str, dict]:
+    """Load versioned state mapping Drive OCR shortcut filenames to their target relpaths."""
+    shortcuts, _ = load_drive_ocr_shortcut_state_record(path)
+    return shortcuts
 
 
 def save_drive_ocr_shortcut_state(
     shortcuts: dict[str, dict],
     path: str | None = None,
+    *,
+    folder_exists: bool | None = None,
 ) -> None:
     """Persist versioned Drive OCR shortcut state atomically."""
     target = path or DRIVE_OCR_SHORTCUT_STATE_FILE
@@ -5059,10 +5037,12 @@ def save_drive_ocr_shortcut_state(
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
     tmp_path = f"{target}.tmp.{os.getpid()}"
-    payload = {
+    payload: dict[str, object] = {
         "version": DRIVE_OCR_SHORTCUT_STATE_VERSION,
         "shortcuts": dict(shortcuts or {}),
     }
+    if folder_exists is not None:
+        payload["folder_exists"] = bool(folder_exists)
     try:
         with open(tmp_path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
@@ -5246,6 +5226,11 @@ def sync_drive_no_ocr_shortcut_folder(
         drive_indexes=drive_indexes,
     )
 
+    cached_state, cached_folder_exists = load_drive_ocr_shortcut_state_record(state_path)
+    if not desired and not cached_state and cached_folder_exists is False:
+        stats["no_ocr_shortcuts_total"] = 0
+        return {"skipped": False, "folder_removed": False, "created": 0, "removed": 0}
+
     try:
         ls_res = run_cmd(
             [str(resolved_rclone), "lsjson", "--max-depth", "1", "--no-modtime", "--no-mimetype", ocr_remote_path],
@@ -5311,6 +5296,69 @@ def sync_drive_no_ocr_shortcut_folder(
         except (OSError, subprocess.SubprocessError) as exc:
             return name, False, str(exc)
 
+    def _delete_shortcuts_batch(names: list[str]) -> tuple[bool, str]:
+        if any("\n" in name or "\r" in name for name in names):
+            return False, "newline in shortcut name"
+        payload = "\n".join(names) + "\n"
+        try:
+            res = run_cmd(
+                [
+                    str(resolved_rclone),
+                    "delete",
+                    "--no-traverse",
+                    "--files-from-raw",
+                    "-",
+                    ocr_remote_path,
+                ],
+                input=payload,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            if res.returncode == 0:
+                return True, ""
+            return False, (res.stderr or "").strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, str(exc)
+
+    def _delete_shortcuts_individually(
+        names: list[str],
+        *,
+        error_label: str,
+    ) -> tuple[set[str], set[str]]:
+        removed: set[str] = set()
+        failed: set[str] = set()
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for name, ok, err in executor.map(_delete_shortcut, names):
+                if ok:
+                    removed.add(name)
+                    stats["no_ocr_shortcuts_removed"] += 1
+                else:
+                    failed.add(name)
+                    stats["no_ocr_shortcuts_errors"] += 1
+                    logging.error("[OCR-SHORTCUTS] %s '%s': %s", error_label, name, err)
+        return removed, failed
+
+    def _remove_shortcuts(
+        names: list[str],
+        *,
+        error_label: str,
+    ) -> tuple[set[str], set[str]]:
+        if not names:
+            return set(), set()
+        ok, err = _delete_shortcuts_batch(names)
+        if ok:
+            removed = set(names)
+            stats["no_ocr_shortcuts_removed"] += len(removed)
+            return removed, set()
+        logging.warning(
+            "[OCR-SHORTCUTS] Remoção em lote falhou em '%s' (%s); tentando remoção individual.",
+            ocr_remote_path,
+            err,
+        )
+        return _delete_shortcuts_individually(names, error_label=error_label)
+
     def _create_shortcut(item: tuple[str, str]) -> tuple[str, str, bool, str]:
         name, relpath = item
         src_remote_rel = f"{base_rel}/{relpath}" if base_rel else relpath
@@ -5330,34 +5378,88 @@ def sync_drive_no_ocr_shortcut_folder(
             return name, relpath, False, str(exc)
 
     workers = max(1, int(max_workers or 1))
-    cached_state = load_drive_ocr_shortcut_state(state_path)
 
     if not desired:
         stats["no_ocr_shortcuts_total"] = 0
         if not folder_exists:
-            if cached_state:
-                save_drive_ocr_shortcut_state({}, path=state_path)
+            if cached_state or cached_folder_exists is not False:
+                save_drive_ocr_shortcut_state({}, path=state_path, folder_exists=False)
             return {"skipped": False, "folder_removed": False, "created": 0, "removed": 0}
+
         delete_errors = 0
         removed_names: set[str] = set()
-        if existing_shortcuts:
-            with ThreadPoolExecutor(max_workers=workers) as executor:
-                for name, ok, err in executor.map(_delete_shortcut, sorted(existing_shortcuts)):
-                    if ok:
-                        removed_names.add(name)
-                        stats["no_ocr_shortcuts_removed"] += 1
-                    else:
-                        delete_errors += 1
-                        stats["no_ocr_shortcuts_errors"] += 1
-                        logging.error("[OCR-SHORTCUTS] Falha ao remover atalho '%s': %s", name, err)
         folder_removed = False
         if non_shortcut_entries:
+            if existing_shortcuts:
+                removed_names, failed_names = _remove_shortcuts(
+                    sorted(existing_shortcuts),
+                    error_label="Falha ao remover atalho",
+                )
+                delete_errors = len(failed_names)
             logging.warning(
                 "[OCR-SHORTCUTS] Pasta '%s' contém itens que não são atalhos (%s); pasta mantida.",
                 ocr_remote_path,
                 ", ".join(sorted(non_shortcut_entries)[:5]),
             )
-        elif delete_errors == 0:
+        elif existing_shortcuts:
+            purge_ok = False
+            purge_err = ""
+            try:
+                purge_res = run_cmd(
+                    [str(resolved_rclone), "purge", ocr_remote_path],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=120,
+                )
+                if purge_res.returncode == 0:
+                    purge_ok = True
+                else:
+                    purge_err = (purge_res.stderr or "").strip()
+            except (OSError, subprocess.SubprocessError) as exc:
+                purge_err = str(exc)
+
+            if purge_ok:
+                removed_names = set(existing_shortcuts)
+                stats["no_ocr_shortcuts_removed"] += len(removed_names)
+                folder_removed = True
+                stats["no_ocr_folder_removed"] = 1
+                logging.info("[OCR-SHORTCUTS] Nenhum PDF sem OCR; pasta '%s' removida.", ocr_remote_path)
+            else:
+                logging.warning(
+                    "[OCR-SHORTCUTS] Falha ao executar purge em '%s' (%s); tentando remoção individual.",
+                    ocr_remote_path,
+                    purge_err,
+                )
+                removed_names, failed_names = _delete_shortcuts_individually(
+                    sorted(existing_shortcuts),
+                    error_label="Falha ao remover atalho",
+                )
+                delete_errors = len(failed_names)
+                if delete_errors == 0:
+                    try:
+                        rm_res = run_cmd(
+                            [str(resolved_rclone), "rmdir", ocr_remote_path],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                            timeout=60,
+                        )
+                        if rm_res.returncode == 0:
+                            folder_removed = True
+                            stats["no_ocr_folder_removed"] = 1
+                            logging.info("[OCR-SHORTCUTS] Nenhum PDF sem OCR; pasta '%s' removida.", ocr_remote_path)
+                        else:
+                            stats["no_ocr_shortcuts_errors"] += 1
+                            logging.error(
+                                "[OCR-SHORTCUTS] Falha ao remover pasta '%s': %s",
+                                ocr_remote_path,
+                                (rm_res.stderr or "").strip(),
+                            )
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        stats["no_ocr_shortcuts_errors"] += 1
+                        logging.error("[OCR-SHORTCUTS] Falha ao remover pasta '%s': %s", ocr_remote_path, exc)
+        else:
             try:
                 rm_res = run_cmd(
                     [str(resolved_rclone), "rmdir", ocr_remote_path],
@@ -5380,6 +5482,7 @@ def sync_drive_no_ocr_shortcut_folder(
             except (OSError, subprocess.SubprocessError) as exc:
                 stats["no_ocr_shortcuts_errors"] += 1
                 logging.error("[OCR-SHORTCUTS] Falha ao remover pasta '%s': %s", ocr_remote_path, exc)
+
         remaining_state = {
             name: meta
             for name, meta in cached_state.items()
@@ -5387,8 +5490,13 @@ def sync_drive_no_ocr_shortcut_folder(
         }
         if folder_removed:
             remaining_state = {}
-        if remaining_state != cached_state:
-            save_drive_ocr_shortcut_state(remaining_state, path=state_path)
+        final_folder_exists = not folder_removed
+        if remaining_state != cached_state or final_folder_exists != cached_folder_exists:
+            save_drive_ocr_shortcut_state(
+                remaining_state,
+                path=state_path,
+                folder_exists=final_folder_exists,
+            )
         return {
             "skipped": False,
             "folder_removed": folder_removed,
@@ -5402,18 +5510,10 @@ def sync_drive_no_ocr_shortcut_folder(
         if name not in desired
         or (name in cached_state and cached_state[name].get("relpath") != desired[name])
     )
-    removed_names: set[str] = set()
-    failed_remove_names: set[str] = set()
-    if to_remove:
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            for name, ok, err in executor.map(_delete_shortcut, to_remove):
-                if ok:
-                    removed_names.add(name)
-                    stats["no_ocr_shortcuts_removed"] += 1
-                else:
-                    failed_remove_names.add(name)
-                    stats["no_ocr_shortcuts_errors"] += 1
-                    logging.error("[OCR-SHORTCUTS] Falha ao remover atalho obsoleto '%s': %s", name, err)
+    removed_names, failed_remove_names = _remove_shortcuts(
+        to_remove,
+        error_label="Falha ao remover atalho obsoleto",
+    )
 
     to_create = [
         (name, relpath)
@@ -5462,8 +5562,12 @@ def sync_drive_no_ocr_shortcut_folder(
     for name in failed_remove_names:
         if name in cached_state:
             new_state[name] = cached_state[name]
-    if new_state != cached_state:
-        save_drive_ocr_shortcut_state(new_state, path=state_path)
+    if new_state != cached_state or folder_exists != cached_folder_exists:
+        save_drive_ocr_shortcut_state(
+            new_state,
+            path=state_path,
+            folder_exists=folder_exists,
+        )
 
     stats["no_ocr_shortcuts_total"] = len(new_state)
     logging.info(
@@ -5654,9 +5758,71 @@ def bibliographic_item_entry(item: dict) -> dict | None:
     }
 
 
+_PARENT_INDEX_STOPWORDS: frozenset[str] = frozenset({
+    # Portuguese common short function words (accent-stripped)
+    "para", "pela", "pelo", "pelas", "pelos", "como", "mais", "entre",
+    "sobre", "suas", "seus", "esta", "este", "esse", "essa", "isso",
+    "isto", "onde", "quando", "muito", "cada", "sendo", "foram", "pode",
+    "alem", "apos", "ante",
+    # English common short function words
+    "with", "from", "that", "this", "into", "over", "their", "they",
+    "them", "have", "been", "were", "will", "also", "than", "then",
+    "some", "such", "only", "very", "more", "most", "about", "after",
+    "under", "before", "between", "through", "during", "within", "without",
+})
+
+
+def _parent_index_tokens(normalized_title: str) -> list[str]:
+    """Extrai tokens significativos de um título normalizado para o índice invertido."""
+    tokens = normalized_title.split()
+    if not tokens:
+        return []
+    qualifying: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        if len(token) >= 4 and token not in _PARENT_INDEX_STOPWORDS and token not in seen:
+            seen.add(token)
+            qualifying.append(token)
+    if qualifying:
+        return qualifying
+    return list(dict.fromkeys(tokens))
+
+
+class BibliographicParentIndex(list):
+    """Lista de entradas bibliográficas com mapas auxiliares para busca sublinear."""
+
+    def __init__(self, entries: Iterable[dict] = ()) -> None:
+        super().__init__()
+        self.by_exact_title: dict[str, list[dict]] = {}
+        self.by_prefix20: dict[str, list[dict]] = {}
+        self.by_token: dict[str, list[dict]] = {}
+        self.by_length: dict[int, list[dict]] = {}
+        for entry in entries:
+            self._add_entry(entry)
+
+    def _add_entry(self, entry: dict) -> None:
+        super().append(entry)
+        normalized_title = entry.get('normalized_title') or ''
+        if not normalized_title:
+            return
+        self.by_exact_title.setdefault(normalized_title, []).append(entry)
+        if len(normalized_title) >= 20:
+            self.by_prefix20.setdefault(normalized_title[:20], []).append(entry)
+        for token in _parent_index_tokens(normalized_title):
+            self.by_token.setdefault(token, []).append(entry)
+        self.by_length.setdefault(len(normalized_title), []).append(entry)
+
+    def __deepcopy__(self, memo: dict[int, object]) -> BibliographicParentIndex:
+        copied = BibliographicParentIndex()
+        memo[id(self)] = copied
+        for entry in self:
+            copied._add_entry(copy.deepcopy(entry, memo))
+        return copied
+
+
 def build_bibliographic_parent_index(items: list[dict]) -> list[dict]:
     """Cria índice de itens bibliográficos que podem receber anexos novos."""
-    entries: list[dict] = []
+    entries = BibliographicParentIndex()
     seen_keys: set[str] = set()
     for item in items:
         entry = bibliographic_item_entry(item)
@@ -5664,7 +5830,7 @@ def build_bibliographic_parent_index(items: list[dict]) -> list[dict]:
         if not entry or not key or key in seen_keys:
             continue
         seen_keys.add(key)
-        entries.append(entry)
+        entries._add_entry(entry)
     return entries
 
 
@@ -5687,8 +5853,44 @@ def find_parent_candidates_for_pdf(
         for candidate in title_candidates
     ]
 
+    if isinstance(parent_index, BibliographicParentIndex):
+        candidate_entries: list[dict] = []
+        seen_entry_keys: set[object] = set()
+        by_exact_title = parent_index.by_exact_title
+        by_prefix20 = parent_index.by_prefix20
+        by_token = parent_index.by_token
+        by_length = parent_index.by_length
+
+        def _gather(entries: list[dict] | None) -> None:
+            if not entries:
+                return
+            for entry in entries:
+                entry_key = entry.get('key')
+                dedup_key = entry_key if entry_key is not None else id(entry)
+                if dedup_key not in seen_entry_keys:
+                    seen_entry_keys.add(dedup_key)
+                    candidate_entries.append(entry)
+
+        for candidate, _, _ in prepared_candidates:
+            _gather(by_exact_title.get(candidate))
+            _gather(by_prefix20.get(candidate[:20]))
+            tokens = candidate.split()
+            for token in dict.fromkeys(tokens):
+                _gather(by_token.get(token))
+            if len(tokens) == 1:
+                len_c = len(candidate)
+                min_len = max(20, math.floor(len_c * 0.92 / 1.08))
+                max_len = math.ceil(len_c * 1.08 / 0.92)
+                for target_len in range(min_len, max_len + 1):
+                    if (2.0 * min(len_c, target_len) / (len_c + target_len)) >= 0.92:
+                        _gather(by_length.get(target_len))
+
+        entries_to_score: Iterable[dict] = candidate_entries
+    else:
+        entries_to_score = parent_index
+
     matches: list[dict] = []
-    for entry in parent_index:
+    for entry in entries_to_score:
         if '_terminal_sequence_marker' in entry and '_title_char_counts' in entry:
             entry_title = entry.get('normalized_title') or ''
             if len(entry_title) < 20:
@@ -7178,7 +7380,7 @@ def find_missing_drive_pdfs_in_zotero(
     missing: list[dict] = []
     errors: list[str] = []
     if not os.path.isdir(folder):
-        return {'scan_ok': False, 'missing': [], 'errors': [f'Pasta não encontrada: {folder}'], 'folder': folder}
+        return {'scan_ok': False, 'missing': [], 'errors': [i18n.t('diag.folder_not_found', folder=folder)], 'folder': folder}
 
     try:
         pdf_entries = [
@@ -7211,36 +7413,42 @@ def find_missing_drive_pdfs_in_zotero(
 
 def print_diagnostic_report(duplicate_groups: list[dict], missing_result: dict) -> None:
     print(f"\n{'═'*60}")
-    print('  RELATÓRIO DE DIAGNÓSTICO ZOTERO')
+    print(i18n.t("diag.title"))
     print(f"{'═'*60}")
 
     print(f"\n{'━'*60}")
-    print(f"  1. ANEXOS DUPLICADOS  ({len(duplicate_groups)} grupo(s))")
+    print(i18n.t("diag.section_duplicates", count=len(duplicate_groups)))
     print(f"{'━'*60}")
     if not duplicate_groups:
-        print('  ✅ Nenhuma duplicata encontrada.')
+        print(i18n.t("diag.no_duplicates"))
     else:
         for index, group in enumerate(duplicate_groups, start=1):
-            print(f"\n  Grupo #{index}  [{group['method']}]  norm='{group['norm']}'")
+            print(i18n.t("diag.group_header", index=index, method=group["method"], norm=group["norm"]))
             for item in group['items']:
-                parent = f"  parent={item['parentItem']}" if item['parentItem'] else '  (sem pai)'
-                print(f"    • key={item['key']}  dateAdded={item['dateAdded']}")
-                print(f"      filename='{item['filename']}'{parent}")
+                parent = f"  parent={item['parentItem']}" if item['parentItem'] else f"  {i18n.t('dup.no_parent')}"
+                print(i18n.t("diag.item_key", key=item["key"], date_added=item["dateAdded"]))
+                print(i18n.t("diag.item_filename", filename=item["filename"], parent=parent))
 
     print(f"\n{'━'*60}")
-    print('  2. PDFs SEM CORRESPONDÊNCIA NO ZOTERO')
-    print(f"     Pasta: {missing_result['folder']}")
-    print(f"     Total PDFs: {missing_result.get('total_pdfs', '?')}  |  Ausentes: {missing_result.get('total_missing', '?')}")
+    print(i18n.t("diag.section_missing"))
+    print(i18n.t("diag.missing_folder_label", folder=missing_result["folder"]))
+    print(
+        i18n.t(
+            "diag.missing_totals",
+            total=missing_result.get("total_pdfs", "?"),
+            missing=missing_result.get("total_missing", "?"),
+        )
+    )
     print(f"{'━'*60}")
     for error in missing_result.get('errors', []):
         print(f'  ⚠️  {error}')
     if not missing_result.get('scan_ok', True):
-        print('  ❌ Não foi possível verificar a pasta do drive. O relatório acima não confirma reconciliação com o Zotero.')
+        print(i18n.t("diag.check_drive_failed"))
     elif not missing_result.get('missing'):
-        print('  ✅ Todos os PDFs da pasta já estão no Zotero.')
+        print(i18n.t("diag.all_pdfs_in_zotero"))
     else:
         for item in missing_result['missing']:
-            print(f"  • {item['filename']}  ({item['size_kb']} KB)")
+            print(i18n.t("diag.missing_item_line", filename=item["filename"], size_kb=item["size_kb"]))
             print(f"    {item['path']}")
     print(f"\n{'═'*60}\n")
 
@@ -7271,6 +7479,241 @@ def patch_item_deleted_flag(zot: zotero.Zotero, item_key: str, version: int | No
         json={"deleted": 1},
     )
     response.raise_for_status()
+
+
+def _supports_batch_trash_post(zot: object) -> bool:
+    """Retorna True quando `zot` expõe transporte HTTP `client.post` e prefixo válido de biblioteca."""
+    client = getattr(zot, "client", None)
+    if not callable(getattr(client, "post", None)):
+        return False
+    endpoint = getattr(zot, "endpoint", None)
+    library_type = getattr(zot, "library_type", None)
+    library_id = getattr(zot, "library_id", None)
+    if not (
+        isinstance(endpoint, str)
+        and endpoint.strip()
+        and isinstance(library_type, str)
+        and library_type.strip()
+        and isinstance(library_id, (str, int))
+        and str(library_id).strip()
+    ):
+        return False
+    default_headers_fn = getattr(zot, "default_headers", None)
+    if callable(default_headers_fn):
+        try:
+            headers = default_headers_fn()
+        except Exception:
+            return False
+        if not isinstance(headers, dict):
+            return False
+    return True
+
+
+def _build_zotero_trash_payload(item: dict | None, key: str) -> tuple[dict | None, int | None]:
+    """Monta payload sanitizado com `deleted: 1` e extrai a versão do item."""
+    if not isinstance(item, dict):
+        return None, None
+    raw_data = dict(item.get("data") or item)
+    if not raw_data.get("key") and key:
+        raw_data["key"] = key
+    version = item.get("version") or raw_data.get("version")
+    if version:
+        raw_data["version"] = version
+    raw_data["deleted"] = 1
+    return sanitize_zotero_update_payload(raw_data), version
+
+
+def _retry_single_item_trash_after_conflict(
+    zot: zotero.Zotero,
+    key: str,
+) -> tuple[bool, object]:
+    """Recarrega um item específico após HTTP 412 e tenta movê-lo à lixeira via PATCH."""
+    try:
+        fresh_item = zot.item(key)
+        if not isinstance(fresh_item, dict):
+            return False, f"Recarga do item {key} após HTTP 412 não retornou dados válidos."
+        fresh_data = fresh_item.get("data") or {}
+        if isinstance(fresh_data, dict) and fresh_data.get("deleted"):
+            return True, None
+        fresh_version = fresh_item.get("version") or (
+            fresh_data.get("version") if isinstance(fresh_data, dict) else None
+        )
+        patch_item_deleted_flag(zot, key, fresh_version)
+        return True, None
+    except Exception as exc:
+        return False, exc
+
+
+def _trash_single_zotero_item_with_retry(
+    zot: zotero.Zotero,
+    key: str,
+    version: int | None,
+) -> tuple[bool, object]:
+    """Move um único item à lixeira via `patch_item_deleted_flag`, com recarga otimista em HTTP 412."""
+    try:
+        if not version:
+            fresh_item = zot.item(key)
+            if not isinstance(fresh_item, dict):
+                raise ValueError(f"versão ausente para o item {key}")
+            fresh_data = fresh_item.get("data") or {}
+            if isinstance(fresh_data, dict) and fresh_data.get("deleted"):
+                return True, None
+            version = fresh_item.get("version") or (
+                fresh_data.get("version") if isinstance(fresh_data, dict) else None
+            )
+        patch_item_deleted_flag(zot, key, version)
+        return True, None
+    except Exception as exc:
+        if _is_zotero_precondition_failed(exc):
+            return _retry_single_item_trash_after_conflict(zot, key)
+        return False, exc
+
+
+def trash_zotero_items_batch(
+    zot: zotero.Zotero,
+    entries: list[dict],
+    *,
+    batch_size: int = WEB_CACHE_BATCH_SIZE,
+) -> dict[str, set[str] | dict[str, object]]:
+    """Move itens Zotero para a lixeira em lotes de até 50 via `POST /items` com `deleted: 1`.
+
+    Não usa `zot.update_items` (pyzotero rejeita `deleted: 1` localmente) nem `zot.delete_item`
+    (exclusão permanente). Em conflito HTTP 412 por item, recarrega com `zot.item` e tenta
+    novamente via `patch_item_deleted_flag`. Em erro de transporte no lote, recorre ao PATCH
+    individual por item.
+    """
+    confirmed: set[str] = set()
+    failed: dict[str, object] = {}
+    if not entries:
+        return {"confirmed": confirmed, "failed": failed}
+
+    effective_batch = min(WEB_CACHE_BATCH_SIZE, max(1, int(batch_size)))
+    if not _supports_batch_trash_post(zot):
+        for entry in entries:
+            key = entry["key"]
+            _, version = _build_zotero_trash_payload(entry.get("item"), key)
+            ok, err = _trash_single_zotero_item_with_retry(zot, key, version)
+            if ok:
+                confirmed.add(key)
+            else:
+                failed[key] = err
+        return {"confirmed": confirmed, "failed": failed}
+
+    for chunk in _chunked(entries, effective_batch):
+        batch_entries: list[dict] = []
+        sanitized_payloads: list[dict] = []
+        for entry in chunk:
+            key = entry["key"]
+            payload, version = _build_zotero_trash_payload(entry.get("item"), key)
+            if payload is None or not version:
+                ok, err = _trash_single_zotero_item_with_retry(zot, key, version)
+                if ok:
+                    confirmed.add(key)
+                else:
+                    failed[key] = err
+                continue
+            batch_entries.append({"key": key, "version": version, "payload": payload})
+            sanitized_payloads.append(payload)
+
+        if not batch_entries:
+            continue
+
+        default_headers_fn = getattr(zot, "default_headers", None)
+        base_headers = default_headers_fn() if callable(default_headers_fn) else {}
+        headers = {
+            **base_headers,
+            "Content-Type": "application/json",
+        }
+        try:
+            response = zot.client.post(
+                f"{zotero_library_prefix(zot)}/items",
+                headers=headers,
+                json=sanitized_payloads,
+            )
+            response.raise_for_status()
+        except Exception as batch_exc:
+            if _is_zotero_precondition_failed(batch_exc):
+                for entry in batch_entries:
+                    key = entry["key"]
+                    ok, err = _retry_single_item_trash_after_conflict(zot, key)
+                    if ok:
+                        confirmed.add(key)
+                    else:
+                        failed[key] = err
+            else:
+                for entry in batch_entries:
+                    key = entry["key"]
+                    ok, err = _trash_single_zotero_item_with_retry(zot, key, entry["version"])
+                    if ok:
+                        confirmed.add(key)
+                    else:
+                        failed[key] = err
+            continue
+
+        resp_json: dict | None = None
+        json_fn = getattr(response, "json", None)
+        if callable(json_fn):
+            try:
+                parsed = json_fn()
+                if isinstance(parsed, dict):
+                    resp_json = parsed
+            except Exception:
+                resp_json = None
+
+        if resp_json is None:
+            for entry in batch_entries:
+                confirmed.add(entry["key"])
+            continue
+
+        successful_map = resp_json.get("successful")
+        if not isinstance(successful_map, dict):
+            successful_map = {}
+        success_map = resp_json.get("success")
+        if not isinstance(success_map, dict):
+            success_map = {}
+        unchanged_map = resp_json.get("unchanged")
+        if not isinstance(unchanged_map, dict):
+            unchanged_map = {}
+        failed_map = resp_json.get("failed")
+        if not isinstance(failed_map, dict):
+            failed_map = {}
+
+        conflict_entries: list[dict] = []
+        for idx, entry in enumerate(batch_entries):
+            key = entry["key"]
+            idx_str = str(idx)
+            succ_obj = successful_map.get(idx_str)
+            if succ_obj is None:
+                succ_obj = successful_map.get(idx)
+            succ_key = success_map.get(idx_str)
+            if succ_key is None:
+                succ_key = success_map.get(idx)
+
+            if succ_obj is not None or succ_key is not None:
+                confirmed.add(key)
+                continue
+
+            if idx_str in unchanged_map or idx in unchanged_map:
+                confirmed.add(key)
+                continue
+
+            fail_detail = failed_map.get(idx_str)
+            if fail_detail is None:
+                fail_detail = failed_map.get(idx)
+            if fail_detail is not None and _is_zotero_batch_item_conflict(fail_detail):
+                conflict_entries.append(entry)
+            else:
+                failed[key] = fail_detail or "Zotero não confirmou envio do item à lixeira no lote."
+
+        for entry in conflict_entries:
+            key = entry["key"]
+            ok, err = _retry_single_item_trash_after_conflict(zot, key)
+            if ok:
+                confirmed.add(key)
+            else:
+                failed[key] = err
+
+    return {"confirmed": confirmed, "failed": failed}
 
 
 def move_item_to_zotero_trash(
@@ -7338,12 +7781,12 @@ def move_item_to_zotero_trash(
 
 
 def delete_attachment_keys(zot: zotero.Zotero, keys: list[str], dry_run: bool) -> tuple[int, int]:
-    """Move anexos para a lixeira do Zotero pela chave, com dry-run opcional."""
+    """Move attachments to the Zotero trash by key, with optional dry-run."""
     deleted_ok = 0
     deleted_err = 0
     for key in keys:
         if dry_run:
-            print(f'    [DRY-RUN] Moveria para a lixeira key={key}')
+            print(i18n.t("dup.delete_dry_run", key=key))
             deleted_ok += 1
             continue
         try:
@@ -7353,11 +7796,11 @@ def delete_attachment_keys(zot: zotero.Zotero, keys: list[str], dry_run: bool) -
                 action="manual_duplicate_attachment",
                 reason="remove-duplicatas --apply",
             )
-            print(f'    Movido para a lixeira do Zotero: key={key}')
+            print(i18n.t("dup.delete_moved", key=key))
             deleted_ok += 1
             time.sleep(0.3)
         except Exception as exc:
-            print(f'    Falha ao mover para a lixeira key={key}: {exc}')
+            print(i18n.t("dup.delete_failed", key=key, error=exc))
             deleted_err += 1
     return deleted_ok, deleted_err
 
@@ -7691,13 +8134,17 @@ def summarize_bibliographic_duplicate_groups(groups: list[dict]) -> list[dict]:
 
 def print_duplicates_report(groups: list[dict], bibliographic_groups: list[dict]) -> None:
     verdict_labels = {
-        'stray': 'SOBRA IDENTIFICADA',
-        'conflict': 'CONFLITO, decisão manual',
-        'unowned': 'SEM ITEM NO ZOTERO',
-        'unverified': 'NÃO VERIFICADO',
+        'stray': i18n.t("dup.report.verdict.stray"),
+        'conflict': i18n.t("dup.report.verdict.conflict"),
+        'unowned': i18n.t("dup.report.verdict.unowned"),
+        'unverified': i18n.t("dup.report.verdict.unverified"),
     }
-    role_labels = {'keep': 'manter', 'stray': 'sobra', 'review': 'revisar'}
-    print(f"\n{'=' * 60}\n  PDFs DUPLICADOS NO DRIVE: {len(groups)} grupo(s)\n{'=' * 60}")
+    role_labels = {
+        'keep': i18n.t("dup.report.role.keep"),
+        'stray': i18n.t("dup.report.role.stray"),
+        'review': i18n.t("dup.report.role.review"),
+    }
+    print(i18n.t("dup.report.drive_header", count=len(groups)))
     for group in groups:
         digest = f" sha256 {group['sha256'][:12]}" if group['sha256'] else ''
         print(f"\n[{verdict_labels.get(group['verdict'], group['verdict'])}] {group['kind']}{digest}")
@@ -7705,14 +8152,14 @@ def print_duplicates_report(groups: list[dict], bibliographic_groups: list[dict]
         for entry in group['copies']:
             print(f"  {role_labels[entry['role']]:>8}  {entry['path']}")
         for owner in group['owners']:
-            collections = '; '.join(owner['collections']) or 'sem coleção'
-            print(f"  item {owner['key']} '{owner['title'][:60]}' em: {collections}")
+            collections = '; '.join(owner['collections']) or i18n.t("dup.report.no_collection")
+            print(i18n.t("dup.report.owner_line", key=owner["key"], title=owner["title"][:60], collections=collections))
     strays = sum(1 for group in groups if group['verdict'] == 'stray')
-    print(f"\nResumo: {strays} grupo(s) com sobra identificada, {len(groups) - strays} para decisão manual.")
-    print("A coleção atual de um item pode refletir trocas antigas: confirme antes de apagar uma sobra.")
-    print(f"\n{'=' * 60}\n  ITENS BIBLIOGRÁFICOS DUPLICADOS: {len(bibliographic_groups)} grupo(s)\n{'=' * 60}")
+    print(i18n.t("dup.report.summary", strays=strays, manual=len(groups) - strays))
+    print(i18n.t("dup.report.note"))
+    print(i18n.t("dup.report.bib_header", count=len(bibliographic_groups)))
     for group in bibliographic_groups:
-        mode = 'elegível à limpeza automática (DOI)' if group['auto_removable'] else 'só relatório (título)'
+        mode = i18n.t("dup.report.bib_auto") if group['auto_removable'] else i18n.t("dup.report.bib_report_only")
         print(f"\n[{group['identity_kind']}] {mode}")
         for item in group['items']:
             print(f"  {item['key']}  {item['title']}")
@@ -7831,56 +8278,59 @@ def build_library_health_report(items: list[dict], collections: list[dict]) -> d
 
 
 def render_library_health_markdown(report: dict, fetch_mode: str | None = None, max_keys: int = 15) -> str:
-    """Markdown do relatório de saúde, pronto para o resumo do GitHub Actions."""
+    """Markdown library health report, ready for GitHub Actions job summary."""
     counts = report['counts']
 
     def keys_cell(groups: list) -> str:
         flat = ['+'.join(group) if isinstance(group, list) else group for group in groups]
         shown = ', '.join(f'`{value}`' for value in flat[:max_keys])
-        return shown + (f' e mais {len(flat) - max_keys}' if len(flat) > max_keys else '') if flat else '-'
+        return (
+            shown + (i18n.t('health.more_keys', count=len(flat) - max_keys) if len(flat) > max_keys else '')
+            if flat
+            else '-'
+        )
 
     duplicate_keys = [group['keys'] for group in report['bibliographic_duplicate_groups']]
     checks = [
-        ('PDFs soltos, sem item pai', report['standalone_pdf_attachments']),
-        ('Grupos de itens duplicados por DOI ou título', duplicate_keys),
-        ('Coleções vazias, sem subcoleções', report['empty_collections']),
-        ('Coleções irmãs com o mesmo nome-núcleo', report['sibling_duplicate_collections']),
-        ('Itens com a tag de revisão de duplicata', report['review_tagged_items']),
-        ('Itens com a tag de revisão de título', report.get('title_review_tagged_items') or []),
-        ('Itens com a tag de PDF sem OCR', report.get('no_ocr_tagged_items') or []),
+        (i18n.t('health.check.standalone_pdfs'), report['standalone_pdf_attachments']),
+        (i18n.t('health.check.duplicate_groups'), duplicate_keys),
+        (i18n.t('health.check.empty_collections'), report['empty_collections']),
+        (i18n.t('health.check.sibling_collections'), report['sibling_duplicate_collections']),
+        (i18n.t('health.check.review_tagged'), report['review_tagged_items']),
+        (i18n.t('health.check.title_review_tagged'), report.get('title_review_tagged_items') or []),
+        (i18n.t('health.check.no_ocr_tagged'), report.get('no_ocr_tagged_items') or []),
     ]
     lines = [
-        '## Saúde da biblioteca Zotero',
+        i18n.t('health.title'),
         '',
-        'Somente leitura, pela API. O relatório traz apenas contagens e chaves de itens, '
-        'nunca títulos, nomes de arquivo ou nomes de coleção.',
+        i18n.t('health.intro'),
         '',
-        '| Biblioteca | Quantidade |',
+        i18n.t('health.table.header'),
         '|---|---:|',
-        f"| Itens, sem anotações | {counts['items']} |",
-        f"| Itens bibliográficos | {counts['bibliographic']} |",
-        f"| Anexos | {counts['attachments']} |",
-        f"| Anexos PDF | {counts['pdf_attachments']} |",
-        f"| Coleções | {counts['collections']} |",
-        f"| Itens bibliográficos fora de qualquer coleção | {counts['unfiled_bibliographic']} |",
+        i18n.t('health.row.items', count=counts['items']),
+        i18n.t('health.row.bibliographic', count=counts['bibliographic']),
+        i18n.t('health.row.attachments', count=counts['attachments']),
+        i18n.t('health.row.pdf_attachments', count=counts['pdf_attachments']),
+        i18n.t('health.row.collections', count=counts['collections']),
+        i18n.t('health.row.unfiled', count=counts['unfiled_bibliographic']),
         '',
     ]
     findings = [(label, values) for label, values in checks if values]
     if findings:
-        lines += ['### Pontos de atenção', '', '| Verificação | Quantidade | Chaves |', '|---|---:|---|']
+        lines += [i18n.t('health.findings.header'), '', i18n.t('health.findings.table_header'), '|---|---:|---|']
         lines += [f'| {label} | {len(values)} | {keys_cell(values)} |' for label, values in findings]
     else:
-        lines += ['### Pontos de atenção', '', 'Nenhum.']
+        lines += [i18n.t('health.findings.header'), '', i18n.t('health.findings.none')]
     if fetch_mode:
-        lines += ['', f'Modo de leitura da biblioteca: {fetch_mode}.']
+        lines += ['', i18n.t('health.fetch_mode', mode=fetch_mode)]
     return '\n'.join(lines) + '\n'
 
 
 def run_library_health_mode() -> None:
-    """Relatório de saúde da biblioteca: somente leitura e só pela API do Zotero.
+    """Library health report: read-only and Zotero API only.
 
-    Não usa o drive, o storage local nem o lock do sync, então pode rodar em qualquer lugar,
-    como no GitHub Actions. Só avisos e erros chegam ao log, e o relatório não leva títulos.
+    Does not touch Drive, local storage, or the sync lock, so it can run anywhere
+    (such as GitHub Actions). Only warnings/errors are logged, and no titles are emitted.
     """
     logging.getLogger().setLevel(logging.WARNING)
     try:
@@ -7896,31 +8346,31 @@ def run_library_health_mode() -> None:
             fetch_zotero_collections(zot, refresh=False, read_only=True),
         )
     except Exception as exc:
-        # Só o tipo do erro: a mensagem pode ecoar detalhes da requisição num log público.
-        print(f"## Saúde da biblioteca Zotero\n\nFalha ao consultar a API do Zotero: {type(exc).__name__}.")
+        # Only the error type: the message may echo request details in a public log.
+        print(i18n.t('health.api_error', error_type=type(exc).__name__))
         raise SystemExit(1)
     print(render_library_health_markdown(report, fetch_mode=cache.last_mode))
 
 
 def run_diagnostic_mode() -> None:
     check_environment_requirements()
-    print(f'🔗 Conectando ao Zotero (library_id={LIBRARY_ID}, type={LIBRARY_TYPE})...')
+    print(i18n.t('common.connecting_zotero_detail', library_id=LIBRARY_ID, library_type=LIBRARY_TYPE))
     try:
         client = connect_zotero_client()
-        print('✅ Conexão OK.')
+        print(i18n.t('common.connection_ok'))
     except Exception as exc:
-        raise SystemExit(f'❌ Falha na conexão: {exc}')
+        raise SystemExit(i18n.t('common.connection_failed', error=exc))
 
-    print('\n📥 Buscando TODOS os anexos da biblioteca...')
+    print(i18n.t('diag.fetching_attachments'))
     attachments, _, _ = collect_all_attachments(
         client,
         {'zotero_attachments_scanned': 0},
         read_only=True,
         include_indexes=False,
     )
-    print('\n🔍 Verificando duplicatas...')
+    print(i18n.t('diag.checking_duplicates'))
     duplicate_groups = build_duplicate_groups(attachments)
-    print(f"\n📂 Verificando PDFs ausentes no Zotero (pasta: {TARGET_FOLDER})...")
+    print(i18n.t('diag.checking_missing', folder=TARGET_FOLDER))
     missing_result = find_missing_drive_pdfs_in_zotero(attachments, TARGET_FOLDER)
     print_diagnostic_report(duplicate_groups, missing_result)
 
@@ -8077,34 +8527,51 @@ def plan_empty_drive_folders_cleanup(
 
 
 def print_empty_drive_folders_plan(plan: dict, dry_run: bool) -> None:
-    """Exibe a prévia das pastas duplicadas e órfãs vazias candidatas à remoção."""
+    """Display the preview of duplicate and empty orphan folders scheduled for removal."""
     duplicate_groups = plan['duplicate_groups']
     deletable_orphans = plan['deletable_orphans']
-    action_label = 'Seria removida' if dry_run else 'Candidata à remoção'
+    action_label = i18n.t("dup.folder_action_would_remove") if dry_run else i18n.t("dup.folder_action_candidate")
 
     if duplicate_groups:
         print(f"\n{'─'*60}")
-        print(f"  PASTAS DUPLICADAS NO DRIVE  ({len(duplicate_groups)} grupo(s))")
+        print(i18n.t("dup.folders_duplicate_header", count=len(duplicate_groups)))
         print(f"{'─'*60}\n")
         for group in duplicate_groups:
             keeper = group['keeper']
-            print(f"  Nome normalizado: '{group['norm_key']}'")
-            print(f"  ✔ Mantendo: '{keeper['name']}/' ({'vazia' if keeper['empty'] else 'com conteúdo'})")
+            print(i18n.t("dup.folder_norm_name", norm_key=group["norm_key"]))
+            keeper_state = i18n.t("dup.folder_state_empty") if keeper['empty'] else i18n.t("dup.folder_state_nonempty")
+            print(i18n.t("dup.folder_keeping", name=keeper["name"], state=keeper_state))
             for folder in group['to_delete']:
-                print(f"  ✗ {action_label}: '{folder['name']}/' (vazia) — {folder['path']}")
+                print(
+                    i18n.t(
+                        "dup.folder_removing",
+                        action=action_label,
+                        name=folder["name"],
+                        reason=i18n.t("dup.folder_state_empty"),
+                        path=folder["path"],
+                    )
+                )
             print()
 
     if deletable_orphans:
         print(f"\n{'─'*60}")
-        print(f"  PASTAS VAZIAS SEM CONTEÚDO NO ZOTERO  ({len(deletable_orphans)})")
+        print(i18n.t("dup.folders_empty_header", count=len(deletable_orphans)))
         print(f"{'─'*60}\n")
         for entry in deletable_orphans:
             reason_label = (
-                'sem coleção no Zotero'
+                i18n.t("dup.folder_orphan_reason_no_coll")
                 if entry['reason'] == 'empty_folder_no_collection'
-                else 'coleção Zotero também vazia'
+                else i18n.t("dup.folder_orphan_reason_empty")
             )
-            print(f"  ✗ {action_label}: '{entry['name']}/' ({reason_label}) — {entry['path']}")
+            print(
+                i18n.t(
+                    "dup.folder_removing",
+                    action=action_label,
+                    name=entry["name"],
+                    reason=reason_label,
+                    path=entry["path"],
+                )
+            )
 
 
 def execute_empty_drive_folders_cleanup(
@@ -8153,28 +8620,28 @@ def execute_empty_drive_folders_cleanup(
 
 def run_duplicate_cleanup_mode(execute: bool) -> None:
     dry_run = not execute
-    mode_label = '🔍 DRY-RUN (simulação)' if dry_run else '⚠️  MODO REAL (aplicar alterações)'
+    mode_label = i18n.t("dup.mode_dry_run") if dry_run else i18n.t("dup.mode_apply")
 
-    print('🔗 Conectando ao Zotero...')
+    print(i18n.t("common.connecting_zotero"))
     try:
         client = connect_zotero_client()
-        print('✅ Conexão OK.\n')
+        print(i18n.t("common.connection_ok") + "\n")
     except Exception as exc:
-        raise SystemExit(f'❌ Falha na conexão: {exc}')
+        raise SystemExit(i18n.t("common.connection_failed", error=exc))
 
     print(f"\n{'═'*60}")
-    print(f'  REMOÇÃO DE DUPLICATAS ZOTERO  —  {mode_label}')
+    print(i18n.t("dup.header", mode=mode_label))
     print(f'  library_id={LIBRARY_ID}, type={LIBRARY_TYPE}')
     print(f"{'═'*60}\n")
 
-    print('📥 Buscando todos os anexos...')
+    print(i18n.t("dup.fetching_attachments"))
     attachments, _, _ = collect_all_attachments(
         client,
         {'zotero_attachments_scanned': 0},
         read_only=True,
         include_indexes=False,
     )
-    print('\n🔍 Detectando duplicatas de PDFs...')
+    print(i18n.t("dup.detecting_pdfs"))
     groups = build_duplicate_groups(attachments)
 
     analyzed_groups: list[dict] = []
@@ -8210,12 +8677,15 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
 
     if analyzed_groups:
         print(
-            f"\nEncontrados {len(analyzed_groups)} grupo(s) de duplicatas → "
-            f"{len(all_true_duplicates)} anexo(s) duplicado(s) confirmado(s) para a lixeira do Zotero "
-            f"| {total_protected} protegido(s) por conteúdo diferente.\n"
+            i18n.t(
+                "dup.found_groups",
+                groups=len(analyzed_groups),
+                confirmed=len(all_true_duplicates),
+                protected=total_protected,
+            )
         )
     else:
-        print('\n✅ Nenhuma duplicata de PDF encontrada.')
+        print(i18n.t("dup.no_duplicates"))
 
     for index, analyzed in enumerate(analyzed_groups, start=1):
         group = analyzed['group']
@@ -8226,29 +8696,31 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
         true_duplicates = analyzed['true_duplicates']
         has_different_content = len(different_content) > 0
 
-        print(f"  Grupo #{index}  [{group['method']}]")
-        print(f"  Arquivo: '{keeper['filename']}'")
+        print(i18n.t("dup.group_header", index=index, method=group["method"]))
+        print(i18n.t("dup.file_label", filename=keeper["filename"]))
         for item in all_items:
             is_keeper = item['key'] == keeper['key']
             is_protected = item in different_content
             if is_keeper:
-                marker = "✔ Mantendo"
+                marker = i18n.t("dup.marker_keeping")
             elif is_protected:
-                marker = "⏭️  Protegido (conteúdo diferente)"
+                marker = i18n.t("dup.marker_protected")
             else:
-                marker = "✗ Removendo"
+                marker = i18n.t("dup.marker_removing")
             print(
-                f"  {marker}: key={item['key']}  dateAdded={item['dateAdded']}"
-                f"  parent={item['parentItem'] or '(sem pai)'}"
+                i18n.t(
+                    "dup.item_line",
+                    marker=marker,
+                    key=item["key"],
+                    date_added=item["dateAdded"],
+                    parent=item["parentItem"] or i18n.t("dup.no_parent"),
+                )
             )
             print(f"    📄 {item_previews[item['key']]}")
         if has_different_content:
-            print(
-                f"  ⚠️  {len(different_content)} anexo(s) protegido(s): "
-                f"mesmo nome mas conteúdo diferente do keeper."
-            )
+            print(i18n.t("dup.protected_notice", count=len(different_content)))
         if not true_duplicates and not has_different_content:
-            print("  (nada a remover)")
+            print(i18n.t("dup.nothing_to_remove"))
         print()
 
     deleted_ok = 0
@@ -8261,54 +8733,45 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
             deleted_ok, deleted_err = delete_attachment_keys(client, keys_to_delete, dry_run=True)
         else:
             print(f"\n{'─'*60}")
-            print('  CONFIRMAÇÃO — LIXEIRA DO ZOTERO')
+            print(i18n.t("dup.confirm_attachments_header"))
             print(f"{'─'*60}")
-            print(f'  Duplicatas confirmadas a mover para a lixeira do Zotero: {len(all_true_duplicates)}')
-            print(f'  Anexos protegidos (conteúdo diferente): {total_protected}')
-            print('  Arquivos alvo:')
+            print(i18n.t("dup.confirm_attachments_count", count=len(all_true_duplicates)))
+            print(i18n.t("dup.confirm_attachments_protected", count=total_protected))
+            print(i18n.t("dup.confirm_attachments_targets"))
             for item in all_true_duplicates:
                 print(f"    - {item['filename']} (key={item['key']})")
-            print(
-                '  ℹ️  Os anexos confirmados serão movidos para a lixeira do Zotero '
-                '(recuperável pela interface do Zotero).'
-            )
+            print(i18n.t("dup.confirm_attachments_info"))
             if not _is_interactive_stdin():
                 attachments_cancelled = True
-                print(
-                    '  Terminal não interativo; remoção de anexos cancelada e nenhum anexo foi movido.'
-                )
+                print(i18n.t("dup.confirm_attachments_non_interactive"))
             else:
                 try:
-                    confirm = input(
-                        "  Digite 'sim' para mover estes anexos para a lixeira do Zotero: "
-                    ).strip().lower()
+                    confirm = input(i18n.t("dup.confirm_attachments_prompt")).strip().lower()
                 except (EOFError, KeyboardInterrupt):
                     print()
                     attachments_cancelled = True
-                    print(
-                        '  Entrada interrompida; remoção de anexos cancelada e nenhum anexo foi movido.'
-                    )
+                    print(i18n.t("dup.confirm_attachments_interrupted"))
                 else:
                     if confirm in ('sim', 's', 'yes', 'y'):
                         print()
                         deleted_ok, deleted_err = delete_attachment_keys(client, keys_to_delete, dry_run=False)
                     else:
                         attachments_cancelled = True
-                        print('  Remoção de anexos cancelada pelo usuário; nenhum anexo foi movido.')
+                        print(i18n.t("dup.confirm_attachments_cancelled"))
 
     print(f"\n{'═'*60}")
     if dry_run:
-        print('  DRY-RUN — anexos:')
-        print(f'  {deleted_ok} anexo(s) seriam movidos para a lixeira do Zotero.')
+        print(i18n.t("dup.attachments_dry_run_header"))
+        print(i18n.t("dup.attachments_dry_run_count", count=deleted_ok))
     elif attachments_cancelled:
-        print('  Anexos: operação cancelada pelo usuário (0 movidos para a lixeira do Zotero).')
+        print(i18n.t("dup.attachments_cancelled"))
     else:
-        print(f'  Anexos: {deleted_ok} movido(s) para a lixeira do Zotero | {deleted_err} erro(s).')
+        print(i18n.t("dup.attachments_done", ok=deleted_ok, errors=deleted_err))
     print(f"{'═'*60}")
 
-    # --- Limpeza de pastas duplicadas/vazias no drive ---
+    # --- Duplicate/empty Drive folder cleanup ---
     print(f"\n{'═'*60}")
-    print(f'  LIMPEZA DE PASTAS DO DRIVE  —  {mode_label}')
+    print(i18n.t("dup.folder_cleanup_header", mode=mode_label))
     print(f"{'═'*60}")
     folder_plan = plan_empty_drive_folders_cleanup(client, TARGET_FOLDER)
     print_empty_drive_folders_plan(folder_plan, dry_run=dry_run)
@@ -8322,35 +8785,26 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
             )
         else:
             print(f"\n{'─'*60}")
-            print('  ⚠️  CONFIRMAÇÃO — REMOÇÃO PERMANENTE DE PASTAS NO DRIVE')
+            print(i18n.t("dup.confirm_folders_header"))
             print(f"{'─'*60}")
-            print(f'  Pastas candidatas à remoção permanente ({len(candidate_paths)}):')
+            print(i18n.t("dup.confirm_folders_count", count=len(candidate_paths)))
             for path in candidate_paths:
                 print(f'    - {path}')
-            print(
-                '  ⚠️  ATENÇÃO: esta ação apaga as pastas do disco/Drive de forma PERMANENTE '
-                'e NÃO é recuperável pela lixeira do Zotero.'
-            )
+            print(i18n.t("dup.confirm_folders_warning"))
             if not _is_interactive_stdin():
                 folders_cancelled = True
                 folders_removed = 0
                 folders_skipped = int(folder_plan['skipped']) + len(candidate_paths)
-                print(
-                    '  Terminal não interativo; remoção de pastas do Drive cancelada e nenhuma pasta foi removida.'
-                )
+                print(i18n.t("dup.confirm_folders_non_interactive"))
             else:
                 try:
-                    confirm_folders = input(
-                        "  Digite 'sim' para remover permanentemente estas pastas do Drive: "
-                    ).strip().lower()
+                    confirm_folders = input(i18n.t("dup.confirm_folders_prompt")).strip().lower()
                 except (EOFError, KeyboardInterrupt):
                     print()
                     folders_cancelled = True
                     folders_removed = 0
                     folders_skipped = int(folder_plan['skipped']) + len(candidate_paths)
-                    print(
-                        '  Entrada interrompida; remoção de pastas do Drive cancelada e nenhuma pasta foi removida.'
-                    )
+                    print(i18n.t("dup.confirm_folders_interrupted"))
                 else:
                     if confirm_folders in ('sim', 's', 'yes', 'y'):
                         print()
@@ -8361,26 +8815,26 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
                         folders_cancelled = True
                         folders_removed = 0
                         folders_skipped = int(folder_plan['skipped']) + len(candidate_paths)
-                        print('  Remoção de pastas do Drive cancelada pelo usuário; nenhuma pasta foi removida.')
+                        print(i18n.t("dup.confirm_folders_cancelled"))
     else:
         folders_removed = 0
         folders_skipped = int(folder_plan['skipped'])
 
     if folders_removed == 0 and folders_skipped == 0:
-        print('\n✅ Nenhuma pasta duplicada ou vazia encontrada no drive.')
+        print(i18n.t("dup.no_empty_folders"))
     else:
         print(f"\n{'─'*60}")
         if dry_run:
-            print(f'  Pastas: {folders_removed} seria(m) removida(s) | {folders_skipped} preservada(s).')
+            print(i18n.t("dup.folders_dry_run", removed=folders_removed, skipped=folders_skipped))
         elif folders_cancelled:
-            print(f'  Pastas: remoção cancelada pelo usuário | {folders_skipped} preservada(s).')
+            print(i18n.t("dup.folders_cancelled", skipped=folders_skipped))
         else:
-            print(f'  Pastas: {folders_removed} removida(s) | {folders_skipped} preservada(s).')
+            print(i18n.t("dup.folders_done", removed=folders_removed, skipped=folders_skipped))
         print(f"{'─'*60}")
     if dry_run:
-        print('\n  [DRY-RUN] Simulação concluída: nenhuma alteração foi aplicada.')
-        print('  Para aplicar de fato, rode:')
-        print(f'    python3 {Path(__file__).name} remove-duplicatas --apply')
+        print(i18n.t("dup.dry_run_complete"))
+        print(i18n.t("dup.dry_run_apply_hint"))
+        print(f'    python3 {Path(__file__).name} remove-duplicates --apply')
     print(f"\n{'═'*60}\n")
 
 
@@ -8413,6 +8867,12 @@ def _escape_env_quoted_value(value: str) -> str:
         .replace("$", "\\$")
         .replace("`", "\\`")
     )
+
+
+def _normalize_env_target_folder(target_folder: str) -> str:
+    """Sanitize a target folder path and expand a leading tilde for env storage."""
+    clean = _sanitize_env_value(target_folder)
+    return os.path.expanduser(clean) if clean else ""
 
 
 def write_zotero_env_file(
@@ -8457,7 +8917,8 @@ def write_zotero_env_file(
     if mount_unit is not None:
         clean_mount_unit = _validate_mount_unit(mount_unit)
 
-    clean_target = _escape_env_quoted_value(target_folder)
+    normalized_target = _normalize_env_target_folder(target_folder)
+    clean_target = _escape_env_quoted_value(normalized_target)
 
     updates: dict[str, str] = {
         "ZOTERO_LIBRARY_ID": clean_lib_id,
@@ -8557,6 +9018,7 @@ def _resolve_config_env_values(
         "ZOTERO_MOUNT_UNIT",
         "ZOTERO_STORAGE_DIR",
         "ZOTERO_PROFILE_ROOT",
+        "ZOTERO_DESKTOP_BINARY",
     )
     values: dict[str, str] = {}
     for key in env_keys:
@@ -8641,13 +9103,13 @@ def _prompt_and_validate_bootstrap_credentials(
     Returns (saved_ok, api_validated, saved_values).
     """
     if not _is_interactive_stdin():
-        print("  ✗ Non-interactive terminal: cannot prompt for credentials.")
-        print("    Create or edit the configuration file manually and re-run bootstrap:")
+        print(i18n.t("bootstrap.creds.non_interactive"))
+        print(i18n.t("bootstrap.creds.non_interactive_hint"))
         print(f"    {env_file}")
         return False, False, {}
 
     if not can_validate_api:
-        print("  ✗ pyzotero is not installed; install Python dependencies before validating credentials.")
+        print(i18n.t("bootstrap.creds.pyzotero_missing"))
         return False, False, {}
 
     existing = existing_values or {}
@@ -8664,48 +9126,46 @@ def _prompt_and_validate_bootstrap_credentials(
     while True:
         try:
             lib_prompt = (
-                f"    ZOTERO_LIBRARY_ID [{default_lib_id}]: "
+                i18n.t("bootstrap.creds.lib_id_prompt_default", default=default_lib_id)
                 if default_lib_id
-                else "    ZOTERO_LIBRARY_ID (numeric): "
+                else i18n.t("bootstrap.creds.lib_id_prompt")
             )
             entered_lib_id = _sanitize_env_value(input(lib_prompt))
             lib_id = entered_lib_id or default_lib_id
             if not lib_id:
-                print("  ✗ ZOTERO_LIBRARY_ID is required.")
-                if not _prompt_yes_no("  Try again? [y/N]: ", default=False):
+                print(i18n.t("bootstrap.creds.lib_id_required"))
+                if not _prompt_yes_no(i18n.t("bootstrap.creds.retry_prompt"), default=False):
                     return False, False, {}
                 continue
 
             api_prompt = (
-                "    ZOTERO_API_KEY [press Enter to keep existing]: "
+                i18n.t("bootstrap.creds.api_key_prompt_default")
                 if default_api_key
-                else "    ZOTERO_API_KEY: "
+                else i18n.t("bootstrap.creds.api_key_prompt")
             )
             entered_api_key = _sanitize_env_value(_prompt_secret(api_prompt))
             api_key = entered_api_key or default_api_key
             if not api_key:
-                print("  ✗ ZOTERO_API_KEY is required.")
-                if not _prompt_yes_no("  Try again? [y/N]: ", default=False):
+                print(i18n.t("bootstrap.creds.api_key_required"))
+                if not _prompt_yes_no(i18n.t("bootstrap.creds.retry_prompt"), default=False):
                     return False, False, {}
                 continue
 
             target_prompt = (
-                f"    Sync target folder [{default_target}]: "
+                i18n.t("bootstrap.creds.target_prompt_default", default=default_target)
                 if default_target
-                else "    Sync target folder (local, WebDAV, or cloud mount path): "
+                else i18n.t("bootstrap.creds.target_prompt")
             )
             entered_target = _sanitize_env_value(input(target_prompt))
-            target = entered_target or default_target
+            target = _normalize_env_target_folder(entered_target or default_target)
             if not target:
-                print("  ✗ ZOTERO_SYNC_TARGET_FOLDER is required.")
-                if not _prompt_yes_no("  Try again? [y/N]: ", default=False):
+                print(i18n.t("bootstrap.creds.target_required"))
+                if not _prompt_yes_no(i18n.t("bootstrap.creds.retry_prompt"), default=False):
                     return False, False, {}
                 continue
 
             mount_display = default_mount_unit or "none"
-            mount_prompt = (
-                f"    Optional systemd mount unit (e.g. my-drive.service) [{mount_display}]: "
-            )
+            mount_prompt = i18n.t("bootstrap.creds.mount_prompt", default=mount_display)
             entered_mount = _sanitize_env_value(input(mount_prompt))
             if entered_mount.lower() in ("none", "-"):
                 mount_unit = ""
@@ -8728,11 +9188,11 @@ def _prompt_and_validate_bootstrap_credentials(
                     )
                 except ValueError as exc:
                     print(f"  ✗ {_redact_secret(str(exc), api_key)}")
-                    print("    No configuration file was written or modified.")
-                    if not _prompt_yes_no("  Try again? [y/N]: ", default=False):
+                    print(i18n.t("bootstrap.creds.no_file_written"))
+                    if not _prompt_yes_no(i18n.t("bootstrap.creds.retry_prompt"), default=False):
                         return False, False, {}
                     continue
-                print(f"  ✔ Credentials validated and saved to {env_file}")
+                print(i18n.t("bootstrap.creds.saved", path=env_file))
                 return (
                     True,
                     True,
@@ -8745,13 +9205,13 @@ def _prompt_and_validate_bootstrap_credentials(
                     },
                 )
 
-            print(f"  ✗ Credential validation failed: {err_msg}")
-            print("    No configuration file was written or modified.")
-            if not _prompt_yes_no("  Try again? [y/N]: ", default=False):
+            print(i18n.t("bootstrap.creds.validation_failed", error=err_msg))
+            print(i18n.t("bootstrap.creds.no_file_written"))
+            if not _prompt_yes_no(i18n.t("bootstrap.creds.retry_prompt"), default=False):
                 return False, False, {}
         except (EOFError, KeyboardInterrupt):
             print()
-            print("  ✗ Input interrupted. Create or edit the configuration file manually:")
+            print(i18n.t("bootstrap.creds.input_interrupted"))
             print(f"    {env_file}")
             return False, False, {}
 
@@ -8762,15 +9222,7 @@ def _parse_env_file_values(env_file: Path) -> dict[str, str]:
     if not env_file.is_file():
         return values
     try:
-        for raw_line in env_file.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            key = key.strip()
-            value = _unescape_env_value(value)
-            if key:
-                values[key] = value
+        values.update(_iter_env_file_items(env_file))
     except OSError as exc:
         logging.warning("Falha ao ler %s: %s", env_file, exc)
     return values
@@ -8820,7 +9272,9 @@ def render_sync_service_unit(
         "Environment=PYTHONUNBUFFERED=1\n"
         f'Environment="PATH={bin_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
         "EnvironmentFile=%h/.config/zotero_sync_webdav/zotero_sync.env\n"
-        'ExecStartPre=/usr/bin/env test -d "${ZOTERO_SYNC_TARGET_FOLDER}"\n'
+        "ExecStartPre=/usr/bin/env python3 -c \"import os, sys; "
+        "p = os.environ.get('ZOTERO_SYNC_TARGET_FOLDER', ''); "
+        "sys.exit(0 if p and os.path.isdir(os.path.expanduser(p)) else 1)\"\n"
         f"ExecStart={launcher_path}\n"
         "\n"
         "[Install]\n"
@@ -8999,14 +9453,13 @@ def run_setup_autostart_mode(
     if unknown_args:
         unknown_display = " ".join(unknown_args)
         print(
-            f"Error: unknown argument(s) for setup-autostart: {unknown_display}. "
-            "Use --dry-run to preview without applying changes.",
+            i18n.t("setup.error.unknown_args", args=unknown_display),
             file=sys.stderr,
         )
         return 2
 
     if hasattr(os, "geteuid") and os.geteuid() == 0:
-        print("Error: Run this command as a regular user, not as root.", file=sys.stderr)
+        print(i18n.t("setup.error.root_forbidden"), file=sys.stderr)
         return 1
 
     dry_run = bool(dry_run or ("--dry-run" in args_list))
@@ -9014,7 +9467,7 @@ def run_setup_autostart_mode(
     home = Path(home_dir) if home_dir is not None else Path.home()
     resolved_script = Path(source_script).resolve() if source_script is not None else Path(__file__).resolve()
     if not resolved_script.is_file():
-        print(f"Error: Python script not found: {resolved_script}", file=sys.stderr)
+        print(i18n.t("setup.error.script_not_found", path=resolved_script), file=sys.stderr)
         return 1
 
     env_file = home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
@@ -9029,8 +9482,7 @@ def run_setup_autostart_mode(
             pass
         if not existing_values.get("ZOTERO_LIBRARY_ID"):
             print(
-                f"Error: ZOTERO_LIBRARY_ID is not set in {env_file}. "
-                "Specify your Zotero library ID explicitly.",
+                i18n.t("setup.error.lib_id_missing_env", env_file=env_file),
                 file=sys.stderr,
             )
             return 1
@@ -9056,47 +9508,46 @@ def run_setup_autostart_mode(
                 if not val
             ]
             print(
-                f"Error: Non-interactive terminal and required settings are missing ({', '.join(missing_fields)}). "
-                f"Define them in {env_file} or .env before running setup-autostart.",
+                i18n.t("setup.error.non_interactive", fields=", ".join(missing_fields), env_file=env_file),
                 file=sys.stderr,
             )
             return 1
         if needs_prompt:
             try:
                 if not lib_id:
-                    lib_id = _sanitize_env_value(input("ZOTERO_LIBRARY_ID (numeric): "))
+                    lib_id = _sanitize_env_value(input(i18n.t("setup.prompt.lib_id")))
                 if not lib_id:
-                    print("Error: ZOTERO_LIBRARY_ID is required.", file=sys.stderr)
+                    print(i18n.t("setup.error.lib_id_required"), file=sys.stderr)
                     return 1
                 if not api_key:
-                    api_key = _sanitize_env_value(_prompt_secret("ZOTERO_API_KEY: "))
+                    api_key = _sanitize_env_value(_prompt_secret(i18n.t("setup.prompt.api_key")))
                 if not api_key:
-                    print("Error: ZOTERO_API_KEY is required.", file=sys.stderr)
+                    print(i18n.t("setup.error.api_key_required"), file=sys.stderr)
                     return 1
                 if not target_folder:
                     target_folder = _sanitize_env_value(
-                        input("Sync target folder (local, WebDAV, or cloud mount path): ")
+                        input(i18n.t("setup.prompt.target_folder"))
                     )
                 if not target_folder:
-                    print("Error: ZOTERO_SYNC_TARGET_FOLDER is required.", file=sys.stderr)
+                    print(i18n.t("setup.error.target_required"), file=sys.stderr)
                     return 1
                 if not mount_unit:
                     entered_mount = _sanitize_env_value(
-                        input("Optional systemd mount unit (e.g. my-drive.service) [none]: ")
+                        input(i18n.t("setup.prompt.mount_unit"))
                     )
                     mount_unit = "" if entered_mount.lower() in ("none", "-") else entered_mount
             except (EOFError, KeyboardInterrupt):
-                print("Error: Input interrupted while configuring settings.", file=sys.stderr)
+                print(i18n.t("setup.error.input_interrupted"), file=sys.stderr)
                 return 1
 
         if not lib_id:
-            print("Error: ZOTERO_LIBRARY_ID is required.", file=sys.stderr)
+            print(i18n.t("setup.error.lib_id_required"), file=sys.stderr)
             return 1
         if not api_key:
-            print("Error: ZOTERO_API_KEY is required.", file=sys.stderr)
+            print(i18n.t("setup.error.api_key_required"), file=sys.stderr)
             return 1
         if not target_folder:
-            print("Error: ZOTERO_SYNC_TARGET_FOLDER is required.", file=sys.stderr)
+            print(i18n.t("setup.error.target_required"), file=sys.stderr)
             return 1
 
         if not dry_run:
@@ -9113,11 +9564,11 @@ def run_setup_autostart_mode(
                     preserve_existing=True,
                 )
             except ValueError as exc:
-                print(f"Error: {exc}", file=sys.stderr)
+                print(i18n.t("setup.error.generic", error=exc), file=sys.stderr)
                 return 1
 
     if dry_run:
-        print("Dry run (--dry-run): no files or systemd services were modified.")
+        print(i18n.t("setup.dry_run_notice"))
         return 0
 
     stage_desktop_recognizer_assets(home_dir=home)
@@ -9146,24 +9597,24 @@ def run_setup_autostart_mode(
         try:
             res = subprocess.run(cmd, check=False)
         except FileNotFoundError:
-            print("Skipping systemd installation: 'systemctl' command not found.")
+            print(i18n.t("setup.skip_systemd_missing_systemctl"))
             _print_manual_scheduling_guidance(resolved_script)
             return 0
         if res.returncode != 0:
             stderr = (getattr(res, "stderr", "") or "").strip()
             if idx == 0 and _is_systemd_unavailable_stderr(stderr):
-                print("Skipping systemd installation: systemd --user session is unavailable.")
+                print(i18n.t("setup.skip_systemd_unavailable"))
                 _print_manual_scheduling_guidance(resolved_script)
                 return 0
-            print(f"Error running {' '.join(cmd)} (exit code {res.returncode}).", file=sys.stderr)
+            print(i18n.t("setup.error.systemctl_failed", cmd=" ".join(cmd), code=res.returncode), file=sys.stderr)
             return res.returncode
 
     print()
-    print("Setup complete.")
-    print(f"  Python script (no-copy): {resolved_script}")
-    print(f"  Launcher: {generated['launcher']}")
-    print(f"  Configuration file: {env_file}")
-    print("  Enabled services: zotero-sync.service, zotero-sync.timer, and zotero-sync-watch.service")
+    print(i18n.t("setup.completed"))
+    print(i18n.t("setup.python_script", path=resolved_script))
+    print(i18n.t("setup.launcher", path=generated["launcher"]))
+    print(i18n.t("setup.config_file", path=env_file))
+    print(i18n.t("setup.services_enabled"))
     return 0
 
 
@@ -10477,10 +10928,15 @@ def resolve_zotero_profile_dir() -> Path | None:
 
 
 def build_desktop_recognizer_xpi() -> bytes:
-    """Empacota o plugin local que expõe o reconhecimento do Zotero Desktop."""
+    """Package the local Zotero Desktop recognizer plugin deterministically."""
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for relative in ("manifest.json", "bootstrap.js"):
+        for relative in (
+            "manifest.json",
+            "bootstrap.js",
+            "locales/en.json",
+            "locales/pt-BR.json",
+        ):
             source = ZOTERO_DESKTOP_RECOGNIZER_PLUGIN_DIR / relative
             zinfo = zipfile.ZipInfo(relative, (2026, 1, 1, 0, 0, 0))
             archive.writestr(zinfo, source.read_text(encoding="utf-8"))
@@ -13378,25 +13834,30 @@ def materialize_zotero_attachments_to_drive(
                     resolved_target_root = None
         return resolved_target_root
 
-    # Fase 1: varredura em ordem original para coletar downloads ausentes (deduplicados por chave e caminho)
-    phase1_seen_keys: set[str] = set()
-    planned_rel_norms: set[str] = set()
-    planned_rel_aggressives: set[str] = set()
-    planned_downloads: list[tuple[str, dict, str]] = []
-    phase1_drive_paths: dict[str, str] = {}
+    resolved_drive_paths: dict[str, str] = {}
 
-    for item in attachments:
+    def resolve_attachment_target(
+        item: dict,
+        seen_keys: set[str],
+        *,
+        log_rejections: bool,
+    ) -> tuple[dict, str, str, str | None, str, str, str, str] | None:
         data = item.get('data', {})
         key = item.get('key')
-        if not key or key in phase1_seen_keys:
-            continue
-        phase1_seen_keys.add(key)
+        if not key or key in seen_keys:
+            return None
+        seen_keys.add(key)
         if not is_safe_zotero_key(key):
-            continue
+            if log_rejections:
+                logging.warning(
+                    "[PATH] Chave Zotero inválida rejeitada em materialize_zotero_attachments_to_drive: key=%r",
+                    key,
+                )
+            return None
 
         filename = get_filename_from_item(item)
         if not filename or not filename.lower().endswith('.pdf'):
-            continue
+            return None
         filename = os.path.basename(filename)
         metadata_filename = get_canonical_parent_pdf_filename(data.get('parentItem'))
         if metadata_filename:
@@ -13414,16 +13875,57 @@ def materialize_zotero_attachments_to_drive(
         if (rel_norm and rel_norm in drive_path_index) or (
             rel_aggressive and rel_aggressive in drive_path_aggressive_index
         ):
-            continue
+            return None
 
-        desired_drive_path = phase1_drive_paths.get(key) or resolve_confined_path(
+        desired_drive_path = resolved_drive_paths.get(key) or resolve_confined_path(
             TARGET_FOLDER,
             desired_relpath,
             resolved_base_root=get_resolved_target_root(),
         )
         if not desired_drive_path:
+            if log_rejections:
+                logging.warning(
+                    "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=%s relpath=%r",
+                    key,
+                    desired_relpath,
+                )
+            return None
+        resolved_drive_paths[key] = desired_drive_path
+        return (
+            data,
+            key,
+            filename,
+            metadata_filename,
+            desired_relpath,
+            rel_norm,
+            rel_aggressive,
+            desired_drive_path,
+        )
+
+    # Fase 1: varredura em ordem original para coletar downloads ausentes (deduplicados por chave e caminho)
+    phase1_seen_keys: set[str] = set()
+    planned_rel_norms: set[str] = set()
+    planned_rel_aggressives: set[str] = set()
+    planned_downloads: list[tuple[str, dict, str]] = []
+
+    for item in attachments:
+        resolved_target = resolve_attachment_target(
+            item,
+            phase1_seen_keys,
+            log_rejections=False,
+        )
+        if resolved_target is None:
             continue
-        phase1_drive_paths[key] = desired_drive_path
+        (
+            _data,
+            key,
+            filename,
+            _metadata_filename,
+            _desired_relpath,
+            rel_norm,
+            rel_aggressive,
+            _desired_drive_path,
+        ) = resolved_target
 
         if (rel_norm and rel_norm in planned_rel_norms) or (
             rel_aggressive and rel_aggressive in planned_rel_aggressives
@@ -13508,50 +14010,23 @@ def materialize_zotero_attachments_to_drive(
     sequential_downloads_done = 0
 
     for item in attachments:
-        data = item.get('data', {})
-        key = item.get('key')
-        if not key or key in seen_keys:
-            continue
-        seen_keys.add(key)
-        if not is_safe_zotero_key(key):
-            logging.warning(
-                "[PATH] Chave Zotero inválida rejeitada em materialize_zotero_attachments_to_drive: key=%r",
-                key,
-            )
-            continue
-
-        filename = get_filename_from_item(item)
-        if not filename or not filename.lower().endswith('.pdf'):
-            continue
-        filename = os.path.basename(filename)
-        metadata_filename = get_canonical_parent_pdf_filename(data.get('parentItem'))
-        if metadata_filename:
-            filename = metadata_filename
-
-        location = attachment_target_location(
+        resolved_target = resolve_attachment_target(
             item,
+            seen_keys,
+            log_rejections=True,
+        )
+        if resolved_target is None:
+            continue
+        (
+            data,
+            key,
             filename,
-            parent_items_by_key,
-            collection_by_key,
-        )
-        desired_relpath = location["relative_path"]
-        rel_norm = normalize_relative_path_key(desired_relpath)
-        rel_aggressive = normalize_relative_path_aggressive_key(desired_relpath)
-        if (rel_norm and rel_norm in drive_path_index) or (rel_aggressive and rel_aggressive in drive_path_aggressive_index):
-            continue
-
-        desired_drive_path = phase1_drive_paths.get(key) or resolve_confined_path(
-            TARGET_FOLDER,
+            metadata_filename,
             desired_relpath,
-            resolved_base_root=get_resolved_target_root(),
-        )
-        if not desired_drive_path:
-            logging.warning(
-                "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=%s relpath=%r",
-                key,
-                desired_relpath,
-            )
-            continue
+            rel_norm,
+            rel_aggressive,
+            desired_drive_path,
+        ) = resolved_target
 
         norm = normalize_filename(filename)
         norm_aggressive = normalize_aggressive(filename)
@@ -14039,11 +14514,11 @@ def path_has_parent_traversal(raw_path: str) -> bool:
 
 
 def obsidian_log(msg: str) -> None:
-    print(f"[obsidian] {msg}")
+    print(i18n.t("obsidian.log_prefix", msg=msg))
 
 
 def obsidian_fail(msg: str, code: int = 1) -> None:
-    print(f"[obsidian][erro] {msg}", file=sys.stderr)
+    print(i18n.t("obsidian.error_prefix", msg=msg), file=sys.stderr)
     raise SystemExit(code)
 
 
@@ -15712,41 +16187,249 @@ def reconcile_drive_deleted_pdfs(
         return attachments, False
 
     candidate_att_keys = {c["attachment_key"] for c in candidates}
+    candidate_att_by_key = {c["attachment_key"]: c["attachment_item"] for c in candidates}
     trashed_att_keys: set[str] = set()
     trashed_parent_keys: set[str] = set()
 
+    unique_parent_keys = {
+        c["parent_key"]
+        for c in candidates
+        if c.get("parent_key") and c["parent_key"] in parent_items_by_key
+    }
+    cached_children_by_parent: dict[str, list[dict]] | None = None
+    if unique_parent_keys and stats.get("library_fetch_mode") in {"full", "incremental", "unchanged"}:
+        try:
+            cache = get_library_cache(zot)
+            if cache.last_mode in {"full", "incremental", "unchanged"}:
+                cached_children_by_parent = cache.children_for_parents(unique_parent_keys)
+        except Exception as exc:
+            logging.warning(
+                "[DRIVE-DEL] Falha ao ler filhos do snapshot (%s); usando zot.children().",
+                exc,
+            )
+
+    children_by_parent: dict[str, list[dict]] = {}
+    parent_lookup_errors: dict[str, Exception] = {}
+    for parent_key in unique_parent_keys:
+        if cached_children_by_parent is not None and parent_key in cached_children_by_parent:
+            children_by_parent[parent_key] = cached_children_by_parent[parent_key]
+        else:
+            try:
+                children_by_parent[parent_key] = zot.children(parent_key)
+            except Exception as exc:
+                parent_lookup_errors[parent_key] = exc
+
+    empty_parent_plans: dict[str, dict] = {}
+    attachment_only_entries: list[dict] = []
+    seen_candidate_keys: set[str] = set()
+
     for entry in candidates:
         att_key = entry["attachment_key"]
-        if att_key in trashed_att_keys:
+        if att_key in seen_candidate_keys:
             continue
+        seen_candidate_keys.add(att_key)
         parent_key = entry["parent_key"]
-        att_item = entry["attachment_item"]
-        att_version = att_item.get("version") or (att_item.get("data") or {}).get("version")
 
-        try:
-            if parent_key and parent_key in parent_items_by_key and parent_key not in trashed_parent_keys:
-                children = zot.children(parent_key)
-                surviving_children = [
-                    child for child in children
-                    if not (child.get("data") or {}).get("deleted")
-                    and (child.get("key") or (child.get("data") or {}).get("key")) not in candidate_att_keys
-                    and (child.get("key") or (child.get("data") or {}).get("key")) not in trashed_att_keys
-                ]
-                if not surviving_children:
-                    parent_item = parent_items_by_key[parent_key]
-                    parent_title = str((parent_item.get("data") or parent_item).get("title") or "")
-                    trashed_children = move_item_to_zotero_trash(
-                        zot,
-                        parent_key,
-                        action="drive_delete_trash",
-                        reason="deleted_on_drive",
-                        title=parent_title,
-                        children=children,
-                        item=parent_item,
-                    )
+        if parent_key and parent_key in parent_items_by_key:
+            if parent_key in parent_lookup_errors:
+                stats["errors"] = stats.get("errors", 0) + 1
+                logging.warning(
+                    "[DRIVE-DEL] Falha ao mover '%s' (%s) para a lixeira: %s",
+                    entry["filename"],
+                    att_key,
+                    parent_lookup_errors[parent_key],
+                )
+                continue
+
+            if parent_key in empty_parent_plans:
+                empty_parent_plans[parent_key]["att_keys"].append(att_key)
+                continue
+
+            children = children_by_parent.get(parent_key, [])
+            surviving_children = [
+                child for child in children
+                if not (child.get("data") or {}).get("deleted")
+                and (child.get("key") or (child.get("data") or {}).get("key")) not in candidate_att_keys
+            ]
+            if not surviving_children:
+                parent_item = parent_items_by_key[parent_key]
+                parent_title = str((parent_item.get("data") or parent_item).get("title") or "")
+                non_deleted_children: list[dict] = []
+                seen_child_keys: set[str] = set()
+                for child in children:
+                    child_data = child.get("data") or {}
+                    if child_data.get("deleted"):
+                        continue
+                    child_key = child.get("key") or child_data.get("key")
+                    if not child_key or child_key in seen_child_keys:
+                        continue
+                    seen_child_keys.add(child_key)
+                    child_item = child
+                    if not (child.get("version") or child_data.get("version")):
+                        fallback_item = candidate_att_by_key.get(child_key)
+                        if fallback_item is not None:
+                            child_item = fallback_item
+                    non_deleted_children.append({"key": child_key, "item": child_item})
+                empty_parent_plans[parent_key] = {
+                    "parent_key": parent_key,
+                    "parent_item": parent_item,
+                    "parent_title": parent_title,
+                    "first_entry": entry,
+                    "att_keys": [att_key],
+                    "children": children,
+                    "children_to_trash": non_deleted_children,
+                }
+                continue
+
+        attachment_only_entries.append(entry)
+
+    if not _supports_batch_trash_post(zot):
+        for plan in empty_parent_plans.values():
+            parent_key = plan["parent_key"]
+            entry = plan["first_entry"]
+            att_key = entry["attachment_key"]
+            try:
+                trashed_children = move_item_to_zotero_trash(
+                    zot,
+                    parent_key,
+                    action="drive_delete_trash",
+                    reason="deleted_on_drive",
+                    title=plan["parent_title"],
+                    children=plan["children"],
+                    item=plan["parent_item"],
+                )
+                trashed_parent_keys.add(parent_key)
+                trashed_att_keys.update(plan["att_keys"])
+                trashed_att_keys.update(trashed_children)
+                parent_items_by_key.pop(parent_key, None)
+                stats["drive_deleted_trashed_zotero"] += 1
+                logging.info(
+                    "[DRIVE-DEL] '%s' excluído no drive -> pai %s e anexo(s) movidos para a lixeira do Zotero.",
+                    entry["filename"],
+                    parent_key,
+                )
+            except Exception as exc:
+                stats["errors"] = stats.get("errors", 0) + 1
+                logging.warning("[DRIVE-DEL] Falha ao mover '%s' (%s) para a lixeira: %s", entry["filename"], att_key, exc)
+
+        for entry in attachment_only_entries:
+            att_key = entry["attachment_key"]
+            if att_key in trashed_att_keys:
+                continue
+            parent_key = entry["parent_key"]
+            att_item = entry["attachment_item"]
+            att_version = att_item.get("version") or (att_item.get("data") or {}).get("version")
+            try:
+                patch_item_deleted_flag(zot, att_key, att_version)
+                record_duplicate_action(
+                    {
+                        "action": "drive_delete_trash_attachment",
+                        "reason": "deleted_on_drive",
+                        "item_key": att_key,
+                        "parent_key": parent_key or None,
+                        "title": entry["filename"][:200],
+                    }
+                )
+                trashed_att_keys.add(att_key)
+                stats["drive_deleted_trashed_zotero"] += 1
+                logging.info(
+                    "[DRIVE-DEL] '%s' (%s) excluído no drive -> anexo movido para a lixeira do Zotero.",
+                    entry["filename"],
+                    att_key,
+                )
+            except Exception as exc:
+                stats["errors"] = stats.get("errors", 0) + 1
+                logging.warning("[DRIVE-DEL] Falha ao mover '%s' (%s) para a lixeira: %s", entry["filename"], att_key, exc)
+    else:
+        # Phase 1: batch-trash all child attachments of empty parents and all standalone/attachment-only items.
+        phase1_entries: list[dict] = []
+        phase1_seen: set[str] = set()
+        for plan in empty_parent_plans.values():
+            for child_entry in plan["children_to_trash"]:
+                ckey = child_entry["key"]
+                if ckey not in phase1_seen:
+                    phase1_seen.add(ckey)
+                    phase1_entries.append(child_entry)
+        for entry in attachment_only_entries:
+            att_key = entry["attachment_key"]
+            if att_key not in phase1_seen:
+                phase1_seen.add(att_key)
+                phase1_entries.append({"key": att_key, "item": entry["attachment_item"]})
+
+        phase1_result = trash_zotero_items_batch(zot, phase1_entries)
+        phase1_confirmed: set[str] = phase1_result["confirmed"]
+        phase1_failed: dict[str, object] = phase1_result["failed"]
+
+        for entry in attachment_only_entries:
+            att_key = entry["attachment_key"]
+            parent_key = entry["parent_key"]
+            if att_key in phase1_confirmed:
+                record_duplicate_action(
+                    {
+                        "action": "drive_delete_trash_attachment",
+                        "reason": "deleted_on_drive",
+                        "item_key": att_key,
+                        "parent_key": parent_key or None,
+                        "title": entry["filename"][:200],
+                    }
+                )
+                trashed_att_keys.add(att_key)
+                stats["drive_deleted_trashed_zotero"] += 1
+                logging.info(
+                    "[DRIVE-DEL] '%s' (%s) excluído no drive -> anexo movido para a lixeira do Zotero.",
+                    entry["filename"],
+                    att_key,
+                )
+            else:
+                err = phase1_failed.get(att_key, "falha ao mover anexo para a lixeira")
+                stats["errors"] = stats.get("errors", 0) + 1
+                logging.warning("[DRIVE-DEL] Falha ao mover '%s' (%s) para a lixeira: %s", entry["filename"], att_key, err)
+
+        # Phase 2: batch-trash only empty parents whose children were all confirmed trashed in Phase 1.
+        phase2_plans: list[dict] = []
+        phase2_entries: list[dict] = []
+        for plan in empty_parent_plans.values():
+            parent_key = plan["parent_key"]
+            child_keys = [c["key"] for c in plan["children_to_trash"]]
+            confirmed_child_keys = [ck for ck in child_keys if ck in phase1_confirmed]
+            trashed_att_keys.update(confirmed_child_keys)
+            failed_child_keys = [ck for ck in child_keys if ck not in phase1_confirmed]
+            if failed_child_keys:
+                entry = plan["first_entry"]
+                first_failed = failed_child_keys[0]
+                err = phase1_failed.get(first_failed, "falha ao mover anexo filho para a lixeira")
+                stats["errors"] = stats.get("errors", 0) + 1
+                logging.warning(
+                    "[DRIVE-DEL] Falha ao mover '%s' (%s) para a lixeira: %s",
+                    entry["filename"],
+                    first_failed,
+                    err,
+                )
+                continue
+            plan["confirmed_child_keys"] = confirmed_child_keys
+            phase2_plans.append(plan)
+            phase2_entries.append({"key": parent_key, "item": plan["parent_item"]})
+
+        if phase2_entries:
+            phase2_result = trash_zotero_items_batch(zot, phase2_entries)
+            phase2_confirmed: set[str] = phase2_result["confirmed"]
+            phase2_failed: dict[str, object] = phase2_result["failed"]
+
+            for plan in phase2_plans:
+                parent_key = plan["parent_key"]
+                entry = plan["first_entry"]
+                record_base = {
+                    "reason": "deleted_on_drive",
+                    "item_key": parent_key,
+                    "kept_key": None,
+                    "title": plan["parent_title"][:200],
+                    "children_trashed": list(plan["confirmed_child_keys"]),
+                }
+                if parent_key in phase2_confirmed:
+                    record_duplicate_action({**record_base, "action": "drive_delete_trash"})
                     trashed_parent_keys.add(parent_key)
-                    trashed_att_keys.add(att_key)
-                    trashed_att_keys.update(trashed_children)
+                    trashed_att_keys.update(plan["att_keys"])
+                    trashed_att_keys.update(plan["confirmed_child_keys"])
                     parent_items_by_key.pop(parent_key, None)
                     stats["drive_deleted_trashed_zotero"] += 1
                     logging.info(
@@ -15754,28 +16437,16 @@ def reconcile_drive_deleted_pdfs(
                         entry["filename"],
                         parent_key,
                     )
-                    continue
-
-            patch_item_deleted_flag(zot, att_key, att_version)
-            record_duplicate_action(
-                {
-                    "action": "drive_delete_trash_attachment",
-                    "reason": "deleted_on_drive",
-                    "item_key": att_key,
-                    "parent_key": parent_key or None,
-                    "title": entry["filename"][:200],
-                }
-            )
-            trashed_att_keys.add(att_key)
-            stats["drive_deleted_trashed_zotero"] += 1
-            logging.info(
-                "[DRIVE-DEL] '%s' (%s) excluído no drive -> anexo movido para a lixeira do Zotero.",
-                entry["filename"],
-                att_key,
-            )
-        except Exception as exc:
-            stats["errors"] = stats.get("errors", 0) + 1
-            logging.warning("[DRIVE-DEL] Falha ao mover '%s' (%s) para a lixeira: %s", entry["filename"], att_key, exc)
+                else:
+                    record_duplicate_action({**record_base, "action": "drive_delete_trash_partial"})
+                    err = phase2_failed.get(parent_key, "falha ao mover item pai para a lixeira")
+                    stats["errors"] = stats.get("errors", 0) + 1
+                    logging.warning(
+                        "[DRIVE-DEL] Falha ao mover '%s' (%s) para a lixeira: %s",
+                        entry["filename"],
+                        entry["attachment_key"],
+                        err,
+                    )
 
     if not trashed_att_keys:
         return attachments, False
@@ -16440,117 +17111,6 @@ def run_obsidian_setup_mode(args: argparse.Namespace) -> None:
         )
 
 
-RCLONE_SERVICE_TEMPLATE_FILE = SCRIPT_DIR / "templates" / "rclone-google-drive.service.example"
-RCLONE_DEFAULT_REMOTE = "Google Drive:"
-RCLONE_DEFAULT_MOUNT_DIR = "%h/Google Drive"
-
-
-def render_rclone_service_unit(
-    remote_name: str = RCLONE_DEFAULT_REMOTE,
-    mount_dir: str = RCLONE_DEFAULT_MOUNT_DIR,
-    template_path: Path | None = None,
-) -> str:
-    """Render rclone-google-drive.service from the checked-in template."""
-    source_path = Path(template_path) if template_path is not None else RCLONE_SERVICE_TEMPLATE_FILE
-    if not source_path.is_file():
-        raise FileNotFoundError(f"rclone systemd template not found: {source_path}")
-
-    clean_remote = _sanitize_env_value(remote_name) or RCLONE_DEFAULT_REMOTE
-    if ":" not in clean_remote:
-        clean_remote = f"{clean_remote}:"
-    clean_mount = _sanitize_env_value(mount_dir) or RCLONE_DEFAULT_MOUNT_DIR
-    if '"' in clean_remote or '"' in clean_mount:
-        raise ValueError("Remote name and mount path must not contain double quotes.")
-
-    template_text = source_path.read_text(encoding="utf-8")
-    rendered = template_text.replace(f'"{RCLONE_DEFAULT_REMOTE}"', f'"{clean_remote}"')
-    rendered = rendered.replace(f'"{RCLONE_DEFAULT_MOUNT_DIR}"', f'"{clean_mount}"')
-    return rendered
-
-
-def _print_rclone_manual_instructions(template_path: Path) -> None:
-    """Print exact manual steps for configuring rclone-google-drive.service."""
-    print()
-    print("  Para configurar:")
-    print("    1. rclone config  (criar remote 'Google Drive:')")
-    print(
-        f"    2. mkdir -p ~/.config/systemd/user && cp {template_path} "
-        "~/.config/systemd/user/rclone-google-drive.service"
-    )
-    print("    3. systemctl --user daemon-reload && systemctl --user enable --now rclone-google-drive.service")
-
-
-def _offer_rclone_service_install(
-    home_dir: Path,
-    template_path: Path | None = None,
-) -> bool:
-    """Offer to install ~/.config/systemd/user/rclone-google-drive.service from the template.
-
-    Never overwrites an existing unit file without explicit user confirmation,
-    and never blocks when stdin is non-interactive.
-    """
-    source_template = Path(template_path) if template_path is not None else RCLONE_SERVICE_TEMPLATE_FILE
-    service_file = home_dir / ".config" / "systemd" / "user" / "rclone-google-drive.service"
-
-    if service_file.is_file():
-        print(f"  ℹ Unidade já existe: {service_file} (mantida sem sobrescrever)")
-        print("    Para ativar: systemctl --user enable --now rclone-google-drive.service")
-        return False
-
-    if not _is_interactive_stdin():
-        _print_rclone_manual_instructions(source_template)
-        return False
-
-    try:
-        wants_install = _prompt_yes_no(
-            "  Instalar ~/.config/systemd/user/rclone-google-drive.service a partir do template? [s/N]: ",
-            default=False,
-        )
-    except (EOFError, KeyboardInterrupt):
-        print()
-        return False
-
-    if not wants_install:
-        _print_rclone_manual_instructions(source_template)
-        return False
-
-    try:
-        remote_input = (
-            _sanitize_env_value(input(f"    Remote rclone [{RCLONE_DEFAULT_REMOTE}]: "))
-            or RCLONE_DEFAULT_REMOTE
-        )
-        mount_input = (
-            _sanitize_env_value(input(f"    Pasta de mount [{RCLONE_DEFAULT_MOUNT_DIR}]: "))
-            or RCLONE_DEFAULT_MOUNT_DIR
-        )
-    except (EOFError, KeyboardInterrupt):
-        print()
-        return False
-
-    try:
-        rendered = render_rclone_service_unit(
-            remote_name=remote_input,
-            mount_dir=mount_input,
-            template_path=source_template,
-        )
-        service_file.parent.mkdir(parents=True, exist_ok=True)
-        service_file.write_text(rendered, encoding="utf-8")
-    except (OSError, ValueError) as exc:
-        print(f"  ✗ Falha ao criar {service_file}: {exc}")
-        return False
-
-    print(f"  ✔ Unidade criada a partir do template: {service_file}")
-    subprocess.run(
-        ["systemctl", "--user", "daemon-reload"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    print("    1. Configure o remote se ainda não existir: rclone config")
-    print("    2. Ative o mount: systemctl --user enable --now rclone-google-drive.service")
-    return True
-
-
 def _report_bootstrap_plugin_status(script_path: Path, timeout_seconds: int = 2) -> bool:
     """Check Zotero Desktop recognizer plugin health via plugin-ping and print guidance."""
     xpi_path = script_path.parent / "zotero-sync-recognizer.xpi"
@@ -16579,11 +17139,11 @@ def _report_bootstrap_plugin_status(script_path: Path, timeout_seconds: int = 2)
 def _check_bootstrap_target_folder(drive_path: Path | None) -> tuple[bool, str]:
     """Check whether the configured sync target folder exists and is readable."""
     if drive_path is None or not str(drive_path).strip():
-        return False, "Sync target folder (ZOTERO_SYNC_TARGET_FOLDER) is not configured"
+        return False, i18n.t("bootstrap.drive.folder_not_configured")
     if not drive_path.is_dir():
-        return False, f"Target folder not found: {drive_path}"
+        return False, i18n.t("bootstrap.drive.folder_not_found", path=drive_path)
     if not os.access(drive_path, os.R_OK):
-        return False, f"Target folder is not readable: {drive_path}"
+        return False, i18n.t("bootstrap.drive.folder_no_read", path=drive_path)
     return True, ""
 
 
@@ -16604,49 +17164,64 @@ def run_bootstrap(*, reconfigure: bool = False) -> int:
     )
 
     print("=" * 60)
-    print("  BOOTSTRAP — Zotero Sync WebDAV")
+    print(i18n.t("bootstrap.banner"))
     print("=" * 60)
     print()
 
     # --- Step 1: System dependencies ---
-    print("1/6  System dependencies")
+    print(i18n.t("bootstrap.section.system"))
     print("-" * 40)
     sys_deps = {
-        "python3": "Python runtime",
-        "pdftotext": "PDF content preview (poppler-utils)",
-        "zotero": "Zotero Desktop (headless import)",
+        "python3": i18n.t("bootstrap.system.desc.python3"),
+        "pdftotext": i18n.t("bootstrap.system.desc.pdftotext"),
+        "zotero": i18n.t("bootstrap.system.desc.zotero"),
     }
     optional_sys_deps = {
-        "rclone": "Optional cloud/WebDAV mount helper",
+        "rclone": i18n.t("bootstrap.system.desc.rclone"),
     }
+    configured_zotero_binary = _sanitize_env_value(env_values.get("ZOTERO_DESKTOP_BINARY", ""))
     missing_sys = []
     for cmd, desc in sys_deps.items():
+        if cmd == "zotero":
+            found, zotero_err = _resolve_bootstrap_zotero_binary(
+                configured_zotero_binary,
+                shutil.which("zotero"),
+                home_dir=home_dir,
+                which_fn=shutil.which,
+            )
+            if found:
+                print(f"  ✔ {cmd}: {found}")
+            else:
+                reason = zotero_err or "NOT FOUND"
+                print(f"  ✗ {cmd}: {reason} — {desc}")
+                missing_sys.append(cmd)
+            continue
         found = shutil.which(cmd)
         if found:
             print(f"  ✔ {cmd}: {found}")
         else:
-            print(f"  ✗ {cmd}: NOT FOUND — {desc}")
+            print(i18n.t("bootstrap.system.not_found", cmd=cmd, desc=desc))
             missing_sys.append(cmd)
     for cmd, desc in optional_sys_deps.items():
         found = shutil.which(cmd)
         if found:
-            print(f"  ✔ {cmd}: {found} (optional)")
+            print(i18n.t("bootstrap.system.optional_found", cmd=cmd, path=found))
         else:
-            print(f"  ℹ {cmd}: not installed ({desc})")
+            print(i18n.t("bootstrap.system.optional_not_found", cmd=cmd, desc=desc))
     if missing_sys:
         print()
-        print("  Install missing required dependencies:")
+        print(i18n.t("bootstrap.system.install_header"))
         apt_map = {"pdftotext": "poppler-utils"}
         apt_pkgs = [apt_map.get(m, m) for m in missing_sys if m != "zotero"]
         if apt_pkgs:
             print(f"    sudo apt install {' '.join(apt_pkgs)}")
         if "zotero" in missing_sys:
-            print("    Zotero: https://www.zotero.org/download/")
-            print("    Then ensure 'zotero' is on your PATH (or set ZOTERO_DESKTOP_BINARY)")
+            print(i18n.t("bootstrap.system.zotero_url"))
+            print(i18n.t("bootstrap.system.zotero_link_hint"))
     print()
 
     # --- Step 2: Python dependencies ---
-    print("2/6  Python dependencies")
+    print(i18n.t("bootstrap.section.python"))
     print("-" * 40)
     py_deps = ["pyzotero", "python-dotenv", "tqdm"]
     missing_py = []
@@ -16656,7 +17231,7 @@ def run_bootstrap(*, reconfigure: bool = False) -> int:
             importlib.import_module(import_name)
             print(f"  ✔ {pkg}")
         except ImportError:
-            print(f"  ✗ {pkg}: NOT INSTALLED")
+            print(i18n.t("bootstrap.python.not_installed", pkg=pkg))
             missing_py.append(pkg)
     if missing_py:
         print()
@@ -16667,37 +17242,37 @@ def run_bootstrap(*, reconfigure: bool = False) -> int:
 
     def _check_mount_unit(unit_name: str) -> bool:
         if not unit_name:
-            print("  ℹ Optional mount unit: not configured (ZOTERO_MOUNT_UNIT is unset)")
+            print(i18n.t("bootstrap.drive.mount_not_configured"))
             return True
         if not systemd_available:
-            print(f"  ℹ Optional mount unit ({unit_name}): skipped ({systemd_reason})")
+            print(i18n.t("bootstrap.drive.mount_skipped", unit=unit_name, reason=systemd_reason))
             return True
         active = _query_systemd_user_unit("is-active", unit_name) == "active"
         if active:
-            print(f"  ✔ {unit_name}: active")
+            print(i18n.t("bootstrap.drive.mount_active", unit=unit_name))
             return True
-        print(f"  ✗ {unit_name}: not found or inactive")
-        print(f"    Start it with: systemctl --user enable --now {unit_name}")
+        print(i18n.t("bootstrap.drive.mount_inactive", unit=unit_name))
+        print(i18n.t("bootstrap.drive.mount_start_hint", unit=unit_name))
         return False
 
     # --- Step 3: Target folder and optional mount unit ---
-    print("3/6  Sync target folder and optional mount unit")
+    print(i18n.t("bootstrap.section.drive"))
     print("-" * 40)
     mount_ok = _check_mount_unit(configured_mount_unit)
     if drive_path is not None:
         target_folder_ok, target_folder_err = _check_bootstrap_target_folder(drive_path)
         if target_folder_ok:
-            print(f"  ✔ Target folder: {drive_path}")
+            print(i18n.t("bootstrap.drive.folder_ok", path=drive_path))
         else:
             print(f"  ✗ {target_folder_err}")
     else:
         target_folder_ok = False
-        target_folder_err = "Sync target folder (ZOTERO_SYNC_TARGET_FOLDER) is not configured"
-        print("  ℹ Target folder: not configured yet (will be prompted in step 4)")
+        target_folder_err = i18n.t("bootstrap.drive.folder_not_configured")
+        print(i18n.t("bootstrap.drive.folder_not_set_yet"))
     print()
 
     # --- Step 4: .env / credentials ---
-    print("4/6  Zotero configuration (zotero_sync.env)")
+    print(i18n.t("bootstrap.section.credentials"))
     print("-" * 40)
     env_ok = False
     api_ok = False
@@ -16707,18 +17282,18 @@ def run_bootstrap(*, reconfigure: bool = False) -> int:
         if active_env_source == env_file:
             print(f"  ✔ {env_file}")
         elif active_env_source == Path.cwd() / ".env":
-            print("  ✔ local .env (project)")
+            print(i18n.t("bootstrap.creds.env_local"))
         else:
             print(f"  ✔ {active_env_source}")
         env_ok = True
     else:
         if active_env_source is None:
-            print("  ✗ No configuration file found")
+            print(i18n.t("bootstrap.creds.env_not_found"))
             print()
             if _is_interactive_stdin():
-                print("  Creating zotero_sync.env interactively...")
+                print(i18n.t("bootstrap.creds.creating_interactive"))
         else:
-            print(f"  ℹ Reconfiguring {env_file} (press Enter to keep existing values)...")
+            print(i18n.t("bootstrap.creds.reconfiguring", path=env_file))
         saved_ok, validated_ok, new_values = _prompt_and_validate_bootstrap_credentials(
             env_file=env_file,
             default_target_folder=str(drive_path) if drive_path is not None else "",
@@ -16745,18 +17320,18 @@ def run_bootstrap(*, reconfigure: bool = False) -> int:
                     drive_path = updated_drive_path
                     target_folder_ok, target_folder_err = _check_bootstrap_target_folder(drive_path)
                     if target_folder_ok:
-                        print(f"  ✔ Target folder: {drive_path}")
+                        print(i18n.t("bootstrap.drive.folder_ok", path=drive_path))
                     else:
                         print(f"  ✗ {target_folder_err}")
     print()
 
     # --- Step 5: Validate Zotero API connection ---
-    print("5/6  Zotero API connection")
+    print(i18n.t("bootstrap.section.api"))
     print("-" * 40)
     if validated_in_step4 and api_ok:
         _lib = _sanitize_env_value(env_values.get("ZOTERO_LIBRARY_ID", ""))
         _lib_type = _sanitize_env_value(env_values.get("ZOTERO_LIBRARY_TYPE", configured_lib_type)) or "user"
-        print(f"  ✔ Connected to library {_lib} ({_lib_type})")
+        print(i18n.t("bootstrap.status.api_connected", library_id=_lib, library_type=_lib_type))
     elif env_ok and not missing_py:
         _lib = _sanitize_env_value(env_values.get("ZOTERO_LIBRARY_ID", ""))
         _lib_type = _sanitize_env_value(env_values.get("ZOTERO_LIBRARY_TYPE", configured_lib_type)) or "user"
@@ -16764,20 +17339,20 @@ def run_bootstrap(*, reconfigure: bool = False) -> int:
         if _lib and _key:
             ok, err_msg = _validate_zotero_credentials(_lib, _lib_type, _key)
             if ok:
-                print(f"  ✔ Connected to library {_lib} ({_lib_type})")
+                print(i18n.t("bootstrap.status.api_connected", library_id=_lib, library_type=_lib_type))
                 api_ok = True
             else:
-                print(f"  ✗ Connection failed: {err_msg}")
+                print(i18n.t("bootstrap.status.api_failed", error=err_msg))
         else:
-            print("  ✗ ZOTERO_LIBRARY_ID or ZOTERO_API_KEY is empty")
+            print(i18n.t("bootstrap.creds.empty_values"))
 
         if not api_ok:
             broken_path = active_env_source or env_file
-            print(f"    Current configuration file: {broken_path}")
+            print(i18n.t("bootstrap.creds.env_current", path=broken_path))
             if _is_interactive_stdin():
                 try:
                     wants_repair = _prompt_yes_no(
-                        "  Would you like to update credentials now? [y/N]: ",
+                        i18n.t("bootstrap.creds.update_prompt"),
                         default=False,
                     )
                 except (EOFError, KeyboardInterrupt):
@@ -16812,81 +17387,76 @@ def run_bootstrap(*, reconfigure: bool = False) -> int:
                                     drive_path
                                 )
                                 if target_folder_ok:
-                                    print(f"  ✔ Target folder: {drive_path}")
+                                    print(i18n.t("bootstrap.drive.folder_ok", path=drive_path))
                                 else:
                                     print(f"  ✗ {target_folder_err}")
                         print(
-                            f"  ✔ Connected to library {new_values['ZOTERO_LIBRARY_ID']} "
-                            f"({new_values['ZOTERO_LIBRARY_TYPE']})"
+                            i18n.t(
+                                "bootstrap.status.api_connected",
+                                library_id=new_values["ZOTERO_LIBRARY_ID"],
+                                library_type=new_values["ZOTERO_LIBRARY_TYPE"],
+                            )
                         )
             else:
-                print(
-                    f"    Edit {broken_path} with valid credentials and run bootstrap again."
-                )
+                print(i18n.t("bootstrap.creds.edit_and_retry", path=broken_path))
     else:
-        print("  ⏭️  Skipping (missing dependencies or configuration)")
+        print(i18n.t("bootstrap.status.api_skipped"))
     print()
 
     drive_ok = mount_ok and target_folder_ok
 
     # --- Step 6: Install systemd services ---
-    print("6/6  Autostart services (systemd --user)")
+    print(i18n.t("bootstrap.section.systemd"))
     print("-" * 40)
     autostart_ok = False
     if not systemd_available:
-        print(f"  ⏭️  Skipping systemd installation: {systemd_reason}.")
+        print(i18n.t("bootstrap.systemd.skip_unavailable", reason=systemd_reason))
         _print_manual_scheduling_guidance(script_path)
         autostart_ok = True
     else:
         timer_active = _query_systemd_user_unit("is-active", "zotero-sync.timer") == "active"
         if timer_active:
-            print("  ✔ zotero-sync.timer: active")
+            print(i18n.t("bootstrap.systemd.timer_active"))
         else:
-            print("  ✗ zotero-sync.timer: not installed or inactive")
+            print(i18n.t("bootstrap.systemd.timer_inactive"))
         watcher_ok = _query_systemd_user_unit("is-enabled", "zotero-sync-watch.service") == "enabled"
         if watcher_ok:
-            print("  ✔ zotero-sync-watch.service: enabled")
+            print(i18n.t("bootstrap.systemd.watcher_enabled"))
         else:
-            print("  ✗ zotero-sync-watch.service: not installed")
+            print(i18n.t("bootstrap.systemd.watcher_missing"))
 
         if not target_folder_ok:
             print()
-            print(
-                f"  ✗ Sync target folder is unavailable ({drive_path or 'unset'}); "
-                "zotero-sync.service would fail in ExecStartPre."
-            )
-            print("  Make sure the target folder exists and is readable, then run again:")
+            print(i18n.t("bootstrap.systemd.target_unavailable", path=drive_path or "unset"))
+            print(i18n.t("bootstrap.systemd.mount_and_retry"))
             print(f"    python3 {script_path.name} bootstrap")
         elif not timer_active or not watcher_ok or (reconfigure and config_updated):
             print()
             if api_ok and drive_ok and not missing_py:
-                print("  Installing services...")
+                print(i18n.t("bootstrap.systemd.installing"))
                 setup_rc = run_setup_autostart_mode([])
                 if setup_rc != 0:
-                    print(f"  ✗ Service installation returned exit code {setup_rc}")
+                    print(i18n.t("bootstrap.systemd.install_failed", code=setup_rc))
                 timer_active = _query_systemd_user_unit("is-active", "zotero-sync.timer") == "active"
                 watcher_ok = _query_systemd_user_unit("is-enabled", "zotero-sync-watch.service") == "enabled"
                 print(
-                    "  ✔ zotero-sync.timer: active"
+                    i18n.t("bootstrap.systemd.timer_active")
                     if timer_active
-                    else "  ✗ zotero-sync.timer: inactive after installation"
+                    else i18n.t("bootstrap.systemd.timer_inactive_after")
                 )
                 print(
-                    "  ✔ zotero-sync-watch.service: enabled"
+                    i18n.t("bootstrap.systemd.watcher_enabled")
                     if watcher_ok
-                    else "  ✗ zotero-sync-watch.service: disabled after installation"
+                    else i18n.t("bootstrap.systemd.watcher_disabled_after")
                 )
             elif not drive_ok:
-                print(
-                    f"  ⏭️  Skipping autostart activation: configured mount unit "
-                    f"'{configured_mount_unit}' is not active."
-                )
+                print(i18n.t("bootstrap.systemd.skip_mount_inactive", unit=configured_mount_unit))
                 if configured_mount_unit:
-                    print("  Enable the mount unit and run bootstrap again:")
+                    print(i18n.t("bootstrap.systemd.enable_mount_hint"))
                     print(f"    systemctl --user enable --now {configured_mount_unit}")
                 print(f"    python3 {script_path.name} bootstrap")
             else:
-                print("  Resolve the steps above and run:")
+                print(i18n.t("bootstrap.systemd.resolve_previous"))
                 print(f"    python3 {script_path.name} setup-autostart")
         autostart_ok = timer_active and watcher_ok
     print()
@@ -16906,218 +17476,274 @@ def run_bootstrap(*, reconfigure: bool = False) -> int:
         and autostart_ok
     )
     if all_ok:
-        print("  ✅ All configured! Zotero Sync is ready to run.")
+        print(i18n.t("bootstrap.status.all_ok"))
         print()
-        print("  To replicate on another machine:")
-        print("    1. git clone <repo>")
-        print("    2. cd zotero_sync_webdav")
-        print(f"    3. python3 {script_path.name} bootstrap")
+        print(i18n.t("bootstrap.replicate.header"))
+        print(i18n.t("bootstrap.replicate.step1"))
+        print(i18n.t("bootstrap.replicate.step2"))
+        print(i18n.t("bootstrap.replicate.step3", script=script_path.name))
     else:
-        print("  ⚠️  There are pending items above. Resolve them and run bootstrap again.")
+        print(i18n.t("bootstrap.status.pending_items"))
         if not drive_ok:
             if configured_mount_unit and not mount_ok:
                 print(
-                    f"  Start your configured mount unit (systemctl --user enable --now {configured_mount_unit}) "
-                    f"and verify {drive_path or 'ZOTERO_SYNC_TARGET_FOLDER'} before running bootstrap again."
+                    i18n.t(
+                        "bootstrap.status.pending_mount_unit_hint",
+                        unit=configured_mount_unit,
+                        path=drive_path or "ZOTERO_SYNC_TARGET_FOLDER",
+                    )
                 )
             else:
                 print(
-                    f"  Verify that your sync target folder ({drive_path or 'ZOTERO_SYNC_TARGET_FOLDER'}) "
-                    "exists and is readable before running bootstrap again."
+                    i18n.t(
+                        "bootstrap.status.pending_folder_hint",
+                        path=drive_path or "ZOTERO_SYNC_TARGET_FOLDER",
+                    )
                 )
     print("=" * 60)
     return 0 if all_ok else 1
 def add_dry_run_apply_flags(
     subparser: argparse.ArgumentParser,
     *,
-    dry_run_help: str = 'Simula sem aplicar alterações (padrão)',
-    apply_help: str = 'Aplica as alterações de fato',
+    dry_run_help: str | None = None,
+    apply_help: str | None = None,
     include_executar_alias: bool = False,
 ) -> argparse._MutuallyExclusiveGroup:
-    """Registra o contrato padrão --dry-run / --apply (mutuamente exclusivos)."""
+    """Register the standard mutually exclusive --dry-run / --apply contract."""
+    resolved_dry_run_help = dry_run_help if dry_run_help is not None else i18n.t('cli.flag.dry_run_default')
+    resolved_apply_help = apply_help if apply_help is not None else i18n.t('cli.flag.apply_default')
     mode_group = subparser.add_mutually_exclusive_group()
-    mode_group.add_argument('--dry-run', action='store_true', help=dry_run_help)
-    mode_group.add_argument('--apply', action='store_true', help=apply_help)
+    mode_group.add_argument('--dry-run', action='store_true', help=resolved_dry_run_help)
+    mode_group.add_argument('--apply', action='store_true', help=resolved_apply_help)
     if include_executar_alias:
         mode_group.add_argument(
             '--executar',
             action='store_true',
-            help='Alias depreciado para --apply (move os anexos duplicados para a lixeira do Zotero)',
+            help=i18n.t('cli.cmd.remove_duplicates.executar_alias'),
         )
     return mode_group
 
 
 def build_cli_parser() -> argparse.ArgumentParser:
-    """Constrói a CLI unificada do workflow Zotero/WebDAV."""
+    """Build the unified CLI for the Zotero/WebDAV workflow."""
+    lang_parent = argparse.ArgumentParser(add_help=False)
+    lang_parent.add_argument(
+        '--lang',
+        default=argparse.SUPPRESS,
+        type=i18n.validate_lang_arg,
+        help=i18n.t('cli.flag.lang.help'),
+    )
+
     parser = argparse.ArgumentParser(
-        description='Entry point unificado do workflow Zotero/WebDAV',
+        description=i18n.t('cli.description'),
+    )
+    parser.add_argument(
+        '--lang',
+        default=None,
+        type=i18n.validate_lang_arg,
+        help=i18n.t('cli.flag.lang.help'),
     )
     subparsers = parser.add_subparsers(dest='command')
 
-    subparsers.add_parser('sync', help='Executa a sincronização principal')
-    subparsers.add_parser('diagnostico', help='Roda o diagnóstico de duplicatas e ausências')
+    subparsers.add_parser('sync', parents=[lang_parent], help=i18n.t('cli.cmd.sync.help'))
+    subparsers.add_parser(
+        'diagnose',
+        aliases=['diagnostico'],
+        parents=[lang_parent],
+        help=i18n.t('cli.cmd.diagnose.help'),
+    )
     subparsers.add_parser(
         'plugin-ping',
-        help='Verifica a saúde e autenticação do plugin recognizer no Zotero Desktop',
+        parents=[lang_parent],
+        help=i18n.t('cli.cmd.plugin_ping.help'),
     )
 
     remove_parser = subparsers.add_parser(
-        'remove-duplicatas',
-        help='Detecta e remove duplicatas na biblioteca Zotero',
+        'remove-duplicates',
+        aliases=['remove-duplicatas'],
+        parents=[lang_parent],
+        help=i18n.t('cli.cmd.remove_duplicates.help'),
     )
     add_dry_run_apply_flags(
         remove_parser,
-        dry_run_help='Simula sem remover anexos nem pastas (padrão)',
-        apply_help='Move os anexos duplicados para a lixeira do Zotero e remove pastas vazias',
+        dry_run_help=i18n.t('cli.cmd.remove_duplicates.dry_run'),
+        apply_help=i18n.t('cli.cmd.remove_duplicates.apply'),
         include_executar_alias=True,
     )
 
     subparsers.add_parser(
-        'duplicatas-relatorio',
-        help='Relatório somente leitura de PDFs duplicados por conteúdo e itens duplicados',
+        'duplicates-report',
+        aliases=['duplicatas-relatorio'],
+        parents=[lang_parent],
+        help=i18n.t('cli.cmd.duplicates_report.help'),
     )
 
     subparsers.add_parser(
-        'biblioteca-relatorio',
-        help='Relatório de saúde da biblioteca: somente leitura, só pela API, sem títulos',
+        'library-health',
+        aliases=['biblioteca-relatorio'],
+        parents=[lang_parent],
+        help=i18n.t('cli.cmd.library_health.help'),
     )
 
     explain_parser = subparsers.add_parser(
-        'explicar',
-        help='Explica um código de erro (ZSW-AREA-NNN); sem argumento lista o catálogo',
+        'explain',
+        aliases=['explicar'],
+        parents=[lang_parent],
+        help=i18n.t('cli.cmd.explain.help'),
     )
-    explain_parser.add_argument('codigo', nargs='?')
+    explain_parser.add_argument('code', nargs='?')
 
     events_parser = subparsers.add_parser(
-        'eventos',
-        help='Consulta o log estruturado de eventos por código, run e período',
+        'events',
+        aliases=['eventos'],
+        parents=[lang_parent],
+        help=i18n.t('cli.cmd.events.help'),
     )
-    events_parser.add_argument('--codigo', help='Filtra por código, por exemplo ZSW-HASH-001')
-    events_parser.add_argument('--run', help="Filtra por run_id, ou 'ultimo' para o run mais recente")
-    events_parser.add_argument('--dias', type=int, default=1, help='Quantos dias olhar para trás (padrão 1)')
-    events_parser.add_argument('--limite', type=int, default=50, help='Máximo de linhas (padrão 50)')
-
+    events_parser.add_argument('--code', '--codigo', dest='code', help=i18n.t('cli.cmd.events.arg.code'))
+    events_parser.add_argument('--run', help=i18n.t('cli.cmd.events.arg.run'))
+    events_parser.add_argument('--days', '--dias', dest='days', type=int, default=1, help=i18n.t('cli.cmd.events.arg.days'))
+    events_parser.add_argument('--limit', '--limite', dest='limit', type=int, default=50, help=i18n.t('cli.cmd.events.arg.limit'))
 
     obsidian_verify_parser = subparsers.add_parser(
         'obsidian-verify',
-        help='Verifica a configuração atual do Obsidian',
+        parents=[lang_parent],
+        help=i18n.t('cli.cmd.obsidian_verify.help'),
     )
     obsidian_verify_parser.add_argument('--kind', choices=['auto', 'snap', 'deb', 'windows'], default='auto')
-    obsidian_verify_parser.add_argument('--app-dir', help='Diretório do app Obsidian (override manual)')
-    obsidian_verify_parser.add_argument('--strict', action='store_true', help='Falha se a configuração estiver inválida')
+    obsidian_verify_parser.add_argument('--app-dir', help=i18n.t('cli.cmd.obsidian_verify.arg.app_dir'))
+    obsidian_verify_parser.add_argument('--strict', action='store_true', help=i18n.t('cli.cmd.obsidian_verify.arg.strict'))
 
     obsidian_export_parser = subparsers.add_parser(
         'obsidian-export',
-        help='Exporta configuração do Obsidian para um bundle',
+        parents=[lang_parent],
+        help=i18n.t('cli.cmd.obsidian_export.help'),
     )
     obsidian_export_parser.add_argument('--source', choices=['auto', 'snap', 'deb', 'windows'], default='auto')
-    obsidian_export_parser.add_argument('--app-dir', help='Diretório do app Obsidian (override manual)')
-    obsidian_export_parser.add_argument('--out', required=True, help='Diretório de saída do bundle')
-    obsidian_export_parser.add_argument('--force', action='store_true', help='Sobrescreve bundle existente')
+    obsidian_export_parser.add_argument('--app-dir', help=i18n.t('cli.cmd.obsidian_export.arg.app_dir'))
+    obsidian_export_parser.add_argument('--out', required=True, help=i18n.t('cli.cmd.obsidian_export.arg.out'))
+    obsidian_export_parser.add_argument('--force', action='store_true', help=i18n.t('cli.cmd.obsidian_export.arg.force'))
     add_dry_run_apply_flags(
         obsidian_export_parser,
-        dry_run_help='Simula sem escrever arquivos no bundle (padrão)',
-        apply_help='Escreve o bundle exportado no diretório de saída',
+        dry_run_help=i18n.t('cli.cmd.obsidian_export.dry_run'),
+        apply_help=i18n.t('cli.cmd.obsidian_export.apply'),
     )
 
     obsidian_apply_parser = subparsers.add_parser(
         'obsidian-apply',
-        help='Aplica um bundle de configuração do Obsidian',
+        parents=[lang_parent],
+        help=i18n.t('cli.cmd.obsidian_apply.help'),
     )
     obsidian_apply_parser.add_argument('--target', choices=['auto', 'snap', 'deb', 'windows'], default='auto')
-    obsidian_apply_parser.add_argument('--app-dir', help='Diretório do app Obsidian (override manual)')
-    obsidian_apply_parser.add_argument('--bundle', required=True, help='Diretório do bundle exportado')
-    obsidian_apply_parser.add_argument('--map', action='append', help='Mapeia prefixo de path: antigo=novo')
-    obsidian_apply_parser.add_argument('--create-missing-vaults', action='store_true', help='Cria vaults ausentes no destino')
+    obsidian_apply_parser.add_argument('--app-dir', help=i18n.t('cli.cmd.obsidian_apply.arg.app_dir'))
+    obsidian_apply_parser.add_argument('--bundle', required=True, help=i18n.t('cli.cmd.obsidian_apply.arg.bundle'))
+    obsidian_apply_parser.add_argument('--map', action='append', help=i18n.t('cli.cmd.obsidian_apply.arg.map'))
+    obsidian_apply_parser.add_argument(
+        '--create-missing-vaults',
+        action='store_true',
+        help=i18n.t('cli.cmd.obsidian_apply.arg.create_missing_vaults'),
+    )
     add_dry_run_apply_flags(
         obsidian_apply_parser,
-        dry_run_help='Simula sem escrever arquivos de configuração (padrão)',
-        apply_help='Aplica de fato o bundle de configuração do Obsidian',
+        dry_run_help=i18n.t('cli.cmd.obsidian_apply.dry_run'),
+        apply_help=i18n.t('cli.cmd.obsidian_apply.apply'),
     )
 
     obsidian_mirror_parser = subparsers.add_parser(
         'obsidian-mirror',
-        help='Espelha coleções do Zotero como pastas no Obsidian',
+        parents=[lang_parent],
+        help=i18n.t('cli.cmd.obsidian_mirror.help'),
     )
     add_dry_run_apply_flags(
         obsidian_mirror_parser,
-        dry_run_help='Só mostra o que faria, sem criar pastas (padrão)',
-        apply_help='Aplica de fato a criação das pastas',
+        dry_run_help=i18n.t('cli.cmd.obsidian_mirror.dry_run'),
+        apply_help=i18n.t('cli.cmd.obsidian_mirror.apply'),
     )
 
     obsidian_setup_parser = subparsers.add_parser(
         'obsidian-setup',
-        help='Aplica configuração do Obsidian e espelha coleções do Zotero',
+        parents=[lang_parent],
+        help=i18n.t('cli.cmd.obsidian_setup.help'),
     )
     obsidian_setup_parser.add_argument('--target', choices=['auto', 'snap', 'deb', 'windows'], default='auto')
-    obsidian_setup_parser.add_argument('--app-dir', help='Diretório do app Obsidian (override manual)')
-    obsidian_setup_parser.add_argument('--bundle', required=True, help='Diretório do bundle exportado')
-    obsidian_setup_parser.add_argument('--map', action='append', help='Mapeia prefixo de path: antigo=novo')
-    obsidian_setup_parser.add_argument('--create-missing-vaults', action='store_true', help='Cria vaults ausentes no destino')
+    obsidian_setup_parser.add_argument('--app-dir', help=i18n.t('cli.cmd.obsidian_setup.arg.app_dir'))
+    obsidian_setup_parser.add_argument('--bundle', required=True, help=i18n.t('cli.cmd.obsidian_setup.arg.bundle'))
+    obsidian_setup_parser.add_argument('--map', action='append', help=i18n.t('cli.cmd.obsidian_setup.arg.map'))
+    obsidian_setup_parser.add_argument(
+        '--create-missing-vaults',
+        action='store_true',
+        help=i18n.t('cli.cmd.obsidian_setup.arg.create_missing_vaults'),
+    )
     add_dry_run_apply_flags(
         obsidian_setup_parser,
-        dry_run_help='Simula sem escrever (padrão)',
-        apply_help='Aplica de fato configuração e espelho',
+        dry_run_help=i18n.t('cli.cmd.obsidian_setup.dry_run'),
+        apply_help=i18n.t('cli.cmd.obsidian_setup.apply'),
     )
     obsidian_setup_parser.add_argument(
         '--skip-mirror',
         action='store_true',
-        help='Só configura o Obsidian, sem consultar o Zotero nem espelhar coleções',
+        help=i18n.t('cli.cmd.obsidian_setup.arg.skip_mirror'),
     )
 
     setup_parser = subparsers.add_parser(
         'setup-autostart',
-        help='Executa o configurador de autostart integrado',
+        parents=[lang_parent],
+        help=i18n.t('cli.cmd.setup_autostart.help'),
     )
     setup_parser.add_argument(
         '--dry-run',
         action='store_true',
-        help='Simula a configuração sem criar arquivos nem alterar serviços systemd',
+        help=i18n.t('cli.cmd.setup_autostart.dry_run'),
     )
     subparsers.add_parser(
         'build-xpi',
-        help='Reconstrói zotero-sync-recognizer.xpi e zotero-sync-recognizer.xpi.sha256',
+        parents=[lang_parent],
+        help=i18n.t('cli.cmd.build_xpi.help'),
     )
     recovery_parser = subparsers.add_parser(
         'recover-orphans',
-        help='Recupera PDFs órfãos do Zotero que faltam no drive',
+        parents=[lang_parent],
+        help=i18n.t('cli.cmd.recover_orphans.help'),
     )
     add_dry_run_apply_flags(
         recovery_parser,
-        dry_run_help='Simula sem materializar arquivos (padrão)',
-        apply_help='Materializa de fato os PDFs órfãos no drive',
+        dry_run_help=i18n.t('cli.cmd.recover_orphans.dry_run'),
+        apply_help=i18n.t('cli.cmd.recover_orphans.apply'),
     )
 
     repair_titles_parser = subparsers.add_parser(
-        'reparar-titulos',
-        help='Detecta e repara títulos raspados de cabeçalhos institucionais ou colofões',
+        'repair-titles',
+        aliases=['reparar-titulos'],
+        parents=[lang_parent],
+        help=i18n.t('cli.cmd.repair_titles.help'),
     )
     add_dry_run_apply_flags(
         repair_titles_parser,
-        dry_run_help='Simula sem alterar itens no Zotero (padrão)',
-        apply_help='Aplica de fato a restauração de títulos na API do Zotero',
+        dry_run_help=i18n.t('cli.cmd.repair_titles.dry_run'),
+        apply_help=i18n.t('cli.cmd.repair_titles.apply'),
     )
 
     bootstrap_parser = subparsers.add_parser(
         'bootstrap',
-        help='Interactive onboarding: check dependencies, configure zotero_sync.env, and set up autostart',
+        parents=[lang_parent],
+        help=i18n.t('cli.cmd.bootstrap.help'),
     )
     bootstrap_parser.add_argument(
         '--reconfigure',
         action='store_true',
-        help='Interactively update existing zotero_sync.env settings (press Enter to keep unchanged fields)',
+        help=i18n.t('cli.cmd.bootstrap.reconfigure'),
     )
 
     subparsers.add_parser(
         'watch-zotero',
-        help='Serviço residente que dispara o sync quando o Zotero é aberto',
+        parents=[lang_parent],
+        help=i18n.t('cli.cmd.watch_zotero.help'),
     )
 
     return parser
 
 
 def run_plugin_ping_mode(timeout_seconds: int = 3) -> int:
-    """Consulta o endpoint /ping do plugin recognizer com autenticação e exibe resumo legível."""
+    """Query the recognizer plugin /ping endpoint with authentication and print a readable summary."""
     status, payload = request_local_json(
         ZOTERO_DESKTOP_RECOGNIZER_PING_URL,
         timeout_seconds=timeout_seconds,
@@ -17128,41 +17754,39 @@ def run_plugin_ping_mode(timeout_seconds: int = 3) -> int:
             if isinstance(payload, dict)
             else "zotero-sync-recognizer"
         )
-        print("✅ Plugin recognizer do Zotero Desktop ativo e autenticado (HTTP 200).")
-        print(f"   Endpoint: {ZOTERO_DESKTOP_RECOGNIZER_PING_URL}")
-        print(f"   Plugin: {plugin_name}")
+        print(i18n.t("ping.ok"))
+        print(i18n.t("ping.endpoint", url=ZOTERO_DESKTOP_RECOGNIZER_PING_URL))
+        print(i18n.t("ping.plugin", plugin=plugin_name))
         return 0
     if status == 401:
-        print("❌ Falha de autenticação no plugin recognizer do Zotero Desktop (HTTP 401).")
-        print(f"   Endpoint: {ZOTERO_DESKTOP_RECOGNIZER_PING_URL}")
-        print(
-            "   Ação: verifique se o Zotero Desktop leu o token em "
-            f"{PLUGIN_AUTH_TOKEN_FILE} e reinicie o Zotero."
-        )
+        print(i18n.t("ping.auth_failed"))
+        print(i18n.t("ping.endpoint", url=ZOTERO_DESKTOP_RECOGNIZER_PING_URL))
+        print(i18n.t("ping.auth_failed_action", token_path=PLUGIN_AUTH_TOKEN_FILE))
         return 1
     if status is None:
         detail = payload.get("error", str(payload)) if isinstance(payload, dict) else str(payload)
-        print("❌ Não foi possível conectar ao plugin recognizer do Zotero Desktop.")
-        print(f"   Endpoint: {ZOTERO_DESKTOP_RECOGNIZER_PING_URL}")
-        print(f"   Detalhe: {detail}")
-        print("   Ação: verifique se o Zotero Desktop está aberto (ou em --headless) e com o plugin ativo.")
+        print(i18n.t("ping.connect_failed"))
+        print(i18n.t("ping.endpoint", url=ZOTERO_DESKTOP_RECOGNIZER_PING_URL))
+        print(i18n.t("ping.detail", detail=detail))
+        print(i18n.t("ping.connect_failed_action"))
         return 1
     detail = payload.get("error", payload) if isinstance(payload, dict) else payload
-    print(f"❌ Plugin recognizer respondeu com erro inesperado (HTTP {status}).")
-    print(f"   Endpoint: {ZOTERO_DESKTOP_RECOGNIZER_PING_URL}")
+    print(i18n.t("ping.unexpected_error", status=status))
+    print(i18n.t("ping.endpoint", url=ZOTERO_DESKTOP_RECOGNIZER_PING_URL))
     if detail:
-        print(f"   Detalhe: {detail}")
+        print(i18n.t("ping.detail", detail=detail))
     return 1
 
 
 def run_recover_orphans_mode(dry_run: bool = True) -> None:
-    """Recupera PDFs órfãos: conhecidos pelo Zotero mas ausentes no drive."""
+    """Recover orphan PDFs: known to Zotero but missing from Drive."""
     check_environment_requirements()
-    print("🔍 Recuperação de PDFs órfãos do Zotero")
-    print(f"   Modo: {'simulação (dry-run)' if dry_run else 'execução real'}")
-    
+    print(i18n.t("recover.header"))
+    mode_text = i18n.t("recover.mode_dry_run") if dry_run else i18n.t("recover.mode_apply")
+    print(i18n.t("recover.mode", mode=mode_text))
+
     zot = connect_zotero_client()
-    print("✓ Conexão com a Zotero API bem-sucedida.")
+    print(i18n.t("common.zotero_api_ok"))
     
     stats = {
         'zotero_attachments_scanned': 0,
@@ -17211,17 +17835,17 @@ def run_recover_orphans_mode(dry_run: bool = True) -> None:
             continue
         orphan_count += 1
     
-    print(f"\n📊 Encontrados {orphan_count} PDFs órfãos (no Zotero, ausentes no drive).")
-    
+    print(i18n.t("recover.found_orphans", count=orphan_count))
+
     if dry_run:
-        print("   [DRY-RUN] Simulação: nenhum arquivo foi materializado.")
-        print(f"   Para aplicar de fato, rode: python3 {Path(__file__).name} recover-orphans --apply")
+        print(i18n.t("recover.dry_run_notice"))
+        print(i18n.t("recover.dry_run_hint", script=Path(__file__).name))
         return
-    
+
     if orphan_count == 0:
-        print("   Nada a recuperar.")
+        print(i18n.t("recover.nothing_to_recover"))
         return
-    
+
     tie_conflicts: list[dict[str, str]] = []
     materialize_zotero_attachments_to_drive(
         zot,
@@ -17237,50 +17861,48 @@ def run_recover_orphans_mode(dry_run: bool = True) -> None:
         stats,
         tie_conflicts,
     )
-    
-    print("\n✅ Recuperação concluída:")
-    print(f"   Materializados: {stats['materialized_drive']}")
-    print(f"   Baixados do Zotero: {stats['downloaded_zotero']}")
-    print(f"   Erros: {stats['errors']}")
-    
+
+    print(i18n.t("recover.done_header"))
+    print(i18n.t("recover.done_materialized", count=stats['materialized_drive']))
+    print(i18n.t("recover.done_downloaded", count=stats['downloaded_zotero']))
+    print(i18n.t("recover.done_errors", count=stats['errors']))
+
     if stats['errors'] > 0:
         sys.exit(1)
 
 def preflight_checks() -> list[str]:
-    """Valida pré-requisitos antes de iniciar o sync.
-    
-    Retorna lista de erros. Lista vazia = tudo OK.
+    """Validate prerequisites before starting synchronization.
+
+    Returns a list of errors. An empty list means everything is OK.
     """
     errors: list[str] = []
-    
-    # 1. Variáveis de ambiente
+
+    # 1. Environment variables
     try:
         check_environment_requirements()
     except RuntimeError as e:
         errors.append(str(e))
-        return errors  # sem config, não faz sentido checar o resto
-    
-    # 2. Pasta alvo existe e é legível
+        return errors  # without config, checking the rest is meaningless
+
+    # 2. Target folder exists and is readable
     if not TARGET_FOLDER:
-        errors.append("ZOTERO_SYNC_TARGET_FOLDER está vazio após resolução.")
+        errors.append(i18n.t("preflight.target_empty"))
     elif not os.path.isdir(TARGET_FOLDER):
-        errors.append(f"Pasta alvo não encontrada ou não é diretório: {TARGET_FOLDER}")
+        errors.append(i18n.t("preflight.target_missing", folder=TARGET_FOLDER))
     elif not os.access(TARGET_FOLDER, os.R_OK):
-        errors.append(f"Pasta alvo sem permissão de leitura: {TARGET_FOLDER}")
-    
-    # 3. Local storage existe e é gravável
+        errors.append(i18n.t("preflight.target_unreadable", folder=TARGET_FOLDER))
+
+    # 3. Local storage exists and is writable
     if os.path.isdir(LOCAL_COPY_DIR):
         if not os.access(LOCAL_COPY_DIR, os.W_OK):
-            errors.append(f"Pasta de storage local sem permissão de escrita: {LOCAL_COPY_DIR}")
+            errors.append(i18n.t("preflight.local_storage_unwritable", folder=LOCAL_COPY_DIR))
     else:
         try:
             os.makedirs(LOCAL_COPY_DIR, exist_ok=True)
         except OSError as exc:
-            errors.append(f"Não foi possível criar pasta de storage local {LOCAL_COPY_DIR}: {exc}")
-    
-    # 4. Zotero Desktop (opcional, não bloqueia)
-    # Apenas informativo — não adicionamos erro aqui.
-    
+            errors.append(i18n.t("preflight.local_storage_create_failed", folder=LOCAL_COPY_DIR, error=exc))
+
+    # 4. Zotero Desktop (optional, non-blocking)
     return errors
 
 
@@ -17340,7 +17962,7 @@ def ensure_single_instance() -> None:
             except OSError:
                 pass
         log_event("ZSW-SYS-001", "Outra instância do Zotero Sync já está em execução. Abortando.")
-        print("❌ Sincronização cancelada: Outra instância já está em execução.")
+        print(i18n.t("sync.already_running"))
         raise SyncLockBusy()
     except Exception as e:
         if fd is not None:
@@ -17510,7 +18132,7 @@ def run_sync_mode(notification_policy: dict | None = None):
     if pf_errors:
         for e in pf_errors:
             log_event("ZSW-SYS-002", "%s", e, subject=str(e), in_stats=True)
-        pf_summary = "❌ Preflight falhou:\n" + "\n".join(f"  - {e}" for e in pf_errors)
+        pf_summary = i18n.t("preflight.failed_header") + "\n" + "\n".join(f"  - {e}" for e in pf_errors)
         print(pf_summary)
         pf_stats = {
             "errors": len(pf_errors),
@@ -17519,7 +18141,7 @@ def run_sync_mode(notification_policy: dict | None = None):
         pf_outcome = SyncOutcome(
             terminal_state="failed",
             exit_code=1,
-            stage="Pré-requisitos indisponíveis",
+            stage=i18n.t("preflight.stage_unavailable"),
             error_message=pf_errors[0],
             notification_urgency="critical",
         )
@@ -17530,8 +18152,8 @@ def run_sync_mode(notification_policy: dict | None = None):
             outcome=pf_outcome,
         )
         sys.exit(pf_outcome.exit_code)
-    
-    print("Iniciando o sincronizador Zotero/WebDAV (v2.0)")
+
+    print(i18n.t("sync.starting"))
     stats = {
         'added': 0,
         'skipped': 0,
@@ -17654,8 +18276,8 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
     tie_conflicts: list[dict[str, str]] = []
 
 
-    # 0.5. Deduplicação e renomeio PRÉVIO de Pastas e Arquivos do Drive
-    print("\nExecutando deduplicação e renomeio prévio no Drive...")
+    # 0.5. Pre-sync Drive folder/file deduplication and renaming
+    print(i18n.t("sync.pre_dedup"))
     drive_scan = DriveScan(TARGET_FOLDER, stats)
     preprocess_drive_duplicate_folders(TARGET_FOLDER, stats, drive_scan=drive_scan)
     if os.path.isdir(TARGET_FOLDER):
@@ -17668,11 +18290,11 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         if normalized_drive_paths != original_drive_paths:
             drive_scan.replace(normalized_drive_paths)
 
-    # 1. Conectar ao Zotero
+    # 1. Connect to Zotero
     try:
         check_environment_requirements()
         zot = connect_zotero_client()
-        print("✓ Conexão com a Zotero API bem-sucedida.")
+        print(i18n.t("common.zotero_api_ok"))
     except Exception as e:
         logging.error(f"Falha ao conectar à Zotero API. Verifique suas credenciais. Erro: {e}")
         raise SyncAbortError(
@@ -17680,8 +18302,8 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             stage="Falha ao conectar à Zotero API",
         ) from e
 
-    # 2. Coletar TODOS os anexos existentes no Zotero
-    print("\nColetando anexos da biblioteca Zotero... (pode levar alguns instantes)")
+    # 2. Collect ALL existing Zotero attachments
+    print(i18n.t("sync.collecting_attachments"))
     snapshot_dirty = False
     try:
         (
@@ -17695,8 +18317,13 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         if not existing_filenames:
             logging.warning("[ZOT] Nenhum nome de arquivo indexado. A biblioteca pode estar vazia.")
 
-        print(f"✓ {stats['zotero_attachments_scanned']} anexos escaneados | "
-              f"{stats['zotero_unique_filenames']} nomes únicos indexados.")
+        print(
+            i18n.t(
+                "sync.collecting_attachments_done",
+                scanned=stats['zotero_attachments_scanned'],
+                unique=stats['zotero_unique_filenames'],
+            )
+        )
 
     except Exception as e:
         logging.error(f"Erro ao coletar anexos do Zotero: {e}")
@@ -17735,7 +18362,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         stats['zotero_unique_filenames'] = len(existing_filenames)
         snapshot_dirty = False
 
-    print("\nColetando itens bibliográficos para evitar anexos soltos duplicadores...")
+    print(i18n.t("sync.collecting_bib"))
     try:
         bibliographic_items = collect_all_bibliographic_items(
             zot,
@@ -17753,8 +18380,11 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         stats['zotero_bibliographic_indexed'] = len(bibliographic_parent_index)
         parent_items_by_key = build_item_by_key(bibliographic_items)
         print(
-            f"✓ {stats['zotero_bibliographic_scanned']} itens bibliográficos escaneados | "
-            f"{stats['zotero_bibliographic_indexed']} títulos candidatos indexados."
+            i18n.t(
+                "sync.collecting_bib_done",
+                scanned=stats['zotero_bibliographic_scanned'],
+                indexed=stats['zotero_bibliographic_indexed'],
+            )
         )
     except Exception as e:
         logging.error(
@@ -17937,25 +18567,25 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
 
     # 3. Processar arquivos da pasta montada no drive.
     #
-    print(f"\nVerificando a pasta: {TARGET_FOLDER}")
+    print(i18n.t("sync.checking_folder", folder=TARGET_FOLDER))
     if not os.path.isdir(TARGET_FOLDER):
-        message = "A pasta alvo não foi encontrada ou não é um diretório."
+        message = i18n.t("preflight.target_missing", folder=TARGET_FOLDER)
         logging.error(message)
         raise SyncAbortError(
             message,
-            stage="Pasta alvo indisponível",
+            stage=i18n.t("preflight.stage_target_unavailable"),
         )
 
     try:
         files_to_process = drive_scan.paths()
 
         if not files_to_process:
-            print("Nenhum arquivo PDF encontrado na pasta.")
+            print(i18n.t("sync.no_pdfs"))
             apply_run_events_to_stats(stats)
             return derive_sync_outcome(stats), None
 
 
-        print(f"Encontrados {stats['folder_total_pdfs']} PDFs. Processando todos.")
+        print(i18n.t("sync.found_pdfs", count=stats['folder_total_pdfs']))
         publish_sync_status(
             stats,
             "running",
@@ -18989,7 +19619,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
 
     tie_summary = ""
     if tie_conflicts:
-        tie_lines = ["", f"⚖️ Empates de mtime para revisão manual: {len(tie_conflicts)}"]
+        tie_lines = ["", i18n.t("sync.summary.tie_conflicts", count=len(tie_conflicts))]
         for conflict in tie_conflicts:
             tie_lines.append(
                 f"- key={conflict['key']} | drive='{conflict['drive_name']}' | zotero='{conflict['zotero_name']}'"
@@ -19001,85 +19631,97 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
     if title_review_items:
         tr_lines = [
             "",
-            f"Revisar títulos manualmente ({len(title_review_items)} — tag '{REVIEW_TITLE_TAG}'):",
+            i18n.t("sync.summary.title_review_header", count=len(title_review_items), tag=REVIEW_TITLE_TAG),
         ]
         for entry in title_review_items:
             tr_lines.append(
-                f"- key={entry['parent_key']} [{entry['reason']}] | "
-                f"título='{entry['title']}' | anexo='{entry['attachment_name']}'"
+                i18n.t(
+                    "sync.summary.title_review_item",
+                    parent_key=entry['parent_key'],
+                    reason=entry['reason'],
+                    title=entry['title'],
+                    attachment_name=entry['attachment_name'],
+                )
             )
         title_review_summary = "\n".join(tr_lines)
 
     events_summary = render_run_events_summary()
-    summary = f"""
-╔════════════════════════════════════════════════════════╗
-║           RELATÓRIO FINAL  (v2.0)                      ║
-╚════════════════════════════════════════════════════════╝
-
-📂 Pasta: {TARGET_FOLDER}
-🏠 Cópia local: {LOCAL_COPY_DIR}
-
-┌─── 📊 COLETA DE ANEXOS ──────────────────────────────┐
-│ Anexos varridos (total): {stats['zotero_attachments_scanned']:<25} │
-│ Nomes únicos indexados:  {stats['zotero_unique_filenames']:<25} │
-│ Itens bib. varridos:   {stats['zotero_bibliographic_scanned']:<25} │
-│ Títulos bib. indexados:{stats['zotero_bibliographic_indexed']:<25} │
-└──────────────────────────────────────────────────────┘
-
-┌─── 📈 RESULTADOS DA VERIFICAÇÃO ───────────────────────┐
-│ PDFs totais na pasta: {stats['folder_total_pdfs']:<30} │
-│ 🔍 Processados: {total_verificados:<36} │
-│ ──────────────────────────────────────────────────── │
-│ ✅ Adicionados: {stats['added']} ({pct_adicionados:.1f}%) {' ' * (33 - len(str(stats['added']) + str(round(pct_adicionados,1))))}│
-│ 🔗 Anexados a item existente: {stats['attached_to_existing_parent']:<17} │
-│ ⏭️  Existentes: {stats['skipped']} ({pct_ignorados:.1f}%) {' ' * (33 - len(str(stats['skipped']) + str(round(pct_ignorados,1))))}│
-│ 💾 Cópias locais: {stats['local_copies']:<34} │
-│ ❌ Erros: {stats['errors']} ({pct_erros:.1f}%) {' ' * (38 - len(str(stats['errors']) + str(round(pct_erros,1))))}│
-│ Hash skips recuperáveis: {stats['recoverable_hash_skips']:<20} │
-│ 🔁 Hash reaproveitados: {stats['hash_matches']:<23} │
-│ 🔄 Conteúdo atualizado: {stats['updated_content']:<23} │
-│ ✏️  Renomes WebDAV: {stats['renamed_webdav']:<27} │
-│ 📝 Renomes storage: {stats['renamed_local']:<27} │
-│ Nomes canônicos Zotero: {stats['canonical_attachment_names']:<23} │
-│ Standalone normalizados: {stats['normalized_standalone_attachments']:<22} │
-│ Cópias pré-sync consolidadas: {stats['preprocessed_drive_copy_variants']:<14} │
-│ Cópias pré-sync bloqueadas: {stats['blocked_drive_copy_variants']:<16} │
-│ Reconhecimento desktop: {stats['desktop_recognition_processed']}/{stats['desktop_recognition_requested']:<23} │
-│ Itens pai fallback: {stats['desktop_parent_fallbacks']:<24} │
-│ Pastas de coleção no vault unificado: {stats['created_unified_vault_collection_dirs']:<10} │
-│ Coleções criadas do drive: {stats['created_zotero_collections_from_drive']:<14} │
-│ Arquivos realocados à coleção: {stats['moved_drive_files_to_collection']:<14} │
-│ Coleções alinhadas ao drive: {stats['drive_authoritative_collection_updates']:<13} │
-│ Pastas renomeadas no drive: {stats['folder_sync_drive_renames']:<13} │
-│ Coleções renomeadas: {stats['folder_sync_collection_renames']:<20} │
-│ Coleções vazias removidas: {stats['folder_sync_collection_deletes'] + stats['merged_drive_renamed_collections'] + stats['deleted_empty_duplicate_collections']:<14} │
-│ Conflitos pasta/coleção: {stats['folder_sync_conflicts']:<16} │
-│ 🧹 Duplicados removidos: {stats['pruned_drive_duplicates']:<22} │
-│ ⬇️  Baixados do Zotero: {stats['downloaded_zotero']:<24} │
-│ 📤 Materializados no drive: {stats['materialized_drive']:<20} │
-│ Etiquetas de revisão: +{stats['review_tags_applied']:<9} -{stats['review_tags_removed']:<10} │
-│ Títulos p/ revisão manual: {stats['title_review_needed']:<21} │
-│ Tags revisão título: +{stats['title_review_tags_applied']:<8} -{stats['title_review_tags_removed']:<10} │
-│ PDFs sem OCR: {stats['no_ocr_pdfs']:<38} │
-│ Tags sem OCR: +{stats['no_ocr_tags_applied']:<15} -{stats['no_ocr_tags_removed']:<10} │
-│ Atalhos OCR Drive: {stats['no_ocr_shortcuts_total']:<5} (+{stats['no_ocr_shortcuts_created']:<4} -{stats['no_ocr_shortcuts_removed']:<4} err={stats['no_ocr_shortcuts_errors']:<3}) │
-│ Excluídos no drive -> lixeira: {stats['drive_deleted_trashed_zotero']:<21} │
-│ 🛑 Bloqueios anti-duplicata: {stats['blocked_duplicate_risk']:<18} │
-│ 🧾 Grupos duplicados bib.: {stats['bibliographic_duplicate_groups']:<20} │
-│ 🧹 Duplicatas Zotero remov.: {stats['auto_removed_bibliographic_duplicates']:<17} │
-│ 🔀 Metadados mesclados: {stats['merged_duplicate_metadata']:<24} │
-│ ⏸️  Limpezas ignoradas: {stats['auto_duplicate_cleanup_skipped']:<24} │
-│ Cache web selecionados: {stats['web_cache_selected']:<23} │
-│ Cache web previsto (bytes): {stats['web_cache_selected_bytes']:<12} │
-│ Cache web enviados: {stats['web_cache_uploaded']:<25} │
-│ Cache web removidos: {stats['web_cache_removed']:<25} │
-│ Cache web indisponíveis: {stats['web_cache_skipped_unavailable']:<19} │
-│ Cache web falhas: {stats['web_cache_errors']:<28} │
-└──────────────────────────────────────────────────────┘
-{tie_summary}{title_review_summary}{events_summary}
-
-✨ Processamento concluído!
-"""
+    empty_collections_removed = (
+        stats['folder_sync_collection_deletes']
+        + stats['merged_drive_renamed_collections']
+        + stats['deleted_empty_duplicate_collections']
+    )
+    summary = "\n".join([
+        "",
+        "╔════════════════════════════════════════════════════════╗",
+        f"║           {i18n.t('sync.summary.title'):<44} ║",
+        "╚════════════════════════════════════════════════════════╝",
+        "",
+        i18n.t("sync.summary.folder", folder=TARGET_FOLDER),
+        i18n.t("sync.summary.local_copy", folder=LOCAL_COPY_DIR),
+        "",
+        f"┌─── {i18n.t('sync.summary.section_collect')} ──────────────────────────────┐",
+        f"│ {i18n.t('sync.summary.attachments_scanned')} {stats['zotero_attachments_scanned']}",
+        f"│ {i18n.t('sync.summary.unique_filenames')} {stats['zotero_unique_filenames']}",
+        f"│ {i18n.t('sync.summary.bib_scanned')} {stats['zotero_bibliographic_scanned']}",
+        f"│ {i18n.t('sync.summary.bib_indexed')} {stats['zotero_bibliographic_indexed']}",
+        "└──────────────────────────────────────────────────────┘",
+        "",
+        f"┌─── {i18n.t('sync.summary.section_results')} ───────────────────────┐",
+        f"│ {i18n.t('sync.summary.total_pdfs')} {stats['folder_total_pdfs']}",
+        f"│ {i18n.t('sync.summary.processed')} {total_verificados}",
+        "│ ──────────────────────────────────────────────────── │",
+        f"│ {i18n.t('sync.summary.added')} {stats['added']} ({pct_adicionados:.1f}%)",
+        f"│ {i18n.t('sync.summary.attached_existing')} {stats['attached_to_existing_parent']}",
+        f"│ {i18n.t('sync.summary.existing')} {stats['skipped']} ({pct_ignorados:.1f}%)",
+        f"│ {i18n.t('sync.summary.local_copies')} {stats['local_copies']}",
+        f"│ {i18n.t('sync.summary.errors')} {stats['errors']} ({pct_erros:.1f}%)",
+        f"│ {i18n.t('sync.summary.recoverable_hash_skips')} {stats['recoverable_hash_skips']}",
+        f"│ {i18n.t('sync.summary.hash_matches')} {stats['hash_matches']}",
+        f"│ {i18n.t('sync.summary.updated_content')} {stats['updated_content']}",
+        f"│ {i18n.t('sync.summary.renamed_webdav')} {stats['renamed_webdav']}",
+        f"│ {i18n.t('sync.summary.renamed_local')} {stats['renamed_local']}",
+        f"│ {i18n.t('sync.summary.canonical_names')} {stats['canonical_attachment_names']}",
+        f"│ {i18n.t('sync.summary.normalized_standalone')} {stats['normalized_standalone_attachments']}",
+        f"│ {i18n.t('sync.summary.preprocessed_copies')} {stats['preprocessed_drive_copy_variants']}",
+        f"│ {i18n.t('sync.summary.blocked_copies')} {stats['blocked_drive_copy_variants']}",
+        f"│ {i18n.t('sync.summary.desktop_recognition')} {stats['desktop_recognition_processed']}/{stats['desktop_recognition_requested']}",
+        f"│ {i18n.t('sync.summary.fallback_parents')} {stats['desktop_parent_fallbacks']}",
+        f"│ {i18n.t('sync.summary.vault_collection_dirs')} {stats['created_unified_vault_collection_dirs']}",
+        f"│ {i18n.t('sync.summary.collections_from_drive')} {stats['created_zotero_collections_from_drive']}",
+        f"│ {i18n.t('sync.summary.moved_to_collection')} {stats['moved_drive_files_to_collection']}",
+        f"│ {i18n.t('sync.summary.collections_aligned')} {stats['drive_authoritative_collection_updates']}",
+        f"│ {i18n.t('sync.summary.drive_renames')} {stats['folder_sync_drive_renames']}",
+        f"│ {i18n.t('sync.summary.collection_renames')} {stats['folder_sync_collection_renames']}",
+        f"│ {i18n.t('sync.summary.empty_collections_removed')} {empty_collections_removed}",
+        f"│ {i18n.t('sync.summary.folder_conflicts')} {stats['folder_sync_conflicts']}",
+        f"│ {i18n.t('sync.summary.pruned_duplicates')} {stats['pruned_drive_duplicates']}",
+        f"│ {i18n.t('sync.summary.downloaded_zotero')} {stats['downloaded_zotero']}",
+        f"│ {i18n.t('sync.summary.materialized_drive')} {stats['materialized_drive']}",
+        f"│ {i18n.t('sync.summary.review_tags')} +{stats['review_tags_applied']} -{stats['review_tags_removed']}",
+        f"│ {i18n.t('sync.summary.titles_manual_review')} {stats['title_review_needed']}",
+        f"│ {i18n.t('sync.summary.title_review_tags')} +{stats['title_review_tags_applied']} -{stats['title_review_tags_removed']}",
+        f"│ {i18n.t('sync.summary.no_ocr_pdfs')} {stats['no_ocr_pdfs']}",
+        f"│ {i18n.t('sync.summary.no_ocr_tags')} +{stats['no_ocr_tags_applied']} -{stats['no_ocr_tags_removed']}",
+        f"│ {i18n.t('sync.summary.no_ocr_shortcuts')} {stats['no_ocr_shortcuts_total']} (+{stats['no_ocr_shortcuts_created']} -{stats['no_ocr_shortcuts_removed']} err={stats['no_ocr_shortcuts_errors']})",
+        f"│ {i18n.t('sync.summary.drive_deleted_trashed')} {stats['drive_deleted_trashed_zotero']}",
+        f"│ {i18n.t('sync.summary.blocked_dup_risk')} {stats['blocked_duplicate_risk']}",
+        f"│ {i18n.t('sync.summary.bib_dup_groups')} {stats['bibliographic_duplicate_groups']}",
+        f"│ {i18n.t('sync.summary.auto_removed_dups')} {stats['auto_removed_bibliographic_duplicates']}",
+        f"│ {i18n.t('sync.summary.merged_metadata')} {stats['merged_duplicate_metadata']}",
+        f"│ {i18n.t('sync.summary.cleanup_skipped')} {stats['auto_duplicate_cleanup_skipped']}",
+        f"│ {i18n.t('sync.summary.web_cache_selected')} {stats['web_cache_selected']}",
+        f"│ {i18n.t('sync.summary.web_cache_bytes')} {stats['web_cache_selected_bytes']}",
+        f"│ {i18n.t('sync.summary.web_cache_uploaded')} {stats['web_cache_uploaded']}",
+        f"│ {i18n.t('sync.summary.web_cache_removed')} {stats['web_cache_removed']}",
+        f"│ {i18n.t('sync.summary.web_cache_unavailable')} {stats['web_cache_skipped_unavailable']}",
+        f"│ {i18n.t('sync.summary.web_cache_errors')} {stats['web_cache_errors']}",
+        "└──────────────────────────────────────────────────────┘",
+        f"{tie_summary}{title_review_summary}{events_summary}",
+        "",
+        i18n.t("sync.summary.done"),
+        "",
+    ])
     print(summary)
     return derive_sync_outcome(stats), summary
 
@@ -19150,9 +19792,13 @@ def run_open_zotero_sync_loop(interval_seconds: int) -> None:
 OPERATIONAL_CLI_COMMANDS = frozenset({
     None,
     'sync',
+    'diagnose',
     'diagnostico',
+    'remove-duplicates',
     'remove-duplicatas',
+    'duplicates-report',
     'duplicatas-relatorio',
+    'library-health',
     'biblioteca-relatorio',
     'setup-autostart',
     'obsidian-verify',
@@ -19161,6 +19807,7 @@ OPERATIONAL_CLI_COMMANDS = frozenset({
     'obsidian-mirror',
     'obsidian-setup',
     'recover-orphans',
+    'repair-titles',
     'reparar-titulos',
     'bootstrap',
     'watch-zotero',
@@ -19168,73 +19815,82 @@ OPERATIONAL_CLI_COMMANDS = frozenset({
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_cli_parser()
-    args = parser.parse_args(argv)
+    previous_lang = i18n.get_explicit_lang()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    pre_lang = i18n.extract_lang_from_argv(raw_argv)
+    if pre_lang is not None:
+        i18n.set_lang(pre_lang)
 
-    if args.command in OPERATIONAL_CLI_COMMANDS:
-        configure_runtime_logging(enable_file_log=True)
+    try:
+        parser = build_cli_parser()
+        args = parser.parse_args(argv)
+        if getattr(args, 'lang', None):
+            i18n.set_lang(args.lang)
 
-    if args.command in (None, 'sync'):
-        run_sync_mode()
-        return 0
-    if args.command == 'diagnostico':
-        run_diagnostic_mode()
-        return
-    if args.command == 'plugin-ping':
-        return run_plugin_ping_mode()
-    if args.command == 'remove-duplicatas':
-        if args.executar:
-            logging.warning(
-                "[CLI] A flag '--executar' em 'remove-duplicatas' está depreciada; use '--apply'."
-            )
-        execute = bool(args.apply or args.executar)
-        run_duplicate_cleanup_mode(execute=execute)
-        return
-    if args.command == 'duplicatas-relatorio':
-        run_duplicates_report_mode()
-        return 0
-    if args.command == 'biblioteca-relatorio':
-        run_library_health_mode()
-        return 0
-    if args.command == 'explicar':
-        run_explain_mode(args.codigo)
-        return 0
-    if args.command == 'eventos':
-        run_events_mode(args.codigo, args.run, args.dias, args.limite)
-        return 0
-    if args.command == 'setup-autostart':
-        rc = run_setup_autostart_mode(dry_run=args.dry_run)
-        if rc:
-            raise SystemExit(rc)
-        return 0
-    if args.command == 'build-xpi':
-        return run_build_xpi_mode()
-    if args.command == 'obsidian-verify':
-        run_obsidian_verify_mode(args)
-        return
-    if args.command == 'obsidian-export':
-        run_obsidian_export_mode(args)
-        return
-    if args.command == 'obsidian-apply':
-        run_obsidian_apply_mode(args)
-        return
-    if args.command == 'obsidian-mirror':
-        run_obsidian_mirror_mode(args)
-        return
-    if args.command == 'obsidian-setup':
-        run_obsidian_setup_mode(args)
-        return
-    if args.command == 'recover-orphans':
-        run_recover_orphans_mode(dry_run=resolve_cli_dry_run(args))
-        return
-    if args.command == 'reparar-titulos':
-        return run_repair_titles_mode(dry_run=resolve_cli_dry_run(args))
-    if args.command == 'bootstrap':
-        return run_bootstrap(reconfigure=getattr(args, 'reconfigure', False))
-    if args.command == 'watch-zotero':
-        run_zotero_open_watch()
-        return
-    parser.error(f'Comando não suportado: {args.command}')
+        if args.command in OPERATIONAL_CLI_COMMANDS:
+            configure_runtime_logging(enable_file_log=True)
+
+        if args.command in (None, 'sync'):
+            run_sync_mode()
+            return 0
+        if args.command in ('diagnose', 'diagnostico'):
+            run_diagnostic_mode()
+            return
+        if args.command == 'plugin-ping':
+            return run_plugin_ping_mode()
+        if args.command in ('remove-duplicates', 'remove-duplicatas'):
+            if args.executar:
+                logging.warning(i18n.t('cli.warning.executar_deprecated'))
+            execute = bool(args.apply or args.executar)
+            run_duplicate_cleanup_mode(execute=execute)
+            return
+        if args.command in ('duplicates-report', 'duplicatas-relatorio'):
+            run_duplicates_report_mode()
+            return 0
+        if args.command in ('library-health', 'biblioteca-relatorio'):
+            run_library_health_mode()
+            return 0
+        if args.command in ('explain', 'explicar'):
+            run_explain_mode(args.code)
+            return 0
+        if args.command in ('events', 'eventos'):
+            run_events_mode(args.code, args.run, args.days, args.limit)
+            return 0
+        if args.command == 'setup-autostart':
+            rc = run_setup_autostart_mode(dry_run=args.dry_run)
+            if rc:
+                raise SystemExit(rc)
+            return 0
+        if args.command == 'build-xpi':
+            return run_build_xpi_mode()
+        if args.command == 'obsidian-verify':
+            run_obsidian_verify_mode(args)
+            return
+        if args.command == 'obsidian-export':
+            run_obsidian_export_mode(args)
+            return
+        if args.command == 'obsidian-apply':
+            run_obsidian_apply_mode(args)
+            return
+        if args.command == 'obsidian-mirror':
+            run_obsidian_mirror_mode(args)
+            return
+        if args.command == 'obsidian-setup':
+            run_obsidian_setup_mode(args)
+            return
+        if args.command == 'recover-orphans':
+            run_recover_orphans_mode(dry_run=resolve_cli_dry_run(args))
+            return
+        if args.command in ('repair-titles', 'reparar-titulos'):
+            return run_repair_titles_mode(dry_run=resolve_cli_dry_run(args))
+        if args.command == 'bootstrap':
+            return run_bootstrap(reconfigure=getattr(args, 'reconfigure', False))
+        if args.command == 'watch-zotero':
+            run_zotero_open_watch()
+            return
+        parser.error(i18n.t('cli.unsupported_command', command=args.command))
+    finally:
+        i18n.set_lang(previous_lang)
 
 
 def run_repair_titles_mode(dry_run: bool = True) -> int:
@@ -19292,12 +19948,12 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
     )
 
     if not planned and not catalog_enrichments and not manual_reviews:
-        print("✓ Nenhum item com título institucional reparável encontrado.")
+        print(i18n.t("repair.none_found"))
         return 0
 
-    mode_label = "SIMULAÇÃO (--dry-run)" if dry_run else "APLICADO (--apply)"
+    mode_label = i18n.t("repair.mode_dry_run") if dry_run else i18n.t("repair.mode_apply")
     if planned:
-        print(f"Reparo de títulos institucionais [{mode_label}]: {len(planned)} item(ns)")
+        print(i18n.t("repair.planned_header", mode=mode_label, count=len(planned)))
         for entry in planned:
             print(
                 f"  - {entry['parent_key']} ({entry['source']}): "
@@ -19320,18 +19976,27 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
             )
     if manual_reviews:
         print(
-            f"Revisão manual de títulos [{mode_label}] (tag '{REVIEW_TITLE_TAG}'): "
-            f"{len(manual_reviews)} item(ns)"
+            i18n.t(
+                "repair.manual_header",
+                mode=mode_label,
+                tag=REVIEW_TITLE_TAG,
+                count=len(manual_reviews),
+            )
         )
         for entry in manual_reviews:
             print(
-                f"  - {entry['parent_key']} [{entry['reason']}]: "
-                f"'{entry['title']}' (anexo: '{entry['attachment_name']}')"
+                i18n.t(
+                    "repair.manual_item",
+                    parent_key=entry['parent_key'],
+                    reason=entry['reason'],
+                    title=entry['title'],
+                    attachment_name=entry['attachment_name'],
+                )
             )
     if dry_run:
-        print("Nenhuma alteração foi aplicada. Rode novamente com --apply para gravar no Zotero.")
+        print(i18n.t("repair.dry_run_done"))
     else:
-        print("✓ Títulos/tags atualizados no Zotero. Rode o sync para alinhar anexos e arquivos no Drive.")
+        print(i18n.t("repair.applied_done"))
     return 0
 
 

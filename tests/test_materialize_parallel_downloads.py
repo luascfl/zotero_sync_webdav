@@ -463,6 +463,65 @@ class MaterializeParallelDownloadsTests(unittest.TestCase):
             self.assertEqual(stats_fb["materialized_drive"], 3)
             self.assertEqual(stats_fb["errors"], 1)
 
+    def test_phase2_live_drive_path_index_updates_skip_duplicate_target_paths(self):
+        first_pdf = self.local_storage / "LIVE0001" / "Shared Paper.pdf"
+        second_pdf = self.local_storage / "LIVE0002" / "shared paper.pdf"
+        first_pdf.parent.mkdir(parents=True)
+        second_pdf.parent.mkdir(parents=True)
+        first_pdf.write_bytes(b"%PDF-1.4 first content\n")
+        second_pdf.write_bytes(b"%PDF-1.4 second different content\n")
+
+        attachments = [
+            _make_attachment("LIVE0001", "Shared Paper.pdf"),
+            _make_attachment("LIVE0002", "shared paper.pdf"),
+        ]
+        drive_path_index: dict[str, str] = {}
+        drive_path_aggressive_index: dict[str, str] = {}
+        hashed_paths: list[str] = []
+        real_compute_sha256 = zsync.compute_sha256
+
+        def _spy_compute_sha256(path, *args, **kwargs):
+            hashed_paths.append(str(path))
+            return real_compute_sha256(path, *args, **kwargs)
+
+        main_zot = _FakeDownloadClient()
+        stats = _empty_stats()
+        with (
+            patch.object(zsync, "TARGET_FOLDER", str(self.target_folder)),
+            patch.object(zsync, "LOCAL_COPY_DIR", str(self.local_storage)),
+            patch.object(zsync, "HASH_CACHE", {}),
+            patch.object(zsync, "compute_sha256", side_effect=_spy_compute_sha256),
+        ):
+            zsync.materialize_zotero_attachments_to_drive(
+                main_zot,
+                attachments,
+                {},
+                {},
+                {},
+                {},
+                drive_path_index,
+                drive_path_aggressive_index,
+                {},
+                {"LIVE0001": str(first_pdf), "LIVE0002": str(second_pdf)},
+                stats,
+                [],
+                download_workers=1,
+            )
+
+        expected_dest = self.target_folder / "Shared Paper.pdf"
+        self.assertTrue(expected_dest.exists())
+        self.assertEqual(expected_dest.read_bytes(), b"%PDF-1.4 first content\n")
+        self.assertEqual(stats["materialized_drive"], 1)
+        self.assertEqual(stats["errors"], 0)
+        self.assertEqual(main_zot.dump_calls, [])
+        # Second attachment was skipped by the live drive_path_index update before hashing
+        self.assertEqual(hashed_paths, [str(first_pdf)])
+        self.assertIn(zsync.normalize_relative_path_key("Shared Paper.pdf"), drive_path_index)
+        self.assertIn(
+            zsync.normalize_relative_path_aggressive_key("Shared Paper.pdf"),
+            drive_path_aggressive_index,
+        )
+
     def test_serial_fallback_for_single_file_workers_one_and_mock_client(self):
         factory_calls = 0
 

@@ -649,23 +649,38 @@ class AttachmentPathConfinementTests(unittest.TestCase):
         stats = {"downloaded_zotero": 0, "local_copies": 0, "errors": 0, "materialized_drive": 0, "mtime_ties": 0}
         mock_zot = mock.MagicMock()
 
-        zsync.materialize_zotero_attachments_to_drive(
-            mock_zot,
-            attachments,
-            parent_items,
-            crafted_by_key,
-            {},
-            {},
-            {},
-            {},
-            {},
-            {"ABCD1234": str(src_pdf), "ABCD5678": str(src_pdf), "../../escaped_att": str(src_pdf)},
-            stats,
-            [],
-        )
+        with self.assertLogs(level="WARNING") as captured_logs:
+            zsync.materialize_zotero_attachments_to_drive(
+                mock_zot,
+                attachments,
+                parent_items,
+                crafted_by_key,
+                {},
+                {},
+                {},
+                {},
+                {},
+                {"ABCD1234": str(src_pdf), "ABCD5678": str(src_pdf), "../../escaped_att": str(src_pdf)},
+                stats,
+                [],
+            )
         self.assertEqual(stats["materialized_drive"], 0)
         self.assertFalse((escaped_col_dir / "inert.pdf").exists())
         mock_zot.dump.assert_not_called()
+
+        warning_messages = captured_logs.output
+        self.assertEqual(
+            sum("key=ABCD1234" in msg and "fora do limite permitido" in msg for msg in warning_messages),
+            1,
+        )
+        self.assertEqual(
+            sum("key=ABCD5678" in msg and "fora do limite permitido" in msg for msg in warning_messages),
+            1,
+        )
+        self.assertEqual(
+            sum("Chave Zotero inválida rejeitada" in msg and "../../escaped_att" in msg for msg in warning_messages),
+            1,
+        )
 
     def test_mirror_zotero_collections_to_obsidian_blocks_traversal(self):
         obsidian_root = self.root / "obsidian"
