@@ -110,10 +110,10 @@ class DuplicateCleanupInteractiveTests(unittest.TestCase):
 
         output = out.getvalue()
         self.assertIn("artigo_duplicado.pdf", output)
-        self.assertIn("Duplicatas confirmadas a mover para a lixeira do Zotero: 1", output)
-        self.assertIn("Anexos protegidos (conteúdo diferente): 1", output)
-        self.assertIn("recuperável", output.lower())
-        self.assertNotIn("IRREVERSÍVEL pela API", output)
+        self.assertIn("Confirmed duplicates to move to Zotero trash: 1", output)
+        self.assertIn("Protected attachments (different content): 1", output)
+        self.assertIn("recoverable", output.lower())
+        self.assertNotIn("IRREVERSIBLE via API", output)
         delete_mock.assert_not_called()
 
     def test_zero_targets_skips_all_prompts_and_exits_cleanly(self):
@@ -132,8 +132,8 @@ class DuplicateCleanupInteractiveTests(unittest.TestCase):
 
         delete_mock.assert_not_called()
         rmtree_mock.assert_not_called()
-        self.assertIn("Nenhuma duplicata de PDF encontrada", out.getvalue())
-        self.assertIn("Nenhuma pasta duplicada ou vazia encontrada no drive", out.getvalue())
+        self.assertIn("No duplicate PDFs found", out.getvalue())
+        self.assertIn("No duplicate or empty folders found in the Drive", out.getvalue())
 
     def test_all_protected_attachments_and_no_folders_skips_prompts(self):
         client = _FakeDriveZotero()
@@ -158,7 +158,7 @@ class DuplicateCleanupInteractiveTests(unittest.TestCase):
             zsync.run_duplicate_cleanup_mode(execute=True)
 
         delete_mock.assert_not_called()
-        self.assertIn("Protegido (conteúdo diferente)", out.getvalue())
+        self.assertIn("Protected (different content)", out.getvalue())
 
     def test_confirm_attachments_and_decline_drive_folders(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -201,8 +201,8 @@ class DuplicateCleanupInteractiveTests(unittest.TestCase):
             output = out.getvalue()
             self.assertIn(str(orphan_dir), output)
             self.assertIn(str(dup_empty), output)
-            self.assertIn("PERMANENTE", output)
-            self.assertIn("disco/Drive", output)
+            self.assertIn("PERMANENTLY", output)
+            self.assertIn("disk/Drive", output)
             self.assertNotIn("shutil.rmtree", output)
 
     def test_decline_attachments_and_confirm_drive_folders(self):
@@ -310,9 +310,9 @@ class DuplicateCleanupInteractiveTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as cm:
                 zsync.run_duplicate_cleanup_mode(execute=False)
 
-        self.assertIn("Falha na conexão", str(cm.exception))
+        self.assertIn("Connection failed", str(cm.exception))
         self.assertIn("credenciais ausentes", str(cm.exception))
-        self.assertNotIn("REMOÇÃO DE DUPLICATAS ZOTERO", out.getvalue())
+        self.assertNotIn("ZOTERO DUPLICATE REMOVAL", out.getvalue())
 
     def test_non_interactive_stdin_cancels_both_prompts_safely(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -338,9 +338,9 @@ class DuplicateCleanupInteractiveTests(unittest.TestCase):
             rmtree_mock.assert_not_called()
             self.assertTrue(orphan_dir.exists())
             output = out.getvalue()
-            self.assertIn("Terminal não interativo", output)
-            self.assertIn("operação cancelada pelo usuário", output)
-            self.assertIn("remoção cancelada pelo usuário", output)
+            self.assertIn("Non-interactive terminal", output)
+            self.assertIn("operation cancelled by user", output)
+            self.assertIn("removal cancelled by user", output)
 
     def test_eof_and_keyboard_interrupt_cancel_prompts_without_crashing(self):
         for exc_cls in (EOFError, KeyboardInterrupt):
@@ -367,9 +367,9 @@ class DuplicateCleanupInteractiveTests(unittest.TestCase):
                 rmtree_mock.assert_not_called()
                 self.assertTrue(orphan_dir.exists())
                 output = out.getvalue()
-                self.assertIn("Entrada interrompida", output)
-                self.assertIn("operação cancelada pelo usuário", output)
-                self.assertIn("remoção cancelada pelo usuário", output)
+                self.assertIn("Input interrupted", output)
+                self.assertIn("operation cancelled by user", output)
+                self.assertIn("removal cancelled by user", output)
 
 
 if __name__ == "__main__":

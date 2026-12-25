@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+import shlex
 import stat
 import subprocess
 import tempfile
@@ -245,6 +246,132 @@ class SetupAutostartLauncherTests(unittest.TestCase):
                 os.environ.pop("ZOTERO_SYNC_TARGET_FOLDER", None)
                 zsync.load_env_file(env_file, override=True)
                 self.assertEqual(os.environ.get("ZOTERO_SYNC_TARGET_FOLDER"), target_folder)
+
+    def test_write_zotero_env_file_expands_leading_tilde_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "fake_home"
+            fake_home.mkdir()
+            env_file = Path(tmp) / "zotero_sync.env"
+
+            cases = [
+                ("~", str(fake_home)),
+                ("~/Google Drive/zoterodb", str(fake_home / "Google Drive" / "zoterodb")),
+                ("  ~/Google Drive/zoterodb \n", str(fake_home / "Google Drive" / "zoterodb")),
+                ("~/drive/$HOME/docs", f"{fake_home}/drive/$HOME/docs"),
+                ("/abs/path/with/~tilde", "/abs/path/with/~tilde"),
+            ]
+
+            with patch.dict(os.environ, {"HOME": str(fake_home)}, clear=False):
+                for raw_target, expected_target in cases:
+                    with self.subTest(raw_target=raw_target):
+                        zsync.write_zotero_env_file(
+                            env_file=env_file,
+                            library_id="123456",
+                            api_key="inert_test-key.1",
+                            target_folder=raw_target,
+                        )
+                        parsed = zsync._parse_env_file_values(env_file)
+                        self.assertEqual(parsed["ZOTERO_SYNC_TARGET_FOLDER"], expected_target)
+
+                        os.environ.pop("ZOTERO_SYNC_TARGET_FOLDER", None)
+                        zsync.load_env_file(env_file, override=True)
+                        self.assertEqual(
+                            os.environ.get("ZOTERO_SYNC_TARGET_FOLDER"),
+                            expected_target,
+                        )
+
+    def test_prompt_and_validate_bootstrap_credentials_normalizes_tilde_target_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "fake_home"
+            fake_home.mkdir()
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            expected_target = str(fake_home / "Google Drive" / "zoterodb")
+
+            with (
+                patch.dict(os.environ, {"HOME": str(fake_home)}, clear=False),
+                patch.object(zsync, "_is_interactive_stdin", return_value=True),
+                patch("builtins.input", side_effect=["123456", "~/Google Drive/zoterodb", ""]),
+                patch.object(zsync, "_prompt_secret", return_value="valid-api-key"),
+                patch.object(zsync, "_validate_zotero_credentials", return_value=(True, "")),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                saved_ok, validated_ok, saved_values = (
+                    zsync._prompt_and_validate_bootstrap_credentials(env_file=env_file)
+                )
+
+            self.assertTrue(saved_ok)
+            self.assertTrue(validated_ok)
+            self.assertEqual(saved_values["ZOTERO_SYNC_TARGET_FOLDER"], expected_target)
+            parsed = zsync._parse_env_file_values(env_file)
+            self.assertEqual(parsed["ZOTERO_SYNC_TARGET_FOLDER"], expected_target)
+
+    def test_render_sync_service_unit_exec_start_pre_expands_tilde_safely(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "fake_home"
+            drive_dir = fake_home / "Google Drive" / "zoterodb"
+            drive_dir.mkdir(parents=True)
+            regular_file = fake_home / "not_a_dir.txt"
+            regular_file.write_text("hello", encoding="utf-8")
+            canary_file = fake_home / "exec_start_pre_canary"
+
+            unit_text = zsync.render_sync_service_unit(
+                launcher_path=fake_home / ".local" / "bin" / "run_zotero_sync.sh",
+                bin_dir=fake_home / ".local" / "bin",
+            )
+            exec_pre_lines = [
+                line.removeprefix("ExecStartPre=")
+                for line in unit_text.splitlines()
+                if line.startswith("ExecStartPre=")
+            ]
+            self.assertEqual(len(exec_pre_lines), 1)
+            exec_pre_cmd = exec_pre_lines[0]
+            # Avoid systemd specifier (%), env-var ($), and C-escape (\) pitfalls in ExecStartPre
+            self.assertNotIn("%", exec_pre_cmd)
+            self.assertNotIn("$", exec_pre_cmd)
+            self.assertNotIn("\\", exec_pre_cmd)
+
+            argv = shlex.split(exec_pre_cmd)
+            base_env = {"HOME": str(fake_home), "PATH": os.environ["PATH"]}
+
+            for target_val in ("~", "~/Google Drive/zoterodb", str(drive_dir)):
+                with self.subTest(valid_target=target_val):
+                    res = subprocess.run(
+                        argv,
+                        env={**base_env, "ZOTERO_SYNC_TARGET_FOLDER": target_val},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+
+            for invalid_target in (
+                "~/missing_drive_folder",
+                str(fake_home / "missing_abs_folder"),
+                str(regular_file),
+                "",
+                "$HOME",
+                f"$(touch {canary_file})",
+                f"`touch {canary_file}`",
+            ):
+                with self.subTest(invalid_target=invalid_target):
+                    res = subprocess.run(
+                        argv,
+                        env={**base_env, "ZOTERO_SYNC_TARGET_FOLDER": invalid_target},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+
+            res_unset = subprocess.run(
+                argv,
+                env=base_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_unset.returncode, 0)
+            self.assertFalse(canary_file.exists())
 
     def test_write_zotero_env_file_validates_credential_fields(self):
         with tempfile.TemporaryDirectory() as tmp:
