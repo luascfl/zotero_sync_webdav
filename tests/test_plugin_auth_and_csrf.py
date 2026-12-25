@@ -611,7 +611,12 @@ class CommittedXpiParityAndSecurityTests(unittest.TestCase):
             self.skipTest("zotero-sync-recognizer.xpi is not present in repository")
 
         plugin_dir = repo_root / "zotero_sync_recognizer"
-        expected_entries = ["manifest.json", "bootstrap.js"]
+        expected_entries = [
+            "manifest.json",
+            "bootstrap.js",
+            "locales/en.json",
+            "locales/pt-BR.json",
+        ]
 
         with zipfile.ZipFile(xpi_path, "r") as committed_zip:
             self.assertEqual(committed_zip.namelist(), expected_entries)

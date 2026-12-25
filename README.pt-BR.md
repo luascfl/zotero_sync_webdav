@@ -14,6 +14,7 @@ Automação em Python para Linux que mantém três sistemas sincronizados: sua b
 - [Instalação](#instalação)
 - [Configuração Rápida com `bootstrap` Interativo](#configuração-rápida-com-bootstrap-interativo)
 - [Plugin do Zotero Desktop (`zotero-sync-recognizer.xpi`)](#plugin-do-zotero-desktop-zotero-sync-recognizerxpi)
+- [Idioma (Inglês por Padrão / Alternância para Português)](#idioma-inglês-por-padrão--alternância-para-português)
 - [Exemplos Comuns de Uso](#exemplos-comuns-de-uso)
 - [Documentação de Referência](#documentação-de-referência)
 - [Logs e Solução de Problemas](#logs-e-solução-de-problemas)
@@ -109,9 +110,9 @@ O `bootstrap` percorre a configuração de forma segura e idempotente:
 1. **Dependências de sistema**: verifica as ferramentas obrigatórias (`python3`, `pdftotext`, `zotero`) e informa a disponibilidade opcional do `rclone`.
 2. **Dependências Python**: verifica `pyzotero`, `python-dotenv` e `tqdm`.
 3. **Pasta de destino e unidade de montagem opcional**: se `ZOTERO_MOUNT_UNIT` estiver configurada em um host com `systemd --user`, verifica se essa unidade está ativa; também confirma se `ZOTERO_SYNC_TARGET_FOLDER` está acessível (ou adia a solicitação para o passo 4 caso ainda não esteja configurada).
-4. **Configuração do Zotero (`.env`)**: procura um arquivo existente (`~/.config/zotero_sync_webdav/zotero_sync.env`, `./.env` ou `ZOTERO_ENV_FILE`). Se não houver nenhum (ou se `--reconfigure` for passado), solicita `ZOTERO_LIBRARY_ID`, `ZOTERO_API_KEY` (mascarada) e `ZOTERO_SYNC_TARGET_FOLDER`, valida as credenciais na API do Zotero e grava `~/.config/zotero_sync_webdav/zotero_sync.env` com permissões `0600`.
+4. **Configuração do Zotero (`zotero_sync.env`)**: procura um arquivo existente (`~/.config/zotero_sync_webdav/zotero_sync.env`, `./.env` ou `ZOTERO_ENV_FILE`). Se não houver nenhum (ou se `--reconfigure` for passado), solicita `ZOTERO_LIBRARY_ID`, `ZOTERO_API_KEY` (mascarada), `ZOTERO_SYNC_TARGET_FOLDER` e opcionalmente `ZOTERO_MOUNT_UNIT`, valida as credenciais na API do Zotero e grava `~/.config/zotero_sync_webdav/zotero_sync.env` com permissões `0600`.
 5. **Verificação da API do Zotero**: valida a conectividade e oferece reparo imediato de credenciais se a autenticação falhar.
-6. **Inicialização automática via systemd e status do plugin**: instala `~/.local/bin/run_zotero_sync.sh`, `zotero-sync.service`, `zotero-sync.timer` e `zotero-sync-watch.service`, e exibe o status ao vivo do plugin reconhecedor do Zotero Desktop (`plugin-ping`).
+6. **Inicialização automática via systemd e status do plugin**: instala `~/.local/bin/run_zotero_sync.sh`, `zotero-sync.service`, `zotero-sync.timer` e `zotero-sync-watch.service` (ou exibe orientações de agendamento manual se `systemd --user` não estiver disponível), e exibe o status ao vivo do plugin reconhecedor do Zotero Desktop (`plugin-ping`).
 
 Executar `bootstrap` novamente é seguro: ele pula etapas já válidas, preserva credenciais existentes e relata apenas itens pendentes. Em shells não interativos (`stdin` sem TTY), imprime os comandos exatos para concluir etapas pendentes sem travar em prompts.
 
@@ -162,6 +163,17 @@ sha256sum -c zotero-sync-recognizer.xpi.sha256
 
 ---
 
+## Idioma (Inglês por Padrão / Alternância para Português)
+
+A saída da CLI, textos de ajuda, notificações da área de trabalho e a janela de status do Zotero Desktop usam **inglês (`en`)** por padrão e suportam **português (`pt` / `pt-BR`)**:
+
+- **Flag de CLI** (maior precedência): passe `--lang en`, `--lang pt` ou `--lang pt-BR` (sem diferenciar maiúsculas/minúsculas) para `zotero_sync_webdav.py` ou `zotero_storage_quota_audit.py`.
+- **Variável de ambiente**: defina `ZOTERO_LANG=pt` ou `ZOTERO_LANG=pt-BR` (padrão: `en`).
+- **Plugin do Zotero Desktop**: clique no botão de alternância de idioma (`PT-BR` / `EN`) na janela **Zotero Sync Status**; a preferência é salva em `Zotero.Prefs` sob `extensions.zotero-sync-recognizer.language`.
+- **Aliases em português retrocompatíveis**: `diagnostico`, `remove-duplicatas`, `duplicatas-relatorio`, `biblioteca-relatorio`, `explicar`, `eventos` (com `--codigo`, `--dias`, `--limite`, `--run ultimo`) e `reparar-titulos` continuam funcionando junto aos comandos canônicos em inglês.
+
+---
+
 ## Exemplos Comuns de Uso
 
 Executar `python3 zotero_sync_webdav.py` sem subcomando roda `sync`. Subcomandos que alteram dados usam `--dry-run` por padrão; passe `--apply` para aplicar mudanças.
@@ -170,12 +182,12 @@ Executar `python3 zotero_sync_webdav.py` sem subcomando roda `sync`. Subcomandos
 python3 zotero_sync_webdav.py                             # sincronização principal
 python3 zotero_sync_webdav.py bootstrap                   # configuração interativa
 python3 zotero_sync_webdav.py plugin-ping                 # verificar plugin do Zotero Desktop
-python3 zotero_sync_webdav.py diagnostico                 # diagnóstico somente leitura
-python3 zotero_sync_webdav.py duplicatas-relatorio        # relatório somente leitura de duplicatas
-python3 zotero_sync_webdav.py remove-duplicatas --dry-run # simular limpeza de duplicatas
-python3 zotero_sync_webdav.py remove-duplicatas --apply   # mover duplicatas para a lixeira do Zotero
+python3 zotero_sync_webdav.py diagnose                    # diagnóstico somente leitura (alias: diagnostico)
+python3 zotero_sync_webdav.py duplicates-report           # relatório somente leitura de duplicatas (alias: duplicatas-relatorio)
+python3 zotero_sync_webdav.py remove-duplicates --dry-run # simular limpeza de duplicatas (alias: remove-duplicatas)
+python3 zotero_sync_webdav.py remove-duplicates --apply   # mover duplicatas para a lixeira do Zotero
 python3 zotero_sync_webdav.py recover-orphans --dry-run   # simular recuperação de órfãos
-python3 zotero_sync_webdav.py reparar-titulos --dry-run   # simular reparo de títulos
+python3 zotero_sync_webdav.py repair-titles --dry-run     # simular reparo de títulos (alias: reparar-titulos)
 ZOTERO_FOLDER_SYNC_DRY_RUN=1 python3 zotero_sync_webdav.py sync
 ```
 
@@ -197,9 +209,10 @@ Para tabelas completas e detalhes operacionais, consulte **[`docs/REFERENCE.md`]
 Logs diários ficam em `~/.cache/zotero_sync_webdav/logs/zotero_sync_today.log`, junto aos eventos estruturados em JSONL (`events-YYYY-MM-DD.jsonl`). Inspecione códigos de erro (`ZSW-AREA-NNN`) e execuções recentes com:
 
 ```bash
-python3 zotero_sync_webdav.py explicar                     # listar catálogo completo de erros
-python3 zotero_sync_webdav.py explicar ZSW-HASH-001        # causa provável e remediação
-python3 zotero_sync_webdav.py eventos --run ultimo         # todos os eventos da última execução
+python3 zotero_sync_webdav.py explain                     # listar catálogo completo de erros (alias: explicar)
+python3 zotero_sync_webdav.py explain ZSW-HASH-001        # causa provável e remediação
+python3 zotero_sync_webdav.py events --run latest         # todos os eventos da última execução (alias: eventos --run ultimo)
+python3 zotero_sync_webdav.py events --code ZSW-HASH-001 --days 7
 ```
 
 - **Pasta de destino ou montagem indisponível (`ZSW-SYS-002`)**: Verifique se `ZOTERO_SYNC_TARGET_FOLDER` está montada e acessível; se usar uma unidade opcional do systemd (`ZOTERO_MOUNT_UNIT`), inspecione com `systemctl --user status <unidade>`.

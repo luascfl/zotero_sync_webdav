@@ -1209,6 +1209,49 @@ class BibliographicParentIndexCacheTests(LibraryCacheTestCase):
         self.assertNotIn("bibliographic_parent_index", persisted)
         self.assertNotIn("_views", persisted)
 
+    def test_parent_index_deepcopy_isolates_lookup_maps_from_cached_index(self):
+        title = "Comparative Analysis of Clinical Outcomes Part One"
+        library = FakeLibrary([
+            make_item("A", title=title, version=10),
+        ])
+        cache = self.cache(library)
+        self.assertEqual(cache.refresh(), "full")
+
+        cached_ro = cache.bibliographic_parent_index(read_only=True)
+        copied = cache.bibliographic_parent_index(read_only=False)
+
+        self.assertIsInstance(cached_ro, zsync.BibliographicParentIndex)
+        self.assertIsInstance(copied, zsync.BibliographicParentIndex)
+        self.assertIsNot(copied, cached_ro)
+        self.assertIsNot(copied.by_exact_title, cached_ro.by_exact_title)
+        self.assertIsNot(copied.by_prefix20, cached_ro.by_prefix20)
+        self.assertIsNot(copied.by_token, cached_ro.by_token)
+        self.assertIsNot(copied.by_length, cached_ro.by_length)
+
+        norm_title = zsync.normalize_bibliographic_text(title)
+        # Mutate copied entries and lookup maps aggressively
+        copied[0]["title"] = "mutated title"
+        copied.by_exact_title[norm_title][0]["key"] = "MUTATED_KEY"
+        copied.by_exact_title.clear()
+        copied.by_prefix20.clear()
+        copied.by_token.clear()
+        copied.by_length.clear()
+        copied.clear()
+
+        fresh_ro = cache.bibliographic_parent_index(read_only=True)
+        self.assertIs(fresh_ro, cached_ro)
+        self.assertEqual(len(fresh_ro), 1)
+        self.assertEqual(fresh_ro[0]["key"], "A")
+        self.assertEqual(fresh_ro[0]["title"], title)
+        self.assertEqual(len(fresh_ro.by_exact_title[norm_title]), 1)
+        self.assertEqual(fresh_ro.by_exact_title[norm_title][0]["key"], "A")
+        self.assertEqual(len(fresh_ro.by_prefix20[norm_title[:20]]), 1)
+        self.assertIn("comparative", fresh_ro.by_token)
+        self.assertEqual(len(fresh_ro.by_length[len(norm_title)]), 1)
+
+        matches = zsync.find_parent_candidates_for_pdf(f"{title}.pdf", fresh_ro)
+        self.assertEqual([m["key"] for m in matches], ["A"])
+
     def test_parent_index_invalidates_on_incremental_full_and_load(self):
         library = FakeLibrary([
             make_item("A", title="First Bibliographic Article Title Over Twenty Chars", version=10),

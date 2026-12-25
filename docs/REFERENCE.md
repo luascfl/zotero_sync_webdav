@@ -17,29 +17,29 @@
 
 Running `python3 zotero_sync_webdav.py` with no subcommand executes `sync`. Mutating subcommands default to `--dry-run`; pass `--apply` to commit changes.
 
-> **Note:** Several legacy subcommand names are in Portuguese (`diagnostico`, `remove-duplicatas`, `duplicatas-relatorio`, `biblioteca-relatorio`, `explicar`, `eventos`, `reparar-titulos`) and are kept intact for backward compatibility with existing scripts and timers.
+> **Note:** CLI output defaults to English (`en`) and supports Portuguese (`pt` / `pt-BR`) via `--lang` or `ZOTERO_LANG`. Portuguese subcommand aliases (`diagnostico`, `remove-duplicatas`, `duplicatas-relatorio`, `biblioteca-relatorio`, `explicar`, `eventos`, `reparar-titulos`) are kept intact for backward compatibility with existing scripts and timers.
 
-| Subcommand | Description | Key flags |
-|---|---|---|
-| `sync` | Run the main Zotero ↔ Google Drive synchronization (default when no subcommand is given) | — |
-| `bootstrap` | Interactive setup wizard: checks required/optional dependencies, verifies optional `ZOTERO_MOUNT_UNIT` and target folder access, creates or updates `.env`, installs systemd autostart units, and checks plugin status | `--reconfigure` |
-| `setup-autostart` | Generate `~/.local/bin/run_zotero_sync.sh` and install/enable `zotero-sync.service`, `zotero-sync.timer`, and `zotero-sync-watch.service` | `--dry-run` |
-| `watch-zotero` | Resident watcher service that triggers periodic syncs whenever Zotero Desktop is open | — |
-| `plugin-ping` | Check health and token authentication of the Zotero Desktop recognizer plugin (`/zoteroSyncRecognize/ping`) | — |
-| `build-xpi` | Rebuild `zotero-sync-recognizer.xpi` and `zotero-sync-recognizer.xpi.sha256` from `zotero_sync_recognizer/` | — |
-| `diagnostico` | Run read-only diagnostics for duplicate files, missing attachments, and library discrepancies | — |
-| `duplicatas-relatorio` | Read-only report of content-duplicate PDFs and bibliographic duplicate items | — |
-| `remove-duplicatas` | Detect and move duplicate attachments to Zotero trash and clean up empty folders | `--dry-run` (default), `--apply` (deprecated alias `--executar`) |
-| `biblioteca-relatorio` | Read-only, API-only library health report (outputs only counts and item keys, never titles) | — |
-| `recover-orphans` | Materialize orphaned Zotero PDFs that are missing from the mounted Google Drive folder | `--dry-run` (default), `--apply` |
-| `reparar-titulos` | Detect and repair item titles scraped from institutional headers or colophons | `--dry-run` (default), `--apply` |
-| `explicar` | Explain a structured error code (`ZSW-AREA-NNN`), or list the full error catalog when called with no argument | `[codigo]` |
-| `eventos` | Query structured JSONL event logs by error code, run ID, and lookback window | `--codigo`, `--run` (or `ultimo`), `--dias`, `--limite` |
-| `obsidian-verify` | Inspect and validate the local Obsidian configuration | `--kind {auto,snap,deb,windows}`, `--app-dir`, `--strict` |
-| `obsidian-export` | Export Obsidian app and vault `.obsidian` settings to a portable bundle | `--source`, `--app-dir`, `--out` (required), `--force`, `--dry-run`, `--apply` |
-| `obsidian-apply` | Apply an exported Obsidian configuration bundle to this machine | `--target`, `--app-dir`, `--bundle` (required), `--map OLD=NEW`, `--create-missing-vaults`, `--dry-run`, `--apply` |
-| `obsidian-mirror` | Mirror Zotero collections as folders in the unified Obsidian vault | `--dry-run` (default), `--apply` |
-| `obsidian-setup` | Apply an Obsidian bundle and mirror Zotero collections in one command | `--target`, `--app-dir`, `--bundle` (required), `--map`, `--create-missing-vaults`, `--skip-mirror`, `--dry-run`, `--apply` |
+| Subcommand | Portuguese alias | Description | Key flags |
+|---|---|---|---|
+| `sync` | — | Run the main Zotero ↔ Google Drive synchronization (default when no subcommand is given) | `--lang` |
+| `bootstrap` | — | Interactive setup wizard: checks required/optional dependencies, verifies optional `ZOTERO_MOUNT_UNIT` and target folder access, creates or updates `zotero_sync.env`, installs systemd autostart units, and checks plugin status | `--reconfigure`, `--lang` |
+| `setup-autostart` | — | Generate `~/.local/bin/run_zotero_sync.sh` and install/enable `zotero-sync.service`, `zotero-sync.timer`, and `zotero-sync-watch.service` | `--dry-run`, `--lang` |
+| `watch-zotero` | — | Resident watcher service that triggers periodic syncs whenever Zotero Desktop is open | `--lang` |
+| `plugin-ping` | — | Check health and token authentication of the Zotero Desktop recognizer plugin (`/zoteroSyncRecognize/ping`) | `--lang` |
+| `build-xpi` | — | Rebuild `zotero-sync-recognizer.xpi` and `zotero-sync-recognizer.xpi.sha256` from `zotero_sync_recognizer/` | `--lang` |
+| `diagnose` | `diagnostico` | Run read-only diagnostics for duplicate files, missing attachments, and library discrepancies | `--lang` |
+| `duplicates-report` | `duplicatas-relatorio` | Read-only report of content-duplicate PDFs and bibliographic duplicate items | `--lang` |
+| `remove-duplicates` | `remove-duplicatas` | Detect and move duplicate attachments to Zotero trash and clean up empty folders | `--dry-run` (default), `--apply` (deprecated alias `--executar`), `--lang` |
+| `library-health` | `biblioteca-relatorio` | Read-only, API-only library health report (outputs only counts and item keys, never titles) | `--lang` |
+| `recover-orphans` | — | Materialize orphaned Zotero PDFs that are missing from the mounted sync folder | `--dry-run` (default), `--apply`, `--lang` |
+| `repair-titles` | `reparar-titulos` | Detect and repair item titles scraped from institutional headers or colophons | `--dry-run` (default), `--apply`, `--lang` |
+| `explain` | `explicar` | Explain a structured error code (`ZSW-AREA-NNN`), or list the full error catalog when called with no argument | `[code]`, `--lang` |
+| `events` | `eventos` | Query structured JSONL event logs by error code, run ID, and lookback window | `--code`/`--codigo`, `--run` (`latest`/`ultimo`), `--days`/`--dias`, `--limit`/`--limite`, `--lang` |
+| `obsidian-verify` | — | Inspect and validate the local Obsidian configuration | `--kind {auto,snap,deb,windows}`, `--app-dir`, `--strict`, `--lang` |
+| `obsidian-export` | — | Export Obsidian app and vault `.obsidian` settings to a portable bundle | `--source`, `--app-dir`, `--out` (required), `--force`, `--dry-run`, `--apply`, `--lang` |
+| `obsidian-apply` | — | Apply an exported Obsidian configuration bundle to this machine | `--target`, `--app-dir`, `--bundle` (required), `--map OLD=NEW`, `--create-missing-vaults`, `--dry-run`, `--apply`, `--lang` |
+| `obsidian-mirror` | — | Mirror Zotero collections as folders in the unified Obsidian vault | `--dry-run` (default), `--apply`, `--lang` |
+| `obsidian-setup` | — | Apply an Obsidian bundle and mirror Zotero collections in one command | `--target`, `--app-dir`, `--bundle` (required), `--map`, `--create-missing-vaults`, `--skip-mirror`, `--dry-run`, `--apply`, `--lang` |
 
 ---
 
@@ -68,6 +68,7 @@ See [`.env.example`](../.env.example) for a ready-to-copy template containing al
 | `ZOTERO_STORAGE_DIR` | `~/Zotero/storage` | Optional override for the local Zotero attachment storage directory |
 | `ZOTERO_PROFILE_ROOT` | auto-detected per OS | Optional override for the Zotero Desktop profile root (`~/.zotero/zotero` on Linux, `~/Library/Application Support/Zotero` on macOS, `%APPDATA%\Zotero\Zotero` on Windows) |
 | `ZOTERO_ENV_FILE` | *(unset)* | Explicit path to an `.env` file, overriding default config lookup |
+| `ZOTERO_LANG` | `en` | Output language for CLI and notifications (`en`, `pt`, or `pt-BR`) |
 | `ZOTERO_DESKTOP_BINARY` | auto-detected (`PATH` or `~/.local/bin/zotero`) | Path to the Zotero Desktop executable |
 | `ZOTERO_DESKTOP_CONNECTOR_URL` | `http://127.0.0.1:23119` | Base URL for Zotero Desktop's local HTTP connector |
 | `ZOTERO_DESKTOP_RECOGNITION_ENABLED` | `true` (`1`) | Enable/disable automatic PDF metadata recognition via the desktop plugin |
@@ -108,17 +109,17 @@ Daily human-readable logs live in `~/.cache/zotero_sync_webdav/logs/zotero_sync_
 Inspect codes and recent events with:
 
 ```bash
-python3 zotero_sync_webdav.py explicar                     # list full error catalog
-python3 zotero_sync_webdav.py explicar ZSW-HASH-001        # probable cause & remediation
-python3 zotero_sync_webdav.py eventos --run ultimo         # all events from latest run
-python3 zotero_sync_webdav.py eventos --codigo ZSW-HASH-001 --dias 7
+python3 zotero_sync_webdav.py explain                     # list full error catalog (alias: explicar)
+python3 zotero_sync_webdav.py explain ZSW-HASH-001        # probable cause & remediation
+python3 zotero_sync_webdav.py events --run latest         # all events from latest run (alias: eventos --run ultimo)
+python3 zotero_sync_webdav.py events --code ZSW-HASH-001 --days 7
 ```
 
 ---
 
 ## Read-Only Library Health GitHub Action
 
-`.github/workflows/library-health.yml` runs every Monday and on manual dispatch (**Actions → Run workflow**). It executes `python3 zotero_sync_webdav.py biblioteca-relatorio` using the Zotero API in **read-only mode** (no Drive access, no mutations, and only counts/keys—never titles or filenames).
+`.github/workflows/library-health.yml` runs every Monday and on manual dispatch (**Actions → Run workflow**). It executes `python3 zotero_sync_webdav.py library-health` (alias: `biblioteca-relatorio`) using the Zotero API in **read-only mode** (no Drive access, no mutations, and only counts/keys—never titles or filenames).
 
 To enable it, add two repository secrets under **Settings → Secrets and variables → Actions**:
 
