@@ -863,5 +863,401 @@ class DriveOcrShortcutsTest(unittest.TestCase):
             self.assertEqual(sum(1 for c in fb_calls if c[1] == "deletefile"), 2)
 
 
+class DriveOcrShortcutErrorPropagationTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "drive"
+        self.log_dir = Path(self.tmp.name) / "logs"
+        self.state_path = str(Path(self.tmp.name) / "state.json")
+        self.root.mkdir()
+        self.log_dir.mkdir()
+        log_patcher = mock.patch.object(zsync, "LOG_DIR", str(self.log_dir))
+        log_patcher.start()
+        self.addCleanup(log_patcher.stop)
+        zsync.RUN.reset()
+        self.addCleanup(zsync.RUN.reset)
+
+        self.p1 = self.root / "ColA" / "a.pdf"
+        self.p2 = self.root / "ColB" / "b.pdf"
+        self.p1.parent.mkdir(parents=True)
+        self.p2.parent.mkdir(parents=True)
+        self.p1.write_bytes(b"%PDF-1.4\n")
+        self.p2.write_bytes(b"%PDF-1.4\n")
+
+        self.attachments = [
+            _make_pdf_att("A1", "a.pdf", "P1"),
+            _make_pdf_att("B1", "b.pdf", "P2"),
+        ]
+        self.parents = {
+            "P1": _make_parent("P1", ["C1"]),
+            "P2": _make_parent("P2", ["C2"]),
+        }
+        self.cols = _make_collection_map({"C1": "ColA", "C2": "ColB"})
+        self.drive_paths = [str(self.p1), str(self.p2)]
+        self.mounts = "Google\\040Drive: /fake/Google\\040Drive fuse.rclone rw 0 0\n"
+
+    def _event_rows(self) -> list[dict]:
+        path = Path(zsync.events_file_path())
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def _common_kwargs(self, run_cmd):
+        return dict(
+            rclone_bin="/usr/bin/rclone",
+            remote_override="Google Drive:zoterodb",
+            mounts_text=self.mounts,
+            state_path=self.state_path,
+            run_cmd=run_cmd,
+            max_workers=2,
+        )
+
+    def _assert_error_propagated(self, stats: dict, expected_count: int, expected_op: str):
+        self.assertEqual(stats["no_ocr_shortcuts_errors"], expected_count)
+        self.assertEqual(stats["errors"], expected_count)
+        self.assertTrue(stats.get("last_error"))
+        self.assertEqual(zsync.RUN.counts.get("ZSW-OCR-001"), expected_count)
+
+        rows = self._event_rows()
+        self.assertEqual(len(rows), expected_count)
+        for row in rows:
+            self.assertEqual(row["code"], "ZSW-OCR-001")
+            self.assertEqual(row["severity"], "error")
+            self.assertEqual(row["area"], "ocr")
+            self.assertEqual(row["operation"], expected_op)
+
+        # apply_run_events_to_stats must not double-count in_stats=True errors.
+        zsync.apply_run_events_to_stats(stats)
+        self.assertEqual(stats["errors"], expected_count)
+        self.assertEqual(stats["coded_errors"], 0)
+        self.assertEqual(stats["event_counts"].get("ZSW-OCR-001"), expected_count)
+
+        outcome = zsync.derive_sync_outcome(stats)
+        self.assertEqual(outcome.terminal_state, "failed")
+        self.assertEqual(outcome.exit_code, 1)
+        self.assertEqual(outcome.notification_urgency, "critical")
+        self.assertEqual(outcome.error_message, stats["last_error"])
+        self.assertTrue(zsync.has_noteworthy_sync_activity(stats, outcome))
+
+    def test_lsjson_failures_propagate_to_global_errors_and_events(self):
+        cases = [
+            ("subprocess_error", lambda cmd, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, 60))),
+            ("nonzero_rc", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="quota exceeded")),
+            ("invalid_json", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="{bad json", stderr="")),
+        ]
+        for label, fake_run in cases:
+            with self.subTest(case=label):
+                zsync.RUN.reset()
+                event_path = Path(zsync.events_file_path())
+                if event_path.exists():
+                    event_path.unlink()
+                stats = {}
+                with self.assertLogs(level="ERROR"):
+                    res = zsync.sync_drive_no_ocr_shortcut_folder(
+                        str(self.root),
+                        [{"attachment_key": "A1", "filename": "a.pdf"}],
+                        self.attachments,
+                        self.parents,
+                        self.cols,
+                        self.drive_paths,
+                        stats,
+                        **self._common_kwargs(fake_run),
+                    )
+                self.assertFalse(res["skipped"])
+                self.assertIn("error", res)
+                self._assert_error_propagated(stats, 1, "lsjson")
+
+    def test_deletefile_failures_propagate_in_both_empty_and_obsolete_paths(self):
+        existing_payload = json.dumps([
+            {"Name": "old.pdf", "IsDir": False, "ID": "target_old\tshort_old"},
+        ])
+
+        def fake_run(cmd, **kwargs):
+            op = cmd[1]
+            if op == "lsjson":
+                return subprocess.CompletedProcess(cmd, 0, stdout=existing_payload, stderr="")
+            if op == "purge":
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="purge unsupported")
+            if op == "delete":
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="batch delete failed")
+            if op == "deletefile":
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="permission denied")
+            if op == "backend":
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        # Case 1: not desired (cleanup path)
+        stats_empty = {}
+        with self.assertLogs(level="ERROR"):
+            zsync.sync_drive_no_ocr_shortcut_folder(
+                str(self.root),
+                [],
+                self.attachments,
+                self.parents,
+                self.cols,
+                self.drive_paths,
+                stats_empty,
+                **self._common_kwargs(fake_run),
+            )
+        self._assert_error_propagated(stats_empty, 1, "deletefile")
+
+        # Case 2: obsolete shortcut removal when desired is non-empty
+        zsync.RUN.reset()
+        Path(zsync.events_file_path()).unlink()
+        stats_obsolete = {}
+        with self.assertLogs(level="ERROR"):
+            zsync.sync_drive_no_ocr_shortcut_folder(
+                str(self.root),
+                [{"attachment_key": "A1", "filename": "a.pdf"}],
+                self.attachments,
+                self.parents,
+                self.cols,
+                self.drive_paths,
+                stats_obsolete,
+                **self._common_kwargs(fake_run),
+            )
+        self._assert_error_propagated(stats_obsolete, 1, "deletefile")
+
+    def test_rmdir_failures_propagate_for_nonzero_and_exception(self):
+        def run_nonzero(cmd, **kwargs):
+            if cmd[1] == "lsjson":
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+            if cmd[1] == "rmdir":
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="backend error")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        def run_exc(cmd, **kwargs):
+            if cmd[1] == "lsjson":
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+            if cmd[1] == "rmdir":
+                raise OSError("rclone exec failed")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        for label, fake_run in (("nonzero_rc", run_nonzero), ("exception", run_exc)):
+            with self.subTest(case=label):
+                zsync.RUN.reset()
+                event_path = Path(zsync.events_file_path())
+                if event_path.exists():
+                    event_path.unlink()
+                stats = {}
+                with self.assertLogs(level="ERROR"):
+                    zsync.sync_drive_no_ocr_shortcut_folder(
+                        str(self.root),
+                        [],
+                        self.attachments,
+                        self.parents,
+                        self.cols,
+                        self.drive_paths,
+                        stats,
+                        **self._common_kwargs(fake_run),
+                    )
+                self._assert_error_propagated(stats, 1, "rmdir")
+
+    def test_mkdir_failures_propagate_for_nonzero_and_exception(self):
+        def run_nonzero(cmd, **kwargs):
+            if cmd[1] == "lsjson":
+                return subprocess.CompletedProcess(cmd, 3, stdout="", stderr="ERROR : directory not found")
+            if cmd[1] == "mkdir":
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="forbidden")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        def run_exc(cmd, **kwargs):
+            if cmd[1] == "lsjson":
+                return subprocess.CompletedProcess(cmd, 3, stdout="", stderr="ERROR : directory not found")
+            if cmd[1] == "mkdir":
+                raise subprocess.TimeoutExpired(cmd, 60)
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        for label, fake_run in (("nonzero_rc", run_nonzero), ("exception", run_exc)):
+            with self.subTest(case=label):
+                zsync.RUN.reset()
+                event_path = Path(zsync.events_file_path())
+                if event_path.exists():
+                    event_path.unlink()
+                stats = {}
+                with self.assertLogs(level="ERROR"):
+                    res = zsync.sync_drive_no_ocr_shortcut_folder(
+                        str(self.root),
+                        [{"attachment_key": "A1", "filename": "a.pdf"}],
+                        self.attachments,
+                        self.parents,
+                        self.cols,
+                        self.drive_paths,
+                        stats,
+                        **self._common_kwargs(fake_run),
+                    )
+                self.assertIn("error", res)
+                self._assert_error_propagated(stats, 1, "mkdir")
+
+    def test_backend_shortcut_failures_propagate_without_double_counting(self):
+        def fake_run(cmd, **kwargs):
+            if cmd[1] == "lsjson":
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+            if cmd[1] == "backend" and cmd[2] == "shortcut":
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="rateLimitExceeded")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        stats = {}
+        with self.assertLogs(level="ERROR"):
+            zsync.sync_drive_no_ocr_shortcut_folder(
+                str(self.root),
+                [
+                    {"attachment_key": "A1", "filename": "a.pdf"},
+                    {"attachment_key": "B1", "filename": "b.pdf"},
+                ],
+                self.attachments,
+                self.parents,
+                self.cols,
+                self.drive_paths,
+                stats,
+                **self._common_kwargs(fake_run),
+            )
+        self._assert_error_propagated(stats, 2, "shortcut")
+
+    def test_expected_skips_and_directory_not_found_do_not_record_errors(self):
+        # 1) missing_rclone
+        stats_missing = {}
+        r_missing = zsync.sync_drive_no_ocr_shortcut_folder(
+            str(self.root),
+            [],
+            self.attachments,
+            self.parents,
+            self.cols,
+            self.drive_paths,
+            stats_missing,
+            rclone_bin=None,
+            remote_override="Google Drive:zoterodb",
+            mounts_text=self.mounts,
+        )
+        self.assertEqual(r_missing, {"skipped": True, "reason": "missing_rclone"})
+        self.assertEqual(stats_missing.get("errors", 0), 0)
+        self.assertEqual(stats_missing["no_ocr_shortcuts_errors"], 0)
+        self.assertEqual(zsync.RUN.counts, {})
+
+        # 2) lsjson directory not found with no desired shortcuts
+        def run_not_found(cmd, **kwargs):
+            if cmd[1] == "lsjson":
+                return subprocess.CompletedProcess(cmd, 3, stdout="", stderr="ERROR : directory not found")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        stats_not_found = {}
+        r_nf = zsync.sync_drive_no_ocr_shortcut_folder(
+            str(self.root),
+            [],
+            self.attachments,
+            self.parents,
+            self.cols,
+            self.drive_paths,
+            stats_not_found,
+            **self._common_kwargs(run_not_found),
+        )
+        self.assertEqual(r_nf, {"skipped": False, "folder_removed": False, "created": 0, "removed": 0})
+        self.assertEqual(stats_not_found.get("errors", 0), 0)
+        self.assertEqual(stats_not_found["no_ocr_shortcuts_errors"], 0)
+        self.assertEqual(zsync.RUN.counts, {})
+
+    def test_run_sync_mode_publishes_ocr_shortcuts_phase_before_sync(self):
+        from contextlib import ExitStack
+
+        storage_dir = Path(self.tmp.name) / "storage"
+        quarantine_dir = Path(self.tmp.name) / "quarantine"
+        storage_dir.mkdir()
+        quarantine_dir.mkdir()
+
+        events_order: list[str] = []
+        published: list[dict] = []
+
+        def capture_publish(
+            stats,
+            state,
+            stage,
+            completed_at=None,
+            *,
+            phase=None,
+            phase_progress=None,
+        ):
+            snap = zsync.build_sync_status_snapshot(
+                stats,
+                state,
+                stage,
+                completed_at,
+                phase=phase,
+                phase_progress=phase_progress,
+            )
+            published.append(snap)
+            if phase == "ocr_shortcuts":
+                events_order.append("publish:ocr_shortcuts")
+
+        def fake_shortcut_sync(*args, **kwargs):
+            events_order.append("call:sync_drive_no_ocr_shortcut_folder")
+            return {"skipped": True, "reason": "not_rclone_mount"}
+
+        class _FakeZot:
+            pass
+
+        patches = [
+            mock.patch.object(zsync, "TARGET_FOLDER", str(self.root)),
+            mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+            mock.patch.object(zsync, "QUARANTINE_DIR", str(quarantine_dir)),
+            mock.patch.object(zsync, "HASH_CACHE", {}),
+            mock.patch.object(zsync, "ensure_single_instance"),
+            mock.patch.object(zsync, "purge_quarantine"),
+            mock.patch.object(zsync, "purge_old_logs"),
+            mock.patch.object(zsync, "preflight_checks", return_value=[]),
+            mock.patch.object(zsync, "publish_sync_status", side_effect=capture_publish),
+            mock.patch.object(zsync, "preprocess_drive_duplicate_folders"),
+            mock.patch.object(zsync, "check_environment_requirements"),
+            mock.patch.object(zsync, "connect_zotero_client", return_value=_FakeZot()),
+            mock.patch.object(zsync, "collect_all_attachments", return_value=([], {}, {})),
+            mock.patch.object(zsync, "normalize_standalone_attachment_names", return_value=False),
+            mock.patch.object(zsync, "recognize_standalone_pdf_attachments", return_value=False),
+            mock.patch.object(zsync, "collect_all_bibliographic_items", return_value=[]),
+            mock.patch.object(zsync, "enforce_attachment_metadata_filenames", return_value=False),
+            mock.patch.object(zsync, "fetch_zotero_collections", return_value=[]),
+            mock.patch.object(zsync, "reconcile_collection_folder_renames", return_value=False),
+            mock.patch.object(zsync, "ensure_drive_content_collections", return_value=False),
+            mock.patch.object(zsync, "ensure_unified_vault_collection_directories"),
+            mock.patch.object(zsync, "ensure_desktop_recognizer_available", return_value=False),
+            mock.patch.object(zsync, "reconcile_drive_collection_paths"),
+            mock.patch.object(zsync, "probe_pdf_content_read", return_value=True),
+            mock.patch.object(zsync, "run_safe_bibliographic_duplicate_cleanup", return_value=False),
+            mock.patch.object(zsync, "clear_stale_review_duplicate_tags"),
+            mock.patch.object(zsync, "materialize_zotero_attachments_to_drive"),
+            mock.patch.object(zsync, "prune_superseded_collections", return_value=False),
+            mock.patch.object(zsync, "web_cache_enabled", return_value=False),
+            mock.patch.object(zsync, "write_folder_ledger_if_clean"),
+            mock.patch.object(zsync, "write_synced_pdf_ledger_if_clean"),
+            mock.patch.object(zsync, "sync_no_ocr_tags", return_value=[]),
+            mock.patch.object(zsync.shutil, "which", return_value="/usr/bin/pdftotext"),
+            mock.patch.object(
+                zsync,
+                "sync_drive_no_ocr_shortcut_folder",
+                side_effect=fake_shortcut_sync,
+            ),
+            mock.patch.object(zsync, "update_pending_import_queue_files"),
+        ]
+        with ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            zsync.run_sync_mode(
+                notification_policy={
+                    "announce_start": False,
+                    "progress": False,
+                    "completion": False,
+                }
+            )
+
+        self.assertEqual(
+            events_order,
+            ["publish:ocr_shortcuts", "call:sync_drive_no_ocr_shortcut_folder"],
+        )
+        ocr_snap = next(s for s in published if s.get("phase") == "ocr_shortcuts")
+        self.assertEqual(ocr_snap["state"], "running")
+        self.assertEqual(ocr_snap["phaseProgress"]["mode"], "indeterminate")
+        self.assertTrue(ocr_snap["phaseProgress"]["label"])
+        self.assertTrue(ocr_snap["stage"])
+
+
 if __name__ == "__main__":
     unittest.main()
