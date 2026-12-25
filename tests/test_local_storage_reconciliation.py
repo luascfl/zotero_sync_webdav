@@ -504,7 +504,7 @@ class LocalStorageReconciliationTests(unittest.TestCase):
         )
         self.assertEqual((cands_stale, status_stale), ([], "stale_ledger"))
 
-        # Safety cap guard
+        # Safety cap guard returns blocked candidates so caller can hold re-materialization
         cands_cap, status_cap = zsync.plan_drive_deleted_zotero_trash(
             ledger,
             attachments,
@@ -517,7 +517,25 @@ class LocalStorageReconciliationTests(unittest.TestCase):
             now=now,
             max_deletes=0,
         )
-        self.assertEqual((cands_cap, status_cap), ([], "safety_cap_exceeded"))
+        self.assertEqual(status_cap, "safety_cap_exceeded")
+        self.assertEqual([c["attachment_key"] for c in cands_cap], ["ATTDEL01", "ATTMOV01"])
+
+        # Explicit one-run override allows planned Trash moves when safety cap would otherwise trigger
+        cands_override, status_override = zsync.plan_drive_deleted_zotero_trash(
+            ledger,
+            attachments,
+            parents,
+            {"other.pdf": "/d/other.pdf"},
+            {},
+            {},
+            {},
+            {},
+            now=now,
+            max_deletes=0,
+            allow_bulk_delete=True,
+        )
+        self.assertEqual(status_override, "ok")
+        self.assertEqual([c["attachment_key"] for c in cands_override], ["ATTDEL01", "ATTMOV01"])
 
     def test_reconcile_drive_deleted_pdfs_trashes_empty_parent_and_keeps_parent_with_notes(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -555,7 +573,7 @@ class LocalStorageReconciliationTests(unittest.TestCase):
                 patch.object(zsync, "patch_item_deleted_flag") as mock_patch_att,
                 patch.object(zsync, "record_duplicate_action"),
             ):
-                remaining, changed = zsync.reconcile_drive_deleted_pdfs(
+                remaining, changed, blocked_keys = zsync.reconcile_drive_deleted_pdfs(
                     fake_zot,
                     attachments,
                     parents,
@@ -570,13 +588,186 @@ class LocalStorageReconciliationTests(unittest.TestCase):
                 )
 
             self.assertTrue(changed)
+            self.assertEqual(blocked_keys, set())
             self.assertEqual(stats["drive_deleted_trashed_zotero"], 2)
+            self.assertEqual(stats["drive_deleted_blocked_safety_cap"], 0)
             self.assertEqual([a["key"] for a in remaining], ["ATTKEEP1"])
             mock_trash_parent.assert_called_once()
             self.assertEqual(mock_trash_parent.call_args.args[1], "PAREMP01")
             mock_patch_att.assert_called_once_with(fake_zot, "ATTNOT01", 1)
             self.assertNotIn("PAREMP01", parents)
             self.assertIn("PARNOT01", parents)
+
+    def test_reconcile_drive_deleted_pdfs_safety_cap_emits_coded_event_and_returns_blocked_keys(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            ledger_path = str(root / "ledger.json")
+            log_dir = root / "logs"
+            zsync.save_synced_pdf_ledger(
+                {
+                    "ATTEMP01": {"relative_path": "1.pdf", "filename": "1.pdf", "parent_key": "PAREMP01", "hash": "h1"},
+                    "ATTNOT01": {"relative_path": "2.pdf", "filename": "2.pdf", "parent_key": "PARNOT01", "hash": "h2"},
+                },
+                path=ledger_path,
+                updated_at="2026-12-22T12:00:00+00:00",
+            )
+            attachments = [
+                {"key": "ATTEMP01", "version": 1, "data": {"key": "ATTEMP01", "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PAREMP01", "filename": "1.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+                {"key": "ATTNOT01", "version": 1, "data": {"key": "ATTNOT01", "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARNOT01", "filename": "2.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+                {"key": "ATTKEEP1", "version": 1, "data": {"key": "ATTKEEP1", "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARKEEP1", "filename": "keep.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+            ]
+            parents = {
+                "PAREMP01": {"key": "PAREMP01", "version": 1, "data": {"key": "PAREMP01", "title": "1", "dateModified": "2026-12-20T00:00:00Z"}},
+                "PARNOT01": {"key": "PARNOT01", "version": 1, "data": {"key": "PARNOT01", "title": "2", "dateModified": "2026-12-20T00:00:00Z"}},
+                "PARKEEP1": {"key": "PARKEEP1", "version": 1, "data": {"key": "PARKEEP1", "title": "keep", "dateModified": "2026-12-20T00:00:00Z"}},
+            }
+            fake_zot = unittest.mock.MagicMock()
+            fake_zot.children.side_effect = lambda pkey: [{"key": "ATTEMP01" if pkey == "PAREMP01" else "ATTNOT01"}]
+            stats = {}
+            zsync.RUN.reset()
+            self.addCleanup(zsync.RUN.reset)
+            with (
+                patch.object(zsync, "LOG_DIR", str(log_dir)),
+                patch.object(zsync, "move_item_to_zotero_trash") as mock_trash_parent,
+                patch.object(zsync, "patch_item_deleted_flag") as mock_patch_att,
+                self.assertLogs(level="WARNING") as captured,
+            ):
+                remaining, changed, blocked_keys = zsync.reconcile_drive_deleted_pdfs(
+                    fake_zot,
+                    attachments,
+                    parents,
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {},
+                    stats,
+                    ledger_path=ledger_path,
+                    now=zsync.datetime(2026, 12, 22, 15, 0, 0, tzinfo=zsync.UTC),
+                    max_deletes=1,
+                )
+
+                events_path = Path(zsync.events_file_path())
+                self.assertTrue(events_path.is_file())
+                event_rows = [
+                    __import__("json").loads(line)
+                    for line in events_path.read_text(encoding="utf-8").splitlines()
+                ]
+
+            self.assertFalse(changed)
+            self.assertEqual(blocked_keys, {"ATTEMP01", "ATTNOT01"})
+            self.assertEqual(len(remaining), len(attachments))
+            self.assertEqual(stats["drive_deleted_blocked_safety_cap"], 2)
+            self.assertEqual(stats["drive_deleted_trashed_zotero"], 0)
+            self.assertEqual(stats["pending"], 1)
+            self.assertTrue(any("[ZSW-DEL-001]" in line for line in captured.output))
+            self.assertEqual(len(event_rows), 1)
+            self.assertEqual(event_rows[0]["code"], "ZSW-DEL-001")
+            self.assertEqual(event_rows[0]["severity"], "pending")
+            self.assertEqual(event_rows[0]["blocked_count"], 2)
+            mock_trash_parent.assert_not_called()
+            mock_patch_att.assert_not_called()
+
+            # Explicit one-run override lets the planned Trash moves proceed
+            override_stats = {}
+            with (
+                patch.object(zsync, "move_item_to_zotero_trash", side_effect=[["ATTEMP01"], ["ATTNOT01"]]) as mock_override_trash,
+                patch.object(zsync, "record_duplicate_action"),
+            ):
+                remaining_after, changed_after, blocked_after = zsync.reconcile_drive_deleted_pdfs(
+                    fake_zot,
+                    attachments,
+                    parents,
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {"keep.pdf": "/d/keep.pdf"},
+                    {},
+                    override_stats,
+                    ledger_path=ledger_path,
+                    now=zsync.datetime(2026, 12, 22, 15, 0, 0, tzinfo=zsync.UTC),
+                    max_deletes=1,
+                    allow_bulk_delete=True,
+                )
+
+            self.assertTrue(changed_after)
+            self.assertEqual(blocked_after, set())
+            self.assertEqual(override_stats["drive_deleted_trashed_zotero"], 2)
+            self.assertEqual(override_stats["drive_deleted_blocked_safety_cap"], 0)
+            self.assertEqual([a["key"] for a in remaining_after], ["ATTKEEP1"])
+            self.assertEqual(mock_override_trash.call_count, 2)
+
+    def test_write_synced_pdf_ledger_if_clean_preserves_ledger_when_safety_cap_blocked(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            drive_dir = root / "drive"
+            drive_dir.mkdir()
+            keep_pdf = drive_dir / "keep.pdf"
+            keep_pdf.write_bytes(b"%PDF-1.4 keep")
+            ledger_path = root / "synced_pdfs_ledger.json"
+            zsync.save_synced_pdf_ledger(
+                {
+                    "ATTBLK01": {"relative_path": "deleted.pdf", "filename": "deleted.pdf", "parent_key": "PARBLK01", "hash": "h1"},
+                    "ATTKEEP1": {"relative_path": "keep.pdf", "filename": "keep.pdf", "parent_key": "PARKEEP1", "hash": "h2"},
+                },
+                path=str(ledger_path),
+                updated_at="2026-12-22T12:00:00+00:00",
+            )
+            before_text = ledger_path.read_text(encoding="utf-8")
+
+            written = zsync.write_synced_pdf_ledger_if_clean(
+                str(drive_dir),
+                [_make_attachment("ATTKEEP1", "keep.pdf")],
+                {},
+                {},
+                [str(keep_pdf)],
+                {},
+                {"errors": 0, "recoverable_hash_skips": 0, "drive_deleted_blocked_safety_cap": 1},
+                path=str(ledger_path),
+            )
+
+            self.assertFalse(written)
+            self.assertEqual(ledger_path.read_text(encoding="utf-8"), before_text)
+
+    def test_run_sync_mode_excludes_safety_cap_blocked_keys_from_materialization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive_dir = root / "drive"
+            storage_dir = root / "storage"
+            drive_dir.mkdir()
+            storage_dir.mkdir()
+            (drive_dir / "Keep.pdf").write_bytes(b"%PDF-1.4 keep")
+
+            attachments = [
+                _make_attachment("ATTKEEP1", "Keep.pdf"),
+                _make_attachment("ATTBLK01", "Blocked.pdf"),
+            ]
+            materialized_keys: list[str] = []
+
+            def fake_reconcile(*args, **kwargs):
+                stats = args[8]
+                stats["drive_deleted_blocked_safety_cap"] = 1
+                return args[1], False, {"ATTBLK01"}
+
+            def capture_materialize(*args, **kwargs):
+                materialized_keys.extend(a["key"] for a in args[1])
+
+            with (
+                patch.object(zsync, "save_synced_pdf_ledger") as mock_save_ledger,
+                _patched_run_sync_env(
+                    drive_dir,
+                    storage_dir,
+                    attachments,
+                    extra_patches=[
+                        patch.object(zsync, "reconcile_drive_deleted_pdfs", side_effect=fake_reconcile),
+                        patch.object(zsync, "materialize_zotero_attachments_to_drive", side_effect=capture_materialize),
+                    ],
+                ),
+            ):
+                zsync.run_sync_mode()
+
+        self.assertEqual(materialized_keys, ["ATTKEEP1"])
+        mock_save_ledger.assert_not_called()
 
 
 class _BatchTrashFakeZotero:
@@ -792,7 +983,7 @@ class DriveDeleteBatchTrashTests(unittest.TestCase):
             audit_records = []
 
             with patch.object(zsync, "record_duplicate_action", side_effect=audit_records.append):
-                remaining, changed = zsync.reconcile_drive_deleted_pdfs(
+                remaining, changed, blocked_keys = zsync.reconcile_drive_deleted_pdfs(
                     zot,
                     attachments,
                     parents,
@@ -807,6 +998,7 @@ class DriveDeleteBatchTrashTests(unittest.TestCase):
                 )
 
             self.assertTrue(changed)
+            self.assertEqual(blocked_keys, set())
             self.assertEqual(zot.children_calls, [])
             self.assertEqual(zot.patch_calls, [])
             self.assertEqual(len(zot.post_calls), 2)
@@ -858,7 +1050,7 @@ class DriveDeleteBatchTrashTests(unittest.TestCase):
             audit_records = []
 
             with patch.object(zsync, "record_duplicate_action", side_effect=audit_records.append):
-                remaining, changed = zsync.reconcile_drive_deleted_pdfs(
+                remaining, changed, blocked_keys = zsync.reconcile_drive_deleted_pdfs(
                     zot,
                     attachments,
                     parents,
@@ -873,6 +1065,7 @@ class DriveDeleteBatchTrashTests(unittest.TestCase):
                 )
 
             self.assertTrue(changed)
+            self.assertEqual(blocked_keys, set())
             self.assertEqual(zot.children_calls, [])
             self.assertEqual(len(zot.post_calls), 2)
             # Phase 1 sends all 4 attachments; Phase 2 sends only empty parents whose children succeeded.
@@ -932,7 +1125,7 @@ class DriveDeleteBatchTrashTests(unittest.TestCase):
                 patch.object(zsync, "record_duplicate_action", side_effect=audit_records.append),
                 patch.object(zsync, "patch_item_deleted_flag", wraps=zsync.patch_item_deleted_flag) as spy_patch,
             ):
-                remaining, changed = zsync.reconcile_drive_deleted_pdfs(
+                remaining, changed, blocked_keys = zsync.reconcile_drive_deleted_pdfs(
                     zot,
                     attachments,
                     parents,
@@ -947,6 +1140,7 @@ class DriveDeleteBatchTrashTests(unittest.TestCase):
                 )
 
             self.assertTrue(changed)
+            self.assertEqual(blocked_keys, set())
             self.assertEqual(zot.item_calls, ["ATTCONF1", "PARCONF1"])
             self.assertEqual(spy_patch.call_count, 2)
             self.assertEqual(spy_patch.call_args_list[0].args[1:], ("ATTCONF1", 4))
@@ -982,7 +1176,7 @@ class DriveDeleteBatchTrashTests(unittest.TestCase):
             # Cold snapshot: stats has no library_fetch_mode and cache is unloaded.
             stats = {}
             with patch.object(zsync, "record_duplicate_action"):
-                remaining, changed = zsync.reconcile_drive_deleted_pdfs(
+                remaining, changed, blocked_keys = zsync.reconcile_drive_deleted_pdfs(
                     zot,
                     attachments,
                     parents,
@@ -997,6 +1191,7 @@ class DriveDeleteBatchTrashTests(unittest.TestCase):
                 )
 
             self.assertTrue(changed)
+            self.assertEqual(blocked_keys, set())
             self.assertEqual(zot.children_calls, ["PARCOLD1"])
             self.assertEqual(len(zot.post_calls), 2)
             self.assertEqual(stats["drive_deleted_trashed_zotero"], 1)
@@ -1028,7 +1223,7 @@ class DriveDeleteBatchTrashTests(unittest.TestCase):
             audit_records = []
 
             with patch.object(zsync, "record_duplicate_action", side_effect=audit_records.append):
-                remaining, changed = zsync.reconcile_drive_deleted_pdfs(
+                remaining, changed, blocked_keys = zsync.reconcile_drive_deleted_pdfs(
                     zot,
                     attachments,
                     parents,
@@ -1043,6 +1238,7 @@ class DriveDeleteBatchTrashTests(unittest.TestCase):
                 )
 
             self.assertTrue(changed)
+            self.assertEqual(blocked_keys, set())
             self.assertEqual(zot.children_calls, [])
             self.assertEqual(len(zot.patch_calls), 2)
             self.assertTrue(zot.patch_calls[0]["url"].endswith("/items/ATTFALL1"))

@@ -862,6 +862,7 @@ _ERROR_CATALOG_SEVERITIES: dict[str, str] = {
     "ZSW-FOLD-003": "error",
     "ZSW-COLL-001": "pending",
     "ZSW-COLL-002": "pending",
+    "ZSW-DEL-001": "pending",
     "ZSW-OCR-001": "error",
 }
 
@@ -1412,6 +1413,8 @@ def build_sync_status_snapshot(
             "noOcrShortcuts": int(stats.get("no_ocr_shortcuts_total", 0) or 0),
             "pendingImports": len(stats.get("pending_desktop_imports", [])),
             "pending": int(stats.get("pending", 0) or 0),
+            "driveDeletedTrashed": int(stats.get("drive_deleted_trashed_zotero", 0) or 0),
+            "driveDeleteBlocked": int(stats.get("drive_deleted_blocked_safety_cap", 0) or 0),
         },
     }
     if phase:
@@ -1555,6 +1558,7 @@ def has_noteworthy_sync_activity(
         "no_ocr_tags_applied",
         "no_ocr_tags_removed",
         "drive_deleted_trashed_zotero",
+        "drive_deleted_blocked_safety_cap",
         "blocked_duplicate_risk",
         "auto_duplicate_cleanup_skipped",
     )
@@ -1576,6 +1580,12 @@ def build_completion_notification_body(
         i18n.t("notify.body.added", count=stats.get("added", 0)),
         i18n.t("notify.body.existing", count=stats.get("skipped", 0)),
     ]
+    trashed_count = int(stats.get('drive_deleted_trashed_zotero', 0) or 0)
+    if trashed_count > 0:
+        body_parts.append(i18n.t("notify.body.drive_deleted_trashed", count=trashed_count))
+    blocked_deletes_count = int(stats.get('drive_deleted_blocked_safety_cap', 0) or 0)
+    if blocked_deletes_count > 0:
+        body_parts.append(i18n.t("notify.body.drive_delete_blocked", count=blocked_deletes_count))
     if stats.get('errors', 0) > 0:
         body_parts.append(i18n.t("notify.body.errors", count=stats.get("errors", 0)))
     if int(stats.get('pending', 0) or 0) > 0:
@@ -1589,6 +1599,16 @@ def build_completion_notification_body(
         int(stats.get('auto_duplicate_cleanup_skipped', 0) or 0),
     )
     body = " • ".join(body_parts)
+    if trashed_count > 0:
+        if trashed_count == 1:
+            body += "\n" + i18n.t("notify.body.drive_deleted_trashed_singular")
+        else:
+            body += "\n" + i18n.t("notify.body.drive_deleted_trashed_plural", count=trashed_count)
+    if blocked_deletes_count > 0:
+        if blocked_deletes_count == 1:
+            body += "\n" + i18n.t("notify.body.drive_delete_blocked_singular")
+        else:
+            body += "\n" + i18n.t("notify.body.drive_delete_blocked_plural", count=blocked_deletes_count)
     if pending_count > 0:
         body += f"\n{build_pending_queue_notification_body(pending_count)}"
     if review_count > 0:
@@ -16218,6 +16238,11 @@ def write_synced_pdf_ledger_if_clean(
     if int(stats.get("recoverable_hash_skips", 0) or 0) > 0:
         logging.warning("[DRIVE-DEL] Ledger de PDFs mantido: houve hash skips recuperáveis.")
         return False
+    if int(stats.get("drive_deleted_blocked_safety_cap", 0) or 0) > 0:
+        logging.warning(
+            "[DRIVE-DEL] Ledger de PDFs mantido: exclusão em massa bloqueada pela trava de segurança."
+        )
+        return False
     entries = build_synced_pdf_ledger_entries(
         target_folder,
         attachments,
@@ -16248,6 +16273,7 @@ def plan_drive_deleted_zotero_trash(
     max_deletes: int = DRIVE_DELETE_MAX_PER_RUN,
     max_ratio: float = DRIVE_DELETE_MAX_RATIO,
     max_age_days: int = DRIVE_DELETE_LEDGER_MAX_AGE_DAYS,
+    allow_bulk_delete: bool = False,
 ) -> tuple[list[dict], str]:
     """Identify previously synced PDFs removed on Drive, guarded by age, mount, hash, recency, and caps."""
     if not isinstance(ledger, dict) or ledger.get("version") != SYNCED_PDF_LEDGER_VERSION:
@@ -16350,7 +16376,10 @@ def plan_drive_deleted_zotero_trash(
 
     if not candidates:
         return [], "none"
-    if len(candidates) > max_deletes or (len(ledger_entries) >= 20 and (len(candidates) / len(ledger_entries)) > max_ratio):
+    exceeds_safety_cap = len(candidates) > max_deletes or (
+        len(ledger_entries) >= 20 and (len(candidates) / len(ledger_entries)) > max_ratio
+    )
+    if exceeds_safety_cap and not allow_bulk_delete:
         logging.warning(
             "[DRIVE-DEL] Trava de segurança: %d/%d PDF(s) ausentes no drive excedem o limite (%d ou %.0f%%). Nada foi movido para a lixeira.",
             len(candidates),
@@ -16358,7 +16387,13 @@ def plan_drive_deleted_zotero_trash(
             max_deletes,
             max_ratio * 100,
         )
-        return [], "safety_cap_exceeded"
+        return candidates, "safety_cap_exceeded"
+    if exceeds_safety_cap and allow_bulk_delete:
+        logging.warning(
+            "[DRIVE-DEL] Override explícito ativo (--confirm-bulk-drive-delete): liberando %d/%d PDF(s) ausentes no drive para a Lixeira do Zotero.",
+            len(candidates),
+            len(ledger_entries),
+        )
     return candidates, "ok"
 
 
@@ -16375,9 +16410,13 @@ def reconcile_drive_deleted_pdfs(
     *,
     ledger_path: str | None = None,
     now: datetime | None = None,
-) -> tuple[list[dict], bool]:
+    max_deletes: int = DRIVE_DELETE_MAX_PER_RUN,
+    max_ratio: float = DRIVE_DELETE_MAX_RATIO,
+    allow_bulk_delete: bool = False,
+) -> tuple[list[dict], bool, set[str]]:
     """Move Zotero attachments (and empty parents) to recoverable Trash when deleted on Drive."""
     stats.setdefault("drive_deleted_trashed_zotero", 0)
+    stats.setdefault("drive_deleted_blocked_safety_cap", 0)
     ledger = load_synced_pdf_ledger(ledger_path)
     candidates, status = plan_drive_deleted_zotero_trash(
         ledger,
@@ -16389,9 +16428,38 @@ def reconcile_drive_deleted_pdfs(
         drive_path_aggressive_index,
         drive_hash_lookup,
         now=now,
+        max_deletes=max_deletes,
+        max_ratio=max_ratio,
+        allow_bulk_delete=allow_bulk_delete,
     )
+    if status == "safety_cap_exceeded":
+        blocked_keys = {
+            str(c["attachment_key"])
+            for c in candidates
+            if c.get("attachment_key")
+        }
+        blocked_count = len(blocked_keys) or len(candidates)
+        ledger_count = len(ledger.get("entries") or {}) if isinstance(ledger, dict) else 0
+        stats["drive_deleted_blocked_safety_cap"] = blocked_count
+        log_event(
+            "ZSW-DEL-001",
+            "Trava de segurança bloqueou %d/%d exclusão(ões) do Drive (limite %d ou %.0f%%); "
+            "nenhum item foi movido para a Lixeira do Zotero e os PDFs bloqueados não serão "
+            "baixados novamente neste ciclo.",
+            blocked_count,
+            ledger_count,
+            max_deletes,
+            max_ratio * 100,
+            subject="drive_delete_safety_cap",
+            blocked_count=blocked_count,
+            ledger_count=ledger_count,
+            max_deletes=max_deletes,
+            max_ratio=max_ratio,
+        )
+        stats["pending"] = max(int(stats.get("pending", 0) or 0), RUN.total("pending"))
+        return attachments, False, blocked_keys
     if status != "ok" or not candidates:
-        return attachments, False
+        return attachments, False, set()
 
     candidate_att_keys = {c["attachment_key"] for c in candidates}
     candidate_att_by_key = {c["attachment_key"]: c["attachment_item"] for c in candidates}
@@ -16656,12 +16724,12 @@ def reconcile_drive_deleted_pdfs(
                     )
 
     if not trashed_att_keys:
-        return attachments, False
+        return attachments, False, set()
     remaining = [
         att for att in attachments
         if (att.get("key") or (att.get("data") or {}).get("key")) not in trashed_att_keys
     ]
-    return remaining, True
+    return remaining, True, set()
 
 
 def nonempty_directory_paths_from_files(root: str | Path, file_paths: list[str]) -> list[str]:
@@ -17750,9 +17818,21 @@ def build_cli_parser() -> argparse.ArgumentParser:
         type=i18n.validate_lang_arg,
         help=i18n.t('cli.flag.lang.help'),
     )
+    parser.add_argument(
+        '--confirm-bulk-drive-delete',
+        action='store_true',
+        default=False,
+        help=i18n.t('cli.flag.confirm_bulk_drive_delete.help'),
+    )
     subparsers = parser.add_subparsers(dest='command')
 
-    subparsers.add_parser('sync', parents=[lang_parent], help=i18n.t('cli.cmd.sync.help'))
+    sync_parser = subparsers.add_parser('sync', parents=[lang_parent], help=i18n.t('cli.cmd.sync.help'))
+    sync_parser.add_argument(
+        '--confirm-bulk-drive-delete',
+        action='store_true',
+        default=argparse.SUPPRESS,
+        help=i18n.t('cli.flag.confirm_bulk_drive_delete.help'),
+    )
     subparsers.add_parser(
         'diagnose',
         aliases=['diagnostico'],
@@ -18321,7 +18401,11 @@ def preprocess_drive_duplicate_folders(
                 logging.info("[SCAN] Nenhum PDF encontrado em %s.", target_folder)
                 drive_scan.replace([])
 
-def run_sync_mode(notification_policy: dict | None = None):
+def run_sync_mode(
+    notification_policy: dict | None = None,
+    *,
+    allow_bulk_drive_delete: bool = False,
+):
     """Executa a sincronização observando API do Zotero, drive montado e storage local."""
     notification_policy = notification_policy or {"announce_start": False, "progress": False, "completion": True}
     # O lock vem antes da notificação: um ciclo que não vai rodar não deve anunciar início.
@@ -18403,6 +18487,7 @@ def run_sync_mode(notification_policy: dict | None = None):
         'no_ocr_folder_removed': 0,
         'no_ocr_shortcuts_errors': 0,
         'drive_deleted_trashed_zotero': 0,
+        'drive_deleted_blocked_safety_cap': 0,
         'normalized_standalone_attachments': 0,
         'desktop_plugin_updates': 0,
         'desktop_recognition_requested': 0,
@@ -18446,7 +18531,10 @@ def run_sync_mode(notification_policy: dict | None = None):
 
     summary: str | None = None
     try:
-        outcome, summary = _execute_sync_body(stats)
+        outcome, summary = _execute_sync_body(
+            stats,
+            allow_bulk_drive_delete=allow_bulk_drive_delete,
+        )
     except SyncAbortError as exc:
         record_sync_error(stats, exc.error_message)
         outcome = exc.to_outcome()
@@ -18478,7 +18566,11 @@ def run_sync_mode(notification_policy: dict | None = None):
         sys.exit(outcome.exit_code)
 
 
-def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
+def _execute_sync_body(
+    stats: dict,
+    *,
+    allow_bulk_drive_delete: bool = False,
+) -> tuple[SyncOutcome, str | None]:
     """Executa o corpo principal da sincronização e retorna o SyncOutcome terminal."""
     tie_conflicts: list[dict[str, str]] = []
 
@@ -19636,7 +19728,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
                 )
             return drive_hash_index_cache
 
-        all_attachments, drive_deletes_applied = reconcile_drive_deleted_pdfs(
+        all_attachments, drive_deletes_applied, blocked_drive_delete_keys = reconcile_drive_deleted_pdfs(
             zot,
             all_attachments,
             parent_items_by_key,
@@ -19646,6 +19738,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             drive_path_aggressive_index,
             _get_lazy_drive_hash_index,
             stats,
+            allow_bulk_delete=allow_bulk_drive_delete,
         )
         if drive_deletes_applied:
             snapshot_dirty = True
@@ -19660,9 +19753,17 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
             stats.get('renamed_webdav', 0),
             stats.get('pruned_drive_duplicates', 0),
         )
+        attachments_for_materialization = (
+            [
+                att for att in all_attachments
+                if (att.get("key") or (att.get("data") or {}).get("key")) not in blocked_drive_delete_keys
+            ]
+            if blocked_drive_delete_keys
+            else all_attachments
+        )
         materialize_zotero_attachments_to_drive(
             zot,
-            all_attachments,
+            attachments_for_materialization,
             parent_items_by_key,
             collection_by_key,
             drive_name_index,
@@ -19922,6 +20023,7 @@ def _execute_sync_body(stats: dict) -> tuple[SyncOutcome, str | None]:
         f"│ {i18n.t('sync.summary.no_ocr_tags')} +{stats['no_ocr_tags_applied']} -{stats['no_ocr_tags_removed']}",
         f"│ {i18n.t('sync.summary.no_ocr_shortcuts')} {stats['no_ocr_shortcuts_total']} (+{stats['no_ocr_shortcuts_created']} -{stats['no_ocr_shortcuts_removed']} err={stats['no_ocr_shortcuts_errors']})",
         f"│ {i18n.t('sync.summary.drive_deleted_trashed')} {stats['drive_deleted_trashed_zotero']}",
+        f"│ {i18n.t('sync.summary.drive_deleted_blocked')} {stats['drive_deleted_blocked_safety_cap']}",
         f"│ {i18n.t('sync.summary.blocked_dup_risk')} {stats['blocked_duplicate_risk']}",
         f"│ {i18n.t('sync.summary.bib_dup_groups')} {stats['bibliographic_duplicate_groups']}",
         f"│ {i18n.t('sync.summary.auto_removed_dups')} {stats['auto_removed_bibliographic_duplicates']}",
@@ -20048,7 +20150,9 @@ def main(argv: list[str] | None = None) -> int:
             configure_runtime_logging(enable_file_log=True)
 
         if args.command in (None, 'sync'):
-            run_sync_mode()
+            run_sync_mode(
+                allow_bulk_drive_delete=bool(getattr(args, 'confirm_bulk_drive_delete', False))
+            )
             return 0
         if args.command in ('diagnose', 'diagnostico'):
             run_diagnostic_mode()

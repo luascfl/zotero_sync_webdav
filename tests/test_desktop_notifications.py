@@ -546,5 +546,41 @@ class DesktopNotificationTests(unittest.TestCase):
                     f"{{'urgency': <byte {expected_byte}>}}",
                 )
 
+    def test_completion_notification_includes_drive_deleted_trash_count_and_recovery_note(self):
+        singular_body = zsync.build_completion_notification_body(
+            {"added": 0, "skipped": 10, "errors": 0, "drive_deleted_trashed_zotero": 1},
+            "/tmp/today.log",
+        )
+        self.assertIn("Trash: 1", singular_body)
+        self.assertIn("Moved to Zotero Trash: 1 item (recoverable in Zotero Trash).", singular_body)
+
+        plural_body = zsync.build_completion_notification_body(
+            {"added": 0, "skipped": 10, "errors": 0, "drive_deleted_trashed_zotero": 3},
+            "/tmp/today.log",
+        )
+        self.assertIn("Trash: 3", plural_body)
+        self.assertIn("Moved to Zotero Trash: 3 items (recoverable in Zotero Trash).", plural_body)
+
+    def test_completion_notification_includes_safety_cap_blocked_guidance(self):
+        body = zsync.build_completion_notification_body(
+            {
+                "added": 0,
+                "skipped": 50,
+                "errors": 0,
+                "pending": 1,
+                "drive_deleted_blocked_safety_cap": 25,
+            },
+            "/tmp/today.log",
+        )
+        self.assertIn("Blocked deletes: 25", body)
+        self.assertIn("Pending: 1", body)
+        self.assertIn("25 missing Drive PDFs were neither moved nor re-downloaded", body)
+        self.assertIn("--confirm-bulk-drive-delete", body)
+        self.assertTrue(
+            zsync.has_noteworthy_sync_activity(
+                {"added": 0, "skipped": 50, "errors": 0, "drive_deleted_blocked_safety_cap": 25}
+            )
+        )
+
 if __name__ == "__main__":
     unittest.main()

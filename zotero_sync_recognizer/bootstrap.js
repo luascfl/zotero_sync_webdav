@@ -32,6 +32,8 @@ var LOCALE_CATALOGS = {
 		"lang.toggle_label": "PT-BR",
 		"menu.status": "Zotero Sync Status",
 		"metric.added": "Added",
+		"metric.drive_delete_blocked": "Blocked deletes",
+		"metric.drive_deleted_trashed": "Moved to trash",
 		"metric.duplicate_blocks": "Duplicate blocks",
 		"metric.duplicate_groups": "Duplicate groups",
 		"metric.duplicate_review": "Reviews",
@@ -79,6 +81,11 @@ var LOCALE_CATALOGS = {
 		"status.unavailable": "Status unavailable",
 		"updated.label": "Updated: {timestamp}",
 		"updated.none": "No completed run recorded.",
+		"warning.drive_delete_blocked_many": "{count} Drive deletions were blocked by the safety cap; the PDFs were neither moved to trash nor re-downloaded. Open the daily log or run 'python3 zotero_sync_webdav.py sync --confirm-bulk-drive-delete' to confirm.",
+		"warning.drive_delete_blocked_one": "1 Drive deletion was blocked by the safety cap; the PDF was neither moved to trash nor re-downloaded. Open the daily log or run 'python3 zotero_sync_webdav.py sync --confirm-bulk-drive-delete' to confirm.",
+		"warning.drive_deleted_trashed_many": "{count} items deleted on Drive were moved to Zotero Trash and remain recoverable there.",
+		"warning.drive_deleted_trashed_one": "1 item deleted on Drive was moved to Zotero Trash and remains recoverable there.",
+		"warning.drive_deleted_trashed_title": "Items moved to Zotero Trash",
 		"warning.dup_blocks_many": "{count} duplicate blocks require attention. Click 'Review duplicates' to select the tagged items in Zotero.",
 		"warning.dup_blocks_one": "1 duplicate block requires attention. Click 'Review duplicates' to select the tagged items in Zotero.",
 		"warning.dup_groups_many": "{count} duplicate bibliographic groups detected. Open the daily log or review duplicates in Zotero.",
@@ -122,6 +129,8 @@ var LOCALE_CATALOGS = {
 		"lang.toggle_label": "EN",
 		"menu.status": "Status da sincronização Zotero",
 		"metric.added": "Adicionados",
+		"metric.drive_delete_blocked": "Exclusões bloqueadas",
+		"metric.drive_deleted_trashed": "Movidos p/ lixeira",
 		"metric.duplicate_blocks": "Bloqueios de duplicata",
 		"metric.duplicate_groups": "Grupos duplicados",
 		"metric.duplicate_review": "Revisões",
@@ -169,6 +178,11 @@ var LOCALE_CATALOGS = {
 		"status.unavailable": "Status indisponível",
 		"updated.label": "Atualizado: {timestamp}",
 		"updated.none": "Sem execução concluída registrada.",
+		"warning.drive_delete_blocked_many": "{count} exclusões do Drive foram bloqueadas pela trava de segurança; os PDFs não foram movidos para a lixeira nem baixados novamente. Abra o log diário ou rode 'python3 zotero_sync_webdav.py sync --confirm-bulk-drive-delete' para confirmar.",
+		"warning.drive_delete_blocked_one": "1 exclusão do Drive foi bloqueada pela trava de segurança; o PDF não foi movido para a lixeira nem baixado novamente. Abra o log diário ou rode 'python3 zotero_sync_webdav.py sync --confirm-bulk-drive-delete' para confirmar.",
+		"warning.drive_deleted_trashed_many": "{count} itens excluídos no Drive foram movidos para a Lixeira do Zotero e continuam recuperáveis por lá.",
+		"warning.drive_deleted_trashed_one": "1 item excluído no Drive foi movido para a Lixeira do Zotero e continua recuperável por lá.",
+		"warning.drive_deleted_trashed_title": "Itens movidos para a Lixeira do Zotero",
 		"warning.dup_blocks_many": "{count} bloqueios de duplicata exigem atenção. Clique em 'Revisar duplicatas' para selecionar os itens marcados no Zotero.",
 		"warning.dup_blocks_one": "1 bloqueio de duplicata exige atenção. Clique em 'Revisar duplicatas' para selecionar os itens marcados no Zotero.",
 		"warning.dup_groups_many": "{count} grupos bibliográficos duplicados detectados. Abra o log diário ou revise duplicatas no Zotero.",
@@ -210,6 +224,7 @@ var ATTENTION_METRIC_KEYS = [
 	"duplicateReview",
 	"duplicateGroups",
 	"titleReview",
+	"driveDeleteBlocked",
 	"noOcr",
 ];
 var VISUALLY_HIDDEN_STYLE = "position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); white-space: nowrap; border: 0;";
@@ -1876,7 +1891,10 @@ async function handleTaggedReviewButtonClick(statusState, options) {
 }
 
 function buildCompletedWarningGuidance(counts) {
-	if (!hasAttentionCounts(counts)) {
+	let hasAttention = hasAttentionCounts(counts);
+	let driveDeletedTrashed = Number((counts && counts.driveDeletedTrashed) || 0);
+	let driveDeleteBlocked = Number((counts && counts.driveDeleteBlocked) || 0);
+	if (!hasAttention && driveDeletedTrashed <= 0) {
 		return null;
 	}
 	let duplicateReview = Number(counts.duplicateReview || 0);
@@ -1889,6 +1907,22 @@ function buildCompletedWarningGuidance(counts) {
 	let pending = Number(counts.pending || 0);
 	let errors = Number(counts.errors || 0);
 	let parts = [];
+
+	if (driveDeleteBlocked > 0) {
+		parts.push(
+			driveDeleteBlocked == 1
+				? t("warning.drive_delete_blocked_one")
+				: t("warning.drive_delete_blocked_many", { count: driveDeleteBlocked })
+		);
+	}
+
+	if (driveDeletedTrashed > 0) {
+		parts.push(
+			driveDeletedTrashed == 1
+				? t("warning.drive_deleted_trashed_one")
+				: t("warning.drive_deleted_trashed_many", { count: driveDeletedTrashed })
+		);
+	}
 
 	if (duplicateReview > 0) {
 		let blocksText = "";
@@ -1965,7 +1999,9 @@ function buildCompletedWarningGuidance(counts) {
 	}
 
 	return {
-		title: t("warning.title"),
+		title: hasAttention
+			? t("warning.title")
+			: t("warning.drive_deleted_trashed_title"),
 		helper: parts.join("\n"),
 	};
 }
@@ -2673,6 +2709,8 @@ function buildStatusRenderKey(snapshot, stale, activeNotice) {
 		Number(counts.duplicateReview || 0),
 		Number(counts.duplicateGroups || 0),
 		Number(counts.titleReview || 0),
+		Number(counts.driveDeletedTrashed || 0),
+		Number(counts.driveDeleteBlocked || 0),
 		Number(counts.noOcr || 0),
 		Number(counts.noOcrShortcuts || 0),
 		Boolean(stale),
@@ -2742,6 +2780,8 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	let duplicateReviewCount = unavailable ? 0 : Number(counts.duplicateReview || 0);
 	let duplicateGroupsCount = unavailable ? 0 : Number(counts.duplicateGroups || 0);
 	let titleReviewCount = unavailable ? 0 : Number(counts.titleReview || 0);
+	let driveDeletedTrashedCount = unavailable ? 0 : Number(counts.driveDeletedTrashed || 0);
+	let driveDeleteBlockedCount = unavailable ? 0 : Number(counts.driveDeleteBlocked || 0);
 	let noOcrCount = unavailable ? 0 : Number(counts.noOcr || 0);
 
 	statusState.summarySection.hidden = unavailable;
@@ -2750,12 +2790,16 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		setMetricTone(statusState.metrics.added, null);
 		statusState.metrics.existing.textContent = String(existingCount);
 		setMetricTone(statusState.metrics.existing, null);
+		statusState.metrics.driveDeletedTrashed.textContent = String(driveDeletedTrashedCount);
+		setMetricTone(statusState.metrics.driveDeletedTrashed, null);
 		statusState.metrics.pending.textContent = String(pendingCount);
 		setMetricTone(statusState.metrics.pending, pendingCount > 0 ? "warning" : null);
 		statusState.metrics.pendingImports.textContent = String(pendingImportsCount);
 		setMetricTone(statusState.metrics.pendingImports, pendingImportsCount > 0 ? "warning" : null);
 		statusState.metrics.errors.textContent = String(errorsCount);
 		setMetricTone(statusState.metrics.errors, errorsCount > 0 ? "error" : null);
+		statusState.metrics.driveDeleteBlocked.textContent = String(driveDeleteBlockedCount);
+		setMetricTone(statusState.metrics.driveDeleteBlocked, driveDeleteBlockedCount > 0 ? "warning" : null);
 		statusState.metrics.duplicateBlocks.textContent = String(duplicateBlocksCount);
 		setMetricTone(statusState.metrics.duplicateBlocks, duplicateBlocksCount > 0 ? "warning" : null);
 		statusState.metrics.duplicateReview.textContent = String(duplicateReviewCount);
@@ -2840,7 +2884,7 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	let highlightReviewTitles = !urgentLogPriority && !highlightReviewDuplicates && hasTitleReview;
 	let highlightReviewNoOcr = !urgentLogPriority && !highlightReviewDuplicates && !highlightReviewTitles && hasNoOcrReview;
 	let hasLogDirectedCompletedWarning = snapshot.state == "completed"
-		&& (errorsCount > 0 || pendingCount > 0 || duplicateGroupsCount > 0);
+		&& (errorsCount > 0 || pendingCount > 0 || duplicateGroupsCount > 0 || driveDeleteBlockedCount > 0);
 	let highlightOpenLog = urgentLogPriority
 		|| (!highlightReviewDuplicates && !highlightReviewTitles && !highlightReviewNoOcr && hasLogDirectedCompletedWarning);
 	if (statusState.reviewDuplicatesButton) {
@@ -3037,9 +3081,11 @@ function applyStatusWindowLocale(statusState) {
 	let metricKeyMap = {
 		added: "metric.added",
 		existing: "metric.existing",
+		driveDeletedTrashed: "metric.drive_deleted_trashed",
 		pending: "metric.pending",
 		pendingImports: "metric.pending_imports",
 		errors: "metric.errors",
+		driveDeleteBlocked: "metric.drive_delete_blocked",
 		duplicateBlocks: "metric.duplicate_blocks",
 		duplicateReview: "metric.duplicate_review",
 		duplicateGroups: "metric.duplicate_groups",
@@ -3168,9 +3214,11 @@ function buildStatusWindow(statusState) {
 	statusState.metrics = {
 		added: appendStatusMetric(doc, rowPrimary, t("metric.added")),
 		existing: appendStatusMetric(doc, rowPrimary, t("metric.existing")),
+		driveDeletedTrashed: appendStatusMetric(doc, rowPrimary, t("metric.drive_deleted_trashed")),
 		pending: appendStatusMetric(doc, rowPrimary, t("metric.pending")),
 		pendingImports: appendStatusMetric(doc, rowPrimary, t("metric.pending_imports")),
 		errors: appendStatusMetric(doc, rowSecondary, t("metric.errors")),
+		driveDeleteBlocked: appendStatusMetric(doc, rowSecondary, t("metric.drive_delete_blocked")),
 		duplicateBlocks: appendStatusMetric(doc, rowSecondary, t("metric.duplicate_blocks")),
 		duplicateReview: appendStatusMetric(doc, rowSecondary, t("metric.duplicate_review")),
 		duplicateGroups: appendStatusMetric(doc, rowSecondary, t("metric.duplicate_groups")),
