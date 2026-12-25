@@ -8848,6 +8848,12 @@ def _escape_env_quoted_value(value: str) -> str:
     )
 
 
+def _normalize_env_target_folder(target_folder: str) -> str:
+    """Sanitize a target folder path and expand a leading tilde for env storage."""
+    clean = _sanitize_env_value(target_folder)
+    return os.path.expanduser(clean) if clean else ""
+
+
 def write_zotero_env_file(
     env_file: Path,
     library_id: str,
@@ -8890,7 +8896,8 @@ def write_zotero_env_file(
     if mount_unit is not None:
         clean_mount_unit = _validate_mount_unit(mount_unit)
 
-    clean_target = _escape_env_quoted_value(target_folder)
+    normalized_target = _normalize_env_target_folder(target_folder)
+    clean_target = _escape_env_quoted_value(normalized_target)
 
     updates: dict[str, str] = {
         "ZOTERO_LIBRARY_ID": clean_lib_id,
@@ -9129,7 +9136,7 @@ def _prompt_and_validate_bootstrap_credentials(
                 else i18n.t("bootstrap.creds.target_prompt")
             )
             entered_target = _sanitize_env_value(input(target_prompt))
-            target = entered_target or default_target
+            target = _normalize_env_target_folder(entered_target or default_target)
             if not target:
                 print(i18n.t("bootstrap.creds.target_required"))
                 if not _prompt_yes_no(i18n.t("bootstrap.creds.retry_prompt"), default=False):
@@ -9244,7 +9251,9 @@ def render_sync_service_unit(
         "Environment=PYTHONUNBUFFERED=1\n"
         f'Environment="PATH={bin_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
         "EnvironmentFile=%h/.config/zotero_sync_webdav/zotero_sync.env\n"
-        'ExecStartPre=/usr/bin/env test -d "${ZOTERO_SYNC_TARGET_FOLDER}"\n'
+        "ExecStartPre=/usr/bin/env python3 -c \"import os, sys; "
+        "p = os.environ.get('ZOTERO_SYNC_TARGET_FOLDER', ''); "
+        "sys.exit(0 if p and os.path.isdir(os.path.expanduser(p)) else 1)\"\n"
         f"ExecStart={launcher_path}\n"
         "\n"
         "[Install]\n"
