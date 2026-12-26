@@ -7631,7 +7631,13 @@ def classify_duplicate_candidate(
     return "unverified", "no_fingerprint"
 
 
-def extract_pdf_content_preview(key: str, filename: str, max_lines: int = 5) -> dict[str, str]:
+def extract_pdf_content_preview(
+    key: str,
+    filename: str,
+    max_lines: int = 5,
+    *,
+    pdftotext_bin: str | None | object = _PDF_BIN_UNSET,
+) -> dict[str, str]:
     """Extrai as primeiras linhas de texto de um PDF no storage local para preview estruturado."""
     pdf_path, path_reason = _resolve_confined_local_storage_pdf(
         key,
@@ -7644,9 +7650,19 @@ def extract_pdf_content_preview(key: str, filename: str, max_lines: int = 5) -> 
             "reason": path_reason,
             "text": i18n.t("dup.preview_missing_local"),
         }
+    if pdftotext_bin is _PDF_BIN_UNSET:
+        executable = "pdftotext"
+    elif not pdftotext_bin:
+        return {
+            "status": "unverified",
+            "reason": "pdftotext_missing",
+            "text": i18n.t("dup.preview_pdftotext_missing"),
+        }
+    else:
+        executable = str(pdftotext_bin)
     try:
         result = subprocess.run(
-            ["pdftotext", pdf_path, "-", "-l", "1"],
+            [executable, pdf_path, "-", "-l", "1"],
             capture_output=True, text=True, timeout=10,
         )
         if result.returncode != 0:
@@ -7679,6 +7695,9 @@ def extract_pdf_content_preview(key: str, filename: str, max_lines: int = 5) -> 
             "reason": "extract_error",
             "text": i18n.t("dup.preview_extract_error"),
         }
+
+
+_EXTRACT_PDF_PREVIEW_IMPL = extract_pdf_content_preview
 
 
 def build_duplicate_groups(attachments: list[dict]) -> list[dict]:
@@ -9020,13 +9039,37 @@ def run_duplicate_cleanup_mode(execute: bool) -> int:
     total_different = 0
     total_unverified = 0
 
+    preview_targets: list[tuple[str, str]] = []
+    seen_preview_targets: set[tuple[str, str]] = set()
+    for group in groups:
+        for item in [group['keeper']] + group['to_delete']:
+            target = (item['key'], item['filename'])
+            if target not in seen_preview_targets:
+                seen_preview_targets.add(target)
+                preview_targets.append(target)
+
+    previews_by_target: dict[tuple[str, str], dict[str, str] | str] = {}
+    if preview_targets:
+        use_default_preview = extract_pdf_content_preview is _EXTRACT_PDF_PREVIEW_IMPL
+        pdftotext_bin: str | None = shutil.which("pdftotext") if use_default_preview else None
+
+        def _extract_preview_job(target: tuple[str, str]) -> dict[str, str] | str:
+            key, filename = target
+            if use_default_preview:
+                return extract_pdf_content_preview(key, filename, pdftotext_bin=pdftotext_bin)
+            return extract_pdf_content_preview(key, filename)
+
+        with ThreadPoolExecutor(max_workers=OCR_SCAN_WORKERS) as executor:
+            preview_results = list(executor.map(_extract_preview_job, preview_targets))
+        previews_by_target = dict(zip(preview_targets, preview_results))
+
     for group in groups:
         keeper = group['keeper']
         all_items = [keeper] + group['to_delete']
         # Build content preview for each item (for human inspection only)
         item_previews: dict[str, dict[str, str]] = {}
         for item in all_items:
-            raw_preview = extract_pdf_content_preview(item['key'], item['filename'])
+            raw_preview = previews_by_target[(item['key'], item['filename'])]
             if isinstance(raw_preview, dict):
                 item_previews[item['key']] = raw_preview
             else:
@@ -12167,6 +12210,8 @@ def _fetch_zotero_items_by_keys(
 def _reconcile_post_recognition_titles_batch(
     zot: zotero.Zotero,
     recognized_entries: list[dict],
+    *,
+    pdf_title_cache: dict[str, dict] | None = None,
 ) -> int:
     """Reconcilia em lote títulos pós-reconhecimento, tags de revisão e renomeios de anexos."""
     if not recognized_entries:
@@ -12226,24 +12271,108 @@ def _reconcile_post_recognition_titles_batch(
     pending_parent_updates: list[dict] = []
     review_warnings: list[dict] = []
 
+    use_default_extractor = extract_title_candidate_from_pdf is _EXTRACT_PDF_TITLE_IMPL
+    # Phase 1: resolve attachment paths, serve cache hits on the main thread, and queue uncached jobs.
+    uncached_jobs: list[tuple[str, list[str], bool, str, bool]] = []
     for entry in bad_entries:
-        parent_key = entry["parent_key"]
         parent_item = entry["parent_item"]
         attachment_key = entry["attachment_key"]
         attachment_item = attachment_items_by_key.get(attachment_key) if attachment_key else None
         entry["attachment_item"] = attachment_item
-        replacement_title = entry["replacement_title"]
+        entry["pdf_job_idx"] = None
+        if not entry["replacement_title"] and attachment_key and attachment_item is not None:
+            att_data = attachment_item.get('data', {})
+            if att_data.get('linkMode') == 'linked_file':
+                local_path = get_attachment_file_path(attachment_item)
+            else:
+                key_dir = resolve_local_storage_key_dir(attachment_key)
+                local_path = get_latest_pdf_path(key_dir) if key_dir else None
+            if local_path and os.path.exists(local_path):
+                rejected_titles = (
+                    parent_creator_names(parent_item)
+                    + ([entry["previous_title"]] if entry["previous_title"] else [])
+                    + ([entry["original_title"]] if entry["original_title"] else [])
+                )
+                allow_pdf_metadata = entry["bad_reason"] != "section_heading"
+                source_url = entry["source_url"]
+                if use_default_extractor and pdf_title_cache is not None:
+                    rejected_key = _normalize_rejected_title_keys(rejected_titles)
+                    hit, (candidate, _source) = _get_cached_pdf_title(
+                        local_path,
+                        pdf_title_cache,
+                        rejected_key=rejected_key,
+                        allow_pdf_metadata=allow_pdf_metadata,
+                        source_url=source_url,
+                    )
+                    if hit:
+                        if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
+                            entry["replacement_title"] = candidate
+                        continue
+                job_idx = len(uncached_jobs)
+                uncached_jobs.append(
+                    (
+                        local_path,
+                        rejected_titles,
+                        allow_pdf_metadata,
+                        source_url,
+                        use_default_extractor,
+                    )
+                )
+                entry["pdf_job_idx"] = job_idx
 
-        if not replacement_title:
-            replacement_title = _resolve_post_recognition_title_from_attachment_or_url(
-                parent_item,
-                bad_reason=entry["bad_reason"],
-                previous_title=entry["previous_title"],
-                original_title=entry["original_title"],
-                source_url=entry["source_url"],
-                attachment_key=attachment_key,
-                attachment_item=attachment_item,
+    # Phase 2: extract uncached PDFs concurrently with isolated per-call caches.
+    job_results: list[tuple[str | None, str, dict[str, dict] | None]] = []
+    if uncached_jobs:
+        pdftotext_bin: str | None = None
+        pdfinfo_bin: str | None = None
+        if use_default_extractor:
+            pdftotext_bin = shutil.which("pdftotext")
+            if any(job[2] for job in uncached_jobs):
+                pdfinfo_bin = shutil.which("pdfinfo")
+
+        def _extract_post_recognition_title_job(
+            job: tuple[str, list[str], bool, str, bool],
+        ) -> tuple[str | None, str, dict[str, dict] | None]:
+            local_path, rejected_titles, allow_pdf_metadata, source_url, is_default = job
+            if is_default:
+                local_cache: dict[str, dict] | None = {} if pdf_title_cache is not None else None
+                candidate, source = extract_title_candidate_from_pdf(
+                    local_path,
+                    rejected_titles=rejected_titles,
+                    allow_pdf_metadata=allow_pdf_metadata,
+                    source_url=source_url,
+                    pdftotext_bin=pdftotext_bin,
+                    pdfinfo_bin=pdfinfo_bin,
+                    pdf_title_cache=local_cache,
+                )
+                return candidate, source, local_cache
+            candidate, source = extract_title_candidate_from_pdf(
+                local_path,
+                rejected_titles=rejected_titles,
+                allow_pdf_metadata=allow_pdf_metadata,
             )
+            return candidate, source, None
+
+        with ThreadPoolExecutor(max_workers=OCR_SCAN_WORKERS) as executor:
+            job_results = list(executor.map(_extract_post_recognition_title_job, uncached_jobs))
+
+    # Phase 3: merge caches on the main thread and assemble updates in deterministic order.
+    for entry in bad_entries:
+        parent_key = entry["parent_key"]
+        parent_item = entry["parent_item"]
+        replacement_title = entry["replacement_title"]
+        job_idx = entry.get("pdf_job_idx")
+        if job_idx is not None:
+            candidate, _source, local_cache = job_results[job_idx]
+            if pdf_title_cache is not None and local_cache:
+                pdf_title_cache.update(local_cache)
+            if not replacement_title and candidate and should_preserve_original_title_over_parent(parent_item, candidate):
+                replacement_title = candidate
+
+        if not replacement_title and entry.get("source_url"):
+            slug_candidate = extract_title_candidate_from_pdf_url(entry["source_url"])
+            if slug_candidate and should_preserve_original_title_over_parent(parent_item, slug_candidate):
+                replacement_title = slug_candidate
 
         if replacement_title:
             parent_data = dict(parent_item.get('data', parent_item))
@@ -12457,6 +12586,8 @@ def recognize_standalone_pdf_attachments(
     attachments: list[dict],
     stats: dict,
     zot: zotero.Zotero | None = None,
+    *,
+    pdf_title_cache: dict[str, dict] | None = None,
 ) -> bool:
     """Aciona o Zotero Desktop para reconhecer PDFs standalone."""
     stats.setdefault('desktop_recognition_requested', 0)
@@ -12523,7 +12654,14 @@ def recognize_standalone_pdf_attachments(
                     }
                 )
         if recognized_entries:
-            restored_count = _reconcile_post_recognition_titles_batch(zot, recognized_entries)
+            cache_before = dict(pdf_title_cache) if pdf_title_cache is not None else None
+            restored_count = _reconcile_post_recognition_titles_batch(
+                zot,
+                recognized_entries,
+                pdf_title_cache=pdf_title_cache,
+            )
+            if pdf_title_cache is not None and pdf_title_cache != cache_before:
+                save_pdf_title_cache(pdf_title_cache)
         if fallback_entries:
             restored_count += _enrich_fallback_parents_from_catalog_card_batch(zot, fallback_entries)
 
@@ -12598,6 +12736,7 @@ def re_evaluate_updated_content_metadata(
 
     working_parents = dict(parent_items_by_key)
     changed = False
+    active_pdf_cache = pdf_title_cache
 
     # Phase 1: Desktop plugin re-recognition for bare fallback document parents (non-fatal if closed).
     rerec_keys: list[str] = []
@@ -12648,7 +12787,16 @@ def re_evaluate_updated_content_metadata(
                         }
                     )
             if rerecognized_entries:
-                _reconcile_post_recognition_titles_batch(zot, rerecognized_entries)
+                if active_pdf_cache is None:
+                    active_pdf_cache = load_pdf_title_cache()
+                cache_before = dict(active_pdf_cache)
+                _reconcile_post_recognition_titles_batch(
+                    zot,
+                    rerecognized_entries,
+                    pdf_title_cache=active_pdf_cache,
+                )
+                if active_pdf_cache != cache_before:
+                    save_pdf_title_cache(active_pdf_cache)
             if affected_att_keys:
                 refreshed_atts = _fetch_zotero_items_by_keys(
                     zot,
@@ -12690,7 +12838,8 @@ def re_evaluate_updated_content_metadata(
     if not target_attachments or not target_parents:
         return changed
 
-    active_pdf_cache = pdf_title_cache if pdf_title_cache is not None else load_pdf_title_cache()
+    if active_pdf_cache is None:
+        active_pdf_cache = load_pdf_title_cache()
     active_catalog_cache = catalog_card_cache if catalog_card_cache is not None else load_catalog_card_cache()
 
     repaired = repair_institutional_parent_titles(
@@ -19065,10 +19214,12 @@ def _execute_sync_with_zotero(
         stats['zotero_unique_filenames'] = len(existing_filenames)
         snapshot_dirty = False
 
+    pdf_title_cache = load_pdf_title_cache()
     desktop_recognition_changed = recognize_standalone_pdf_attachments(
         all_attachments,
         stats,
         zot=zot,
+        pdf_title_cache=pdf_title_cache,
     )
     if desktop_recognition_changed:
         logging.info("[DESKTOP] Recarregando anexos após reconhecimento local de PDFs standalone.")
@@ -19143,7 +19294,6 @@ def _execute_sync_with_zotero(
     if title_review_state_dirty:
         save_title_review_state(title_review_state)
 
-    pdf_title_cache = load_pdf_title_cache()
     repaired_titles = repair_institutional_parent_titles(
         zot,
         all_attachments,
@@ -20005,6 +20155,7 @@ def _execute_sync_with_zotero(
                 dismissed_parent_keys=dismissed_title_keys,
                 drive_info_by_att_key=updated_content_drive_info,
                 drive_scan=drive_scan,
+                pdf_title_cache=pdf_title_cache,
             )
             if updated_meta_changed:
                 post_pass1_mutated = True
