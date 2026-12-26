@@ -4506,6 +4506,80 @@ def _propagate_confirmed_version(item: dict, target_data: dict, confirmed_versio
             item["version"] = confirmed_version
 
 
+def _batch_mutate_item_tag(
+    zot: zotero.Zotero,
+    candidates: Iterable[tuple[str, dict]],
+    tag_name: str,
+    *,
+    remove: bool = False,
+    failure_log_format: str,
+    mutate_items: bool = True,
+    replace_item_data: bool = True,
+) -> list[str]:
+    """Batch-add or batch-remove a single Zotero tag across candidate items, returning confirmed keys in order."""
+    if not tag_name:
+        return []
+
+    pending: list[dict] = []
+    for item_key, item_obj in candidates:
+        if not item_key or not isinstance(item_obj, dict):
+            continue
+        raw_data = item_obj.get("data") if isinstance(item_obj.get("data"), dict) else item_obj
+        tags = list(raw_data.get("tags") or [])
+        if remove:
+            next_tags = [
+                tag for tag in tags
+                if not (isinstance(tag, dict) and tag.get("tag") == tag_name)
+            ]
+            if len(next_tags) == len(tags):
+                continue
+        else:
+            if any(isinstance(tag, dict) and tag.get("tag") == tag_name for tag in tags):
+                continue
+            next_tags = [*tags, {"tag": tag_name}]
+        item_data = dict(raw_data)
+        item_data["tags"] = next_tags
+        pending.append(
+            {
+                "key": item_key,
+                "payload": item_data,
+                "item": item_obj,
+                "expected_tags": next_tags,
+            }
+        )
+
+    if not pending:
+        return []
+
+    batch_result = update_zotero_items_batch(
+        zot,
+        pending,
+        rebuild_on_conflict=_make_tag_conflict_rebuilder(tag_name, remove=remove),
+    )
+
+    confirmed_keys: list[str] = []
+    for item_entry in pending:
+        item_key = item_entry["key"]
+        confirmed_info = batch_result["confirmed"].get(item_key)
+        if confirmed_info is None:
+            exc = batch_result["failed"].get(item_key)
+            logging.warning(failure_log_format, item_key, exc)
+            continue
+        if mutate_items:
+            item_obj = item_entry["item"]
+            if replace_item_data:
+                updated_data = dict(confirmed_info["data"])
+                _propagate_confirmed_version(item_obj, updated_data, confirmed_info["version"])
+                item_obj["data"] = updated_data
+            else:
+                target_data = item_obj.setdefault("data", {})
+                target_data["tags"] = list(confirmed_info["data"].get("tags", item_entry["expected_tags"]))
+                _propagate_confirmed_version(item_obj, target_data, confirmed_info["version"])
+        confirmed_keys.append(item_key)
+
+    return confirmed_keys
+
+
 def _apply_single_item_tag(zot: zotero.Zotero | None, parent_item: dict, tag_name: str) -> bool:
     """Attach tag_name to a single parent item when missing; returns True if newly applied."""
     if not zot or not parent_item or _item_has_tag(parent_item, tag_name):
@@ -4726,92 +4800,52 @@ def sync_title_review_tags(
     if not apply or zot is None:
         return reviews
 
-    pending_add: list[dict] = []
+    add_candidates: list[tuple[str, dict]] = []
+    add_norm_titles: dict[str, str] = {}
     for entry in reviews:
         parent_key = entry["parent_key"]
         parent_item = parent_items_by_key.get(parent_key)
         if not parent_item:
             continue
+        norm_title = normalize_title_for_header_check(entry["title"])
         if _item_has_tag(parent_item, tag_name):
-            norm_title = normalize_title_for_header_check(entry["title"])
             if state["tagged"].get(parent_key) != norm_title:
                 state["tagged"][parent_key] = norm_title
                 state_dirty = True
             continue
-        parent_data = dict(parent_item.get('data', parent_item))
-        tags = list(parent_data.get('tags') or [])
-        tags.append({"tag": tag_name})
-        parent_data['tags'] = tags
-        pending_add.append(
-            {
-                "key": parent_key,
-                "payload": parent_data,
-                "parent_item": parent_item,
-                "tags": tags,
-                "norm_title": normalize_title_for_header_check(entry["title"]),
-            }
-        )
+        add_candidates.append((parent_key, parent_item))
+        add_norm_titles[parent_key] = norm_title
 
-    if pending_add:
-        add_result = update_zotero_items_batch(
-            zot,
-            pending_add,
-            rebuild_on_conflict=_make_tag_conflict_rebuilder(tag_name),
-        )
-        for item_entry in pending_add:
-            parent_key = item_entry["key"]
-            confirmed_info = add_result["confirmed"].get(parent_key)
-            if confirmed_info is None:
-                exc = add_result["failed"].get(parent_key)
-                logging.warning("[TITULO-REVISAO] Falha ao aplicar tag em %s: %s", parent_key, exc)
-                continue
-            updated_data = dict(confirmed_info["data"])
-            _propagate_confirmed_version(item_entry["parent_item"], updated_data, confirmed_info["version"])
-            item_entry["parent_item"]['data'] = updated_data
-            state["tagged"][parent_key] = item_entry["norm_title"]
-            state["dismissed"].pop(parent_key, None)
-            state_dirty = True
-            stats['title_review_tags_applied'] += 1
+    for parent_key in _batch_mutate_item_tag(
+        zot,
+        add_candidates,
+        tag_name,
+        remove=False,
+        failure_log_format="[TITULO-REVISAO] Falha ao aplicar tag em %s: %s",
+        replace_item_data=True,
+    ):
+        state["tagged"][parent_key] = add_norm_titles[parent_key]
+        state["dismissed"].pop(parent_key, None)
+        state_dirty = True
+        stats['title_review_tags_applied'] += 1
 
-    pending_remove: list[dict] = []
-    for parent_key, parent_item in parent_items_by_key.items():
-        if parent_key in flagged_keys or not _item_has_tag(parent_item, tag_name):
-            continue
-        parent_data = dict(parent_item.get('data', parent_item))
-        kept_tags = [
-            tag for tag in (parent_data.get('tags') or [])
-            if not (isinstance(tag, dict) and tag.get('tag') == tag_name)
-        ]
-        parent_data['tags'] = kept_tags
-        pending_remove.append(
-            {
-                "key": parent_key,
-                "payload": parent_data,
-                "parent_item": parent_item,
-                "kept_tags": kept_tags,
-            }
-        )
-
-    if pending_remove:
-        remove_result = update_zotero_items_batch(
-            zot,
-            pending_remove,
-            rebuild_on_conflict=_make_tag_conflict_rebuilder(tag_name, remove=True),
-        )
-        for item_entry in pending_remove:
-            parent_key = item_entry["key"]
-            confirmed_info = remove_result["confirmed"].get(parent_key)
-            if confirmed_info is None:
-                exc = remove_result["failed"].get(parent_key)
-                logging.warning("[TITULO-REVISAO] Falha ao remover tag obsoleta em %s: %s", parent_key, exc)
-                continue
-            updated_data = dict(confirmed_info["data"])
-            _propagate_confirmed_version(item_entry["parent_item"], updated_data, confirmed_info["version"])
-            item_entry["parent_item"]['data'] = updated_data
-            state["tagged"].pop(parent_key, None)
-            state["dismissed"].pop(parent_key, None)
-            state_dirty = True
-            stats['title_review_tags_removed'] += 1
+    remove_candidates = [
+        (parent_key, parent_item)
+        for parent_key, parent_item in parent_items_by_key.items()
+        if parent_key not in flagged_keys
+    ]
+    for parent_key in _batch_mutate_item_tag(
+        zot,
+        remove_candidates,
+        tag_name,
+        remove=True,
+        failure_log_format="[TITULO-REVISAO] Falha ao remover tag obsoleta em %s: %s",
+        replace_item_data=True,
+    ):
+        state["tagged"].pop(parent_key, None)
+        state["dismissed"].pop(parent_key, None)
+        state_dirty = True
+        stats['title_review_tags_removed'] += 1
 
     if state_dirty:
         save_title_review_state(state, state_path)
@@ -4965,77 +4999,37 @@ def sync_no_ocr_tags(
         elif key in att_by_key:
             target_items_by_key[key] = att_by_key[key]
 
-    pending_add: list[dict] = []
-    for target_key in sorted(no_ocr_target_keys):
-        target_item = target_items_by_key.get(target_key)
-        if not target_item or _item_has_tag(target_item, tag_name):
-            continue
-        item_data = dict(target_item.get('data', target_item))
-        tags = list(item_data.get('tags') or [])
-        tags.append({"tag": tag_name})
-        item_data['tags'] = tags
-        pending_add.append(
-            {
-                "key": target_key,
-                "payload": item_data,
-                "target_item": target_item,
-            }
-        )
-
-    if pending_add:
-        add_result = update_zotero_items_batch(
+    add_candidates = [
+        (target_key, target_items_by_key[target_key])
+        for target_key in sorted(no_ocr_target_keys)
+        if target_key in target_items_by_key
+    ]
+    stats['no_ocr_tags_applied'] += len(
+        _batch_mutate_item_tag(
             zot,
-            pending_add,
-            rebuild_on_conflict=_make_tag_conflict_rebuilder(tag_name),
+            add_candidates,
+            tag_name,
+            remove=False,
+            failure_log_format="[OCR-AUDIT] Falha ao aplicar tag em %s: %s",
+            replace_item_data=True,
         )
-        for item_entry in pending_add:
-            target_key = item_entry["key"]
-            confirmed_info = add_result["confirmed"].get(target_key)
-            if confirmed_info is None:
-                exc = add_result["failed"].get(target_key)
-                logging.warning("[OCR-AUDIT] Falha ao aplicar tag em %s: %s", target_key, exc)
-                continue
-            updated_data = dict(confirmed_info["data"])
-            _propagate_confirmed_version(item_entry["target_item"], updated_data, confirmed_info["version"])
-            item_entry["target_item"]['data'] = updated_data
-            stats['no_ocr_tags_applied'] += 1
+    )
 
-    pending_remove: list[dict] = []
-    for target_key in sorted(inspected_target_keys - no_ocr_target_keys):
-        target_item = target_items_by_key.get(target_key)
-        if not target_item or not _item_has_tag(target_item, tag_name):
-            continue
-        item_data = dict(target_item.get('data', target_item))
-        kept_tags = [
-            tag for tag in (item_data.get('tags') or [])
-            if not (isinstance(tag, dict) and tag.get('tag') == tag_name)
-        ]
-        item_data['tags'] = kept_tags
-        pending_remove.append(
-            {
-                "key": target_key,
-                "payload": item_data,
-                "target_item": target_item,
-            }
-        )
-
-    if pending_remove:
-        remove_result = update_zotero_items_batch(
+    remove_candidates = [
+        (target_key, target_items_by_key[target_key])
+        for target_key in sorted(inspected_target_keys - no_ocr_target_keys)
+        if target_key in target_items_by_key
+    ]
+    stats['no_ocr_tags_removed'] += len(
+        _batch_mutate_item_tag(
             zot,
-            pending_remove,
-            rebuild_on_conflict=_make_tag_conflict_rebuilder(tag_name, remove=True),
+            remove_candidates,
+            tag_name,
+            remove=True,
+            failure_log_format="[OCR-AUDIT] Falha ao remover tag obsoleta em %s: %s",
+            replace_item_data=True,
         )
-        for item_entry in pending_remove:
-            target_key = item_entry["key"]
-            confirmed_info = remove_result["confirmed"].get(target_key)
-            if confirmed_info is None:
-                exc = remove_result["failed"].get(target_key)
-                logging.warning("[OCR-AUDIT] Falha ao remover tag obsoleta em %s: %s", target_key, exc)
-                continue
-            updated_data = dict(confirmed_info["data"])
-            _propagate_confirmed_version(item_entry["target_item"], updated_data, confirmed_info["version"])
-            item_entry["target_item"]['data'] = updated_data
-            stats['no_ocr_tags_removed'] += 1
+    )
 
     logging.info(
         "[OCR-AUDIT] PDFs sem OCR: %d | tags aplicadas: +%d | removidas: -%d.",
@@ -6677,7 +6671,7 @@ def clear_stale_review_duplicate_tags(
     """Remove tags antigas dos itens que não foram marcados como risco nesta execução."""
     current_keys = stats.setdefault('current_review_duplicate_keys', set())
     stats.setdefault('review_tags_removed', 0)
-    pending: list[dict] = []
+    candidates: list[tuple[str, dict]] = []
     seen_keys: set[str] = set()
     for entry in parent_index:
         if not isinstance(entry, dict):
@@ -6690,47 +6684,20 @@ def clear_stale_review_duplicate_tags(
         if not item_key or item_key in current_keys or item_key in seen_keys:
             continue
         tags = raw_data.get('tags')
-        if not tags:
+        if not tags or not any(isinstance(tag, dict) and tag.get("tag") == tag_name for tag in tags):
             continue
-        kept_tags = [
-            tag for tag in tags
-            if not (isinstance(tag, dict) and tag.get("tag") == tag_name)
-        ]
-        if len(kept_tags) == len(tags):
-            continue
-        item_data = dict(raw_data)
-        item_data['tags'] = kept_tags
         seen_keys.add(item_key)
-        pending.append(
-            {
-                "key": item_key,
-                "payload": item_data,
-                "item": item_obj,
-                "kept_tags": kept_tags,
-            }
-        )
+        candidates.append((item_key, item_obj))
 
-    if not pending:
-        return
-
-    batch_result = update_zotero_items_batch(
+    for item_key in _batch_mutate_item_tag(
         zot,
-        pending,
-        rebuild_on_conflict=_make_tag_conflict_rebuilder(tag_name, remove=True),
-    )
-
-    for item_entry in pending:
-        item_key = item_entry["key"]
-        confirmed_info = batch_result["confirmed"].get(item_key)
-        if confirmed_info is None:
-            exc = batch_result["failed"].get(item_key)
-            logging.warning("[TAG] Falha ao remover tag de revisão do item %s: %s", item_key, exc)
-            continue
-        item_obj = item_entry["item"]
-        if item_obj is not None and mutate_items:
-            target_data = item_obj.setdefault("data", {})
-            target_data["tags"] = list(confirmed_info["data"].get("tags", item_entry["kept_tags"]))
-            _propagate_confirmed_version(item_obj, target_data, confirmed_info["version"])
+        candidates,
+        tag_name,
+        remove=True,
+        failure_log_format="[TAG] Falha ao remover tag de revisão do item %s: %s",
+        mutate_items=mutate_items,
+        replace_item_data=False,
+    ):
         stats['review_tags_removed'] += 1
         logging.info("[TAG] Item %s deixou de bater como duplicado; tag '%s' removida.", item_key, tag_name)
 
