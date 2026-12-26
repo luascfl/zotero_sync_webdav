@@ -5175,12 +5175,6 @@ def load_drive_ocr_shortcut_state_record(
     return filtered_shortcuts, folder_exists
 
 
-def load_drive_ocr_shortcut_state(path: str | None = None) -> dict[str, dict]:
-    """Load versioned state mapping Drive OCR shortcut filenames to their target relpaths."""
-    shortcuts, _ = load_drive_ocr_shortcut_state_record(path)
-    return shortcuts
-
-
 def save_drive_ocr_shortcut_state(
     shortcuts: dict[str, dict],
     path: str | None = None,
