@@ -6358,6 +6358,89 @@ def duplicate_item_can_be_deleted(
         return False, "item duplicado tem PDF não redundante no mestre"
     return True, "seguro"
 
+def _merge_duplicate_metadata_into_data(
+    base_data: dict,
+    duplicate_entries: Iterable[dict],
+) -> tuple[dict, bool]:
+    """Aplica coleções, tags e relações de duplicatas em uma cópia de `base_data`.
+
+    Retorna `(merged_data, changed)`.
+    """
+    data = dict(base_data)
+    changed = False
+
+    current_collections = list(data.get('collections') or [])
+    merged_collections_set = set(current_collections)
+    for duplicate_entry in duplicate_entries:
+        merged_collections_set.update(duplicate_entry.get('collections') or [])
+    merged_collections = sorted(merged_collections_set)
+    if merged_collections != current_collections:
+        data['collections'] = merged_collections
+        changed = True
+
+    current_tags = list(data.get('tags') or [])
+    by_tag = {
+        tag.get('tag'): tag
+        for tag in current_tags
+        if isinstance(tag, dict) and tag.get('tag')
+    }
+    tags_changed = False
+    for duplicate_entry in duplicate_entries:
+        for tag in duplicate_entry.get('tags') or []:
+            if not isinstance(tag, dict):
+                continue
+            tag_name = tag.get('tag')
+            if tag_name and tag_name not in by_tag:
+                by_tag[tag_name] = tag
+                tags_changed = True
+    if tags_changed:
+        data['tags'] = list(by_tag.values())
+        changed = True
+
+    current_relations = dict(data.get('relations') or {})
+    merged_relations = {key: value for key, value in current_relations.items()}
+    relations_changed = False
+    for duplicate_entry in duplicate_entries:
+        for predicate, duplicate_value in (duplicate_entry.get('relations') or {}).items():
+            if not predicate or not duplicate_value:
+                continue
+            current_value = merged_relations.get(predicate)
+            if not current_value:
+                merged_relations[predicate] = duplicate_value
+                relations_changed = True
+                continue
+            current_values = current_value if isinstance(current_value, list) else [current_value]
+            duplicate_values = duplicate_value if isinstance(duplicate_value, list) else [duplicate_value]
+            combined = list(current_values)
+            for value in duplicate_values:
+                if value not in combined:
+                    combined.append(value)
+                    relations_changed = True
+            merged_relations[predicate] = combined if len(combined) > 1 else combined[0]
+    if relations_changed:
+        data['relations'] = merged_relations
+        changed = True
+
+    return data, changed
+
+
+def _make_keeper_metadata_conflict_rebuilder(
+    duplicate_entries_by_keeper_key: dict[str, list[dict]],
+) -> Callable[[dict, dict], dict | None | bool]:
+    """Reconstrói payload de mesclagem do mestre após conflito HTTP 412."""
+    def _rebuild(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
+        fresh_data = dict(fresh_item.get("data") or fresh_item)
+        if fresh_data.get("deleted"):
+            return False
+        duplicates = duplicate_entries_by_keeper_key.get(batch_entry["key"]) or []
+        merged_data, changed = _merge_duplicate_metadata_into_data(fresh_data, duplicates)
+        if not changed:
+            return None
+        return merged_data
+
+    return _rebuild
+
+
 def merge_duplicate_metadata_into_keeper(
     zot: zotero.Zotero,
     keeper_entry: dict,
@@ -6368,48 +6451,12 @@ def merge_duplicate_metadata_into_keeper(
     if not keeper_item:
         return True
 
-    data = dict(keeper_item.get('data') or keeper_item)
-    changed = False
-
-    current_collections = list(data.get('collections') or [])
-    merged_collections = sorted(set(current_collections) | set(duplicate_entry.get('collections') or []))
-    if merged_collections != current_collections:
-        data['collections'] = merged_collections
-        changed = True
-
-    current_tags = list(data.get('tags') or [])
-    by_tag = {tag.get('tag'): tag for tag in current_tags if tag.get('tag')}
-    for tag in duplicate_entry.get('tags') or []:
-        tag_name = tag.get('tag')
-        if tag_name and tag_name not in by_tag:
-            by_tag[tag_name] = tag
-            changed = True
+    base_data = dict(keeper_item.get('data') or keeper_item)
+    merged_data, changed = _merge_duplicate_metadata_into_data(base_data, [duplicate_entry])
     if changed:
-        data['tags'] = list(by_tag.values())
-
-    current_relations = dict(data.get('relations') or {})
-    merged_relations = {key: value for key, value in current_relations.items()}
-    for predicate, duplicate_value in (duplicate_entry.get('relations') or {}).items():
-        if not predicate or not duplicate_value:
-            continue
-        current_value = merged_relations.get(predicate)
-        if not current_value:
-            merged_relations[predicate] = duplicate_value
-            changed = True
-            continue
-        current_values = current_value if isinstance(current_value, list) else [current_value]
-        duplicate_values = duplicate_value if isinstance(duplicate_value, list) else [duplicate_value]
-        combined = list(current_values)
-        for value in duplicate_values:
-            if value not in combined:
-                combined.append(value)
-                changed = True
-        merged_relations[predicate] = combined if len(combined) > 1 else combined[0]
-    if changed:
-        data['relations'] = merged_relations
         if keeper_item.get('data') is not None:
-            keeper_item['data'] = data
-        zot.update_item(sanitize_zotero_update_payload(data))
+            keeper_item['data'] = merged_data
+        zot.update_item(sanitize_zotero_update_payload(merged_data))
     return True
 
 
@@ -7718,6 +7765,7 @@ def build_duplicate_groups(attachments: list[dict]) -> list[dict]:
             'filename': filename,
             'dateAdded': data.get('dateAdded', '?'),
             'parentItem': data.get('parentItem', ''),
+            'item': item,
             'md5': str(data.get('md5') or '').strip(),
         }
         norm_basic = normalize_filename(filename)
@@ -8170,28 +8218,161 @@ def move_item_to_zotero_trash(
     return trashed_children
 
 
-def delete_attachment_keys(zot: zotero.Zotero, keys: list[str], dry_run: bool) -> tuple[int, int]:
+def delete_attachment_keys(
+    zot: zotero.Zotero,
+    keys: list[str],
+    dry_run: bool,
+    *,
+    items_by_key: dict[str, dict] | None = None,
+) -> tuple[int, int]:
     """Move attachments to the Zotero trash by key, with optional dry-run."""
     deleted_ok = 0
     deleted_err = 0
-    for key in keys:
-        if dry_run:
+    if dry_run:
+        for key in keys:
             print(i18n.t("dup.delete_dry_run", key=key))
             deleted_ok += 1
+        return deleted_ok, deleted_err
+
+    if not keys:
+        return 0, 0
+
+    if not _supports_batch_trash_post(zot):
+        for key in keys:
+            try:
+                item_obj = items_by_key.get(key) if isinstance(items_by_key, dict) else None
+                trash_kwargs: dict[str, object] = {
+                    "action": "manual_duplicate_attachment",
+                    "reason": "remove-duplicatas --apply",
+                }
+                if isinstance(item_obj, dict):
+                    trash_kwargs["item"] = item_obj
+                move_item_to_zotero_trash(zot, key, **trash_kwargs)
+                print(i18n.t("dup.delete_moved", key=key))
+                deleted_ok += 1
+            except Exception as exc:
+                print(i18n.t("dup.delete_failed", key=key, error=exc))
+                deleted_err += 1
+        return deleted_ok, deleted_err
+
+    resolved_items: dict[str, dict] = {}
+    if isinstance(items_by_key, dict):
+        for key, item_obj in items_by_key.items():
+            if isinstance(item_obj, dict):
+                resolved_items[key] = item_obj
+
+    missing_keys = [key for key in keys if key not in resolved_items]
+    if missing_keys:
+        fetched_items = _fetch_zotero_items_by_keys(
+            zot,
+            missing_keys,
+            log_prefix="[DUP]",
+            item_label="anexo",
+        )
+        resolved_items.update(fetched_items)
+
+    children_by_parent: dict[str, list[dict]] = {}
+    try:
+        cache = get_library_cache(zot)
+        if cache.last_mode in {'full', 'incremental', 'unchanged'}:
+            children_by_parent = cache.children_for_parents(set(keys))
+    except Exception:
+        children_by_parent = {}
+
+    # Phase 1: batch-trash any non-deleted child items (e.g., annotations) found in warm cache.
+    non_deleted_children_by_key: dict[str, list[dict]] = {}
+    phase1_entries: list[dict] = []
+    phase1_seen: set[str] = set()
+    for key in keys:
+        non_deleted_children: list[dict] = []
+        for child in children_by_parent.get(key) or []:
+            if not isinstance(child, dict):
+                continue
+            child_data = child.get("data") or {}
+            if isinstance(child_data, dict) and child_data.get("deleted"):
+                continue
+            child_key = child.get("key") or (child_data.get("key") if isinstance(child_data, dict) else None)
+            if not child_key:
+                continue
+            non_deleted_children.append(child)
+            if child_key not in phase1_seen:
+                phase1_seen.add(child_key)
+                phase1_entries.append({"key": child_key, "item": child})
+        non_deleted_children_by_key[key] = non_deleted_children
+
+    if phase1_entries:
+        phase1_result = trash_zotero_items_batch(zot, phase1_entries)
+        phase1_confirmed: set[str] = phase1_result["confirmed"]
+        phase1_failed: dict[str, object] = phase1_result["failed"]
+    else:
+        phase1_confirmed = set()
+        phase1_failed = {}
+
+    child_failure_by_key: dict[str, tuple[object, list[str]]] = {}
+    trashed_children_by_key: dict[str, list[str]] = {}
+    phase2_entries: list[dict] = []
+    phase2_seen: set[str] = set()
+    for key in keys:
+        child_keys = [
+            child.get("key") or (child.get("data") or {}).get("key")
+            for child in non_deleted_children_by_key.get(key) or []
+        ]
+        confirmed_child_keys = [ck for ck in child_keys if ck in phase1_confirmed]
+        failed_child_keys = [ck for ck in child_keys if ck not in phase1_confirmed]
+        trashed_children_by_key[key] = confirmed_child_keys
+        if failed_child_keys:
+            first_failed = failed_child_keys[0]
+            err = phase1_failed.get(first_failed, "falha ao mover filho do anexo para a lixeira")
+            child_failure_by_key[key] = (err, confirmed_child_keys)
             continue
-        try:
-            move_item_to_zotero_trash(
-                zot,
-                key,
-                action="manual_duplicate_attachment",
-                reason="remove-duplicatas --apply",
-            )
+        if key not in phase2_seen:
+            phase2_seen.add(key)
+            phase2_entries.append({"key": key, "item": resolved_items.get(key)})
+
+    # Phase 2: batch-trash eligible attachments whose children all succeeded.
+    if phase2_entries:
+        phase2_result = trash_zotero_items_batch(zot, phase2_entries)
+        phase2_confirmed: set[str] = phase2_result["confirmed"]
+        phase2_failed: dict[str, object] = phase2_result["failed"]
+    else:
+        phase2_confirmed = set()
+        phase2_failed = {}
+
+    for key in keys:
+        if key in child_failure_by_key:
+            err, confirmed_child_keys = child_failure_by_key[key]
+            if confirmed_child_keys:
+                record_duplicate_action(
+                    {
+                        "action": "manual_duplicate_attachment_partial",
+                        "reason": "remove-duplicatas --apply",
+                        "item_key": key,
+                        "kept_key": None,
+                        "title": "",
+                        "children_trashed": list(confirmed_child_keys),
+                    }
+                )
+            print(i18n.t("dup.delete_failed", key=key, error=err))
+            deleted_err += 1
+            continue
+
+        record_base = {
+            "reason": "remove-duplicatas --apply",
+            "item_key": key,
+            "kept_key": None,
+            "title": "",
+            "children_trashed": list(trashed_children_by_key.get(key) or []),
+        }
+        if key in phase2_confirmed:
+            record_duplicate_action({**record_base, "action": "manual_duplicate_attachment"})
             print(i18n.t("dup.delete_moved", key=key))
             deleted_ok += 1
-            time.sleep(0.3)
-        except Exception as exc:
-            print(i18n.t("dup.delete_failed", key=key, error=exc))
+        else:
+            err = phase2_failed.get(key, "falha ao mover anexo para a lixeira")
+            record_duplicate_action({**record_base, "action": "manual_duplicate_attachment_partial"})
+            print(i18n.t("dup.delete_failed", key=key, error=err))
             deleted_err += 1
+
     return deleted_ok, deleted_err
 
 
@@ -8250,6 +8431,10 @@ def run_safe_bibliographic_duplicate_cleanup(
         except Exception as exc:
             logging.warning("[DUP-BIB] Falha ao ler filhos do snapshot (%s); usando zot.children().", exc)
 
+    # Phase 1: classify all duplicate groups in memory and consolidate keeper metadata merges.
+    preserved_review_entries: list[dict] = []
+    group_deletion_plans: list[dict] = []
+
     for group in groups:
         child_summaries: dict[str, dict] = {}
         children_by_key: dict[str, list[dict]] = {}
@@ -8283,6 +8468,7 @@ def run_safe_bibliographic_duplicate_cleanup(
             keeper.get('title', '')[:120],
         )
 
+        group_deletable_duplicates: list[dict] = []
         for duplicate in group['items']:
             duplicate_key = duplicate['key']
             if duplicate_key == keeper_key:
@@ -8302,13 +8488,13 @@ def run_safe_bibliographic_duplicate_cleanup(
             if not can_delete:
                 stats['auto_duplicate_cleanup_skipped'] += 1
                 record_current_review_duplicate(stats, duplicate_key)
-                if add_review_tag_to_item(
-                    zot,
-                    duplicate_key,
-                    f"duplicata bibliográfica preservada: {reason}",
-                    item=copy.deepcopy(duplicate.get('item')),
-                ):
-                    stats['review_tags_applied'] += 1
+                preserved_review_entries.append(
+                    {
+                        "key": duplicate_key,
+                        "reason": reason,
+                        "item": duplicate.get('item'),
+                    }
+                )
                 logging.warning(
                     "[DUP-BIB] Duplicata key=%s não removida: %s.",
                     duplicate_key,
@@ -8316,26 +8502,256 @@ def run_safe_bibliographic_duplicate_cleanup(
                 )
                 continue
 
-            try:
-                keeper_copy = dict(keeper)
-                if keeper.get('item') is not None:
-                    keeper_copy['item'] = copy.deepcopy(keeper['item'])
-                before_collections = set((keeper_copy.get('item') or {}).get('data', {}).get('collections') or [])
-                before_tags = {
-                    tag.get('tag')
-                    for tag in (keeper_copy.get('item') or {}).get('data', {}).get('tags', [])
-                    if tag.get('tag')
-                }
-                merge_duplicate_metadata_into_keeper(zot, keeper_copy, duplicate)
-                after_collections = set((keeper_copy.get('item') or {}).get('data', {}).get('collections') or [])
-                after_tags = {
-                    tag.get('tag')
-                    for tag in (keeper_copy.get('item') or {}).get('data', {}).get('tags', [])
-                    if tag.get('tag')
-                }
-                if before_collections != after_collections or before_tags != after_tags:
-                    stats['merged_duplicate_metadata'] += 1
+            group_deletable_duplicates.append(duplicate)
 
+        if group_deletable_duplicates:
+            keeper_item = keeper.get('item')
+            if keeper_item:
+                base_data = dict(keeper_item.get('data') or keeper_item)
+                merged_data, keeper_changed = _merge_duplicate_metadata_into_data(
+                    base_data,
+                    group_deletable_duplicates,
+                )
+            else:
+                merged_data, keeper_changed = None, False
+            group_deletion_plans.append(
+                {
+                    "keeper": keeper,
+                    "keeper_key": keeper_key,
+                    "keeper_changed": keeper_changed,
+                    "merged_data": merged_data,
+                    "duplicates": group_deletable_duplicates,
+                    "children_by_key": children_by_key,
+                    "keeper_update_ok": not keeper_changed,
+                    "keeper_update_error": None,
+                }
+            )
+
+    # Phase 2: apply consolidated keeper metadata merges and preserved-duplicate review tags.
+    supports_batch_update = callable(getattr(zot, "update_items", None))
+    if supports_batch_update:
+        pending_updates: list[dict] = []
+        seen_update_keys: set[str] = set()
+        duplicates_by_keeper_key: dict[str, list[dict]] = {}
+
+        for plan in group_deletion_plans:
+            if not plan["keeper_changed"] or plan["merged_data"] is None:
+                continue
+            keeper_key = plan["keeper_key"]
+            duplicates_by_keeper_key[keeper_key] = plan["duplicates"]
+            if keeper_key not in seen_update_keys:
+                seen_update_keys.add(keeper_key)
+                pending_updates.append(
+                    {
+                        "kind": "keeper_merge",
+                        "key": keeper_key,
+                        "payload": plan["merged_data"],
+                        "plan": plan,
+                    }
+                )
+
+        review_missing_data_keys = [
+            entry["key"]
+            for entry in preserved_review_entries
+            if not (isinstance(entry.get("item"), dict) and entry["item"].get("data"))
+        ]
+        fetched_review_items = (
+            _fetch_zotero_items_by_keys(
+                zot,
+                review_missing_data_keys,
+                log_prefix="[DUP-BIB]",
+                item_label="item",
+            )
+            if review_missing_data_keys
+            else {}
+        )
+
+        for entry in preserved_review_entries:
+            item_key = entry["key"]
+            item_obj = entry.get("item")
+            if not (isinstance(item_obj, dict) and item_obj.get("data")):
+                item_obj = fetched_review_items.get(item_key)
+                entry["item"] = item_obj
+            if not isinstance(item_obj, dict):
+                logging.warning(
+                    "[TAG] Falha ao marcar item %s para revisão manual: item não encontrado.",
+                    item_key,
+                )
+                continue
+            if _item_has_tag(item_obj, REVIEW_DUPLICATE_TAG):
+                continue
+            item_data = dict(item_obj.get("data") or item_obj)
+            tags = list(item_data.get("tags") or [])
+            tags.append({"tag": REVIEW_DUPLICATE_TAG})
+            item_data["tags"] = tags
+            if item_key not in seen_update_keys:
+                seen_update_keys.add(item_key)
+                pending_updates.append(
+                    {
+                        "kind": "review_tag",
+                        "key": item_key,
+                        "payload": item_data,
+                        "entry": entry,
+                    }
+                )
+
+        if pending_updates:
+            tag_rebuilder = _make_tag_conflict_rebuilder(REVIEW_DUPLICATE_TAG)
+            keeper_rebuilder = _make_keeper_metadata_conflict_rebuilder(duplicates_by_keeper_key)
+
+            def _rebuild_cleanup_update(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
+                if batch_entry.get("kind") == "review_tag":
+                    return tag_rebuilder(batch_entry, fresh_item)
+                return keeper_rebuilder(batch_entry, fresh_item)
+
+            update_result = update_zotero_items_batch(
+                zot,
+                pending_updates,
+                rebuild_on_conflict=_rebuild_cleanup_update,
+            )
+            confirmed_updates = update_result["confirmed"]
+            failed_updates = update_result["failed"]
+
+            for update_entry in pending_updates:
+                key = update_entry["key"]
+                confirmed_info = confirmed_updates.get(key)
+                if update_entry["kind"] == "keeper_merge":
+                    plan = update_entry["plan"]
+                    if confirmed_info is not None:
+                        keeper = plan["keeper"]
+                        keeper_item = keeper.get("item")
+                        if isinstance(keeper_item, dict):
+                            applied_data = dict(confirmed_info["data"])
+                            if keeper_item.get("data") is not None:
+                                keeper_item["data"] = applied_data
+                            _propagate_confirmed_version(
+                                keeper_item,
+                                keeper_item.get("data") if isinstance(keeper_item.get("data"), dict) else applied_data,
+                                confirmed_info["version"],
+                            )
+                        plan["keeper_update_ok"] = True
+                        if not confirmed_info.get("unchanged"):
+                            stats['merged_duplicate_metadata'] += 1
+                    else:
+                        plan["keeper_update_ok"] = False
+                        plan["keeper_update_error"] = failed_updates.get(
+                            key,
+                            "falha ao atualizar metadados do mestre",
+                        )
+                else:
+                    review_entry = update_entry["entry"]
+                    if confirmed_info is not None:
+                        if not confirmed_info.get("unchanged"):
+                            item_obj = review_entry.get("item")
+                            if isinstance(item_obj, dict):
+                                target_data = item_obj.setdefault("data", {})
+                                target_data["tags"] = list(
+                                    confirmed_info["data"].get("tags", update_entry["payload"]["tags"])
+                                )
+                                _propagate_confirmed_version(item_obj, target_data, confirmed_info["version"])
+                            stats['review_tags_applied'] += 1
+                            logging.info(
+                                "[TAG] Item %s marcado com '%s' para revisão manual: %s",
+                                key,
+                                REVIEW_DUPLICATE_TAG,
+                                f"duplicata bibliográfica preservada: {review_entry['reason']}",
+                            )
+                    else:
+                        exc = failed_updates.get(key)
+                        logging.warning(
+                            "[TAG] Falha ao marcar item %s para revisão manual: %s",
+                            key,
+                            exc,
+                        )
+    else:
+        for entry in preserved_review_entries:
+            if add_review_tag_to_item(
+                zot,
+                entry["key"],
+                f"duplicata bibliográfica preservada: {entry['reason']}",
+                item=copy.deepcopy(entry.get("item")),
+            ):
+                stats['review_tags_applied'] += 1
+
+        for plan in group_deletion_plans:
+            if not plan["keeper_changed"]:
+                plan["keeper_update_ok"] = True
+                continue
+            keeper = plan["keeper"]
+            keeper_copy = dict(keeper)
+            if keeper.get('item') is not None:
+                keeper_copy['item'] = copy.deepcopy(keeper['item'])
+            consolidated_duplicate = {
+                "collections": sorted(
+                    {
+                        col
+                        for dup in plan["duplicates"]
+                        for col in (dup.get("collections") or [])
+                    }
+                ),
+                "tags": [
+                    tag
+                    for dup in plan["duplicates"]
+                    for tag in (dup.get("tags") or [])
+                ],
+                "relations": (plan["merged_data"] or {}).get("relations") or {},
+            }
+            try:
+                merge_duplicate_metadata_into_keeper(zot, keeper_copy, consolidated_duplicate)
+                if keeper_copy.get('item') is not None:
+                    keeper['item'] = keeper_copy['item']
+                plan["keeper_update_ok"] = True
+                stats['merged_duplicate_metadata'] += 1
+            except Exception as exc:
+                plan["keeper_update_ok"] = False
+                plan["keeper_update_error"] = exc
+
+    # Phase 3: gate duplicate deletion on keeper merge confirmation.
+    eligible_deletions: list[dict] = []
+    for plan in group_deletion_plans:
+        if not plan["keeper_update_ok"]:
+            for duplicate in plan["duplicates"]:
+                stats['errors'] += 1
+                stats['auto_duplicate_cleanup_skipped'] += 1
+                logging.error(
+                    "[DUP-BIB] Falha ao remover duplicata key=%s: %s",
+                    duplicate['key'],
+                    plan["keeper_update_error"],
+                )
+            continue
+
+        keeper_key = plan["keeper_key"]
+        children_by_key = plan["children_by_key"]
+        for duplicate in plan["duplicates"]:
+            dup_key = duplicate['key']
+            dup_children = children_by_key.get(dup_key) or []
+            non_deleted_children = [
+                child
+                for child in dup_children
+                if isinstance(child, dict)
+                and not (child.get("data") or {}).get("deleted")
+                and (child.get("key") or (child.get("data") or {}).get("key"))
+            ]
+            eligible_deletions.append(
+                {
+                    "duplicate": duplicate,
+                    "duplicate_key": dup_key,
+                    "keeper_key": keeper_key,
+                    "children": dup_children,
+                    "non_deleted_children": non_deleted_children,
+                }
+            )
+
+    if not eligible_deletions:
+        return changed
+
+    # Phase 4: trash eligible duplicates in two batch phases (children first, then parents).
+    if not _supports_batch_trash_post(zot):
+        for del_plan in eligible_deletions:
+            duplicate = del_plan["duplicate"]
+            duplicate_key = del_plan["duplicate_key"]
+            keeper_key = del_plan["keeper_key"]
+            try:
                 move_item_to_zotero_trash(
                     zot,
                     duplicate_key,
@@ -8343,7 +8759,7 @@ def run_safe_bibliographic_duplicate_cleanup(
                     reason=f"duplicata por DOI; mestre={keeper_key}",
                     kept_key=keeper_key,
                     title=duplicate.get('title', ''),
-                    children=children_by_key.get(duplicate_key),
+                    children=del_plan["children"],
                     item=duplicate.get('item'),
                 )
                 stats['auto_removed_bibliographic_duplicates'] += 1
@@ -8354,11 +8770,98 @@ def run_safe_bibliographic_duplicate_cleanup(
                     duplicate.get('title', '')[:120],
                     keeper_key,
                 )
-                time.sleep(0.3)
             except Exception as exc:
                 stats['errors'] += 1
                 stats['auto_duplicate_cleanup_skipped'] += 1
                 logging.error("[DUP-BIB] Falha ao remover duplicata key=%s: %s", duplicate_key, exc)
+        return changed
+
+    # Phase 4a: batch-trash all non-deleted child items across eligible duplicates.
+    child_entries: list[dict] = []
+    child_seen: set[str] = set()
+    for del_plan in eligible_deletions:
+        for child in del_plan["non_deleted_children"]:
+            child_key = child.get("key") or (child.get("data") or {}).get("key")
+            if child_key and child_key not in child_seen:
+                child_seen.add(child_key)
+                child_entries.append({"key": child_key, "item": child})
+
+    if child_entries:
+        child_result = trash_zotero_items_batch(zot, child_entries)
+        confirmed_children: set[str] = child_result["confirmed"]
+        failed_children: dict[str, object] = child_result["failed"]
+    else:
+        confirmed_children = set()
+        failed_children = {}
+
+    # Phase 4b: keep only duplicate parents whose children were all confirmed trashed.
+    phase2_deletions: list[dict] = []
+    phase2_entries: list[dict] = []
+    for del_plan in eligible_deletions:
+        duplicate = del_plan["duplicate"]
+        duplicate_key = del_plan["duplicate_key"]
+        keeper_key = del_plan["keeper_key"]
+        child_keys = [
+            child.get("key") or (child.get("data") or {}).get("key")
+            for child in del_plan["non_deleted_children"]
+        ]
+        trashed_child_keys = [ck for ck in child_keys if ck in confirmed_children]
+        failed_child_keys = [ck for ck in child_keys if ck not in confirmed_children]
+        if failed_child_keys:
+            first_failed = failed_child_keys[0]
+            err = failed_children.get(first_failed, "falha ao mover filho da duplicata para a lixeira")
+            if trashed_child_keys:
+                record_duplicate_action(
+                    {
+                        "action": "bibliographic_duplicate_trashed_partial",
+                        "reason": f"duplicata por DOI; mestre={keeper_key}",
+                        "item_key": duplicate_key,
+                        "kept_key": keeper_key,
+                        "title": duplicate.get('title', '')[:200],
+                        "children_trashed": list(trashed_child_keys),
+                    }
+                )
+            stats['errors'] += 1
+            stats['auto_duplicate_cleanup_skipped'] += 1
+            logging.error("[DUP-BIB] Falha ao remover duplicata key=%s: %s", duplicate_key, err)
+            continue
+        del_plan["trashed_child_keys"] = trashed_child_keys
+        phase2_deletions.append(del_plan)
+        phase2_entries.append({"key": duplicate_key, "item": duplicate.get("item")})
+
+    # Phase 4c: batch-trash eligible duplicate parents.
+    if phase2_entries:
+        parent_result = trash_zotero_items_batch(zot, phase2_entries)
+        confirmed_parents: set[str] = parent_result["confirmed"]
+        failed_parents: dict[str, object] = parent_result["failed"]
+
+        for del_plan in phase2_deletions:
+            duplicate = del_plan["duplicate"]
+            duplicate_key = del_plan["duplicate_key"]
+            keeper_key = del_plan["keeper_key"]
+            record_base = {
+                "reason": f"duplicata por DOI; mestre={keeper_key}",
+                "item_key": duplicate_key,
+                "kept_key": keeper_key,
+                "title": duplicate.get('title', '')[:200],
+                "children_trashed": list(del_plan["trashed_child_keys"]),
+            }
+            if duplicate_key in confirmed_parents:
+                record_duplicate_action({**record_base, "action": "bibliographic_duplicate_trashed"})
+                stats['auto_removed_bibliographic_duplicates'] += 1
+                changed = True
+                logging.info(
+                    "[DUP-BIB] Duplicata bibliográfica movida para a lixeira do Zotero: key=%s title='%s' | mestre=%s.",
+                    duplicate_key,
+                    duplicate.get('title', '')[:120],
+                    keeper_key,
+                )
+            else:
+                record_duplicate_action({**record_base, "action": "bibliographic_duplicate_trashed_partial"})
+                err = failed_parents.get(duplicate_key, "falha ao mover duplicata para a lixeira")
+                stats['errors'] += 1
+                stats['auto_duplicate_cleanup_skipped'] += 1
+                logging.error("[DUP-BIB] Falha ao remover duplicata key=%s: %s", duplicate_key, err)
 
     return changed
 
@@ -9178,6 +9681,11 @@ def run_duplicate_cleanup_mode(execute: bool) -> int:
     deleted_err = 0
     attachments_cancelled = False
     keys_to_delete = [item['key'] for item in all_true_duplicates]
+    items_by_key = {
+        item['key']: item['item']
+        for item in all_true_duplicates
+        if isinstance(item.get('item'), dict)
+    }
 
     if keys_to_delete:
         if dry_run:
@@ -9206,7 +9714,19 @@ def run_duplicate_cleanup_mode(execute: bool) -> int:
                 else:
                     if confirm in ('sim', 's', 'yes', 'y'):
                         print()
-                        deleted_ok, deleted_err = delete_attachment_keys(client, keys_to_delete, dry_run=False)
+                        if items_by_key:
+                            deleted_ok, deleted_err = delete_attachment_keys(
+                                client,
+                                keys_to_delete,
+                                dry_run=False,
+                                items_by_key=items_by_key,
+                            )
+                        else:
+                            deleted_ok, deleted_err = delete_attachment_keys(
+                                client,
+                                keys_to_delete,
+                                dry_run=False,
+                            )
                     else:
                         attachments_cancelled = True
                         print(i18n.t("dup.confirm_attachments_cancelled"))
