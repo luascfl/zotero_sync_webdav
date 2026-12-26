@@ -15386,6 +15386,158 @@ def sync_item_collections_to_drive_collection(
         return False
 
 
+def _queue_loop_collection_update(
+    pending_updates: dict[str, dict],
+    zot: zotero.Zotero,
+    target_item_key: str,
+    drive_collection_key: str | None,
+    collection_by_key: dict[str, dict],
+    *,
+    item: dict | None = None,
+    is_parent: bool = True,
+    marks_post_pass1_mutated: bool = False,
+) -> str | None:
+    """Enfileira alinhamento de coleção para envio em lote após o loop de PDFs."""
+    if not target_item_key or not drive_collection_key or drive_collection_key not in collection_by_key:
+        return None
+    existing = pending_updates.get(target_item_key)
+    if existing is not None:
+        if marks_post_pass1_mutated:
+            existing["marks_post_pass1_mutated"] = True
+        return existing["drive_collection_key"]
+
+    try:
+        zotero_item = item if _has_item_data(item) else zot.item(target_item_key)
+        prepared = _prepare_item_collection_update(
+            zotero_item,
+            drive_collection_key,
+            collection_by_key,
+        )
+    except Exception as exc:
+        log_event(
+            "ZSW-COLL-001",
+            "Falha ao alinhar item %s à coleção do drive %s: %s",
+            target_item_key,
+            drive_collection_key,
+            exc,
+            subject=target_item_key,
+        )
+        return None
+
+    if prepared is False:
+        logging.debug("[COLLECTION] Item %s está na lixeira; coleção não alinhada.", target_item_key)
+        return None
+    if prepared is None:
+        return None
+
+    item_data, current_collections, new_collections = prepared
+    pending_updates[target_item_key] = {
+        "key": target_item_key,
+        "payload": item_data,
+        "item": item,
+        "fetched_item": zotero_item,
+        "is_parent": is_parent,
+        "drive_collection_key": drive_collection_key,
+        "current_collections": current_collections,
+        "new_collections": new_collections,
+        "marks_post_pass1_mutated": marks_post_pass1_mutated,
+    }
+    return drive_collection_key
+
+
+def _flush_loop_collection_updates(
+    zot: zotero.Zotero,
+    pending_updates: dict[str, dict],
+    collection_by_key: dict[str, dict],
+    parent_items_by_key: dict[str, dict],
+    all_attachments: list[dict],
+    attachment_items_by_key: dict[str, dict],
+) -> tuple[list[dict], bool, bool]:
+    """Envia em lotes de até 50 itens as atualizações de coleção acumuladas no loop de PDFs."""
+    if not pending_updates:
+        return all_attachments, False, False
+
+    pending = list(pending_updates.values())
+
+    def _rebuild_collection_on_conflict(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
+        retry_prepared = _prepare_item_collection_update(
+            fresh_item,
+            batch_entry["drive_collection_key"],
+            collection_by_key,
+        )
+        if retry_prepared is False:
+            logging.debug(
+                "[COLLECTION] Item %s está na lixeira; coleção não alinhada.",
+                batch_entry["key"],
+            )
+            return False
+        if retry_prepared is None:
+            return None
+        retry_data, cur_cols, new_cols = retry_prepared
+        batch_entry["current_collections"] = cur_cols
+        batch_entry["new_collections"] = new_cols
+        return retry_data
+
+    batch_result = update_zotero_items_batch(
+        zot,
+        pending,
+        rebuild_on_conflict=_rebuild_collection_on_conflict,
+    )
+
+    updated_standalone_items: dict[str, dict] = {}
+    any_updated = False
+    any_post_pass1_mutated = False
+
+    for entry in pending:
+        target_item_key = entry["key"]
+        drive_collection_key = entry["drive_collection_key"]
+        confirmed_info = batch_result["confirmed"].get(target_item_key)
+        if confirmed_info is None:
+            exc = batch_result["failed"].get(target_item_key)
+            log_event(
+                "ZSW-COLL-001",
+                "Falha ao alinhar item %s à coleção do drive %s: %s",
+                target_item_key,
+                drive_collection_key,
+                exc,
+                subject=target_item_key,
+            )
+            continue
+
+        base_item = entry["item"] if entry["item"] is not None else entry.get("fetched_item")
+        if isinstance(base_item, dict):
+            updated_item = _copy_item_with_updated_data(
+                base_item,
+                confirmed_info["data"],
+                confirmed_info["version"],
+            )
+            if entry["is_parent"]:
+                parent_items_by_key[target_item_key] = updated_item
+            else:
+                updated_standalone_items[target_item_key] = updated_item
+
+        if not confirmed_info.get("unchanged"):
+            any_updated = True
+            if entry.get("marks_post_pass1_mutated"):
+                any_post_pass1_mutated = True
+            logging.info(
+                "[COLLECTION] Item %s agora segue a coleção do drive %s (antes=%s, depois=%s).",
+                target_item_key,
+                drive_collection_key,
+                entry["current_collections"],
+                entry["new_collections"],
+            )
+
+    if updated_standalone_items:
+        all_attachments = _apply_standalone_attachment_updates(
+            all_attachments,
+            attachment_items_by_key,
+            updated_standalone_items,
+        )
+
+    return all_attachments, any_updated, any_post_pass1_mutated
+
+
 def normalize_duplicate_collection_core_name(name: str) -> str:
     """Nome-núcleo de uma coleção, sem código de disciplina, sufixo [Autor] ou pontuação."""
     core = re.sub(r'^[A-Z]{2}\d{4}\s*-\s*', '', name or '')
@@ -18939,6 +19091,7 @@ def _execute_sync_body(
 
         updated_content_attachment_keys: list[str] = []
         updated_content_drive_info: dict[str, tuple[str, str]] = {}
+        pending_loop_collection_updates: dict[str, dict] = {}
         _tqdm = _require_tqdm()
         for index, file_path in enumerate(_tqdm(files_to_process, desc="Verificando arquivos locais"), start=1):
             stats['processed'] += 1
@@ -18979,41 +19132,41 @@ def _execute_sync_body(
                 zotero_key = nome_info['key']
                 attachment_item = attachment_items_by_key.get(zotero_key)
                 attachment_parent_key = (attachment_item or {}).get('data', {}).get('parentItem')
+                target_item_key = attachment_parent_key or zotero_key
                 if drive_collection_key and normalize_aggressive(file_name) not in ambiguous_drive_names:
-                    target_item_key = attachment_parent_key or zotero_key
                     target_item = (
                         parent_items_by_key.get(attachment_parent_key)
                         if attachment_parent_key else attachment_item
                     )
-                    target_store = parent_items_by_key if attachment_parent_key else attachment_items_by_key
-                    if sync_item_collections_to_drive_collection(
+                    _queue_loop_collection_update(
+                        pending_loop_collection_updates,
                         zot,
                         target_item_key,
                         drive_collection_key,
                         collection_by_key,
                         item=target_item,
-                        mutate_item=False,
-                        item_store=target_store,
-                    ):
-                        snapshot_dirty = True
-                        post_pass1_mutated = True
-                    if not attachment_parent_key:
-                        refreshed_standalone = attachment_items_by_key.get(zotero_key)
-                        if refreshed_standalone is not None and refreshed_standalone is not attachment_item:
-                            attachment_item = refreshed_standalone
-                            all_attachments = _apply_standalone_attachment_updates(
-                                all_attachments,
-                                attachment_items_by_key,
-                                {zotero_key: refreshed_standalone},
-                            )
-                expected_filename = os.path.basename(get_filename_from_item(attachment_item)) if attachment_item else file_name
-                desired_location = attachment_target_location(
-                    attachment_item or {'data': {'key': zotero_key}},
-                    expected_filename or file_name,
-                    parent_items_by_key,
-                    collection_by_key,
-                    preferred_collection_key=drive_collection_key,
+                        is_parent=bool(attachment_parent_key),
+                        marks_post_pass1_mutated=True,
+                    )
+                staged_collection_key = (
+                    (pending_loop_collection_updates.get(target_item_key) or {}).get("drive_collection_key")
                 )
+                expected_filename = os.path.basename(get_filename_from_item(attachment_item)) if attachment_item else file_name
+                if staged_collection_key and staged_collection_key in collection_by_key:
+                    rel_dir = collection_by_key[staged_collection_key]["relative_path"]
+                    resolved_filename = expected_filename or file_name
+                    desired_location = {
+                        "collection_key": staged_collection_key,
+                        "relative_path": f"{rel_dir}/{resolved_filename}" if rel_dir else resolved_filename,
+                    }
+                else:
+                    desired_location = attachment_target_location(
+                        attachment_item or {'data': {'key': zotero_key}},
+                        expected_filename or file_name,
+                        parent_items_by_key,
+                        collection_by_key,
+                        preferred_collection_key=drive_collection_key,
+                    )
                 desired_relpath = nome_info.get('relative_path') or desired_location['relative_path']
                 local_file = key_to_path.get(zotero_key)
                 local_stat: os.stat_result | None = None
@@ -19522,13 +19675,16 @@ def _execute_sync_body(
                     register_local_hash(hash_index, key_to_path, new_key, local_path, info)
 
                 if parent_key and drive_collection_key and final_parent_key == parent_key and normalize_aggressive(file_name) not in ambiguous_drive_names:
-                    if sync_item_collections_to_drive_collection(
+                    _queue_loop_collection_update(
+                        pending_loop_collection_updates,
                         zot,
                         parent_key,
                         drive_collection_key,
                         collection_by_key,
-                    ):
-                        snapshot_dirty = True
+                        item=parent_items_by_key.get(parent_key),
+                        is_parent=True,
+                        marks_post_pass1_mutated=False,
+                    )
 
                 if final_parent_key and not parent_key:
                     logging.info(
@@ -19557,6 +19713,20 @@ def _execute_sync_body(
                 logging.error("[ERRO] Exceção ao importar '%s' via Zotero Desktop: %s", file_name, e)
 
 
+
+        if pending_loop_collection_updates:
+            all_attachments, loop_collections_updated, loop_matched_collections_updated = _flush_loop_collection_updates(
+                zot,
+                pending_loop_collection_updates,
+                collection_by_key,
+                parent_items_by_key,
+                all_attachments,
+                attachment_items_by_key,
+            )
+            if loop_collections_updated:
+                snapshot_dirty = True
+            if loop_matched_collections_updated:
+                post_pass1_mutated = True
 
         if updated_content_attachment_keys:
             updated_meta_changed = re_evaluate_updated_content_metadata(
