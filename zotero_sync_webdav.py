@@ -14370,6 +14370,49 @@ def materialize_zotero_attachments_to_drive(
             desired_drive_path,
         )
 
+    def sync_zotero_and_local_attachment_name(
+        item: dict,
+        key: str,
+        local_path: str,
+        target_name: str,
+    ) -> str:
+        current_zotero_name = os.path.basename(get_filename_from_item(item))
+        working_item = None
+        if current_zotero_name != target_name or os.path.basename(local_path) != target_name:
+            working_item = _shallow_copy_attachment_item(item)
+        if current_zotero_name != target_name:
+            if update_zotero_attachment_filename(zot, key, target_name, working_item):
+                stats['canonical_attachment_names'] += 1
+            if working_item is not None:
+                working_data = working_item.setdefault('data', {})
+                working_data['filename'] = target_name
+                working_data['title'] = target_name
+        if os.path.basename(local_path) != target_name:
+            updated_path = rename_local_attachment(zot, key, local_path, target_name, item=working_item)
+            if updated_path != local_path:
+                key_to_path[key] = updated_path
+                local_path = updated_path
+                stats['renamed_local'] += 1
+        return local_path
+
+    def sync_drive_canonical_name(
+        drive_entry: dict,
+        drive_path: str,
+        target_name: str,
+        local_hash: str,
+        norm: str,
+        norm_aggressive: str,
+        log_message: str,
+    ) -> None:
+        new_path = enforce_drive_canonical_name(drive_path, target_name, local_hash, stats)
+        if new_path != drive_path:
+            drive_entry['path'] = new_path
+            drive_entry['filename'] = os.path.basename(new_path)
+            drive_entry['mtime'] = os.path.getmtime(new_path)
+            drive_name_index[norm] = new_path
+            drive_aggressive_index[norm_aggressive] = new_path
+            logging.info(log_message, target_name)
+
     # Fase 1: varredura em ordem original para coletar downloads ausentes (deduplicados por chave e caminho)
     phase1_seen_keys: set[str] = set()
     planned_rel_norms: set[str] = set()
@@ -14604,50 +14647,19 @@ def materialize_zotero_attachments_to_drive(
 
 
             if metadata_filename:
-                current_zotero_name = os.path.basename(get_filename_from_item(item))
-                working_item = None
-                if current_zotero_name != metadata_filename or os.path.basename(local_path) != metadata_filename:
-                    working_item = _shallow_copy_attachment_item(item)
-                if current_zotero_name != metadata_filename:
-                    if update_zotero_attachment_filename(zot, key, metadata_filename, working_item):
-                        stats['canonical_attachment_names'] += 1
-                    if working_item is not None:
-                        working_data = working_item.setdefault('data', {})
-                        working_data['filename'] = metadata_filename
-                        working_data['title'] = metadata_filename
-                if os.path.basename(local_path) != metadata_filename:
-                    updated_path = rename_local_attachment(zot, key, local_path, metadata_filename, item=working_item)
-                    if updated_path != local_path:
-                        key_to_path[key] = updated_path
-                        local_path = updated_path
-                        stats['renamed_local'] += 1
-                new_path = enforce_drive_canonical_name(drive_path, metadata_filename, local_hash, stats)
-                if new_path != drive_path:
-                    drive_entry['path'] = new_path
-                    drive_entry['filename'] = os.path.basename(new_path)
-                    drive_entry['mtime'] = os.path.getmtime(new_path)
-                    drive_name_index[norm] = new_path
-                    drive_aggressive_index[norm_aggressive] = new_path
-                    logging.info("[ZOT->DRIVE] Drive consolidado pelo nome canônico de metadados: '%s'.", metadata_filename)
+                local_path = sync_zotero_and_local_attachment_name(item, key, local_path, metadata_filename)
+                sync_drive_canonical_name(
+                    drive_entry,
+                    drive_path,
+                    metadata_filename,
+                    local_hash,
+                    norm,
+                    norm_aggressive,
+                    "[ZOT->DRIVE] Drive consolidado pelo nome canônico de metadados: '%s'.",
+                )
                 continue
             if not metadata_filename and drive_norm in get_protected_canonical_names():
-                current_zotero_name = os.path.basename(get_filename_from_item(item))
-                working_item = None
-                if current_zotero_name != drive_name or os.path.basename(local_path) != drive_name:
-                    working_item = _shallow_copy_attachment_item(item)
-                if current_zotero_name != drive_name:
-                    if update_zotero_attachment_filename(zot, key, drive_name, working_item):
-                        stats['canonical_attachment_names'] += 1
-                    if working_item is not None:
-                        working_data = working_item.setdefault('data', {})
-                        working_data['filename'] = drive_name
-                        working_data['title'] = drive_name
-                if os.path.basename(local_path) != drive_name:
-                    updated_path = rename_local_attachment(zot, key, local_path, drive_name, item=working_item)
-                    if updated_path != local_path:
-                        key_to_path[key] = updated_path
-                        local_path = updated_path
-                        stats['renamed_local'] += 1
+                local_path = sync_zotero_and_local_attachment_name(item, key, local_path, drive_name)
                 logging.info(
                     "[ZOT->DRIVE] Nome protegido por metadados de outro anexo preservado para hash compartilhado: '%s'.",
                     drive_name,
@@ -14655,14 +14667,15 @@ def materialize_zotero_attachments_to_drive(
                 continue
             copy_preferred_name = choose_non_copy_canonical_name(drive_name, filename)
             if copy_preferred_name == filename:
-                new_path = enforce_drive_canonical_name(drive_path, filename, local_hash, stats)
-                if new_path != drive_path:
-                    drive_entry['path'] = new_path
-                    drive_entry['filename'] = os.path.basename(new_path)
-                    drive_entry['mtime'] = os.path.getmtime(new_path)
-                    drive_name_index[norm] = new_path
-                    drive_aggressive_index[norm_aggressive] = new_path
-                    logging.info("[ZOT->DRIVE] Nome de cópia no drive consolidado pelo canônico Zotero: '%s'.", filename)
+                sync_drive_canonical_name(
+                    drive_entry,
+                    drive_path,
+                    filename,
+                    local_hash,
+                    norm,
+                    norm_aggressive,
+                    "[ZOT->DRIVE] Nome de cópia no drive consolidado pelo canônico Zotero: '%s'.",
+                )
             elif copy_preferred_name == drive_name:
                 updated_path = rename_local_attachment(
                     zot, key, local_path, drive_name, item=_shallow_copy_attachment_item(item)
@@ -14672,14 +14685,15 @@ def materialize_zotero_attachments_to_drive(
                     stats['renamed_local'] += 1
                     logging.info("[ZOT->DRIVE] Zotero atualizado pelo nome não-cópia do drive: '%s'.", drive_name)
             elif zotero_mtime > drive_mtime:
-                new_path = enforce_drive_canonical_name(drive_path, filename, local_hash, stats)
-                if new_path != drive_path:
-                    drive_entry['path'] = new_path
-                    drive_entry['filename'] = os.path.basename(new_path)
-                    drive_entry['mtime'] = os.path.getmtime(new_path)
-                    drive_name_index[norm] = new_path
-                    drive_aggressive_index[norm_aggressive] = new_path
-                    logging.info("[ZOT->DRIVE] Drive renomeado pelo Zotero mais recente: '%s'.", filename)
+                sync_drive_canonical_name(
+                    drive_entry,
+                    drive_path,
+                    filename,
+                    local_hash,
+                    norm,
+                    norm_aggressive,
+                    "[ZOT->DRIVE] Drive renomeado pelo Zotero mais recente: '%s'.",
+                )
             elif drive_mtime > zotero_mtime:
                 updated_path = rename_local_attachment(
                     zot, key, local_path, drive_name, item=_shallow_copy_attachment_item(item)
