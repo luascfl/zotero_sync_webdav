@@ -142,6 +142,7 @@ function makeNsIFile(initialPath) {
 const head = makeElement("head");
 const body = makeElement("body");
 const doc = {
+	documentElement: makeElement("html"),
 	title: "",
 	head,
 	body,
@@ -208,6 +209,7 @@ class MockZoteroSearch {
 		return Array.isArray(scenario.searchItemIDs) ? scenario.searchItemIDs.slice() : [];
 	}
 }
+const prefsStore = new Map();
 const sandbox = {
 	console,
 	Map,
@@ -239,6 +241,14 @@ const sandbox = {
 	Zotero: {
 		debug() {},
 		logError() {},
+		Prefs: {
+			get(key) {
+				return prefsStore.has(key) ? prefsStore.get(key) : "";
+			},
+			set(key, value) {
+				prefsStore.set(key, String(value));
+			},
+		},
 		Libraries: { userLibraryID },
 		Search: MockZoteroSearch,
 		getMainWindow() {
@@ -281,6 +291,9 @@ vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: boo
 		return;
 	}
 	if (mode === "render") {
+		if (scenario.locale && typeof sandbox.setPreferredLocale === "function") {
+			sandbox.setPreferredLocale(scenario.locale);
+		}
 		const statusState = { window: win, timer: null, refreshing: false };
 		sandbox.buildStatusWindow(statusState);
 		await new Promise(resolve => setImmediate(resolve));
@@ -432,7 +445,7 @@ class SyncStatusTests(unittest.TestCase):
                 "errors": 1,
                 "duplicateBlocks": 3,
                 "duplicateGroups": 4,
-                "duplicateReview": 3,
+                "duplicateReview": 2,
                 "titleReview": 0,
                 "noOcr": 0,
                 "noOcrShortcuts": 0,
@@ -443,6 +456,31 @@ class SyncStatusTests(unittest.TestCase):
             },
         )
         self.assertEqual(snapshot["lastError"], "Falha ao importar pending.pdf")
+
+    def test_build_sync_status_snapshot_decouples_untagged_duplicate_blocks_from_review(self):
+        block_only = zsync.build_sync_status_snapshot(
+            {
+                "blocked_duplicate_risk": 2,
+                "review_tags_applied": 0,
+            },
+            "completed",
+            "Sync finished",
+        )
+        self.assertEqual(block_only["schemaVersion"], 1)
+        self.assertEqual(block_only["counts"]["duplicateBlocks"], 2)
+        self.assertEqual(block_only["counts"]["duplicateReview"], 0)
+
+        mixed = zsync.build_sync_status_snapshot(
+            {
+                "blocked_duplicate_risk": 3,
+                "review_tags_applied": 1,
+            },
+            "completed",
+            "Sync finished",
+        )
+        self.assertEqual(mixed["schemaVersion"], 1)
+        self.assertEqual(mixed["counts"]["duplicateBlocks"], 3)
+        self.assertEqual(mixed["counts"]["duplicateReview"], 1)
 
     def test_publish_completed_status_records_completion_time(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1300,6 +1338,8 @@ class SyncStatusTests(unittest.TestCase):
         self.assertEqual(rendered["alertTitle"], "Attention after synchronization")
         self.assertIn("3 items need duplicate review (1 block)", rendered["alertHelper"])
         self.assertIn("Review duplicates", rendered["alertHelper"])
+        self.assertIn("1 copy-variant upload was blocked", rendered["alertHelper"])
+        self.assertIn("Open log", rendered["alertHelper"])
         self.assertNotIn("pesquise a tag", rendered["alertHelper"])
         self.assertFalse(rendered["reviewDuplicatesHidden"])
         self.assertEqual(rendered["reviewDuplicatesLabel"], "Review duplicates")
@@ -1557,7 +1597,7 @@ class SyncStatusTests(unittest.TestCase):
             self.assertFalse(unavail["reviewDuplicatesHighlighted"])
             self.assertFalse(unavail["openLogHighlighted"])
 
-            # 3. Shown and highlighted when duplicateBlocks > 0 (with duplicateReview == 0)
+            # 3. Block-only (duplicateBlocks > 0, duplicateReview == 0) hides Review duplicates and highlights Open log
             blocks_only = self._run_status_harness(
                 home,
                 {
@@ -1568,17 +1608,65 @@ class SyncStatusTests(unittest.TestCase):
                         "stage": "Sincronização finalizada",
                         "updatedAt": "2026-12-16T11:30:00Z",
                         "progress": {"processed": 5, "total": 5},
-                        "counts": {"duplicateBlocks": 2, "duplicateReview": 0, "errors": 1},
+                        "counts": {"duplicateBlocks": 2, "duplicateReview": 0},
                     },
                 },
             )
-            self.assertFalse(blocks_only["reviewDuplicatesHidden"])
-            self.assertTrue(blocks_only["reviewDuplicatesHighlighted"])
-            self.assertEqual(blocks_only["reviewDuplicatesDataHighlighted"], "true")
-            self.assertFalse(blocks_only["openLogHighlighted"])
-            self.assertIsNone(blocks_only["openLogDataHighlighted"])
-            self.assertIn("Review duplicates", blocks_only["alertHelper"])
-            self.assertNotIn("pesquise a tag", blocks_only["alertHelper"])
+            self.assertTrue(blocks_only["reviewDuplicatesHidden"])
+            self.assertFalse(blocks_only["reviewDuplicatesHighlighted"])
+            self.assertIsNone(blocks_only["reviewDuplicatesDataHighlighted"])
+            self.assertTrue(blocks_only["openLogHighlighted"])
+            self.assertEqual(blocks_only["openLogDataHighlighted"], "true")
+            self.assertIn("is-warning", blocks_only["metricClasses"]["duplicateBlocks"])
+            self.assertIn("2 copy-variant uploads were blocked", blocks_only["alertHelper"])
+            self.assertIn("Open log", blocks_only["alertHelper"])
+            self.assertNotIn("Review duplicates", blocks_only["alertHelper"])
+
+            # 3b. Block-only in PT-BR directs user to Abrir log
+            blocks_only_pt = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "nowMs": now_ms,
+                    "locale": "pt-BR",
+                    "snapshot": {
+                        "state": "completed",
+                        "stage": "Sincronização finalizada",
+                        "updatedAt": "2026-12-16T11:30:00Z",
+                        "progress": {"processed": 5, "total": 5},
+                        "counts": {"duplicateBlocks": 1, "duplicateReview": 0},
+                    },
+                },
+            )
+            self.assertTrue(blocks_only_pt["reviewDuplicatesHidden"])
+            self.assertTrue(blocks_only_pt["openLogHighlighted"])
+            self.assertIn("1 envio de cópia foi bloqueado", blocks_only_pt["alertHelper"])
+            self.assertIn("Abrir log", blocks_only_pt["alertHelper"])
+            self.assertNotIn("Revisar duplicatas", blocks_only_pt["alertHelper"])
+
+            # 3c. Mixed (duplicateReview > 0 and duplicateBlocks > 0) keeps Review duplicates highlighted and mentions both
+            mixed_dup = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "nowMs": now_ms,
+                    "snapshot": {
+                        "state": "completed",
+                        "stage": "Sincronização finalizada",
+                        "updatedAt": "2026-12-16T11:30:00Z",
+                        "progress": {"processed": 5, "total": 5},
+                        "counts": {"duplicateBlocks": 2, "duplicateReview": 1},
+                    },
+                },
+            )
+            self.assertFalse(mixed_dup["reviewDuplicatesHidden"])
+            self.assertTrue(mixed_dup["reviewDuplicatesHighlighted"])
+            self.assertFalse(mixed_dup["openLogHighlighted"])
+            self.assertIn("is-warning", mixed_dup["metricClasses"]["duplicateBlocks"])
+            self.assertIn("is-warning", mixed_dup["metricClasses"]["duplicateReview"])
+            self.assertIn("Review duplicates", mixed_dup["alertHelper"])
+            self.assertIn("2 copy-variant uploads were blocked", mixed_dup["alertHelper"])
+            self.assertIn("Open log", mixed_dup["alertHelper"])
 
             # 4. Shown and highlighted during active running sync with duplicateReview > 0
             running_dup = self._run_status_harness(
