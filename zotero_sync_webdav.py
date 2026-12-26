@@ -3274,6 +3274,73 @@ def plan_institutional_title_repairs(
     return repairs
 
 
+_REPAIR_FAILURE_STAGE_I18N_KEYS = {
+    "title_repair": "repair.stage.title_repair",
+    "catalog_enrichment": "repair.stage.catalog_enrichment",
+    "review_tag_add": "repair.stage.review_tag_add",
+    "review_tag_remove": "repair.stage.review_tag_remove",
+}
+
+_API_KEY_INLINE_RE = re.compile(
+    r"(?i)(zotero-api-key\s*[:=]\s*|api[_-]?key\s*[:=]\s*|[?&]key=)([^\s,;\"'&]+)"
+)
+
+
+def _format_repair_write_error(error: object) -> str:
+    """Format a Zotero write failure reason safely without leaking credentials."""
+    if isinstance(error, dict):
+        code = error.get("code")
+        msg = str(error.get("message") or "").strip()
+        if code is not None and msg:
+            raw = f"HTTP {code}: {msg}"
+        elif msg:
+            raw = msg
+        elif code is not None:
+            raw = f"HTTP {code}"
+        else:
+            raw = str(error)
+    elif error is None:
+        raw = "Unknown Zotero API write error"
+    else:
+        raw = str(error).strip() or type(error).__name__
+
+    cleaned = " ".join(raw.split())
+    for secret in (API_KEY, os.environ.get("ZOTERO_API_KEY", "")):
+        if secret:
+            cleaned = _redact_secret(cleaned, secret)
+    cleaned = _API_KEY_INLINE_RE.sub(r"\1***", cleaned)
+    return cleaned
+
+
+def _record_repair_write_failure(
+    stats: dict,
+    *,
+    stage: str,
+    item_key: str,
+    error: object,
+) -> dict:
+    """Record a structured Zotero API write failure entry and increment the counter in stats."""
+    stats.setdefault("repair_write_failures", 0)
+    if not isinstance(stats.get("repair_write_failure_items"), list):
+        stats["repair_write_failure_items"] = []
+    entry = {
+        "stage": stage,
+        "item_key": str(item_key),
+        "error": _format_repair_write_error(error),
+    }
+    stats["repair_write_failure_items"].append(entry)
+    stats["repair_write_failures"] = int(stats.get("repair_write_failures", 0) or 0) + 1
+    return entry
+
+
+def _localize_repair_failure_stage(stage: str) -> str:
+    """Return a localized label for a repair write failure stage."""
+    i18n_key = _REPAIR_FAILURE_STAGE_I18N_KEYS.get(stage)
+    if i18n_key:
+        return i18n.t(i18n_key)
+    return stage
+
+
 def repair_institutional_parent_titles(
     zot: zotero.Zotero | None,
     attachments: list[dict],
@@ -3288,6 +3355,8 @@ def repair_institutional_parent_titles(
 ) -> list[dict]:
     """Repair existing parent items whose titles were scraped from institutional/header lines."""
     stats.setdefault('repaired_institutional_titles', 0)
+    stats.setdefault('repair_write_failures', 0)
+    stats.setdefault('repair_write_failure_items', [])
     cache_before = dict(pdf_title_cache) if pdf_title_cache is not None else None
     planned = plan_institutional_title_repairs(
         attachments,
@@ -3352,10 +3421,16 @@ def repair_institutional_parent_titles(
         confirmed_info = batch_result["confirmed"].get(parent_key)
         if confirmed_info is None:
             exc = batch_result["failed"].get(parent_key)
+            failure = _record_repair_write_failure(
+                stats,
+                stage="title_repair",
+                item_key=parent_key,
+                error=exc,
+            )
             logging.warning(
                 "[TITULO-REPARO] Falha ao atualizar título de %s: %s",
                 parent_key,
-                exc,
+                failure["error"],
             )
             continue
         updated_data = dict(confirmed_info["data"])
@@ -4391,6 +4466,8 @@ def enrich_fallback_parents_from_catalog_card(
 ) -> list[dict]:
     """Enrich unenriched fallback parents using ficha catalográfica (all types) or journal-issue ISSN."""
     stats.setdefault("enriched_catalog_card_items", 0)
+    stats.setdefault("repair_write_failures", 0)
+    stats.setdefault("repair_write_failure_items", [])
     cache_before = dict(catalog_cache) if catalog_cache is not None else None
     planned = plan_catalog_card_enrichments(
         attachments,
@@ -4443,7 +4520,13 @@ def enrich_fallback_parents_from_catalog_card(
         confirmed_info = batch_result["confirmed"].get(parent_key)
         if confirmed_info is None:
             exc = batch_result["failed"].get(parent_key)
-            logging.warning("[FICHA-CAT] Falha ao enriquecer %s: %s", parent_key, exc)
+            failure = _record_repair_write_failure(
+                stats,
+                stage="catalog_enrichment",
+                item_key=parent_key,
+                error=exc,
+            )
+            logging.warning("[FICHA-CAT] Falha ao enriquecer %s: %s", parent_key, failure["error"])
             continue
         updated_data = dict(confirmed_info["data"])
         if confirmed_info["version"] is not None:
@@ -4694,6 +4777,8 @@ def sync_title_review_tags(
     stats.setdefault('title_review_tags_removed', 0)
     stats.setdefault('title_review_dismissed', 0)
     stats.setdefault('title_review_items', [])
+    stats.setdefault('repair_write_failures', 0)
+    stats.setdefault('repair_write_failure_items', [])
 
     state = load_title_review_state(state_path)
     state, dismissed_keys, state_dirty = reconcile_title_review_dismissals(
@@ -4763,7 +4848,13 @@ def sync_title_review_tags(
             confirmed_info = add_result["confirmed"].get(parent_key)
             if confirmed_info is None:
                 exc = add_result["failed"].get(parent_key)
-                logging.warning("[TITULO-REVISAO] Falha ao aplicar tag em %s: %s", parent_key, exc)
+                failure = _record_repair_write_failure(
+                    stats,
+                    stage="review_tag_add",
+                    item_key=parent_key,
+                    error=exc,
+                )
+                logging.warning("[TITULO-REVISAO] Falha ao aplicar tag em %s: %s", parent_key, failure["error"])
                 continue
             updated_data = dict(confirmed_info["data"])
             _propagate_confirmed_version(item_entry["parent_item"], updated_data, confirmed_info["version"])
@@ -4803,7 +4894,17 @@ def sync_title_review_tags(
             confirmed_info = remove_result["confirmed"].get(parent_key)
             if confirmed_info is None:
                 exc = remove_result["failed"].get(parent_key)
-                logging.warning("[TITULO-REVISAO] Falha ao remover tag obsoleta em %s: %s", parent_key, exc)
+                failure = _record_repair_write_failure(
+                    stats,
+                    stage="review_tag_remove",
+                    item_key=parent_key,
+                    error=exc,
+                )
+                logging.warning(
+                    "[TITULO-REVISAO] Falha ao remover tag obsoleta em %s: %s",
+                    parent_key,
+                    failure["error"],
+                )
                 continue
             updated_data = dict(confirmed_info["data"])
             _propagate_confirmed_version(item_entry["parent_item"], updated_data, confirmed_info["version"])
@@ -20268,7 +20369,11 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
         apply=not dry_run,
     )
 
-    if not planned and not catalog_enrichments and not manual_reviews:
+    write_failures = list(stats.get("repair_write_failure_items") or [])
+    write_failure_count = max(int(stats.get("repair_write_failures", 0) or 0), len(write_failures))
+    has_write_failures = (not dry_run) and (write_failure_count > 0)
+
+    if not planned and not catalog_enrichments and not manual_reviews and not has_write_failures:
         print(i18n.t("repair.none_found"))
         return 0
 
@@ -20314,6 +20419,35 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
                     attachment_name=entry['attachment_name'],
                 )
             )
+    if has_write_failures:
+        print(i18n.t("repair.failed_header", mode=mode_label, count=write_failure_count))
+        for failure in write_failures:
+            print(
+                i18n.t(
+                    "repair.failed_item",
+                    item_key=failure.get("item_key", "?"),
+                    stage=_localize_repair_failure_stage(str(failure.get("stage") or "")),
+                    error=failure.get("error", ""),
+                )
+            )
+        succeeded_writes = (
+            len(planned)
+            + len(catalog_enrichments)
+            + int(stats.get("title_review_tags_applied", 0) or 0)
+            + int(stats.get("title_review_tags_removed", 0) or 0)
+        )
+        if succeeded_writes > 0:
+            print(
+                i18n.t(
+                    "repair.partial_failure_done",
+                    succeeded=succeeded_writes,
+                    failed=write_failure_count,
+                )
+            )
+        else:
+            print(i18n.t("repair.all_failed_done", count=write_failure_count))
+        print(i18n.t("repair.recovery_hint"))
+        return 1
     if dry_run:
         print(i18n.t("repair.dry_run_done"))
     else:
