@@ -7486,30 +7486,161 @@ def _resolve_bibliographic_parent_index(
     return build_bibliographic_parent_index(bibliographic_items)
 
 
-def extract_pdf_content_preview(key: str, filename: str, max_lines: int = 5) -> str:
-    """Extrai as primeiras linhas de texto de um PDF no storage local para preview."""
+_DUP_UNVERIFIED_REASON_KEYS: dict[str, str] = {
+    "missing_local": "dup.unverified_reason.missing_local",
+    "hash_unavailable": "dup.unverified_reason.hash_unavailable",
+    "unsafe_path": "dup.unverified_reason.unsafe_path",
+    "no_fingerprint": "dup.unverified_reason.no_fingerprint",
+}
+
+
+def _resolve_confined_local_storage_pdf(
+    key: str,
+    filename: str,
+    *,
+    log_prefix: str = "[PREVIEW]",
+) -> tuple[str | None, str]:
+    """Resolve a confined local storage PDF path and return (path_or_none, status_reason)."""
     if not is_safe_zotero_key(key) or not is_safe_storage_filename(filename):
-        logging.warning("[PREVIEW] Caminho de preview rejeitado: key=%r filename=%r", key, filename)
-        return "(arquivo não encontrado no storage local)"
+        logging.warning("%s Caminho rejeitado: key=%r filename=%r", log_prefix, key, filename)
+        return None, "unsafe_path"
+    if not (LOCAL_COPY_DIR and str(LOCAL_COPY_DIR).strip()):
+        return None, "missing_local"
     key_dir = resolve_local_storage_key_dir(key)
-    pdf_path = resolve_confined_path(key_dir, filename) if key_dir else None
-    if not pdf_path or not os.path.isfile(pdf_path):
-        if not pdf_path:
-            logging.warning("[PREVIEW] Caminho de preview fora de LOCAL_COPY_DIR/%s: filename=%r", key, filename)
-        return "(arquivo não encontrado no storage local)"
+    if not key_dir:
+        logging.warning("%s Caminho fora de LOCAL_COPY_DIR: key=%r filename=%r", log_prefix, key, filename)
+        return None, "unsafe_path"
+    pdf_path = resolve_confined_path(key_dir, filename)
+    if not pdf_path:
+        logging.warning("%s Caminho fora de LOCAL_COPY_DIR/%s: filename=%r", log_prefix, key, filename)
+        return None, "unsafe_path"
+    if not os.path.isfile(pdf_path):
+        return None, "missing_local"
+    return pdf_path, "ok"
+
+
+def _normalize_zotero_md5(value: object) -> str:
+    """Normalize Zotero attachment MD5 metadata for case-insensitive comparison."""
+    return str(value or "").strip().lower()
+
+
+def _compute_local_attachment_sha256(
+    key: str,
+    filename: str,
+    *,
+    hash_cache: dict[str, dict] | None = None,
+) -> tuple[str | None, str]:
+    """Compute SHA-256 of a confined local storage PDF without ever escaping LOCAL_COPY_DIR."""
+    pdf_path, path_reason = _resolve_confined_local_storage_pdf(
+        key,
+        filename,
+        log_prefix="[DUP-HASH]",
+    )
+    if not pdf_path:
+        return None, path_reason
+    digest = compute_sha256(pdf_path, cache=hash_cache)
+    if not digest:
+        return None, "hash_unavailable"
+    return digest, "ok"
+
+
+def classify_duplicate_candidate(
+    keeper: dict,
+    candidate: dict,
+    *,
+    local_hash_memo: dict[str, tuple[str | None, str]] | None = None,
+    hash_cache: dict[str, dict] | None = None,
+) -> tuple[str, str]:
+    """Verify duplicate identity via Zotero MD5 first, confined local SHA-256 second, else fail closed.
+
+    Returns (classification, reason) where classification is one of:
+      - 'true_duplicate'
+      - 'different_content'
+      - 'unverified'
+    """
+    keeper_md5 = _normalize_zotero_md5(keeper.get("md5"))
+    cand_md5 = _normalize_zotero_md5(candidate.get("md5"))
+    if keeper_md5 and cand_md5:
+        if keeper_md5 == cand_md5:
+            return "true_duplicate", "md5_match"
+        return "different_content", "md5_mismatch"
+
+    memo = local_hash_memo if local_hash_memo is not None else {}
+
+    def _get_local_hash(entry: dict) -> tuple[str | None, str]:
+        entry_key = str(entry.get("key") or "")
+        if entry_key not in memo:
+            memo[entry_key] = _compute_local_attachment_sha256(
+                entry_key,
+                str(entry.get("filename") or ""),
+                hash_cache=hash_cache,
+            )
+        return memo[entry_key]
+
+    keeper_sha, keeper_reason = _get_local_hash(keeper)
+    cand_sha, cand_reason = _get_local_hash(candidate)
+    if keeper_sha and cand_sha:
+        if keeper_sha == cand_sha:
+            return "true_duplicate", "sha256_match"
+        return "different_content", "sha256_mismatch"
+
+    if "unsafe_path" in (keeper_reason, cand_reason):
+        return "unverified", "unsafe_path"
+    if "hash_unavailable" in (keeper_reason, cand_reason):
+        return "unverified", "hash_unavailable"
+    if "missing_local" in (keeper_reason, cand_reason):
+        return "unverified", "missing_local"
+    return "unverified", "no_fingerprint"
+
+
+def extract_pdf_content_preview(key: str, filename: str, max_lines: int = 5) -> dict[str, str]:
+    """Extrai as primeiras linhas de texto de um PDF no storage local para preview estruturado."""
+    pdf_path, path_reason = _resolve_confined_local_storage_pdf(
+        key,
+        filename,
+        log_prefix="[PREVIEW]",
+    )
+    if not pdf_path:
+        return {
+            "status": "unverified",
+            "reason": path_reason,
+            "text": i18n.t("dup.preview_missing_local"),
+        }
     try:
         result = subprocess.run(
             ["pdftotext", pdf_path, "-", "-l", "1"],
             capture_output=True, text=True, timeout=10,
         )
+        if result.returncode != 0:
+            return {
+                "status": "unverified",
+                "reason": "extract_error",
+                "text": i18n.t("dup.preview_extract_error"),
+            }
         lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
         if not lines:
-            return "(sem texto extraível)"
-        return " | ".join(lines[:max_lines])
+            return {
+                "status": "unverified",
+                "reason": "no_extractable_text",
+                "text": i18n.t("dup.preview_no_text"),
+            }
+        return {
+            "status": "ok",
+            "reason": "extracted",
+            "text": " | ".join(lines[:max_lines]),
+        }
     except FileNotFoundError:
-        return "(pdftotext não instalado)"
+        return {
+            "status": "unverified",
+            "reason": "pdftotext_missing",
+            "text": i18n.t("dup.preview_pdftotext_missing"),
+        }
     except Exception:
-        return "(erro ao extrair texto)"
+        return {
+            "status": "unverified",
+            "reason": "extract_error",
+            "text": i18n.t("dup.preview_extract_error"),
+        }
 
 
 def build_duplicate_groups(attachments: list[dict]) -> list[dict]:
@@ -7524,12 +7655,13 @@ def build_duplicate_groups(attachments: list[dict]) -> list[dict]:
         filename = get_filename_from_item(item)
         if not filename or not filename.lower().endswith('.pdf'):
             continue
-        data = item.get('data', {})
+        data = item.get('data', {}) or {}
         info = {
             'key': item.get('key', '?'),
             'filename': filename,
             'dateAdded': data.get('dateAdded', '?'),
             'parentItem': data.get('parentItem', ''),
+            'md5': str(data.get('md5') or '').strip(),
         }
         norm_basic = normalize_filename(filename)
         norm_aggressive = normalize_aggressive(filename)
@@ -8819,7 +8951,7 @@ def execute_empty_drive_folders_cleanup(
     return removed, skipped
 
 
-def run_duplicate_cleanup_mode(execute: bool) -> None:
+def run_duplicate_cleanup_mode(execute: bool) -> int:
     dry_run = not execute
     mode_label = i18n.t("dup.mode_dry_run") if dry_run else i18n.t("dup.mode_apply")
 
@@ -8847,26 +8979,46 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
 
     analyzed_groups: list[dict] = []
     all_true_duplicates: list[dict] = []
-    total_protected = 0
+    total_different = 0
+    total_unverified = 0
 
     for group in groups:
         keeper = group['keeper']
         all_items = [keeper] + group['to_delete']
-        # Build content preview for each item
-        item_previews: dict[str, str] = {}
+        # Build content preview for each item (for human inspection only)
+        item_previews: dict[str, dict[str, str]] = {}
         for item in all_items:
-            item_previews[item['key']] = extract_pdf_content_preview(item['key'], item['filename'])
-        # Determine which to_delete items are true content duplicates of the keeper
-        keeper_preview = item_previews[keeper['key']]
-        true_duplicates = []
-        different_content = []
-        for item in group['to_delete']:
-            if item_previews[item['key']] == keeper_preview:
-                true_duplicates.append(item)
+            raw_preview = extract_pdf_content_preview(item['key'], item['filename'])
+            if isinstance(raw_preview, dict):
+                item_previews[item['key']] = raw_preview
             else:
+                item_previews[item['key']] = {
+                    'status': 'unverified',
+                    'reason': 'legacy_preview',
+                    'text': str(raw_preview),
+                }
+        # Determine duplicate identity using layered hash verification (fail closed)
+        local_hash_memo: dict[str, tuple[str | None, str]] = {}
+        true_duplicates: list[dict] = []
+        different_content: list[dict] = []
+        unverified_items: list[dict] = []
+        unverified_reasons: dict[str, str] = {}
+        for item in group['to_delete']:
+            classification, reason = classify_duplicate_candidate(
+                keeper,
+                item,
+                local_hash_memo=local_hash_memo,
+            )
+            if classification == 'true_duplicate':
+                true_duplicates.append(item)
+            elif classification == 'different_content':
                 different_content.append(item)
+            else:
+                unverified_items.append(item)
+                unverified_reasons[item['key']] = reason
         all_true_duplicates.extend(true_duplicates)
-        total_protected += len(different_content)
+        total_different += len(different_content)
+        total_unverified += len(unverified_items)
         analyzed_groups.append({
             'group': group,
             'keeper': keeper,
@@ -8874,6 +9026,8 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
             'item_previews': item_previews,
             'true_duplicates': true_duplicates,
             'different_content': different_content,
+            'unverified': unverified_items,
+            'unverified_reasons': unverified_reasons,
         })
 
     if analyzed_groups:
@@ -8882,7 +9036,8 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
                 "dup.found_groups",
                 groups=len(analyzed_groups),
                 confirmed=len(all_true_duplicates),
-                protected=total_protected,
+                different=total_different,
+                unverified=total_unverified,
             )
         )
     else:
@@ -8894,18 +9049,28 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
         all_items = analyzed['all_items']
         item_previews = analyzed['item_previews']
         different_content = analyzed['different_content']
+        unverified_items = analyzed['unverified']
+        unverified_reasons = analyzed['unverified_reasons']
         true_duplicates = analyzed['true_duplicates']
+        different_keys = {entry['key'] for entry in different_content}
+        unverified_keys = {entry['key'] for entry in unverified_items}
         has_different_content = len(different_content) > 0
+        has_unverified = len(unverified_items) > 0
 
         print(i18n.t("dup.group_header", index=index, method=group["method"]))
         print(i18n.t("dup.file_label", filename=keeper["filename"]))
         for item in all_items:
             is_keeper = item['key'] == keeper['key']
-            is_protected = item in different_content
             if is_keeper:
                 marker = i18n.t("dup.marker_keeping")
-            elif is_protected:
+            elif item['key'] in different_keys:
                 marker = i18n.t("dup.marker_protected")
+            elif item['key'] in unverified_keys:
+                reason_code = unverified_reasons.get(item['key'], 'no_fingerprint')
+                reason_label = i18n.t(
+                    _DUP_UNVERIFIED_REASON_KEYS.get(reason_code, "dup.unverified_reason.no_fingerprint")
+                )
+                marker = i18n.t("dup.marker_unverified", reason=reason_label)
             else:
                 marker = i18n.t("dup.marker_removing")
             print(
@@ -8917,10 +9082,14 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
                     parent=item["parentItem"] or i18n.t("dup.no_parent"),
                 )
             )
-            print(f"    📄 {item_previews[item['key']]}")
+            preview_info = item_previews[item['key']]
+            preview_text = preview_info['text'] if isinstance(preview_info, dict) else str(preview_info)
+            print(f"    📄 {preview_text}")
         if has_different_content:
             print(i18n.t("dup.protected_notice", count=len(different_content)))
-        if not true_duplicates and not has_different_content:
+        if has_unverified:
+            print(i18n.t("dup.unverified_notice", count=len(unverified_items)))
+        if not true_duplicates and not has_different_content and not has_unverified:
             print(i18n.t("dup.nothing_to_remove"))
         print()
 
@@ -8937,7 +9106,8 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
             print(i18n.t("dup.confirm_attachments_header"))
             print(f"{'─'*60}")
             print(i18n.t("dup.confirm_attachments_count", count=len(all_true_duplicates)))
-            print(i18n.t("dup.confirm_attachments_protected", count=total_protected))
+            print(i18n.t("dup.confirm_attachments_protected", count=total_different))
+            print(i18n.t("dup.confirm_attachments_unverified", count=total_unverified))
             print(i18n.t("dup.confirm_attachments_targets"))
             for item in all_true_duplicates:
                 print(f"    - {item['filename']} (key={item['key']})")
@@ -9037,6 +9207,7 @@ def run_duplicate_cleanup_mode(execute: bool) -> None:
         print(i18n.t("dup.dry_run_apply_hint"))
         print(f'    python3 {Path(__file__).name} remove-duplicates --apply')
     print(f"\n{'═'*60}\n")
+    return 1 if deleted_err > 0 else 0
 
 
 _ENV_API_KEY_DISALLOWED_RE = re.compile(r'[\s\x00-\x1f\x7f$`"\'\\;&|<>(){}\[\]*?~!#]')
@@ -20163,8 +20334,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.executar:
                 logging.warning(i18n.t('cli.warning.executar_deprecated'))
             execute = bool(args.apply or args.executar)
-            run_duplicate_cleanup_mode(execute=execute)
-            return
+            return run_duplicate_cleanup_mode(execute=execute)
         if args.command in ('duplicates-report', 'duplicatas-relatorio'):
             run_duplicates_report_mode()
             return 0
