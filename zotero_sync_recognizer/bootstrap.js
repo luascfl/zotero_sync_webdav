@@ -430,7 +430,7 @@ function generateRandomTokenHex(byteLength = 32) {
 		bytes = rng.generateRandomBytes(byteLength);
 	}
 	else {
-		throw new Error("Gerador criptográfico aleatório indisponível");
+		throw new Error("Cryptographic random generator unavailable");
 	}
 	let hex = "";
 	for (let i = 0; i < bytes.length; i++) {
@@ -465,7 +465,7 @@ async function readPluginAuthToken() {
 async function writePluginAuthTokenAtomic(token) {
 	let tokenPath = getPluginAuthTokenPath();
 	if (!tokenPath) {
-		throw new Error("Caminho do token de autenticação indisponível");
+		throw new Error("Authentication token path unavailable");
 	}
 	let lastSlash = tokenPath.lastIndexOf("/");
 	let dirPath = lastSlash > 0 ? tokenPath.slice(0, lastSlash) : "/";
@@ -523,7 +523,7 @@ async function writePluginAuthTokenAtomic(token) {
 		return;
 	}
 
-	throw new Error("API de escrita de arquivo indisponível para o token");
+	throw new Error("File write API unavailable for token");
 }
 
 async function ensurePluginAuthToken() {
@@ -685,7 +685,7 @@ async function getItemByLibraryAndKey(libraryID, key) {
 		}
 		return item;
 	}
-	throw new Error("Zotero.Items.getByLibraryAndKeyAsync indisponível");
+	throw new Error("Zotero.Items.getByLibraryAndKeyAsync unavailable");
 }
 
 async function getItemByID(itemID) {
@@ -698,7 +698,7 @@ async function getItemByID(itemID) {
 	if (Zotero.Items.get) {
 		return Zotero.Items.get(itemID);
 	}
-	throw new Error("Zotero.Items.getAsync indisponível");
+	throw new Error("Zotero.Items.getAsync unavailable");
 }
 
 async function getItemsByIDs(itemIDs) {
@@ -750,7 +750,7 @@ async function getCollectionByLibraryAndKey(libraryID, key) {
 	if (Zotero.Collections.getByLibraryAndKey) {
 		return Zotero.Collections.getByLibraryAndKey(libraryID, key);
 	}
-	throw new Error("Zotero.Collections.getByLibraryAndKeyAsync indisponível");
+	throw new Error("Zotero.Collections.getByLibraryAndKeyAsync unavailable");
 }
 
 
@@ -1414,13 +1414,13 @@ async function hasPdfHeader(file) {
 
 async function validateStagedPdfPath(filePath) {
 	if (typeof filePath != "string" || !filePath.trim()) {
-		throw createImportValidationError("filePath é obrigatório");
+		throw createImportValidationError("filePath is required");
 	}
 	if (filePath.includes("\0")) {
-		throw createImportValidationError("filePath inválido: somente arquivos PDF regulares no diretório de staging são permitidos");
+		throw createImportValidationError("Invalid filePath: only regular PDF files inside the staging directory are allowed");
 	}
 
-	let invalidPathMessage = "filePath inválido: somente arquivos PDF regulares no diretório de staging são permitidos";
+	let invalidPathMessage = "Invalid filePath: only regular PDF files inside the staging directory are allowed";
 	let stagingInfo = getDesktopImportStagingRoot();
 	if (!stagingInfo.exists) {
 		throw createImportValidationError(invalidPathMessage);
@@ -1502,7 +1502,7 @@ async function validateStagedPdfPath(filePath) {
 
 async function importAttachment(payload) {
 	if (!payload || typeof payload != "object") {
-		throw createImportValidationError("filePath é obrigatório");
+		throw createImportValidationError("filePath is required");
 	}
 	let libraryID = payload.libraryID || Zotero.Libraries.userLibraryID;
 	let filePath = await validateStagedPdfPath(payload.filePath);
@@ -1522,7 +1522,7 @@ async function importAttachment(payload) {
 	if (parentKey) {
 		parentItem = await getItemByLibraryAndKey(libraryID, parentKey);
 		if (!parentItem) {
-			throw new Error("parentKey não encontrado");
+			throw new Error("parentKey not found");
 		}
 		options.parentItemID = parentItem.id;
 	}
@@ -1546,10 +1546,10 @@ async function importAttachment(payload) {
 	};
 
 	if (!parentItem && !autoRecognize) {
-		// Em --headless, consultar o item imediatamente após importFromFile pode
-		// bloquear a transação do Zotero. A próxima sincronização o reconhece
-		// quando o item já estiver totalmente materializado.
-		log("Importação headless concluída; pai fallback pendente: " + attachment.key);
+		// In --headless mode, querying the item immediately after importFromFile can
+		// block the Zotero transaction. The next sync will recognize it
+		// once the item is fully materialized.
+		log("Headless import completed; fallback parent pending: " + attachment.key);
 		result.fallbackPending = true;
 	}
 	else if (!parentItem && Zotero.RecognizeDocument.canRecognize(attachment)) {
@@ -1572,7 +1572,7 @@ async function discardStandaloneAttachment(payload) {
 	let libraryID = payload.libraryID || Zotero.Libraries.userLibraryID;
 	let item = await getItemByLibraryAndKey(libraryID, payload.itemKey || "");
 	if (!item || !item.isAttachment() || !item.isTopLevelItem()) {
-		throw new Error("Somente anexos standalone podem ser descartados");
+		throw new Error("Only standalone attachments can be discarded");
 	}
 	await item.eraseTx();
 	return { discarded: item.key };
@@ -1628,7 +1628,7 @@ function openSyncLog() {
 					return { ok: true, opened: "file", path: logFilePath };
 				}
 				catch (launchError) {
-					log("falha ao abrir log diário via launch; tentando revelar arquivo: " + (launchError && launchError.message ? launchError.message : launchError));
+					log("failed to open daily log via launch; trying to reveal file: " + (launchError && launchError.message ? launchError.message : launchError));
 				}
 			}
 			if (typeof todayLog.reveal == "function") {
@@ -1644,7 +1644,7 @@ function openSyncLog() {
 					return { ok: true, opened: "directory", path: logsDirPath };
 				}
 				catch (revealError) {
-					log("falha ao revelar pasta de logs; tentando launch: " + (revealError && revealError.message ? revealError.message : revealError));
+					log("failed to reveal logs directory; trying launch: " + (revealError && revealError.message ? revealError.message : revealError));
 				}
 			}
 			if (typeof logsDir.launch == "function") {
@@ -1657,7 +1657,7 @@ function openSyncLog() {
 		if (typeof Zotero != "undefined" && Zotero && typeof Zotero.logError == "function") {
 			Zotero.logError(error);
 		}
-		log("falha ao abrir log da sincronização: " + (error && error.message ? error.message : error));
+		log("failed to open sync log: " + (error && error.message ? error.message : error));
 	}
 	return { ok: false, opened: "none", path: logsDirPath };
 }
@@ -3412,7 +3412,7 @@ function openStatusWindow(win) {
 			}
 			catch (error) {
 				Zotero.logError(error);
-				log("falha ao renderizar janela de status: " + (error && error.message ? error.message : error));
+				log("failed to render status window: " + (error && error.message ? error.message : error));
 			}
 		};
 		if (statusState.window.document.readyState == "complete") {
@@ -3428,7 +3428,7 @@ function openStatusWindow(win) {
 	}
 	catch (error) {
 		Zotero.logError(error);
-		log("falha ao abrir janela de status: " + (error && error.message ? error.message : error));
+		log("failed to open status window: " + (error && error.message ? error.message : error));
 	}
 }
 
@@ -3439,7 +3439,7 @@ function installStatusMenu(win) {
 	}
 	let toolsPopup = doc.getElementById("menu_ToolsPopup");
 	if (!toolsPopup) {
-		log("menu Ferramentas não encontrado; status não instalado.");
+		log("Tools menu not found; status item not installed.");
 		return;
 	}
 	let item = createXULElement(doc, "menuitem");

@@ -265,7 +265,7 @@ class RunSyncModeFailureContractTests(unittest.TestCase):
             code, snapshot, mock_notify = self._run_sync_and_capture(
                 drive_dir, {"collect_all_attachments": _boom}
             )
-        self._assert_explicit_failure(code, snapshot, mock_notify, "anexos")
+        self._assert_explicit_failure(code, snapshot, mock_notify, "attachments")
 
     def test_abort_3_collect_bibliographic_items_failure(self):
         with tempfile.TemporaryDirectory() as drive_dir:
@@ -275,7 +275,7 @@ class RunSyncModeFailureContractTests(unittest.TestCase):
             code, snapshot, mock_notify = self._run_sync_and_capture(
                 drive_dir, {"collect_all_bibliographic_items": _boom}
             )
-        self._assert_explicit_failure(code, snapshot, mock_notify, "bibliográficos")
+        self._assert_explicit_failure(code, snapshot, mock_notify, "bibliographic")
 
     def test_abort_4_missing_target_folder_after_connect(self):
         with tempfile.TemporaryDirectory() as parent_dir:
@@ -305,7 +305,7 @@ class RunSyncModeFailureContractTests(unittest.TestCase):
                 drive_dir,
                 {"probe_pdf_content_read": _boom},
             )
-        self._assert_explicit_failure(code, snapshot, mock_notify, "processar arquivos")
+        self._assert_explicit_failure(code, snapshot, mock_notify, "process folder files")
 
     def test_unhandled_unexpected_exception_in_sync_body(self):
         with tempfile.TemporaryDirectory() as drive_dir:
@@ -316,7 +316,7 @@ class RunSyncModeFailureContractTests(unittest.TestCase):
                 drive_dir,
                 {"fetch_zotero_collections": _boom},
             )
-        self._assert_explicit_failure(code, snapshot, mock_notify, "inesperado")
+        self._assert_explicit_failure(code, snapshot, mock_notify, "Unexpected")
 
     def test_sync_abort_error_and_derive_sync_outcome_contract(self):
         abort = zsync.SyncAbortError("falha de rede", stage="Rede")
