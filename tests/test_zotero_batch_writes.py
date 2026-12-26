@@ -742,6 +742,193 @@ class ZoteroBatchWriteRegressionTests(unittest.TestCase):
         self.assertEqual(target_none["version"], 4)
         self.assertEqual(item_none["version"], 4)
 
+    def test_batch_mutate_item_tag_add_and_short_circuit(self):
+        item_needs = {
+            "key": "A1",
+            "version": 2,
+            "data": {"key": "A1", "version": 2, "title": "Alpha", "tags": [{"tag": "keep"}]},
+        }
+        item_already = {
+            "key": "A2",
+            "version": 3,
+            "data": {"key": "A2", "version": 3, "title": "Beta", "tags": [{"tag": "revisar-titulo"}]},
+        }
+        item_second = {
+            "key": "A3",
+            "version": 4,
+            "data": {"key": "A3", "version": 4, "title": "Gamma", "tags": []},
+        }
+        captured_batches = []
+        captured_rebuilders = []
+
+        def fake_batch(_zot, pending, rebuild_on_conflict=None):
+            captured_batches.append(pending)
+            captured_rebuilders.append(rebuild_on_conflict)
+            # Payloads must be cloned so original item tags are not mutated before confirmation.
+            self.assertEqual(item_needs["data"]["tags"], [{"tag": "keep"}])
+            confirmed = {}
+            for entry in pending:
+                payload = dict(entry["payload"])
+                payload["extra_server_field"] = "synced"
+                confirmed[entry["key"]] = {"data": payload, "version": payload["version"] + 1}
+            return {"confirmed": confirmed, "failed": {}}
+
+        fake_zot = unittest.mock.Mock()
+        with unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_batch):
+            confirmed_keys = zsync._batch_mutate_item_tag(
+                fake_zot,
+                [("A1", item_needs), ("A2", item_already), ("A3", item_second)],
+                "revisar-titulo",
+                remove=False,
+                failure_log_format="[TEST] Falha ao aplicar em %s: %s",
+                replace_item_data=True,
+            )
+
+        self.assertEqual(confirmed_keys, ["A1", "A3"])
+        self.assertEqual(len(captured_batches), 1)
+        self.assertEqual([entry["key"] for entry in captured_batches[0]], ["A1", "A3"])
+        self.assertEqual(item_needs["version"], 3)
+        self.assertEqual(item_needs["data"]["version"], 3)
+        self.assertEqual(item_needs["data"]["extra_server_field"], "synced")
+        self.assertEqual(item_needs["data"]["tags"], [{"tag": "keep"}, {"tag": "revisar-titulo"}])
+        self.assertEqual(item_second["version"], 5)
+        self.assertEqual(item_second["data"]["tags"], [{"tag": "revisar-titulo"}])
+        # Conflict rebuilder should be configured for add mode.
+        rebuilt = captured_rebuilders[0]({}, {"data": {"key": "A1", "version": 9, "tags": []}})
+        self.assertEqual(rebuilt["tags"], [{"tag": "revisar-titulo"}])
+
+        # Short-circuit when no candidate needs a change or tag_name is empty.
+        with unittest.mock.patch.object(zsync, "update_zotero_items_batch") as mock_batch:
+            self.assertEqual(
+                zsync._batch_mutate_item_tag(
+                    fake_zot,
+                    [("A1", item_needs), ("A2", item_already)],
+                    "revisar-titulo",
+                    remove=False,
+                    failure_log_format="[TEST] Falha ao aplicar em %s: %s",
+                ),
+                [],
+            )
+            self.assertEqual(
+                zsync._batch_mutate_item_tag(
+                    fake_zot,
+                    [("A1", item_needs)],
+                    "",
+                    remove=False,
+                    failure_log_format="[TEST] Falha ao aplicar em %s: %s",
+                ),
+                [],
+            )
+            mock_batch.assert_not_called()
+
+    def test_batch_mutate_item_tag_remove_failures_and_mutation_modes(self):
+        # 1. Partial failure logging in remove mode with replace_item_data=False (in-place tag update).
+        original_data_ok = {
+            "key": "R1",
+            "version": 5,
+            "title": "Keep Me",
+            "tags": [{"tag": "revisar-duplicata"}, {"tag": "manter"}],
+        }
+        item_ok = {"key": "R1", "version": 5, "data": original_data_ok}
+        item_fail = {
+            "key": "R2",
+            "version": 6,
+            "data": {"key": "R2", "version": 6, "tags": [{"tag": "revisar-duplicata"}]},
+        }
+        item_fallback = {
+            "key": "R3",
+            "version": 7,
+            "data": {"key": "R3", "version": 7, "tags": [{"tag": "revisar-duplicata"}, {"tag": "stay"}]},
+        }
+        item_untagged = {
+            "key": "R4",
+            "version": 8,
+            "data": {"key": "R4", "version": 8, "tags": [{"tag": "other"}]},
+        }
+
+        def fake_partial_batch(_zot, pending, rebuild_on_conflict=None):
+            rebuilt = rebuild_on_conflict({}, {"data": {"key": "R1", "version": 9, "tags": [{"tag": "revisar-duplicata"}]}})
+            self.assertEqual(rebuilt["tags"], [])
+            return {
+                "confirmed": {
+                    "R1": {
+                        "data": {"key": "R1", "version": 6, "tags": [{"tag": "manter"}], "serverOnly": True},
+                        "version": 6,
+                    },
+                    "R3": {
+                        # Omitting "tags" exercises fallback to expected_tags.
+                        "data": {"key": "R3", "version": 8},
+                        "version": 8,
+                    },
+                },
+                "failed": {
+                    "R2": RuntimeError("boom-412"),
+                },
+            }
+
+        fake_zot = unittest.mock.Mock()
+        with (
+            unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_partial_batch),
+            self.assertLogs(level="WARNING") as captured_logs,
+        ):
+            confirmed = zsync._batch_mutate_item_tag(
+                fake_zot,
+                [("R1", item_ok), ("R2", item_fail), ("R3", item_fallback), ("R4", item_untagged)],
+                "revisar-duplicata",
+                remove=True,
+                failure_log_format="[TAG] Falha ao remover tag de revisão do item %s: %s",
+                mutate_items=True,
+                replace_item_data=False,
+            )
+
+        self.assertEqual(confirmed, ["R1", "R3"])
+        self.assertTrue(
+            any("[TAG] Falha ao remover tag de revisão do item R2: boom-412" in msg for msg in captured_logs.output)
+        )
+        # In-place update preserves item["data"] dict identity and does not inject serverOnly.
+        self.assertIs(item_ok["data"], original_data_ok)
+        self.assertEqual(item_ok["data"]["tags"], [{"tag": "manter"}])
+        self.assertEqual(item_ok["data"]["version"], 6)
+        self.assertEqual(item_ok["version"], 6)
+        self.assertNotIn("serverOnly", item_ok["data"])
+        # Failed item remains untouched.
+        self.assertEqual(item_fail["data"]["tags"], [{"tag": "revisar-duplicata"}])
+        self.assertEqual(item_fail["version"], 6)
+        # Fallback to expected_tags when confirmed data omits "tags".
+        self.assertEqual(item_fallback["data"]["tags"], [{"tag": "stay"}])
+        self.assertEqual(item_fallback["version"], 8)
+
+        # 2. mutate_items=False returns confirmed keys without mutating local items.
+        item_nomut = {
+            "key": "NM1",
+            "version": 2,
+            "data": {"key": "NM1", "version": 2, "tags": [{"tag": "revisar-duplicata"}, {"tag": "keep"}]},
+        }
+
+        def fake_nomut_batch(_zot, pending, rebuild_on_conflict=None):
+            return {
+                "confirmed": {
+                    "NM1": {"data": {"key": "NM1", "version": 3, "tags": [{"tag": "keep"}]}, "version": 3},
+                },
+                "failed": {},
+            }
+
+        with unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_nomut_batch):
+            confirmed_nomut = zsync._batch_mutate_item_tag(
+                fake_zot,
+                [("NM1", item_nomut)],
+                "revisar-duplicata",
+                remove=True,
+                failure_log_format="[TAG] Falha ao remover tag de revisão do item %s: %s",
+                mutate_items=False,
+                replace_item_data=False,
+            )
+
+        self.assertEqual(confirmed_nomut, ["NM1"])
+        self.assertEqual(item_nomut["version"], 2)
+        self.assertEqual(item_nomut["data"]["version"], 2)
+        self.assertEqual(item_nomut["data"]["tags"], [{"tag": "revisar-duplicata"}, {"tag": "keep"}])
+
     def test_cow_reconcile_pass1_main_loop_pass2_avoids_412_and_preserves_cache_for_50_and_250_items(self):
         for total_moved, expected_requests in ((50, 1), (250, 5)):
             with self.subTest(total_moved=total_moved):
