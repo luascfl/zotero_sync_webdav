@@ -1385,7 +1385,6 @@ def build_sync_status_snapshot(
     processed = int(stats.get("processed", 0) or 0)
     review_count = max(
         int(stats.get("review_tags_applied", 0) or 0),
-        int(stats.get("blocked_duplicate_risk", 0) or 0),
         int(stats.get("auto_duplicate_cleanup_skipped", 0) or 0),
     )
     title_review_count = max(
@@ -1596,9 +1595,9 @@ def build_completion_notification_body(
         body_parts.append(i18n.t("notify.body.queue", count=pending_count))
     review_count = max(
         int(stats.get('review_tags_applied', 0) or 0),
-        int(stats.get('blocked_duplicate_risk', 0) or 0),
         int(stats.get('auto_duplicate_cleanup_skipped', 0) or 0),
     )
+    duplicate_blocks_count = int(stats.get('blocked_duplicate_risk', 0) or 0)
     body = " • ".join(body_parts)
     if trashed_count > 0:
         if trashed_count == 1:
@@ -1618,6 +1617,14 @@ def build_completion_notification_body(
             count=review_count,
             tag=REVIEW_DUPLICATE_TAG,
         )
+    if duplicate_blocks_count > 0:
+        if duplicate_blocks_count == 1:
+            body += "\n" + i18n.t("notify.body.duplicate_blocks_singular")
+        else:
+            body += "\n" + i18n.t(
+                "notify.body.duplicate_blocks_plural",
+                count=duplicate_blocks_count,
+            )
     title_review_count = max(
         int(stats.get('title_review_tags_applied', 0) or 0),
         int(stats.get('title_review_needed', 0) or 0),

@@ -582,5 +582,53 @@ class DesktopNotificationTests(unittest.TestCase):
             )
         )
 
+    def test_completion_notification_decouples_duplicate_blocks_from_tagged_review(self):
+        block_only_en_singular = zsync.build_completion_notification_body(
+            {"added": 0, "skipped": 5, "errors": 0, "blocked_duplicate_risk": 1, "review_tags_applied": 0},
+            "/tmp/today.log",
+        )
+        self.assertNotIn(zsync.REVIEW_DUPLICATE_TAG, block_only_en_singular)
+        self.assertNotIn("Review duplicates:", block_only_en_singular)
+        self.assertIn("Duplicate blocks: 1 copy-variant upload blocked.", block_only_en_singular)
+        self.assertIn("daily log", block_only_en_singular)
+
+        block_only_en_plural = zsync.build_completion_notification_body(
+            {"added": 0, "skipped": 5, "errors": 0, "blocked_duplicate_risk": 2, "review_tags_applied": 0},
+            "/tmp/today.log",
+        )
+        self.assertNotIn(zsync.REVIEW_DUPLICATE_TAG, block_only_en_plural)
+        self.assertIn("Duplicate blocks: 2 copy-variant uploads blocked.", block_only_en_plural)
+        self.assertIn("daily log", block_only_en_plural)
+
+        mixed_en = zsync.build_completion_notification_body(
+            {"added": 0, "skipped": 5, "errors": 0, "blocked_duplicate_risk": 2, "review_tags_applied": 1},
+            "/tmp/today.log",
+        )
+        self.assertIn(f"Review duplicates: 1. Open Zotero and search for tag '{zsync.REVIEW_DUPLICATE_TAG}'.", mixed_en)
+        self.assertIn("Duplicate blocks: 2 copy-variant uploads blocked.", mixed_en)
+        self.assertIn("daily log", mixed_en)
+
+        try:
+            zsync.i18n.set_lang("pt")
+            block_only_pt = zsync.build_completion_notification_body(
+                {"added": 0, "skipped": 5, "errors": 0, "blocked_duplicate_risk": 2, "review_tags_applied": 0},
+                "/tmp/today.log",
+            )
+            mixed_pt = zsync.build_completion_notification_body(
+                {"added": 0, "skipped": 5, "errors": 0, "blocked_duplicate_risk": 1, "review_tags_applied": 2},
+                "/tmp/today.log",
+            )
+        finally:
+            zsync.i18n.set_lang(None)
+
+        self.assertNotIn(zsync.REVIEW_DUPLICATE_TAG, block_only_pt)
+        self.assertNotIn("Revisar duplicatas:", block_only_pt)
+        self.assertIn("Bloqueios de duplicata: 2 envios de cópia bloqueados.", block_only_pt)
+        self.assertIn("log diário", block_only_pt)
+
+        self.assertIn(f"Revisar duplicatas: 2. Abra o Zotero e pesquise a tag '{zsync.REVIEW_DUPLICATE_TAG}'.", mixed_pt)
+        self.assertIn("Bloqueios de duplicata: 1 envio de cópia bloqueado.", mixed_pt)
+        self.assertIn("log diário", mixed_pt)
+
 if __name__ == "__main__":
     unittest.main()

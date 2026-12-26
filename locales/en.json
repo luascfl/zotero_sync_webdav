@@ -357,6 +357,8 @@
   "notify.body.drive_deleted_trashed": "Trash: {count}",
   "notify.body.drive_deleted_trashed_plural": "Moved to Zotero Trash: {count} items (recoverable in Zotero Trash).",
   "notify.body.drive_deleted_trashed_singular": "Moved to Zotero Trash: 1 item (recoverable in Zotero Trash).",
+  "notify.body.duplicate_blocks_plural": "Duplicate blocks: {count} copy-variant uploads blocked. Open the daily log to see the filenames.",
+  "notify.body.duplicate_blocks_singular": "Duplicate blocks: 1 copy-variant upload blocked. Open the daily log to see the filename.",
   "notify.body.error_detail": "Error: {detail}",
   "notify.body.errors": "Errors: {count}",
   "notify.body.existing": "Existing: {count}",
