@@ -118,8 +118,8 @@ var LOCALE_CATALOGS = {
 		"warning.drive_deleted_trashed_many": "{count} items deleted on Drive were moved to Zotero Trash and remain recoverable there.",
 		"warning.drive_deleted_trashed_one": "1 item deleted on Drive was moved to Zotero Trash and remains recoverable there.",
 		"warning.drive_deleted_trashed_title": "Items moved to Zotero Trash",
-		"warning.dup_blocks_many": "{count} duplicate blocks require attention. Click 'Review duplicates' to select the tagged items in Zotero.",
-		"warning.dup_blocks_one": "1 duplicate block requires attention. Click 'Review duplicates' to select the tagged items in Zotero.",
+		"warning.dup_blocks_many": "{count} copy-variant uploads were blocked as possible duplicates. Click 'Open log' to see the filenames in the daily log.",
+		"warning.dup_blocks_one": "1 copy-variant upload was blocked as a possible duplicate. Click 'Open log' to see the filename in the daily log.",
 		"warning.dup_groups_many": "{count} duplicate bibliographic groups detected. Open the daily log or review duplicates in Zotero.",
 		"warning.dup_groups_one": "1 duplicate bibliographic group detected. Open the daily log or review duplicates in Zotero.",
 		"warning.dup_review_blocks_many": " ({count} blocks)",
@@ -247,8 +247,8 @@ var LOCALE_CATALOGS = {
 		"warning.drive_deleted_trashed_many": "{count} itens excluídos no Drive foram movidos para a Lixeira do Zotero e continuam recuperáveis por lá.",
 		"warning.drive_deleted_trashed_one": "1 item excluído no Drive foi movido para a Lixeira do Zotero e continua recuperável por lá.",
 		"warning.drive_deleted_trashed_title": "Itens movidos para a Lixeira do Zotero",
-		"warning.dup_blocks_many": "{count} bloqueios de duplicata exigem atenção. Clique em 'Revisar duplicatas' para selecionar os itens marcados no Zotero.",
-		"warning.dup_blocks_one": "1 bloqueio de duplicata exige atenção. Clique em 'Revisar duplicatas' para selecionar os itens marcados no Zotero.",
+		"warning.dup_blocks_many": "{count} envios de cópia foram bloqueados como possíveis duplicatas. Clique em 'Abrir log' para ver os nomes dos arquivos no log diário.",
+		"warning.dup_blocks_one": "1 envio de cópia foi bloqueado como possível duplicata. Clique em 'Abrir log' para ver o nome do arquivo no log diário.",
 		"warning.dup_groups_many": "{count} grupos bibliográficos duplicados detectados. Abra o log diário ou revise duplicatas no Zotero.",
 		"warning.dup_groups_one": "1 grupo bibliográfico duplicado detectado. Abra o log diário ou revise duplicatas no Zotero.",
 		"warning.dup_review_blocks_many": " ({count} bloqueios)",
@@ -2001,14 +2001,14 @@ function buildCompletedWarningGuidance(counts) {
 				: t("warning.dup_review_many", { count: duplicateReview, blocks: blocksText })
 		);
 	}
-	else if (duplicateBlocks > 0) {
+	if (duplicateBlocks > 0) {
 		parts.push(
 			duplicateBlocks == 1
 				? t("warning.dup_blocks_one")
 				: t("warning.dup_blocks_many", { count: duplicateBlocks })
 		);
 	}
-	else if (duplicateGroups > 0) {
+	else if (duplicateReview <= 0 && duplicateGroups > 0) {
 		parts.push(
 			duplicateGroups == 1
 				? t("warning.dup_groups_one")
@@ -3029,7 +3029,7 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	statusState.updated.textContent = t("updated.label", {
 		timestamp: formatTimestamp(snapshot.updatedAt || snapshot.completedAt),
 	});
-	let hasDuplicateReview = !unavailable && (duplicateReviewCount > 0 || duplicateBlocksCount > 0);
+	let hasDuplicateReview = !unavailable && duplicateReviewCount > 0;
 	let hasTitleReview = !unavailable && titleReviewCount > 0;
 	let hasNoOcrReview = !unavailable && noOcrCount > 0;
 	let urgentLogPriority = stale || failed || Boolean(snapshot.lastError);
@@ -3037,7 +3037,7 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	let highlightReviewTitles = !urgentLogPriority && !highlightReviewDuplicates && hasTitleReview;
 	let highlightReviewNoOcr = !urgentLogPriority && !highlightReviewDuplicates && !highlightReviewTitles && hasNoOcrReview;
 	let hasLogDirectedCompletedWarning = snapshot.state == "completed"
-		&& (errorsCount > 0 || pendingCount > 0 || duplicateGroupsCount > 0 || driveDeleteBlockedCount > 0);
+		&& (errorsCount > 0 || pendingCount > 0 || duplicateBlocksCount > 0 || duplicateGroupsCount > 0 || driveDeleteBlockedCount > 0);
 	let highlightOpenLog = urgentLogPriority
 		|| (!highlightReviewDuplicates && !highlightReviewTitles && !highlightReviewNoOcr && hasLogDirectedCompletedWarning);
 	if (statusState.reviewDuplicatesButton) {
