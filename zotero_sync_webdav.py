@@ -11851,6 +11851,71 @@ def normalize_standalone_attachment_names(
     return changed
 
 
+def _resolve_post_recognition_title_pre_attachment(
+    parent_item: dict,
+    bad_reason: str,
+    original_title: str,
+) -> tuple[str, str, str]:
+    """Derive previous_title, source_url, and stage 1-2 replacement title without fetching the attachment."""
+    parent_data = parent_item.get('data', parent_item)
+    previous_title = str(parent_data.get('title') or '').strip()
+    source_url = str(parent_data.get('url') or previous_title or '').strip() if bad_reason == "domain_or_url" else ""
+    replacement_title = ""
+    if bad_reason == "pdf_title_prefix":
+        stripped = strip_pdf_title_prefix(previous_title)
+        if stripped and is_meaningful_original_title(stripped):
+            replacement_title = stripped
+    elif should_preserve_original_title_over_parent(parent_item, original_title):
+        replacement_title = original_title
+    return previous_title, source_url, replacement_title
+
+
+def _resolve_post_recognition_title_from_attachment_or_url(
+    parent_item: dict,
+    *,
+    bad_reason: str,
+    previous_title: str,
+    original_title: str,
+    source_url: str,
+    attachment_key: str,
+    attachment_item: dict | None,
+) -> str:
+    """Resolve stage 3 (local PDF extraction) and stage 4 (PDF URL slug) title fallbacks."""
+    replacement_title = ""
+    if attachment_key and attachment_item is not None:
+        att_data = attachment_item.get('data', {})
+        if att_data.get('linkMode') == 'linked_file':
+            local_path = get_attachment_file_path(attachment_item)
+        else:
+            key_dir = resolve_local_storage_key_dir(attachment_key)
+            local_path = get_latest_pdf_path(key_dir) if key_dir else None
+        if local_path and os.path.exists(local_path):
+            rejected_titles = (
+                parent_creator_names(parent_item)
+                + ([previous_title] if previous_title else [])
+                + ([original_title] if original_title else [])
+            )
+            extract_kwargs: dict[str, Any] = {
+                "rejected_titles": rejected_titles,
+                "allow_pdf_metadata": (bad_reason != "section_heading"),
+            }
+            if extract_title_candidate_from_pdf is _EXTRACT_PDF_TITLE_IMPL:
+                extract_kwargs["source_url"] = source_url
+            candidate, _source = extract_title_candidate_from_pdf(
+                local_path,
+                **extract_kwargs,
+            )
+            if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
+                replacement_title = candidate
+
+    if not replacement_title and source_url:
+        slug_candidate = extract_title_candidate_from_pdf_url(source_url)
+        if slug_candidate and should_preserve_original_title_over_parent(parent_item, slug_candidate):
+            replacement_title = slug_candidate
+
+    return replacement_title
+
+
 def reconcile_post_recognition_institutional_title(
     zot: zotero.Zotero | None,
     attachment_key: str,
@@ -11879,53 +11944,27 @@ def reconcile_post_recognition_institutional_title(
         return False, original_filename
 
     parent_data = dict(parent_item.get('data', parent_item))
-    previous_title = str(parent_data.get('title') or '').strip()
-
-    source_url = str(parent_data.get('url') or previous_title or '').strip() if bad_reason == "domain_or_url" else ""
-    replacement_title = ""
-    if bad_reason == "pdf_title_prefix":
-        stripped = strip_pdf_title_prefix(previous_title)
-        if stripped and is_meaningful_original_title(stripped):
-            replacement_title = stripped
-    elif should_preserve_original_title_over_parent(parent_item, original_title):
-        replacement_title = original_title
-    elif attachment_key:
-        if attachment_item is None:
+    previous_title, source_url, replacement_title = _resolve_post_recognition_title_pre_attachment(
+        parent_item,
+        bad_reason,
+        original_title,
+    )
+    if not replacement_title and bad_reason != "pdf_title_prefix":
+        if attachment_key and attachment_item is None:
             try:
                 attachment_item = zot.item(attachment_key)
             except Exception as exc:
                 logging.warning("[DESKTOP] Falha ao consultar anexo %s após reconhecimento sem título válido: %s", attachment_key, exc)
                 attachment_item = None
-        if attachment_item is not None:
-            att_data = attachment_item.get('data', {})
-            if att_data.get('linkMode') == 'linked_file':
-                local_path = get_attachment_file_path(attachment_item)
-            else:
-                key_dir = resolve_local_storage_key_dir(attachment_key)
-                local_path = get_latest_pdf_path(key_dir) if key_dir else None
-            if local_path and os.path.exists(local_path):
-                rejected_titles = (
-                    parent_creator_names(parent_item)
-                    + ([previous_title] if previous_title else [])
-                    + ([original_title] if original_title else [])
-                )
-                extract_kwargs: dict[str, Any] = {
-                    "rejected_titles": rejected_titles,
-                    "allow_pdf_metadata": (bad_reason != "section_heading"),
-                }
-                if extract_title_candidate_from_pdf is _EXTRACT_PDF_TITLE_IMPL:
-                    extract_kwargs["source_url"] = source_url
-                candidate, _source = extract_title_candidate_from_pdf(
-                    local_path,
-                    **extract_kwargs,
-                )
-                if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
-                    replacement_title = candidate
-
-    if not replacement_title and source_url:
-        slug_candidate = extract_title_candidate_from_pdf_url(source_url)
-        if slug_candidate and should_preserve_original_title_over_parent(parent_item, slug_candidate):
-            replacement_title = slug_candidate
+        replacement_title = _resolve_post_recognition_title_from_attachment_or_url(
+            parent_item,
+            bad_reason=bad_reason,
+            previous_title=previous_title,
+            original_title=original_title,
+            source_url=source_url,
+            attachment_key=attachment_key,
+            attachment_item=attachment_item,
+        )
 
     if not replacement_title:
         reason = classify_bad_parent_title_reason(parent_item)
@@ -12078,16 +12117,11 @@ def _reconcile_post_recognition_titles_batch(
         seen_parent_keys.add(parent_key)
         original_filename = entry["original_filename"]
         original_title = Path(canonical_duplicate_filename(os.path.basename(original_filename))).stem.strip()
-        parent_data = dict(parent_item.get('data', parent_item))
-        previous_title = str(parent_data.get('title') or '').strip()
-        source_url = str(parent_data.get('url') or previous_title or '').strip() if bad_reason == "domain_or_url" else ""
-        if bad_reason == "pdf_title_prefix":
-            stripped = strip_pdf_title_prefix(previous_title)
-            replacement_title = stripped if stripped and is_meaningful_original_title(stripped) else ""
-        elif should_preserve_original_title_over_parent(parent_item, original_title):
-            replacement_title = original_title
-        else:
-            replacement_title = ""
+        previous_title, source_url, replacement_title = _resolve_post_recognition_title_pre_attachment(
+            parent_item,
+            bad_reason,
+            original_title,
+        )
         bad_entries.append(
             {
                 "attachment_key": entry["attachment_key"],
@@ -12123,36 +12157,16 @@ def _reconcile_post_recognition_titles_batch(
         entry["attachment_item"] = attachment_item
         replacement_title = entry["replacement_title"]
 
-        if not replacement_title and attachment_key and attachment_item is not None:
-            att_data = attachment_item.get('data', {})
-            if att_data.get('linkMode') == 'linked_file':
-                local_path = get_attachment_file_path(attachment_item)
-            else:
-                key_dir = resolve_local_storage_key_dir(attachment_key)
-                local_path = get_latest_pdf_path(key_dir) if key_dir else None
-            if local_path and os.path.exists(local_path):
-                rejected_titles = (
-                    parent_creator_names(parent_item)
-                    + ([entry["previous_title"]] if entry["previous_title"] else [])
-                    + ([entry["original_title"]] if entry["original_title"] else [])
-                )
-                extract_kwargs: dict[str, Any] = {
-                    "rejected_titles": rejected_titles,
-                    "allow_pdf_metadata": (entry["bad_reason"] != "section_heading"),
-                }
-                if extract_title_candidate_from_pdf is _EXTRACT_PDF_TITLE_IMPL:
-                    extract_kwargs["source_url"] = entry["source_url"]
-                candidate, _source = extract_title_candidate_from_pdf(
-                    local_path,
-                    **extract_kwargs,
-                )
-                if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
-                    replacement_title = candidate
-
-        if not replacement_title and entry.get("source_url"):
-            slug_candidate = extract_title_candidate_from_pdf_url(entry["source_url"])
-            if slug_candidate and should_preserve_original_title_over_parent(parent_item, slug_candidate):
-                replacement_title = slug_candidate
+        if not replacement_title:
+            replacement_title = _resolve_post_recognition_title_from_attachment_or_url(
+                parent_item,
+                bad_reason=entry["bad_reason"],
+                previous_title=entry["previous_title"],
+                original_title=entry["original_title"],
+                source_url=entry["source_url"],
+                attachment_key=attachment_key,
+                attachment_item=attachment_item,
+            )
 
         if replacement_title:
             parent_data = dict(parent_item.get('data', parent_item))
