@@ -1316,5 +1316,483 @@ class ZoteroBatchWriteRegressionTests(unittest.TestCase):
         self.assertEqual(zot_412.item_calls, ["ITEM2"])
 
 
+class LoopBatchedCollectionUpdateTests(unittest.TestCase):
+    """End-to-end and unit regressions for batching PDF-loop collection updates."""
+
+    def _run_sync_with_fixtures(
+        self,
+        *,
+        drive_dir: Path,
+        storage_dir: Path,
+        quarantine_dir: Path,
+        zot: BatchCountingZotero,
+        attachments: list[dict],
+        bibliographic_items: list[dict],
+        collections: list[dict],
+        desktop_available: bool = False,
+        desktop_import_side_effect=None,
+        select_parent_side_effect=None,
+        extra_patches: list | None = None,
+    ):
+        from contextlib import ExitStack
+
+        existing_filenames = {}
+        existing_filenames_aggressive = {}
+        for att in attachments:
+            fname = att["data"].get("filename") or att["data"].get("title") or ""
+            info = {
+                "original": fname,
+                "key": att["key"],
+                "dateModified": att["data"].get("dateModified"),
+            }
+            existing_filenames[zsync.normalize_filename(fname)] = info
+            existing_filenames_aggressive[zsync.normalize_aggressive(fname)] = info
+
+        patches = [
+            patch.object(zsync, "TARGET_FOLDER", str(drive_dir)),
+            patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+            patch.object(zsync, "QUARANTINE_DIR", str(quarantine_dir)),
+            patch.object(zsync, "HASH_CACHE", {}),
+            patch.object(zsync, "ensure_single_instance"),
+            patch.object(zsync, "purge_quarantine"),
+            patch.object(zsync, "purge_old_logs"),
+            patch.object(zsync, "preflight_checks", return_value=[]),
+            patch.object(zsync, "publish_sync_status"),
+            patch.object(zsync, "preprocess_drive_duplicate_folders"),
+            patch.object(zsync, "check_environment_requirements"),
+            patch.object(zsync, "connect_zotero_client", return_value=zot),
+            patch.object(
+                zsync,
+                "collect_all_attachments",
+                return_value=(attachments, existing_filenames, existing_filenames_aggressive),
+            ),
+            patch.object(zsync, "normalize_standalone_attachment_names", return_value=False),
+            patch.object(zsync, "recognize_standalone_pdf_attachments", return_value=False),
+            patch.object(zsync, "collect_all_bibliographic_items", return_value=bibliographic_items),
+            patch.object(zsync, "enforce_attachment_metadata_filenames", return_value=False),
+            patch.object(zsync, "fetch_zotero_collections", return_value=collections),
+            patch.object(zsync, "reconcile_collection_folder_renames", return_value=False),
+            patch.object(zsync, "ensure_drive_content_collections", return_value=False),
+            patch.object(zsync, "ensure_unified_vault_collection_directories"),
+            patch.object(zsync, "ensure_desktop_recognizer_available", return_value=desktop_available),
+            patch.object(zsync, "reconcile_drive_collection_paths", return_value={}),
+            patch.object(zsync, "probe_pdf_content_read", return_value=True),
+            patch.object(zsync, "sync_no_ocr_tags", return_value=[]),
+            patch.object(zsync, "run_safe_bibliographic_duplicate_cleanup", return_value=False),
+            patch.object(zsync, "clear_stale_review_duplicate_tags"),
+            patch.object(zsync, "materialize_zotero_attachments_to_drive"),
+            patch.object(zsync, "prune_superseded_collections", return_value=False),
+            patch.object(zsync, "web_cache_enabled", return_value=False),
+            patch.object(zsync, "write_folder_ledger_if_clean"),
+            patch.object(zsync, "apply_run_events_to_stats"),
+            patch.object(zsync, "update_pending_import_queue_files"),
+            patch.object(zsync, "save_hash_cache"),
+        ]
+        if desktop_import_side_effect is not None:
+            patches.append(
+                patch.object(zsync, "import_attachment_via_desktop", side_effect=desktop_import_side_effect)
+            )
+        if select_parent_side_effect is not None:
+            patches.append(
+                patch.object(zsync, "select_parent_for_new_attachment", side_effect=select_parent_side_effect)
+            )
+        if extra_patches:
+            patches.extend(extra_patches)
+
+        with ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            return zsync.run_sync_mode(
+                notification_policy={
+                    "announce_start": False,
+                    "announce_completion": False,
+                }
+            )
+
+    def _make_collections(self) -> list[dict]:
+        return [
+            {
+                "key": "COLA0001",
+                "version": 1,
+                "data": {"key": "COLA0001", "version": 1, "name": "FolderA", "parentCollection": False},
+            },
+            {
+                "key": "COLB0002",
+                "version": 1,
+                "data": {"key": "COLB0002", "version": 1, "name": "FolderB", "parentCollection": False},
+            },
+        ]
+
+    def test_execute_sync_body_batches_100_matched_pdfs_into_2_posts_and_preserves_drive_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive_dir = Path(tmp) / "drive"
+            storage_dir = Path(tmp) / "storage"
+            quarantine_dir = Path(tmp) / "quarantine"
+            (drive_dir / "FolderA").mkdir(parents=True)
+            (drive_dir / "FolderB").mkdir(parents=True)
+            storage_dir.mkdir()
+            quarantine_dir.mkdir()
+
+            parents = []
+            attachments = []
+            for idx in range(100):
+                pkey = f"PAR{idx:05d}"
+                akey = f"ATT{idx:05d}"
+                fname = f"Article_{idx:03d}.pdf"
+                content = f"%PDF-1.4\narticle-{idx:03d}\n%%EOF\n".encode("utf-8")
+                (drive_dir / "FolderB" / fname).write_bytes(content)
+                att_dir = storage_dir / akey
+                att_dir.mkdir()
+                (att_dir / fname).write_bytes(content)
+
+                parents.append(
+                    {
+                        "key": pkey,
+                        "version": 4,
+                        "data": {
+                            "key": pkey,
+                            "version": 4,
+                            "itemType": "journalArticle",
+                            "title": f"Article {idx:03d}",
+                            "collections": ["COLA0001"],
+                        },
+                    }
+                )
+                attachments.append(_make_attachment(akey, fname, parent=pkey, version=2))
+
+            original_parents_snapshot = copy.deepcopy(parents)
+            zot = BatchCountingZotero(parents)
+
+            self._run_sync_with_fixtures(
+                drive_dir=drive_dir,
+                storage_dir=storage_dir,
+                quarantine_dir=quarantine_dir,
+                zot=zot,
+                attachments=attachments,
+                bibliographic_items=parents,
+                collections=self._make_collections(),
+            )
+
+            self.assertEqual(len(zot.update_items_calls), 2)
+            self.assertEqual([len(call) for call in zot.update_items_calls], [50, 50])
+            self.assertEqual(len(zot.update_item_calls), 0)
+            self.assertEqual(len(zot.item_calls), 0)
+            self.assertEqual(parents, original_parents_snapshot)
+            for idx in range(100):
+                pkey = f"PAR{idx:05d}"
+                fname = f"Article_{idx:03d}.pdf"
+                self.assertEqual(zot.items_by_key[pkey]["data"]["collections"], ["COLB0002"])
+                self.assertTrue((drive_dir / "FolderB" / fname).exists())
+                self.assertFalse((drive_dir / "FolderA" / fname).exists())
+
+    def test_execute_sync_body_caso4_50_cached_parents_zero_gets_and_1_post(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive_dir = Path(tmp) / "drive"
+            storage_dir = Path(tmp) / "storage"
+            quarantine_dir = Path(tmp) / "quarantine"
+            (drive_dir / "FolderB").mkdir(parents=True)
+            storage_dir.mkdir()
+            quarantine_dir.mkdir()
+
+            parents = []
+            parent_by_filename = {}
+            for idx in range(50):
+                pkey = f"PAR{idx:05d}"
+                fname = f"Import_{idx:03d}.pdf"
+                content = f"%PDF-1.4\nimport-{idx:03d}\n%%EOF\n".encode("utf-8")
+                (drive_dir / "FolderB" / fname).write_bytes(content)
+                parent_item = {
+                    "key": pkey,
+                    "version": 6,
+                    "data": {
+                        "key": pkey,
+                        "version": 6,
+                        "itemType": "journalArticle",
+                        "title": f"Import {idx:03d}",
+                        "collections": ["COLA0001"],
+                    },
+                }
+                parents.append(parent_item)
+                parent_by_filename[fname] = {
+                    "key": pkey,
+                    "score": 0.99,
+                    "title": parent_item["data"]["title"],
+                    "item": parent_item,
+                }
+
+            original_parents_snapshot = copy.deepcopy(parents)
+            zot = BatchCountingZotero(parents)
+            imported_counter = {"n": 0}
+
+            def fake_select_parent(file_name, _index):
+                match = parent_by_filename.get(file_name)
+                return (match, [match]) if match else (None, [])
+
+            def fake_desktop_import(file_path, _col_key, parent_key=None, auto_recognize=False):
+                imported_counter["n"] += 1
+                new_att_key = f"NEW{imported_counter['n']:05d}"
+                return {
+                    "attachmentKey": new_att_key,
+                    "attachmentFilename": os.path.basename(file_path),
+                    "parentKey": parent_key,
+                }
+
+            self._run_sync_with_fixtures(
+                drive_dir=drive_dir,
+                storage_dir=storage_dir,
+                quarantine_dir=quarantine_dir,
+                zot=zot,
+                attachments=[],
+                bibliographic_items=parents,
+                collections=self._make_collections(),
+                desktop_available=True,
+                desktop_import_side_effect=fake_desktop_import,
+                select_parent_side_effect=fake_select_parent,
+            )
+
+            self.assertEqual(len(zot.item_calls), 0)
+            self.assertEqual(len(zot.update_items_calls), 1)
+            self.assertEqual(len(zot.update_items_calls[0]), 50)
+            self.assertEqual(len(zot.update_item_calls), 0)
+            self.assertEqual(parents, original_parents_snapshot)
+            for idx in range(50):
+                pkey = f"PAR{idx:05d}"
+                self.assertEqual(zot.items_by_key[pkey]["data"]["collections"], ["COLB0002"])
+
+    def test_execute_sync_body_standalone_updates_rebuild_all_attachments_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive_dir = Path(tmp) / "drive"
+            storage_dir = Path(tmp) / "storage"
+            quarantine_dir = Path(tmp) / "quarantine"
+            (drive_dir / "FolderA").mkdir(parents=True)
+            (drive_dir / "FolderB").mkdir(parents=True)
+            storage_dir.mkdir()
+            quarantine_dir.mkdir()
+
+            attachments = []
+            for idx in range(60):
+                akey = f"STD{idx:05d}"
+                fname = f"Standalone_{idx:03d}.pdf"
+                content = f"%PDF-1.4\nstandalone-{idx:03d}\n%%EOF\n".encode("utf-8")
+                (drive_dir / "FolderB" / fname).write_bytes(content)
+                att_dir = storage_dir / akey
+                att_dir.mkdir()
+                (att_dir / fname).write_bytes(content)
+
+                att = _make_attachment(akey, fname, parent=None, version=3)
+                att["data"]["collections"] = ["COLA0001"]
+                attachments.append(att)
+
+            original_attachments_snapshot = copy.deepcopy(attachments)
+            zot = BatchCountingZotero(attachments)
+
+            with patch.object(
+                zsync,
+                "_apply_standalone_attachment_updates",
+                wraps=zsync._apply_standalone_attachment_updates,
+            ) as apply_mock:
+                self._run_sync_with_fixtures(
+                    drive_dir=drive_dir,
+                    storage_dir=storage_dir,
+                    quarantine_dir=quarantine_dir,
+                    zot=zot,
+                    attachments=attachments,
+                    bibliographic_items=[],
+                    collections=self._make_collections(),
+                )
+
+            self.assertEqual(apply_mock.call_count, 1)
+            self.assertEqual(len(apply_mock.call_args[0][2]), 60)
+            self.assertEqual(len(zot.update_items_calls), 2)
+            self.assertEqual([len(call) for call in zot.update_items_calls], [50, 10])
+            self.assertEqual(len(zot.update_item_calls), 0)
+            self.assertEqual(len(zot.item_calls), 0)
+            self.assertEqual(attachments, original_attachments_snapshot)
+            for idx in range(60):
+                akey = f"STD{idx:05d}"
+                fname = f"Standalone_{idx:03d}.pdf"
+                self.assertEqual(zot.items_by_key[akey]["data"]["collections"], ["COLB0002"])
+                self.assertTrue((drive_dir / "FolderB" / fname).exists())
+                self.assertFalse((drive_dir / "FolderA" / fname).exists())
+
+    def test_execute_sync_body_deduplicates_shared_parent_and_skips_trashed_and_ambiguous(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive_dir = Path(tmp) / "drive"
+            storage_dir = Path(tmp) / "storage"
+            quarantine_dir = Path(tmp) / "quarantine"
+            (drive_dir / "FolderA").mkdir(parents=True)
+            (drive_dir / "FolderB").mkdir(parents=True)
+            storage_dir.mkdir()
+            quarantine_dir.mkdir()
+
+            shared_parent = {
+                "key": "PAR00001",
+                "version": 5,
+                "data": {
+                    "key": "PAR00001",
+                    "version": 5,
+                    "itemType": "book",
+                    "title": "Shared Parent",
+                    "collections": ["COLA0001"],
+                },
+            }
+            trashed_parent = {
+                "key": "PAR00002",
+                "version": 5,
+                "data": {
+                    "key": "PAR00002",
+                    "version": 5,
+                    "itemType": "book",
+                    "title": "Trashed Parent",
+                    "collections": ["COLA0001"],
+                    "deleted": True,
+                },
+            }
+            ambiguous_parent = {
+                "key": "PAR00003",
+                "version": 5,
+                "data": {
+                    "key": "PAR00003",
+                    "version": 5,
+                    "itemType": "book",
+                    "title": "Ambiguous Parent",
+                    "collections": ["COLA0001"],
+                },
+            }
+
+            attachments = []
+            # Two PDFs under the same parent in FolderB -> deduplicated to 1 write.
+            for idx in (1, 2):
+                akey = f"ATT0000{idx}"
+                fname = f"Shared_{idx}.pdf"
+                content = f"%PDF-1.4\nshared-{idx}\n%%EOF\n".encode("utf-8")
+                (drive_dir / "FolderB" / fname).write_bytes(content)
+                (storage_dir / akey).mkdir()
+                (storage_dir / akey / fname).write_bytes(content)
+                attachments.append(_make_attachment(akey, fname, parent="PAR00001", version=2))
+
+            # Trashed parent PDF in FolderB -> skipped.
+            trashed_content = b"%PDF-1.4\ntrashed\n%%EOF\n"
+            (drive_dir / "FolderB" / "Trashed.pdf").write_bytes(trashed_content)
+            (storage_dir / "ATT00003").mkdir()
+            (storage_dir / "ATT00003" / "Trashed.pdf").write_bytes(trashed_content)
+            attachments.append(_make_attachment("ATT00003", "Trashed.pdf", parent="PAR00002", version=2))
+
+            # Ambiguous filename present in both FolderA and FolderB -> skipped.
+            amb_content = b"%PDF-1.4\nambiguous\n%%EOF\n"
+            (drive_dir / "FolderA" / "DuplicateName.pdf").write_bytes(amb_content)
+            (drive_dir / "FolderB" / "DuplicateName.pdf").write_bytes(amb_content)
+            (storage_dir / "ATT00004").mkdir()
+            (storage_dir / "ATT00004" / "DuplicateName.pdf").write_bytes(amb_content)
+            attachments.append(_make_attachment("ATT00004", "DuplicateName.pdf", parent="PAR00003", version=2))
+
+            parents = [shared_parent, trashed_parent, ambiguous_parent]
+            zot = BatchCountingZotero(parents)
+
+            self._run_sync_with_fixtures(
+                drive_dir=drive_dir,
+                storage_dir=storage_dir,
+                quarantine_dir=quarantine_dir,
+                zot=zot,
+                attachments=attachments,
+                bibliographic_items=parents,
+                collections=self._make_collections(),
+            )
+
+            self.assertEqual(len(zot.update_items_calls), 1)
+            self.assertEqual([p["key"] for p in zot.update_items_calls[0]], ["PAR00001"])
+            self.assertEqual(zot.items_by_key["PAR00001"]["data"]["collections"], ["COLB0002"])
+            self.assertEqual(zot.items_by_key["PAR00002"]["data"]["collections"], ["COLA0001"])
+            self.assertEqual(zot.items_by_key["PAR00003"]["data"]["collections"], ["COLA0001"])
+            self.assertTrue((drive_dir / "FolderB" / "Shared_1.pdf").exists())
+            self.assertTrue((drive_dir / "FolderB" / "Shared_2.pdf").exists())
+            self.assertFalse((drive_dir / "FolderA" / "Shared_1.pdf").exists())
+            self.assertFalse((drive_dir / "FolderA" / "Shared_2.pdf").exists())
+
+    def test_flush_loop_collection_updates_412_conflict_retry_and_error_logging(self):
+        collection_by_key = {
+            "COLA0001": {"relative_path": "FolderA"},
+            "COLB0002": {"relative_path": "FolderB"},
+        }
+        parent_ok = {
+            "key": "PAR00001",
+            "version": 4,
+            "data": {"key": "PAR00001", "version": 4, "collections": ["COLA0001"]},
+        }
+        parent_conflict = {
+            "key": "PAR00002",
+            "version": 4,
+            "data": {"key": "PAR00002", "version": 4, "collections": ["COLA0001"]},
+        }
+        parent_reject = {
+            "key": "PAR00003",
+            "version": 4,
+            "data": {"key": "PAR00003", "version": 4, "collections": ["COLA0001"]},
+        }
+        standalone_ok = _make_attachment("STD00001", "Solo.pdf", parent=None, version=3)
+        standalone_ok["data"]["collections"] = ["COLA0001"]
+
+        parent_items_by_key = {
+            "PAR00001": parent_ok,
+            "PAR00002": parent_conflict,
+            "PAR00003": parent_reject,
+        }
+        all_attachments = [standalone_ok]
+        attachment_items_by_key = {"STD00001": standalone_ok}
+
+        zot = BatchCountingZotero(
+            [parent_ok, parent_conflict, parent_reject, standalone_ok],
+            conflict_keys_once={"PAR00002"},
+            reject_keys={"PAR00003"},
+        )
+
+        pending: dict[str, dict] = {}
+        zsync._queue_loop_collection_update(
+            pending, zot, "PAR00001", "COLB0002", collection_by_key,
+            item=parent_ok, is_parent=True, marks_post_pass1_mutated=False,
+        )
+        zsync._queue_loop_collection_update(
+            pending, zot, "PAR00002", "COLB0002", collection_by_key,
+            item=parent_conflict, is_parent=True, marks_post_pass1_mutated=True,
+        )
+        zsync._queue_loop_collection_update(
+            pending, zot, "PAR00003", "COLB0002", collection_by_key,
+            item=parent_reject, is_parent=True, marks_post_pass1_mutated=True,
+        )
+        zsync._queue_loop_collection_update(
+            pending, zot, "STD00001", "COLB0002", collection_by_key,
+            item=standalone_ok, is_parent=False, marks_post_pass1_mutated=True,
+        )
+
+        logged_events = []
+        with patch.object(
+            zsync,
+            "log_event",
+            side_effect=lambda code, *args, **kwargs: logged_events.append((code, kwargs.get("subject"))),
+        ):
+            updated_attachments, any_updated, any_post_pass1_mutated = zsync._flush_loop_collection_updates(
+                zot,
+                pending,
+                collection_by_key,
+                parent_items_by_key,
+                all_attachments,
+                attachment_items_by_key,
+            )
+
+        self.assertTrue(any_updated)
+        self.assertTrue(any_post_pass1_mutated)
+        self.assertEqual(len(zot.update_items_calls), 1)
+        self.assertEqual(zot.item_calls, ["PAR00002"])
+        self.assertEqual(len(zot.update_item_calls), 1)
+        self.assertEqual(zot.items_by_key["PAR00001"]["data"]["collections"], ["COLB0002"])
+        self.assertEqual(zot.items_by_key["PAR00002"]["data"]["collections"], ["COLB0002"])
+        self.assertEqual(zot.items_by_key["STD00001"]["data"]["collections"], ["COLB0002"])
+        self.assertEqual(parent_items_by_key["PAR00002"]["data"]["collections"], ["COLB0002"])
+        self.assertEqual(updated_attachments[0]["data"]["collections"], ["COLB0002"])
+        self.assertIsNot(updated_attachments[0], standalone_ok)
+        self.assertEqual(standalone_ok["data"]["collections"], ["COLA0001"])
+        self.assertIn(("ZSW-COLL-001", "PAR00003"), logged_events)
+
+
 if __name__ == "__main__":
     unittest.main()
