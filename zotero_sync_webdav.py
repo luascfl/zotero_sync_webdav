@@ -1082,7 +1082,7 @@ def run_events_mode(code: str | None, run: str | None, days: int, limit: int) ->
     for row in selected[-limit:]:
         print(f"{row['ts'][:19]} {row['run_id']} {row['severity']:<7} {row['code']} {row['message']}")
     shown = min(len(selected), limit)
-    footer = i18n.t("events.footer", count=len(selected)) + (
+    footer = i18n.tn("events.footer_one", "events.footer_many", len(selected)) + (
         i18n.t("events.footer_run", run_id=run) if run else ""
     )
     print(footer + (i18n.t("events.footer_shown", shown=shown) if shown < len(selected) else ""))
@@ -1347,6 +1347,8 @@ def build_phase_progress(
     completed: int | None = None,
     total: int | None = None,
     label: str | None = None,
+    label_key: str | None = None,
+    label_params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Constrói metadados aditivos de progresso da fase atual para sync_status.json."""
     normalized_mode = "determinate" if mode == "determinate" else "indeterminate"
@@ -1356,6 +1358,10 @@ def build_phase_progress(
         payload["total"] = max(0, int(total or 0))
     if label:
         payload["label"] = str(label)
+    if label_key:
+        payload["labelKey"] = str(label_key)
+    if isinstance(label_params, dict) and label_params:
+        payload["labelParams"] = dict(label_params)
     return payload
 
 
@@ -1379,6 +1385,8 @@ def build_sync_status_snapshot(
     *,
     phase: str | None = None,
     phase_progress: dict | None = None,
+    stage_key: str | None = None,
+    stage_params: dict[str, Any] | None = None,
 ) -> dict:
     """Constrói o contrato local consumido pelo painel da extensão Zotero."""
     total = int(stats.get("folder_total_pdfs", 0) or 0)
@@ -1417,6 +1425,10 @@ def build_sync_status_snapshot(
             "driveDeleteBlocked": int(stats.get("drive_deleted_blocked_safety_cap", 0) or 0),
         },
     }
+    if stage_key:
+        snapshot["stageKey"] = str(stage_key)
+    if isinstance(stage_params, dict) and stage_params:
+        snapshot["stageParams"] = dict(stage_params)
     if phase:
         snapshot["phase"] = str(phase)
     if isinstance(phase_progress, dict):
@@ -1425,6 +1437,8 @@ def build_sync_status_snapshot(
             completed=phase_progress.get("completed"),
             total=phase_progress.get("total"),
             label=phase_progress.get("label"),
+            label_key=phase_progress.get("labelKey"),
+            label_params=phase_progress.get("labelParams"),
         )
     if stats.get("last_error"):
         snapshot["lastError"] = str(stats["last_error"])
@@ -1441,6 +1455,8 @@ def publish_sync_status(
     *,
     phase: str | None = None,
     phase_progress: dict | None = None,
+    stage_key: str | None = None,
+    stage_params: dict[str, Any] | None = None,
 ) -> None:
     """Publica status local por troca atômica, sem afetar o fluxo da sync."""
     snapshot = build_sync_status_snapshot(
@@ -1450,6 +1466,8 @@ def publish_sync_status(
         completed_at,
         phase=phase,
         phase_progress=phase_progress,
+        stage_key=stage_key,
+        stage_params=stage_params,
     )
     target = Path(SYNC_STATUS_FILE)
     temporary = target.with_name(f".{target.name}.tmp")
@@ -1473,6 +1491,8 @@ class SyncOutcome:
     stage: str
     error_message: str | None = None
     notification_urgency: str = "normal"
+    stage_key: str | None = None
+    stage_params: dict[str, Any] | None = None
 
 
 class SyncAbortError(Exception):
@@ -1482,14 +1502,18 @@ class SyncAbortError(Exception):
         self,
         error_message: str,
         *,
-        stage: str = "Falha na sincronização",
+        stage: str | None = None,
+        stage_key: str | None = None,
+        stage_params: dict[str, Any] | None = None,
         exit_code: int = 1,
         terminal_state: str = "failed",
         notification_urgency: str = "critical",
     ) -> None:
         super().__init__(error_message)
         self.error_message = error_message
-        self.stage = stage
+        self.stage = stage if stage is not None else i18n.t("sync.stage.failed")
+        self.stage_key = stage_key if stage_key is not None else ("stage.failed" if stage is None else None)
+        self.stage_params = dict(stage_params) if isinstance(stage_params, dict) and stage_params else None
         self.exit_code = exit_code
         self.terminal_state = terminal_state
         self.notification_urgency = notification_urgency
@@ -1501,6 +1525,8 @@ class SyncAbortError(Exception):
             stage=self.stage,
             error_message=self.error_message,
             notification_urgency=self.notification_urgency,
+            stage_key=self.stage_key,
+            stage_params=self.stage_params,
         )
 
 
@@ -1508,6 +1534,9 @@ def derive_sync_outcome(
     stats: dict,
     terminal_state: str | None = None,
     stage: str | None = None,
+    *,
+    stage_key: str | None = None,
+    stage_params: dict[str, Any] | None = None,
 ) -> SyncOutcome:
     """Deriva um SyncOutcome consistente a partir de stats e estado terminal."""
     errors = int(stats.get("errors", 0) or 0)
@@ -1517,12 +1546,16 @@ def derive_sync_outcome(
         resolved_state = "failed"
     last_error = str(stats["last_error"]) if stats.get("last_error") else None
     default_stage = i18n.t("sync.stage.failed") if is_failed else i18n.t("sync.stage.completed")
+    default_stage_key = "stage.failed" if is_failed else "stage.completed"
+    resolved_stage_key = stage_key if stage_key is not None else (None if stage else default_stage_key)
     return SyncOutcome(
         terminal_state=resolved_state,
         exit_code=1 if is_failed else 0,
         stage=stage or default_stage,
         error_message=last_error if is_failed else None,
         notification_urgency="critical" if is_failed else "normal",
+        stage_key=resolved_stage_key,
+        stage_params=dict(stage_params) if isinstance(stage_params, dict) and stage_params else None,
     )
 
 
@@ -1732,6 +1765,8 @@ def finalize_execution(
         resolved_outcome.stage,
         completed_at,
         phase=terminal_phase,
+        stage_key=resolved_outcome.stage_key,
+        stage_params=resolved_outcome.stage_params,
     )
 
     if LOG_FILE_PATH:
@@ -7963,7 +7998,7 @@ def print_diagnostic_report(duplicate_groups: list[dict], missing_result: dict) 
     print(f"{'═'*60}")
 
     print(f"\n{'━'*60}")
-    print(i18n.t("diag.section_duplicates", count=len(duplicate_groups)))
+    print(i18n.tn("diag.section_duplicates_one", "diag.section_duplicates_many", len(duplicate_groups)))
     print(f"{'━'*60}")
     if not duplicate_groups:
         print(i18n.t("diag.no_duplicates"))
@@ -9145,7 +9180,7 @@ def print_duplicates_report(groups: list[dict], bibliographic_groups: list[dict]
         'stray': i18n.t("dup.report.role.stray"),
         'review': i18n.t("dup.report.role.review"),
     }
-    print(i18n.t("dup.report.drive_header", count=len(groups)))
+    print(i18n.tn("dup.report.drive_header_one", "dup.report.drive_header_many", len(groups)))
     for group in groups:
         digest = f" sha256 {group['sha256'][:12]}" if group['sha256'] else ''
         print(f"\n[{verdict_labels.get(group['verdict'], group['verdict'])}] {group['kind']}{digest}")
@@ -9156,9 +9191,9 @@ def print_duplicates_report(groups: list[dict], bibliographic_groups: list[dict]
             collections = '; '.join(owner['collections']) or i18n.t("dup.report.no_collection")
             print(i18n.t("dup.report.owner_line", key=owner["key"], title=owner["title"][:60], collections=collections))
     strays = sum(1 for group in groups if group['verdict'] == 'stray')
-    print(i18n.t("dup.report.summary", strays=strays, manual=len(groups) - strays))
+    print(i18n.tn("dup.report.summary_one", "dup.report.summary_many", strays, manual=len(groups) - strays))
     print(i18n.t("dup.report.note"))
-    print(i18n.t("dup.report.bib_header", count=len(bibliographic_groups)))
+    print(i18n.tn("dup.report.bib_header_one", "dup.report.bib_header_many", len(bibliographic_groups)))
     for group in bibliographic_groups:
         mode = i18n.t("dup.report.bib_auto") if group['auto_removable'] else i18n.t("dup.report.bib_report_only")
         print(f"\n[{group['identity_kind']}] {mode}")
@@ -9535,7 +9570,7 @@ def print_empty_drive_folders_plan(plan: dict, dry_run: bool) -> None:
 
     if duplicate_groups:
         print(f"\n{'─'*60}")
-        print(i18n.t("dup.folders_duplicate_header", count=len(duplicate_groups)))
+        print(i18n.tn("dup.folders_duplicate_header_one", "dup.folders_duplicate_header_many", len(duplicate_groups)))
         print(f"{'─'*60}\n")
         for group in duplicate_groups:
             keeper = group['keeper']
@@ -9726,10 +9761,10 @@ def run_duplicate_cleanup_mode(execute: bool) -> int:
         print(
             i18n.t(
                 "dup.found_groups",
-                groups=len(analyzed_groups),
-                confirmed=len(all_true_duplicates),
-                different=total_different,
-                unverified=total_unverified,
+                groups=i18n.tn("dup.found_groups_count_one", "dup.found_groups_count_many", len(analyzed_groups)),
+                confirmed=i18n.tn("dup.found_confirmed_one", "dup.found_confirmed_many", len(all_true_duplicates)),
+                different=i18n.tn("dup.found_different_one", "dup.found_different_many", total_different),
+                unverified=i18n.tn("dup.found_unverified_one", "dup.found_unverified_many", total_unverified),
             )
         )
     else:
@@ -9778,9 +9813,9 @@ def run_duplicate_cleanup_mode(execute: bool) -> int:
             preview_text = preview_info['text'] if isinstance(preview_info, dict) else str(preview_info)
             print(f"    📄 {preview_text}")
         if has_different_content:
-            print(i18n.t("dup.protected_notice", count=len(different_content)))
+            print(i18n.tn("dup.protected_notice_one", "dup.protected_notice_many", len(different_content)))
         if has_unverified:
-            print(i18n.t("dup.unverified_notice", count=len(unverified_items)))
+            print(i18n.tn("dup.unverified_notice_one", "dup.unverified_notice_many", len(unverified_items)))
         if not true_duplicates and not has_different_content and not has_unverified:
             print(i18n.t("dup.nothing_to_remove"))
         print()
@@ -9842,11 +9877,17 @@ def run_duplicate_cleanup_mode(execute: bool) -> int:
     print(f"\n{'═'*60}")
     if dry_run:
         print(i18n.t("dup.attachments_dry_run_header"))
-        print(i18n.t("dup.attachments_dry_run_count", count=deleted_ok))
+        print(i18n.tn("dup.attachments_dry_run_count_one", "dup.attachments_dry_run_count_many", deleted_ok))
     elif attachments_cancelled:
         print(i18n.t("dup.attachments_cancelled"))
     else:
-        print(i18n.t("dup.attachments_done", ok=deleted_ok, errors=deleted_err))
+        print(
+            i18n.t(
+                "dup.attachments_done",
+                moved=i18n.tn("dup.attachments_moved_one", "dup.attachments_moved_many", deleted_ok),
+                errors=i18n.tn("dup.attachments_errors_one", "dup.attachments_errors_many", deleted_err),
+            )
+        )
     print(f"{'═'*60}")
 
     # --- Duplicate/empty Drive folder cleanup ---
@@ -9905,11 +9946,23 @@ def run_duplicate_cleanup_mode(execute: bool) -> int:
     else:
         print(f"\n{'─'*60}")
         if dry_run:
-            print(i18n.t("dup.folders_dry_run", removed=folders_removed, skipped=folders_skipped))
+            print(
+                i18n.t(
+                    "dup.folders_dry_run",
+                    would_remove=i18n.tn("dup.folders_would_remove_one", "dup.folders_would_remove_many", folders_removed),
+                    preserved=i18n.tn("dup.folders_preserved_one", "dup.folders_preserved_many", folders_skipped),
+                )
+            )
         elif folders_cancelled:
-            print(i18n.t("dup.folders_cancelled", skipped=folders_skipped))
+            print(i18n.tn("dup.folders_cancelled_one", "dup.folders_cancelled_many", folders_skipped))
         else:
-            print(i18n.t("dup.folders_done", removed=folders_removed, skipped=folders_skipped))
+            print(
+                i18n.t(
+                    "dup.folders_done",
+                    removed=i18n.tn("dup.folders_removed_one", "dup.folders_removed_many", folders_removed),
+                    preserved=i18n.tn("dup.folders_preserved_one", "dup.folders_preserved_many", folders_skipped),
+                )
+            )
         print(f"{'─'*60}")
     if dry_run:
         print(i18n.t("dup.dry_run_complete"))
@@ -10508,12 +10561,12 @@ def _check_systemd_user_available() -> tuple[bool, str]:
 
 
 def _print_manual_scheduling_guidance(script_path: Path) -> None:
-    """Print clear English instructions for manual or scheduled sync without systemd."""
-    print("  Manual and scheduled execution options:")
-    print(f"    - Run sync manually: python3 {script_path} sync")
-    print(f"    - Linux/macOS cron (every 2 hours): 0 */2 * * * python3 {script_path} sync")
-    print("    - macOS: create a LaunchAgent plist under ~/Library/LaunchAgents/")
-    print("    - Windows: schedule a task in Task Scheduler running python3 zotero_sync_webdav.py sync")
+    """Print localized instructions for manual or scheduled sync without systemd."""
+    print(i18n.t("setup.manual.header"))
+    print(i18n.t("setup.manual.run_sync", script=script_path))
+    print(i18n.t("setup.manual.cron", script=script_path))
+    print(i18n.t("setup.manual.macos"))
+    print(i18n.t("setup.manual.windows"))
 
 
 def run_setup_autostart_mode(
@@ -10534,7 +10587,7 @@ def run_setup_autostart_mode(
     if unknown_args:
         unknown_display = " ".join(unknown_args)
         print(
-            i18n.t("setup.error.unknown_args", args=unknown_display),
+            i18n.tn("setup.error.unknown_args_one", "setup.error.unknown_args_many", len(unknown_args), args=unknown_display),
             file=sys.stderr,
         )
         return 2
@@ -15275,16 +15328,20 @@ def materialize_zotero_attachments_to_drive(
             prefetched_downloads[dl_key] = dl_path
             completed_downloads += 1
             if should_publish_progress_update(completed_downloads, total_planned_downloads):
+                stage_params = {"current": completed_downloads, "total": total_planned_downloads}
                 publish_sync_status(
                     stats,
                     "running",
-                    f"Baixando anexo {completed_downloads} de {total_planned_downloads}",
+                    i18n.t("sync.stage.downloading_attachment_progress", **stage_params),
                     phase="materialize_downloads",
+                    stage_key="stage.downloading_attachment_progress",
+                    stage_params=stage_params,
                     phase_progress=build_phase_progress(
                         "determinate",
                         completed=completed_downloads,
                         total=total_planned_downloads,
-                        label="Anexos baixados",
+                        label=i18n.t("sync.progress.attachments_downloaded"),
+                        label_key="progress.attachments_downloaded",
                     ),
                 )
 
@@ -15330,16 +15387,20 @@ def materialize_zotero_attachments_to_drive(
                 if total_sequential_downloads > 0:
                     sequential_downloads_done += 1
                     if should_publish_progress_update(sequential_downloads_done, total_sequential_downloads):
+                        stage_params = {"current": sequential_downloads_done, "total": total_sequential_downloads}
                         publish_sync_status(
                             stats,
                             "running",
-                            f"Baixando anexo {sequential_downloads_done} de {total_sequential_downloads}",
+                            i18n.t("sync.stage.downloading_attachment_progress", **stage_params),
                             phase="materialize_downloads",
+                            stage_key="stage.downloading_attachment_progress",
+                            stage_params=stage_params,
                             phase_progress=build_phase_progress(
                                 "determinate",
                                 completed=sequential_downloads_done,
                                 total=total_sequential_downloads,
-                                label="Anexos baixados",
+                                label=i18n.t("sync.progress.attachments_downloaded"),
+                                label_key="progress.attachments_downloaded",
                             ),
                         )
 
@@ -15873,7 +15934,7 @@ def read_json_file(path: Path) -> dict:
 
 def write_json_file(path: Path, payload: dict, dry_run: bool) -> None:
     if dry_run:
-        obsidian_log(f"[dry-run] escrever JSON em {path}")
+        obsidian_log(i18n.t("obsidian.dry_run.write_json", path=path))
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -15886,7 +15947,7 @@ def backup_existing_path(path: Path, dry_run: bool) -> Path | None:
         return None
     backup = path.parent / f"{path.name}.backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
     if dry_run:
-        obsidian_log(f"[dry-run] backup {path} -> {backup}")
+        obsidian_log(i18n.t("obsidian.dry_run.backup", path=path, backup=backup))
         return backup
     shutil.move(str(path), str(backup))
     return backup
@@ -15916,7 +15977,7 @@ def copy_tree_checked(src: Path, dst: Path, dry_run: bool) -> None:
     if dst.exists() or dst.is_symlink():
         validate_tree_no_symlinks(dst, "destino")
     if dry_run:
-        obsidian_log(f"[dry-run] copiar árvore {src} -> {dst}")
+        obsidian_log(i18n.t("obsidian.dry_run.copy_tree", src=src, dst=dst))
         return
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(src, dst, dirs_exist_ok=True)
@@ -15975,7 +16036,7 @@ def copy_file_checked(
             )
 
     if dry_run:
-        obsidian_log(f"[dry-run] copiar arquivo {src} -> {dst}")
+        obsidian_log(i18n.t("obsidian.dry_run.copy_file", src=src, dst=dst))
         return
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst)
@@ -16004,32 +16065,32 @@ def inspect_obsidian_config(kind: str, app_dir: Path) -> dict:
         return report
 
     if not app_dir.exists():
-        report["errors"].append("diretório do app não existe")
+        report["errors"].append(i18n.t("obsidian.inspect.err_app_dir_missing"))
         return report
 
     obsidian_json_path = app_dir / "obsidian.json"
     if not obsidian_json_path.exists():
-        report["errors"].append("obsidian.json não encontrado")
+        report["errors"].append(i18n.t("obsidian.inspect.err_json_missing"))
         return report
 
     report["obsidian_json_exists"] = True
     try:
         payload = json.loads(obsidian_json_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        report["errors"].append(f"obsidian.json inválido: {exc}")
+        report["errors"].append(i18n.t("obsidian.inspect.err_json_invalid", error=exc))
         return report
 
     report["obsidian_json_valid"] = True
     vaults = payload.get("vaults", {})
     if not isinstance(vaults, dict):
-        report["errors"].append("campo 'vaults' não é objeto")
+        report["errors"].append(i18n.t("obsidian.inspect.err_vaults_not_object"))
         return report
 
     report["vault_total"] = len(vaults)
     for vault_id, vault_info in vaults.items():
         vault_path_raw = str(vault_info.get("path", "")).strip()
         if not vault_path_raw:
-            report["vault_missing_paths"].append(f"{vault_id}:<vazio>")
+            report["vault_missing_paths"].append(f"{vault_id}:empty")
             continue
         vault_path = Path(vault_path_raw).expanduser()
         if vault_path.exists():
@@ -16048,27 +16109,36 @@ def inspect_obsidian_config(kind: str, app_dir: Path) -> dict:
 
 
 def print_obsidian_report(title: str, report: dict) -> None:
-    obsidian_log(f"{title} | kind={report['kind']} | app={report['app_dir']}")
+    obsidian_log(i18n.t("obsidian.report.header", title=title, kind=report["kind"], app_dir=report["app_dir"]))
     if report["skipped"]:
-        obsidian_log("Verificação ignorada: windows em Linux (no-op)")
+        obsidian_log(i18n.t("obsidian.report.skipped_windows"))
         return
     obsidian_log(
-        "Resumo: "
-        f"app_dir_exists={report['app_dir_exists']} "
-        f"obsidian_json_exists={report['obsidian_json_exists']} "
-        f"obsidian_json_valid={report['obsidian_json_valid']} "
-        f"vault_total={report['vault_total']} "
-        f"vault_existing_path={report['vault_existing_path']} "
-        f"vault_with_obsidian_dir={report['vault_with_obsidian_dir']} "
-        f"vault_with_remotely_save={report['vault_with_remotely_save']}"
+        i18n.t(
+            "obsidian.report.summary",
+            app_dir_exists=report["app_dir_exists"],
+            obsidian_json_exists=report["obsidian_json_exists"],
+            obsidian_json_valid=report["obsidian_json_valid"],
+            vault_total=report["vault_total"],
+            vault_existing_path=report["vault_existing_path"],
+            vault_with_obsidian_dir=report["vault_with_obsidian_dir"],
+            vault_with_remotely_save=report["vault_with_remotely_save"],
+        )
     )
     for err in report["errors"]:
-        obsidian_log(f"Erro: {err}")
+        obsidian_log(i18n.t("obsidian.report.error", error=err))
     missing = report["vault_missing_paths"]
     if missing:
         preview = ", ".join(missing[:5])
         suffix = " ..." if len(missing) > 5 else ""
-        obsidian_log(f"Vaults com path ausente/ inválido ({len(missing)}): {preview}{suffix}")
+        obsidian_log(
+            i18n.t(
+                "obsidian.report.missing_paths",
+                count=len(missing),
+                preview=preview,
+                suffix=suffix,
+            )
+        )
 
 
 def sanitize_obsidian_folder_name(name: str, fallback: str) -> str:
@@ -18100,9 +18170,9 @@ def mirror_zotero_collections_to_obsidian(
 ) -> dict:
     target_root = Path(target_root)
     collections = fetch_zotero_collections(zot, refresh=True, read_only=True)
-    obsidian_log(f"Coleções encontradas: {len(collections)}")
-    obsidian_log(f"Destino Obsidian: {target_root}")
-    obsidian_log(f"Modo: {'APPLY' if apply_changes else 'DRY-RUN'}")
+    obsidian_log(i18n.t("obsidian.mirror.collections_found", count=len(collections)))
+    obsidian_log(i18n.t("obsidian.mirror.target", target=target_root))
+    obsidian_log(i18n.t("obsidian.mirror.mode", mode="APPLY" if apply_changes else "DRY-RUN"))
 
     by_key, children, _ = build_collection_path_model(collections)
 
@@ -18142,9 +18212,13 @@ def mirror_zotero_collections_to_obsidian(
     if apply_changes:
         target_root.mkdir(parents=True, exist_ok=True)
     mirror_subtree(None, target_root)
-    obsidian_log(f"pastas já existentes: {existed}")
-    obsidian_log(f"pastas criadas{' (simuladas)' if not apply_changes else ''}: {created}")
-    obsidian_log(f"colisões de nome resolvidas: {collisions}")
+    obsidian_log(i18n.t("obsidian.mirror.existing_folders", count=existed))
+    obsidian_log(
+        i18n.t("obsidian.mirror.created_folders", count=created)
+        if apply_changes
+        else i18n.t("obsidian.mirror.created_folders_simulated", count=created)
+    )
+    obsidian_log(i18n.t("obsidian.mirror.collisions_resolved", count=collisions))
     return {
         "existing": existed,
         "created": created,
@@ -18157,11 +18231,11 @@ def mirror_zotero_collections_to_obsidian(
 
 def run_obsidian_verify_mode(args: argparse.Namespace) -> None:
     if obsidian_is_windows_noop(args.kind):
-        obsidian_log("kind=windows em Linux, nenhuma ação executada (no-op)")
+        obsidian_log(i18n.t("obsidian.verify.windows_noop"))
         return
     kind, app_dir = resolve_obsidian_app_dir(args.kind, args.app_dir)
     report = inspect_obsidian_config(kind, app_dir)
-    print_obsidian_report("Verificação", report)
+    print_obsidian_report(i18n.t("obsidian.report.title_verify"), report)
     if args.strict and not report["ready"]:
         obsidian_fail("Verificação falhou em modo --strict")
 
@@ -18180,15 +18254,15 @@ def resolve_cli_dry_run(args: argparse.Namespace) -> bool:
 
 def run_obsidian_export_mode(args: argparse.Namespace) -> None:
     if obsidian_is_windows_noop(args.source):
-        obsidian_log("source=windows em Linux, nenhuma ação executada (no-op)")
+        obsidian_log(i18n.t("obsidian.export.windows_noop"))
         return
     dry_run = resolve_cli_dry_run(args)
-    obsidian_log(f"Modo (export): {'DRY-RUN (simulação)' if dry_run else 'APPLY (execução real)'}")
+    obsidian_log(i18n.t("obsidian.export.mode_dry_run") if dry_run else i18n.t("obsidian.export.mode_apply"))
     source_kind, app_dir = resolve_obsidian_app_dir(args.source, args.app_dir)
     if app_dir.is_symlink():
         obsidian_fail(f"Symlink não permitido em origem: {app_dir}")
     source_report = inspect_obsidian_config(source_kind, app_dir)
-    print_obsidian_report("Pré-verificação (export)", source_report)
+    print_obsidian_report(i18n.t("obsidian.report.title_pre_export"), source_report)
     if not source_report["ready"]:
         obsidian_fail("Configuração de origem inválida para exportar")
 
@@ -18247,7 +18321,7 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
             exported += 1
         else:
             skipped += 1
-            obsidian_log(f"Aviso: vault '{vault_id}' sem pasta .obsidian em {obsidian_dir}")
+            obsidian_log(i18n.t("obsidian.export.warn_no_obsidian_dir", vault_id=vault_id, path=obsidian_dir))
 
     manifest = {
         "created_at": datetime.now(UTC).isoformat(),
@@ -18258,13 +18332,11 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
         "skipped_vault_count": skipped,
     }
     write_json_file(out_dir / "manifest.json", manifest, dry_run)
-    obsidian_log(f"Bundle exportado em: {out_dir}")
-    obsidian_log(f"Vaults exportados: {exported}, ignorados: {skipped}")
+    obsidian_log(i18n.t("obsidian.export.done_dir", out_dir=out_dir))
+    obsidian_log(i18n.t("obsidian.export.done_counts", exported=exported, skipped=skipped))
     if dry_run:
         obsidian_log(
-            f"[DRY-RUN] Simulação concluída: nenhum arquivo foi escrito. "
-            f"Para aplicar de fato, rode novamente com --apply "
-            f"(ex.: python3 {Path(__file__).name} obsidian-export --out {args.out} --apply)."
+            i18n.t("obsidian.export.dry_run_done", script=Path(__file__).name, out=args.out)
         )
 
 
@@ -18302,11 +18374,11 @@ def ensure_unified_vault_registry_entry(
 
 def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
     if obsidian_is_windows_noop(args.target):
-        obsidian_log("target=windows em Linux, nenhuma ação executada (no-op)")
+        obsidian_log(i18n.t("obsidian.apply.windows_noop"))
         return
 
     dry_run = resolve_cli_dry_run(args)
-    obsidian_log(f"Modo (apply): {'DRY-RUN (simulação)' if dry_run else 'APPLY (execução real)'}")
+    obsidian_log(i18n.t("obsidian.apply.mode_dry_run") if dry_run else i18n.t("obsidian.apply.mode_apply"))
 
     bundle_dir = Path(args.bundle).expanduser()
     if bundle_dir.is_symlink():
@@ -18327,7 +18399,7 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
         obsidian_fail(f"Symlink não permitido em destino: {target_app_dir}")
     map_pairs = parse_path_map_entries(args.map)
     pre_report = inspect_obsidian_config(target_kind, target_app_dir)
-    print_obsidian_report("Pré-verificação (apply)", pre_report)
+    print_obsidian_report(i18n.t("obsidian.report.title_pre_apply"), pre_report)
     target_obsidian_json_path = target_app_dir / "obsidian.json"
     if target_obsidian_json_path.is_symlink():
         obsidian_fail(f"Symlink não permitido em destino: {target_obsidian_json_path}")
@@ -18379,7 +18451,7 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
 
         original_path = str(vault_info.get("path", "")).strip()
         if not original_path:
-            obsidian_log(f"Aviso: vault '{vault_id}' sem path válido. Ignorando")
+            obsidian_log(i18n.t("obsidian.apply.warn_invalid_path", vault_id=vault_id))
             continue
 
         try:
@@ -18442,12 +18514,12 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
         if not local_vault_path.exists():
             if args.create_missing_vaults:
                 if dry_run:
-                    obsidian_log(f"[dry-run] criar vault ausente: {local_vault_path}")
+                    obsidian_log(i18n.t("obsidian.dry_run.create_missing_vault", path=local_vault_path))
                 else:
                     local_vault_path.mkdir(parents=True, exist_ok=True)
             else:
                 obsidian_log(
-                    f"Aviso: vault '{vault_id}' não existe em {local_vault_path}. Use --create-missing-vaults para criar"
+                    i18n.t("obsidian.apply.warn_missing_vault", vault_id=vault_id, path=local_vault_path)
                 )
                 continue
 
@@ -18464,7 +18536,7 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
         if source_obsidian_dir.exists():
             copy_tree_checked(source_obsidian_dir, target_obsidian_dir, dry_run)
         else:
-            obsidian_log(f"Aviso: bundle sem .obsidian para vault '{vault_id}'")
+            obsidian_log(i18n.t("obsidian.apply.warn_bundle_no_obsidian", vault_id=vault_id))
 
         target_vaults[vault_id] = {
             **vault_info,
@@ -18476,7 +18548,7 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
             unified_root,
         )
         if unified_vault_added:
-            obsidian_log(f"Vault unificado registrado: {unified_root}")
+            obsidian_log(i18n.t("obsidian.apply.unified_registered", root=unified_root))
 
 
     rewritten = {
@@ -18485,21 +18557,19 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
     }
     write_json_file(target_obsidian_json_path, rewritten, dry_run)
     post_report = inspect_obsidian_config(target_kind, target_app_dir)
-    print_obsidian_report("Pós-verificação (apply)", post_report)
-    obsidian_log(f"Configuração aplicada em: {target_app_dir}")
-    obsidian_log(f"Vaults configurados: {len(target_vaults)}")
+    print_obsidian_report(i18n.t("obsidian.report.title_post_apply"), post_report)
+    obsidian_log(i18n.t("obsidian.apply.done_dir", target_dir=target_app_dir))
+    obsidian_log(i18n.t("obsidian.apply.done_count", count=len(target_vaults)))
     if dry_run and not getattr(args, "_suppress_dry_run_reminder", False):
         obsidian_log(
-            f"[DRY-RUN] Simulação concluída: nenhuma alteração foi gravada. "
-            f"Para aplicar de fato, rode novamente com --apply "
-            f"(ex.: python3 {Path(__file__).name} obsidian-apply --bundle {args.bundle} --apply)."
+            i18n.t("obsidian.apply.dry_run_done", script=Path(__file__).name, bundle=args.bundle)
         )
 
 
 def run_obsidian_mirror_mode(args: argparse.Namespace) -> None:
     dry_run = resolve_cli_dry_run(args)
     apply_changes = not dry_run
-    obsidian_log("Conectando ao Zotero para espelhar coleções no vault unificado...")
+    obsidian_log(i18n.t("obsidian.mirror.connecting"))
     zot = connect_zotero_client()
     try:
         target_root = resolve_unified_vault_root()
@@ -18507,10 +18577,7 @@ def run_obsidian_mirror_mode(args: argparse.Namespace) -> None:
         obsidian_fail(str(exc))
     mirror_zotero_collections_to_obsidian(zot, target_root, apply_changes)
     if dry_run and not getattr(args, "_suppress_dry_run_reminder", False):
-        obsidian_log(
-            f"[DRY-RUN] Simulação concluída: nenhuma pasta foi criada. "
-            f"Para aplicar de fato, rode: python3 {Path(__file__).name} obsidian-mirror --apply"
-        )
+        obsidian_log(i18n.t("obsidian.mirror.dry_run_done", script=Path(__file__).name))
 
 
 def run_obsidian_setup_mode(args: argparse.Namespace) -> None:
@@ -18533,14 +18600,12 @@ def run_obsidian_setup_mode(args: argparse.Namespace) -> None:
     )
     run_obsidian_apply_mode(apply_args)
     if getattr(args, "skip_mirror", False):
-        obsidian_log("Espelho de coleções ignorado (--skip-mirror).")
+        obsidian_log(i18n.t("obsidian.setup.skip_mirror"))
     else:
         run_obsidian_mirror_mode(mirror_args)
     if dry_run:
         obsidian_log(
-            f"[DRY-RUN] Simulação concluída: nenhuma alteração foi aplicada. "
-            f"Para aplicar de fato, rode novamente com --apply "
-            f"(ex.: python3 {Path(__file__).name} obsidian-setup --bundle {args.bundle} --apply)."
+            i18n.t("obsidian.setup.dry_run_done", script=Path(__file__).name, bundle=args.bundle)
         )
 
 
@@ -18552,20 +18617,21 @@ def _report_bootstrap_plugin_status(script_path: Path, timeout_seconds: int = 2)
         timeout_seconds=timeout_seconds,
     )
     if status == 200:
-        print("  ✔ Plugin Zotero Desktop (zotero-sync-recognizer.xpi): ativo e autenticado (HTTP 200)")
+        print(i18n.t("bootstrap.plugin.ok"))
         return True
     if status == 401:
-        print("  ⚠ Plugin Zotero Desktop respondeu HTTP 401 (falha de autenticação).")
+        print(i18n.t("bootstrap.plugin.auth_error"))
         print(
-            f"    Reinicie o Zotero Desktop para recarregar {PLUGIN_AUTH_TOKEN_FILE} "
-            f"e verifique com: python3 {script_path.name} plugin-ping"
+            i18n.t(
+                "bootstrap.plugin.auth_error_hint",
+                token_file=PLUGIN_AUTH_TOKEN_FILE,
+                script=script_path.name,
+            )
         )
         return False
-    print("  ℹ Plugin Zotero Desktop (zotero-sync-recognizer.xpi): não alcançável no momento.")
-    print(
-        f"    Para instalar no Zotero Desktop: Tools -> Plugins -> Install Plugin From File... ({xpi_path})"
-    )
-    print(f"    Depois, com o Zotero aberto, verifique com: python3 {script_path.name} plugin-ping")
+    print(i18n.t("bootstrap.plugin.unreachable"))
+    print(i18n.t("bootstrap.plugin.install_hint", xpi=xpi_path))
+    print(i18n.t("bootstrap.plugin.verify_hint", script=script_path.name))
     return False
 
 
@@ -18893,7 +18959,7 @@ def run_bootstrap(*, reconfigure: bool = False) -> int:
                 print(f"    python3 {script_path.name} setup-autostart")
         autostart_ok = timer_active and watcher_ok
     print()
-    print("Plugin Zotero Desktop (zotero-sync-recognizer.xpi)")
+    print(i18n.t("bootstrap.section.plugin"))
     print("-" * 40)
     _report_bootstrap_plugin_status(script_path)
     print()
@@ -19593,6 +19659,7 @@ def run_sync_mode(
             stage=i18n.t("preflight.stage_unavailable"),
             error_message=pf_errors[0],
             notification_urgency="critical",
+            stage_key="stage.preflight_unavailable",
         )
         finalize_execution(
             pf_stats,
@@ -19679,11 +19746,13 @@ def run_sync_mode(
     publish_sync_status(
         stats,
         "running",
-        "Preparando sincronização",
+        i18n.t("sync.stage.preparing"),
         phase="preparing",
+        stage_key="stage.preparing",
         phase_progress=build_phase_progress(
             "indeterminate",
-            label="Preparando arquivos para sincronização...",
+            label=i18n.t("sync.progress.preparing"),
+            label_key="progress.preparing",
         ),
     )
 
@@ -19703,9 +19772,10 @@ def run_sync_mode(
         outcome = SyncOutcome(
             terminal_state="failed",
             exit_code=1,
-            stage="Unexpected error during sync",
+            stage=i18n.t("sync.stage.unexpected_error"),
             error_message=message,
             notification_urgency="critical",
+            stage_key="stage.unexpected_error",
         )
 
     notify_completion = (
@@ -19756,7 +19826,8 @@ def _execute_sync_body(
         logging.error(f"Failed to connect to Zotero API. Check your credentials. Error: {e}")
         raise SyncAbortError(
             f"Failed to connect to Zotero API: {e}",
-            stage="Failed to connect to Zotero API",
+            stage=i18n.t("sync.stage.zotero_connect_failed"),
+            stage_key="stage.zotero_connect_failed",
         ) from e
 
     library_cache = _get_active_library_cache_for_deferred_persistence(zot)
@@ -19816,7 +19887,8 @@ def _execute_sync_with_zotero(
         logging.error(f"Error collecting Zotero attachments: {e}")
         raise SyncAbortError(
             f"Error collecting Zotero attachments: {e}",
-            stage="Failed to collect Zotero attachments",
+            stage=i18n.t("sync.stage.collect_attachments_failed"),
+            stage_key="stage.collect_attachments_failed",
         ) from e
 
     standalone_names_changed = normalize_standalone_attachment_names(
@@ -19882,7 +19954,8 @@ def _execute_sync_with_zotero(
         )
         raise SyncAbortError(
             "Could not collect bibliographic items.",
-            stage="Failed to collect bibliographic items",
+            stage=i18n.t("sync.stage.collect_bibliographic_failed"),
+            stage_key="stage.collect_bibliographic_failed",
         ) from e
 
     missing_parent_keys = {
@@ -20061,6 +20134,7 @@ def _execute_sync_with_zotero(
         raise SyncAbortError(
             message,
             stage=i18n.t("preflight.stage_target_unavailable"),
+            stage_key="stage.target_unavailable",
         )
 
     try:
@@ -20076,13 +20150,15 @@ def _execute_sync_with_zotero(
         publish_sync_status(
             stats,
             "running",
-            "Processando PDFs",
+            i18n.t("sync.stage.processing_pdfs"),
             phase="drive_scan",
+            stage_key="stage.processing_pdfs",
             phase_progress=build_phase_progress(
                 "determinate",
                 completed=int(stats.get("processed", 0) or 0),
                 total=int(stats.get("folder_total_pdfs", 0) or 0),
-                label="PDFs processados",
+                label=i18n.t("sync.progress.pdfs_processed"),
+                label_key="progress.pdfs_processed",
             ),
         )
 
@@ -20093,7 +20169,8 @@ def _execute_sync_with_zotero(
             )
             raise SyncAbortError(
                 "Failed to read content from the first PDF in the target folder.",
-                stage="Failed to read target folder/mount content",
+                stage=i18n.t("sync.stage.probe_read_failed"),
+                stage_key="stage.probe_read_failed",
             )
 
         # 4. Processar cada PDF da pasta WebDAV
@@ -20139,16 +20216,20 @@ def _execute_sync_with_zotero(
             )
             logging.info("[LOOP] Processing %d/%d: '%s'.", index, total_files_to_process, relative_drive_path)
             if should_publish_progress_update(index, total_files_to_process):
+                stage_params = {"current": index, "total": total_files_to_process}
                 publish_sync_status(
                     stats,
                     "running",
-                    f"Processando PDF {index} de {total_files_to_process}",
+                    i18n.t("sync.stage.processing_pdf_progress", **stage_params),
                     phase="drive_scan",
+                    stage_key="stage.processing_pdf_progress",
+                    stage_params=stage_params,
                     phase_progress=build_phase_progress(
                         "determinate",
                         completed=index,
                         total=total_files_to_process,
-                        label="PDFs processados",
+                        label=i18n.t("sync.progress.pdfs_processed"),
+                        label_key="progress.pdfs_processed",
                     ),
                 )
             norm_local = normalize_filename(file_name)
@@ -20797,11 +20878,13 @@ def _execute_sync_with_zotero(
         publish_sync_status(
             stats,
             "running",
-            "Verificando PDFs sem OCR",
+            i18n.t("sync.stage.ocr_audit"),
             phase="ocr_audit",
+            stage_key="stage.ocr_audit",
             phase_progress=build_phase_progress(
                 "indeterminate",
-                label="Verificando PDFs sem OCR...",
+                label=i18n.t("sync.progress.ocr_audit"),
+                label_key="progress.ocr_audit",
             ),
         )
         no_ocr_entries = sync_no_ocr_tags(
@@ -20818,11 +20901,13 @@ def _execute_sync_with_zotero(
         publish_sync_status(
             stats,
             "running",
-            "Limpando duplicatas bibliográficas",
+            i18n.t("sync.stage.bibliographic_cleanup"),
             phase="bibliographic_cleanup",
+            stage_key="stage.bibliographic_cleanup",
             phase_progress=build_phase_progress(
                 "indeterminate",
-                label="Limpando duplicatas bibliográficas...",
+                label=i18n.t("sync.progress.bibliographic_cleanup"),
+                label_key="progress.bibliographic_cleanup",
             ),
         )
         before_cleanup_review_tags = stats['review_tags_applied']
@@ -20856,11 +20941,13 @@ def _execute_sync_with_zotero(
         publish_sync_status(
             stats,
             "running",
-            "Limpando tags de revisão antigas",
+            i18n.t("sync.stage.stale_review_tags"),
             phase="stale_review_tags",
+            stage_key="stage.stale_review_tags",
             phase_progress=build_phase_progress(
                 "indeterminate",
-                label="Limpando tags de revisão antigas...",
+                label=i18n.t("sync.progress.stale_review_tags"),
+                label_key="progress.stale_review_tags",
             ),
         )
         try:
@@ -20888,11 +20975,13 @@ def _execute_sync_with_zotero(
         publish_sync_status(
             stats,
             "running",
-            "Sincronizando anexos do Zotero para o Drive",
+            i18n.t("sync.stage.materialize_zotero_to_drive"),
             phase="materialize_zotero_to_drive",
+            stage_key="stage.materialize_zotero_to_drive",
             phase_progress=build_phase_progress(
                 "indeterminate",
-                label="Verificando anexos ausentes no Drive...",
+                label=i18n.t("sync.progress.materialize_zotero_to_drive"),
+                label_key="progress.materialize_zotero_to_drive",
             ),
         )
         drive_paths = drive_scan.paths()
@@ -20998,11 +21087,13 @@ def _execute_sync_with_zotero(
             publish_sync_status(
                 stats,
                 "running",
-                "Reconciliando coleções com o Drive",
+                i18n.t("sync.stage.reconcile_collections"),
                 phase="reconcile_collections",
+                stage_key="stage.reconcile_collections",
                 phase_progress=build_phase_progress(
                     "indeterminate",
-                    label="Reconciliando coleções com o Drive...",
+                    label=i18n.t("sync.progress.reconcile_collections"),
+                    label_key="progress.reconcile_collections",
                 ),
             )
             before_post_collection_updates = stats['drive_authoritative_collection_updates']
@@ -21031,11 +21122,13 @@ def _execute_sync_with_zotero(
         publish_sync_status(
             stats,
             "running",
-            "Limpando coleções substituídas",
+            i18n.t("sync.stage.prune_collections"),
             phase="prune_collections",
+            stage_key="stage.prune_collections",
             phase_progress=build_phase_progress(
                 "indeterminate",
-                label="Limpando coleções substituídas...",
+                label=i18n.t("sync.progress.prune_collections"),
+                label_key="progress.prune_collections",
             ),
         )
         collections = fetch_zotero_collections(zot, refresh=snapshot_dirty, read_only=True)
@@ -21051,18 +21144,21 @@ def _execute_sync_with_zotero(
         logging.error(f"Error processing folder files: {e}")
         raise SyncAbortError(
             f"Error processing folder files: {e}",
-            stage="Failed to process folder files",
+            stage=i18n.t("sync.stage.process_folder_failed"),
+            stage_key="stage.process_folder_failed",
         ) from e
     if web_cache_enabled():
         try:
             publish_sync_status(
                 stats,
                 "running",
-                "Atualizando cache de leitura web",
+                i18n.t("sync.stage.web_cache"),
                 phase="web_cache",
+                stage_key="stage.web_cache",
                 phase_progress=build_phase_progress(
                     "indeterminate",
-                    label="Atualizando cache de leitura web...",
+                    label=i18n.t("sync.progress.web_cache"),
+                    label_key="progress.web_cache",
                 ),
             )
             cache_attachments, _, _ = collect_all_attachments(
@@ -21112,11 +21208,13 @@ def _execute_sync_with_zotero(
         publish_sync_status(
             stats,
             "running",
-            "Atualizando atalhos OCR no Drive",
+            i18n.t("sync.stage.ocr_shortcuts"),
             phase="ocr_shortcuts",
+            stage_key="stage.ocr_shortcuts",
             phase_progress=build_phase_progress(
                 "indeterminate",
-                label="Atualizando atalhos OCR no Drive...",
+                label=i18n.t("sync.progress.ocr_shortcuts"),
+                label_key="progress.ocr_shortcuts",
             ),
         )
         sync_drive_no_ocr_shortcut_folder(
@@ -21480,14 +21578,21 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
 
     mode_label = i18n.t("repair.mode_dry_run") if dry_run else i18n.t("repair.mode_apply")
     if planned:
-        print(i18n.t("repair.planned_header", mode=mode_label, count=len(planned)))
+        print(i18n.tn("repair.planned_header_one", "repair.planned_header_many", len(planned), mode=mode_label))
         for entry in planned:
             print(
                 f"  - {entry['parent_key']} ({entry['source']}): "
                 f"'{entry['old_title']}' -> '{entry['new_title']}'"
             )
     if catalog_enrichments:
-        print(f"Enriquecimento por ficha catalográfica / ISSN [{mode_label}]: {len(catalog_enrichments)} item(ns)")
+        print(
+            i18n.tn(
+                "repair.catalog_header_one",
+                "repair.catalog_header_many",
+                len(catalog_enrichments),
+                mode=mode_label,
+            )
+        )
         for entry in catalog_enrichments:
             meta = entry.get("metadata") or {}
             details = []
@@ -21503,11 +21608,12 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
             )
     if manual_reviews:
         print(
-            i18n.t(
-                "repair.manual_header",
+            i18n.tn(
+                "repair.manual_header_one",
+                "repair.manual_header_many",
+                len(manual_reviews),
                 mode=mode_label,
                 tag=REVIEW_TITLE_TAG,
-                count=len(manual_reviews),
             )
         )
         for entry in manual_reviews:
@@ -21521,7 +21627,14 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
                 )
             )
     if has_write_failures:
-        print(i18n.t("repair.failed_header", mode=mode_label, count=write_failure_count))
+        print(
+            i18n.tn(
+                "repair.failed_header_one",
+                "repair.failed_header_many",
+                write_failure_count,
+                mode=mode_label,
+            )
+        )
         for failure in write_failures:
             print(
                 i18n.t(
@@ -21541,12 +21654,26 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
             print(
                 i18n.t(
                     "repair.partial_failure_done",
-                    succeeded=succeeded_writes,
-                    failed=write_failure_count,
+                    succeeded_part=i18n.tn(
+                        "repair.partial_failure_succeeded_one",
+                        "repair.partial_failure_succeeded_many",
+                        succeeded_writes,
+                    ),
+                    failed_part=i18n.tn(
+                        "repair.partial_failure_failed_one",
+                        "repair.partial_failure_failed_many",
+                        write_failure_count,
+                    ),
                 )
             )
         else:
-            print(i18n.t("repair.all_failed_done", count=write_failure_count))
+            print(
+                i18n.tn(
+                    "repair.all_failed_done_one",
+                    "repair.all_failed_done_many",
+                    write_failure_count,
+                )
+            )
         print(i18n.t("repair.recovery_hint"))
         return 1
     if dry_run:
