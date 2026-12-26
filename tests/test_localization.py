@@ -94,6 +94,13 @@ class LocaleCatalogParityTests(unittest.TestCase):
                     f"Plugin placeholder mismatch for key {key}",
                 )
 
+        for locale_name, catalog in (("en", en), ("pt-BR", pt)):
+            with self.subTest(locale=locale_name):
+                self.assertTrue(
+                    catalog["lang.toggle_aria"].startswith(catalog["lang.toggle_label"]),
+                    f"lang.toggle_aria for {locale_name} must start with lang.toggle_label (WCAG 2.2 SC 2.5.3)",
+                )
+
     @unittest.skipUnless(shutil.which("node"), "node is required to inspect bootstrap.js LOCALE_CATALOGS")
     def test_bootstrap_builtin_locale_catalogs_match_bundled_json_files(self):
         en_file = json.loads((PLUGIN_LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
@@ -423,6 +430,15 @@ class PluginLocalizationToggleTests(unittest.TestCase):
                 assert.strictEqual(state1.openLogButton.textContent, "Open log");
                 assert.strictEqual(state1.title.textContent, "Last synchronization completed");
                 assert.strictEqual(state1.langToggleButton.textContent, "PT-BR");
+                assert.strictEqual(
+                    state1.langToggleButton.getAttribute("aria-label"),
+                    "PT-BR: Switch language to Portuguese (Brazil)",
+                );
+                assert.ok(
+                    state1.langToggleButton
+                        .getAttribute("aria-label")
+                        .startsWith(state1.langToggleButton.textContent),
+                );
 
                 // 2. Clicking language toggle switches to pt-BR and persists pref.
                 state1.langToggleButton.click();
@@ -433,6 +449,15 @@ class PluginLocalizationToggleTests(unittest.TestCase):
                 assert.strictEqual(state1.openLogButton.textContent, "Abrir log");
                 assert.strictEqual(state1.title.textContent, "Última sincronização concluída");
                 assert.strictEqual(state1.langToggleButton.textContent, "EN");
+                assert.strictEqual(
+                    state1.langToggleButton.getAttribute("aria-label"),
+                    "EN: Mudar idioma para inglês (English)",
+                );
+                assert.ok(
+                    state1.langToggleButton
+                        .getAttribute("aria-label")
+                        .startsWith(state1.langToggleButton.textContent),
+                );
 
                 // 3. New status window respects persisted pt-BR preference.
                 const doc2 = makeDoc();
@@ -442,12 +467,24 @@ class PluginLocalizationToggleTests(unittest.TestCase):
                 ctx.renderStatusWindow(state2, snapshot, Date.parse("2026-12-22T10:01:00Z"));
                 assert.strictEqual(doc2.documentElement.lang, "pt-BR");
                 assert.strictEqual(state2.title.textContent, "Última sincronização concluída");
+                assert.strictEqual(state2.langToggleButton.textContent, "EN");
+                assert.ok(
+                    state2.langToggleButton
+                        .getAttribute("aria-label")
+                        .startsWith(state2.langToggleButton.textContent),
+                );
 
                 // 4. Clicking toggle again switches back to en and persists pref.
                 state2.langToggleButton.click();
                 assert.strictEqual(prefsStore.get("extensions.zotero-sync-recognizer.language"), "en");
                 assert.strictEqual(doc2.documentElement.lang, "en");
                 assert.strictEqual(state2.title.textContent, "Last synchronization completed");
+                assert.strictEqual(state2.langToggleButton.textContent, "PT-BR");
+                assert.ok(
+                    state2.langToggleButton
+                        .getAttribute("aria-label")
+                        .startsWith(state2.langToggleButton.textContent),
+                );
             })().catch((err) => {
                 console.error(err);
                 process.exit(1);
