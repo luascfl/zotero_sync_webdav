@@ -1,4 +1,5 @@
 .env
+.stitch.json
 *.env.local
 *.env.development
 *.env.production

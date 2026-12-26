@@ -221,6 +221,20 @@ python3 zotero_sync_webdav.py events --code ZSW-HASH-001 --days 7
 
 ---
 
+## Stitch Loop Context
+
+Requires Node.js 20+ and `@google/stitch` (`npm install -g @google/stitch`). Enable Loop with `stitch enable loop`; configure the project workspace with `stitch config set workspace <workspace-id>`. The local `.stitch.json` binding is ignored by Git.
+
+The uploader accepts a JSON payload on standard input, validates it with Stitch's dry-run mode first, and sends nothing unless `--send` is specified.
+
+```bash
+cat <<'JSON' | scripts/stitch-context.sh create
+{"dataSource":"zotero_sync_webdav","description":"Factual description of the selected records","data":{"records":[]}}
+JSON
+```
+
+To send after reviewing the preview, add `--send` after `create`. To refresh an existing context, use `scripts/stitch-context.sh edit <context-id> [--send]`. For local documents, use `stitch upload file <path> --dry-run` before uploading. Do not send credentials, API keys, access tokens, private PDFs, or identifiable library records. Choose the data stream and privacy scope before sending.
+
 ## Testing and Verification
 
 Run the full offline verification suite (the same entrypoint executed by `.github/workflows/tests.yml` and `.githooks/pre-commit`):
