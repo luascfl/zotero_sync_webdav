@@ -47,7 +47,7 @@ class LocaleCatalogParityTests(unittest.TestCase):
 
     def test_python_locale_catalogs_have_identical_keys_and_placeholders(self):
         en = json.loads((LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
-        pt = json.loads((LOCALES_DIR / "pt.json").read_text(encoding="utf-8"))
+        pt = json.loads((LOCALES_DIR / "pt-BR.json").read_text(encoding="utf-8"))
 
         self.assertEqual(set(en.keys()), set(pt.keys()))
         self.assertGreater(len(en), 100)
@@ -57,23 +57,48 @@ class LocaleCatalogParityTests(unittest.TestCase):
                 self.assertIsInstance(en[key], str)
                 self.assertIsInstance(pt[key], str)
                 self.assertTrue(en[key].strip(), f"Empty en value for {key}")
-                self.assertTrue(pt[key].strip(), f"Empty pt value for {key}")
+                self.assertTrue(pt[key].strip(), f"Empty pt-BR value for {key}")
                 self.assertEqual(
                     _extract_python_placeholders(en[key]),
                     _extract_python_placeholders(pt[key]),
                     f"Placeholder mismatch for key {key}",
                 )
 
+    def test_no_parenthetical_plural_hacks_in_python_locale_catalogs(self):
+        hack_re = re.compile(r"\((s|ns|m)\)")
+        for fname in ("en.json", "pt-BR.json"):
+            catalog = json.loads((LOCALES_DIR / fname).read_text(encoding="utf-8"))
+            offenders = [k for k, v in catalog.items() if hack_re.search(v)]
+            self.assertEqual(offenders, [], f"Parenthetical plural hacks found in {fname}: {offenders}")
+
     def test_all_python_i18n_keys_exist_in_catalogs(self):
         en = json.loads((LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
-        pattern = re.compile(r'i18n\.t\(\s*["\']([^"\']+)["\']')
+        t_pattern = re.compile(r'i18n\.t\(\s*["\']([^"\']+)["\']')
+        tn_pattern = re.compile(r'i18n\.tn\(\s*["\']([^"\']+)["\']\s*,\s*["\']([^"\']+)["\']')
         missing: list[str] = []
         for path in (REPO_ROOT / "zotero_sync_webdav.py", REPO_ROOT / "zotero_storage_quota_audit.py"):
             source = path.read_text(encoding="utf-8")
-            for key in pattern.findall(source):
+            for key in t_pattern.findall(source):
                 if key not in en:
                     missing.append(f"{path.name}: {key}")
+            for one_key, many_key in tn_pattern.findall(source):
+                if one_key not in en:
+                    missing.append(f"{path.name}: {one_key}")
+                if many_key not in en:
+                    missing.append(f"{path.name}: {many_key}")
         self.assertEqual(missing, [])
+
+    def test_all_emitted_status_keys_exist_in_plugin_catalogs(self):
+        en_plugin = json.loads((PLUGIN_LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
+        pt_plugin = json.loads((PLUGIN_LOCALES_DIR / "pt-BR.json").read_text(encoding="utf-8"))
+        source = (REPO_ROOT / "zotero_sync_webdav.py").read_text(encoding="utf-8")
+        key_pattern = re.compile(r'(?:stage_key|label_key)\s*=\s*["\']([^"\']+)["\']')
+        emitted_keys = set(key_pattern.findall(source)) | {"stage.completed", "stage.failed"}
+        self.assertGreaterEqual(len(emitted_keys), 25)
+        for key in sorted(emitted_keys):
+            with self.subTest(key=key):
+                self.assertIn(key, en_plugin)
+                self.assertIn(key, pt_plugin)
 
     def test_plugin_locale_catalogs_have_identical_keys_and_placeholders(self):
         en = json.loads((PLUGIN_LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
@@ -129,16 +154,18 @@ class LanguageResolutionTests(unittest.TestCase):
         i18n.set_lang(None)
 
     def test_normalize_and_validate_lang(self):
+        self.assertEqual(i18n.SUPPORTED_LANGS, ("en", "pt-BR"))
         self.assertEqual(i18n.normalize_lang(None), "en")
         self.assertEqual(i18n.normalize_lang(""), "en")
         self.assertEqual(i18n.normalize_lang("EN"), "en")
         self.assertEqual(i18n.normalize_lang("en-US"), "en")
-        self.assertEqual(i18n.normalize_lang("pt"), "pt")
-        self.assertEqual(i18n.normalize_lang("pt-BR"), "pt")
-        self.assertEqual(i18n.normalize_lang("PT_br"), "pt")
+        self.assertEqual(i18n.normalize_lang("pt"), "pt-BR")
+        self.assertEqual(i18n.normalize_lang("pt-BR"), "pt-BR")
+        self.assertEqual(i18n.normalize_lang("PT_br"), "pt-BR")
         self.assertEqual(i18n.normalize_lang("fr"), "en")
 
-        self.assertEqual(i18n.validate_lang_arg("pt-BR"), "pt")
+        self.assertEqual(i18n.validate_lang_arg("pt"), "pt-BR")
+        self.assertEqual(i18n.validate_lang_arg("pt-BR"), "pt-BR")
         self.assertEqual(i18n.validate_lang_arg("EN"), "en")
         with self.assertRaises(argparse.ArgumentTypeError):
             i18n.validate_lang_arg("es")
@@ -147,16 +174,17 @@ class LanguageResolutionTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("ZOTERO_LANG", None)
             self.assertEqual(i18n.resolve_lang(), "en")
-            self.assertEqual(i18n.resolve_lang("pt-BR"), "pt")
+            self.assertEqual(i18n.resolve_lang("pt-BR"), "pt-BR")
+            self.assertEqual(i18n.resolve_lang("pt"), "pt-BR")
 
         with mock.patch.dict(os.environ, {"ZOTERO_LANG": "pt-BR"}, clear=False):
-            self.assertEqual(i18n.resolve_lang(), "pt")
+            self.assertEqual(i18n.resolve_lang(), "pt-BR")
             self.assertEqual(i18n.resolve_lang("en"), "en")
 
     def test_extract_lang_from_argv(self):
         self.assertIsNone(i18n.extract_lang_from_argv(["diagnose"]))
-        self.assertEqual(i18n.extract_lang_from_argv(["--lang", "pt-BR", "diagnose"]), "pt")
-        self.assertEqual(i18n.extract_lang_from_argv(["diagnose", "--lang=pt"]), "pt")
+        self.assertEqual(i18n.extract_lang_from_argv(["--lang", "pt-BR", "diagnose"]), "pt-BR")
+        self.assertEqual(i18n.extract_lang_from_argv(["diagnose", "--lang=pt"]), "pt-BR")
 
     def test_t_falls_back_to_english_for_missing_pt_key(self):
         fake_en = {"only.en": "Hello {name}"}
@@ -252,13 +280,15 @@ class CliLocalizationAndAliasTests(unittest.TestCase):
                     zsync.main(["events", "--run", "latest"])
                 self.assertIn("second run event", out_en.getvalue())
                 self.assertNotIn("first run event", out_en.getvalue())
-                self.assertIn("1 event(s)", out_en.getvalue())
+                self.assertIn("1 event", out_en.getvalue())
+                self.assertNotIn("event(s)", out_en.getvalue())
 
                 out_pt = io.StringIO()
                 with redirect_stdout(out_pt):
                     zsync.main(["--lang", "pt", "eventos", "--run", "ultimo"])
                 self.assertIn("second run event", out_pt.getvalue())
-                self.assertIn("1 evento(s)", out_pt.getvalue())
+                self.assertIn("1 evento", out_pt.getvalue())
+                self.assertNotIn("evento(s)", out_pt.getvalue())
 
     def test_invalid_lang_flag_exits_with_code_2(self):
         with self.assertRaises(SystemExit) as ctx:
@@ -306,6 +336,82 @@ class CliLocalizationAndAliasTests(unittest.TestCase):
             self.assertEqual(set(parsed.keys()), {"summary", "top_managed_attachments"})
             self.assertIn("managed_backend_total_bytes", parsed["summary"])
             self.assertIn("mode_breakdown", parsed["summary"])
+
+    def test_quota_audit_json_uses_empty_key_instead_of_vazio(self):
+        rows = [
+            {
+                "link_mode": "",
+                "managed_backend": "webdav",
+                "size_bytes": 100,
+                "counts_toward_remote_storage": True,
+            }
+        ]
+        summary = quota_audit.summarize_rows(rows, {"protocol": "webdav", "url": ""})
+        self.assertIn("empty", summary["mode_breakdown"])
+        self.assertNotIn("<vazio>", summary["mode_breakdown"])
+
+    def test_previously_bypassed_cli_surfaces_localize_in_en_and_pt_br(self):
+        script_path = REPO_ROOT / "zotero_sync_webdav.py"
+
+        # 1. _print_manual_scheduling_guidance
+        i18n.set_lang("en")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            zsync._print_manual_scheduling_guidance(script_path)
+        self.assertIn("Manual and scheduled execution options:", buf.getvalue())
+
+        i18n.set_lang("pt-BR")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            zsync._print_manual_scheduling_guidance(script_path)
+        self.assertIn("Opções de execução manual e agendada:", buf.getvalue())
+        self.assertNotIn("Manual and scheduled execution options:", buf.getvalue())
+
+        # 2. _report_bootstrap_plugin_status
+        with mock.patch.object(zsync, "request_local_json", return_value=(200, {})):
+            i18n.set_lang("en")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                zsync._report_bootstrap_plugin_status(script_path)
+            self.assertIn("active and authenticated (HTTP 200)", buf.getvalue())
+            self.assertNotIn("ativo e autenticado", buf.getvalue())
+
+            i18n.set_lang("pt-BR")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                zsync._report_bootstrap_plugin_status(script_path)
+            self.assertIn("ativo e autenticado (HTTP 200)", buf.getvalue())
+
+        # 3. print_obsidian_report
+        sample_report = {
+            "kind": "linux",
+            "app_dir": "/tmp/obsidian",
+            "skipped": False,
+            "errors": [],
+            "app_dir_exists": True,
+            "obsidian_json_exists": True,
+            "obsidian_json_valid": True,
+            "vault_total": 1,
+            "vault_existing_path": 1,
+            "vault_with_obsidian_dir": 1,
+            "vault_with_remotely_save": 0,
+            "vault_missing_paths": [],
+            "ready": True,
+        }
+        i18n.set_lang("en")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            zsync.print_obsidian_report(i18n.t("obsidian.report.title_verify"), sample_report)
+        self.assertIn("Verification | kind=linux", buf.getvalue())
+        self.assertIn("Summary:", buf.getvalue())
+        self.assertNotIn("Resumo:", buf.getvalue())
+
+        i18n.set_lang("pt-BR")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            zsync.print_obsidian_report(i18n.t("obsidian.report.title_verify"), sample_report)
+        self.assertIn("Verificação | kind=linux", buf.getvalue())
+        self.assertIn("Resumo:", buf.getvalue())
 
 
 class PluginLocalizationToggleTests(unittest.TestCase):
@@ -404,13 +510,32 @@ class PluginLocalizationToggleTests(unittest.TestCase):
             const snapshot = {
                 schemaVersion: 1,
                 state: "completed",
-                stage: "Synchronization finished",
+                stage: "Sincronização concluída",
+                stageKey: "stage.completed",
                 updatedAt: "2026-12-22T10:00:00Z",
                 progress: { processed: 5, total: 5 },
-                counts: { added: 1, existing: 4, pending: 0, pendingImports: 0, errors: 0 },
+                counts: { added: 1, existing: 1234, pending: 0, pendingImports: 0, errors: 0 },
+            };
+            const runningSnapshot = {
+                schemaVersion: 1,
+                state: "running",
+                stage: "Baixando anexo 5 de 12",
+                stageKey: "stage.downloading_attachment_progress",
+                stageParams: { current: 5, total: 12 },
+                phase: "materialize_downloads",
+                phaseProgress: {
+                    mode: "determinate",
+                    completed: 5,
+                    total: 12,
+                    label: "Anexos baixados",
+                    labelKey: "progress.attachments_downloaded",
+                },
+                updatedAt: "2026-12-22T10:00:30Z",
+                progress: { processed: 12, total: 12 },
+                counts: { added: 1200, existing: 3456, pending: 0, pendingImports: 0, errors: 0 },
             };
 
-            // 1. Default locale is English.
+            // 1. Default locale is English (even when fallback strings are Portuguese).
             (async () => {
                 const doc1 = makeDoc();
                 const state1 = { window: { document: doc1, close() {}, addEventListener() {} }, refreshing: false };
@@ -422,19 +547,29 @@ class PluginLocalizationToggleTests(unittest.TestCase):
                 assert.strictEqual(state1.closeButton.textContent, "Close");
                 assert.strictEqual(state1.openLogButton.textContent, "Open log");
                 assert.strictEqual(state1.title.textContent, "Last synchronization completed");
+                assert.strictEqual(state1.stage.textContent, "Synchronization finished");
+                assert.strictEqual(state1.metrics.existing.textContent, new Intl.NumberFormat("en").format(1234));
                 assert.strictEqual(state1.langToggleButton.textContent, "PT-BR");
 
-                // 2. Clicking language toggle switches to pt-BR and persists pref.
+                // 2. Active running snapshot resolves stageKey + labelKey in EN, then live-toggles to pt-BR.
+                ctx.renderStatusWindow(state1, runningSnapshot, Date.parse("2026-12-22T10:01:00Z"));
+                assert.strictEqual(state1.stage.textContent, "Downloading attachment 5 of 12");
+                assert.strictEqual(state1.progressLabel.textContent, "Attachments downloaded: 5 of 12 (42%)");
+                assert.strictEqual(state1.metrics.added.textContent, new Intl.NumberFormat("en").format(1200));
+
+                // 3. Clicking language toggle switches to pt-BR and re-renders active snapshot immediately.
                 state1.langToggleButton.click();
                 assert.strictEqual(prefsStore.get("extensions.zotero-sync-recognizer.language"), "pt-BR");
                 assert.strictEqual(doc1.documentElement.lang, "pt-BR");
                 assert.strictEqual(state1.refreshButton.textContent, "Atualizar");
                 assert.strictEqual(state1.closeButton.textContent, "Fechar");
                 assert.strictEqual(state1.openLogButton.textContent, "Abrir log");
-                assert.strictEqual(state1.title.textContent, "Última sincronização concluída");
+                assert.strictEqual(state1.stage.textContent, "Baixando anexo 5 de 12");
+                assert.strictEqual(state1.progressLabel.textContent, "Anexos baixados: 5 de 12 (42%)");
+                assert.strictEqual(state1.metrics.added.textContent, new Intl.NumberFormat("pt-BR").format(1200));
                 assert.strictEqual(state1.langToggleButton.textContent, "EN");
 
-                // 3. New status window respects persisted pt-BR preference.
+                // 4. New status window respects persisted pt-BR preference.
                 const doc2 = makeDoc();
                 const state2 = { window: { document: doc2, close() {}, addEventListener() {} }, refreshing: false };
                 ctx.buildStatusWindow(state2);
@@ -442,12 +577,30 @@ class PluginLocalizationToggleTests(unittest.TestCase):
                 ctx.renderStatusWindow(state2, snapshot, Date.parse("2026-12-22T10:01:00Z"));
                 assert.strictEqual(doc2.documentElement.lang, "pt-BR");
                 assert.strictEqual(state2.title.textContent, "Última sincronização concluída");
+                assert.strictEqual(state2.stage.textContent, "Sincronização concluída");
+                assert.strictEqual(state2.metrics.existing.textContent, new Intl.NumberFormat("pt-BR").format(1234));
 
-                // 4. Clicking toggle again switches back to en and persists pref.
+                // 5. Clicking toggle again switches back to en and persists pref.
                 state2.langToggleButton.click();
                 assert.strictEqual(prefsStore.get("extensions.zotero-sync-recognizer.language"), "en");
                 assert.strictEqual(doc2.documentElement.lang, "en");
                 assert.strictEqual(state2.title.textContent, "Last synchronization completed");
+                assert.strictEqual(state2.stage.textContent, "Synchronization finished");
+                assert.strictEqual(state2.metrics.existing.textContent, new Intl.NumberFormat("en").format(1234));
+
+                // 6. Legacy snapshot without stageKey/labelKey falls back to stage/label.
+                const legacySnapshot = {
+                    schemaVersion: 1,
+                    state: "running",
+                    stage: "Custom legacy stage",
+                    phaseProgress: { mode: "indeterminate", label: "Custom legacy label..." },
+                    updatedAt: "2026-12-22T10:00:40Z",
+                    progress: { processed: 1, total: 2 },
+                    counts: { added: 0, existing: 0 },
+                };
+                ctx.renderStatusWindow(state2, legacySnapshot, Date.parse("2026-12-22T10:01:00Z"));
+                assert.strictEqual(state2.stage.textContent, "Custom legacy stage");
+                assert.strictEqual(state2.progressLabel.textContent, "Custom legacy label...");
             })().catch((err) => {
                 console.error(err);
                 process.exit(1);
