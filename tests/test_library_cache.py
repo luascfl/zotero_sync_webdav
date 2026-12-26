@@ -1493,5 +1493,348 @@ class BibliographicParentIndexCacheTests(LibraryCacheTestCase):
         self.assertEqual([entry["key"] for entry in resolved], ["A"])
 
 
+class DeferredPersistenceAndScopedInvalidationTests(LibraryCacheTestCase):
+    def _build_sync_fixture(self, *, drive_pdf_bytes=b"%PDF-1.4 same", local_pdf_bytes=b"%PDF-1.4 same"):
+        pdf_dir = os.path.join(self.dir, "drive_deferred")
+        local_dir = os.path.join(self.dir, "storage_deferred")
+        os.makedirs(pdf_dir, exist_ok=True)
+        os.makedirs(os.path.join(local_dir, "ATTNEW01"), exist_ok=True)
+        with open(os.path.join(pdf_dir, "b.pdf"), "wb") as handle:
+            handle.write(drive_pdf_bytes)
+        with open(os.path.join(local_dir, "ATTNEW01", "b.pdf"), "wb") as handle:
+            handle.write(local_pdf_bytes)
+
+        att_new = make_item(
+            "ATTNEW01",
+            item_type="attachment",
+            title="b.pdf",
+            parent="PARNEW01",
+            date_added="2026-01-02T00:00:00Z",
+            version=10,
+        )
+        att_new["data"].update({
+            "filename": "b.pdf",
+            "contentType": "application/pdf",
+            "linkMode": "imported_file",
+        })
+        library = FakeLibrary(
+            [
+                make_item("PARNEW01", title="newer article title long enough to index", date_added="2026-01-01T00:00:00Z", version=10),
+                att_new,
+            ],
+            [
+                make_collection("COLNEW01", "Pesquisa", version=10, num_items=1),
+            ],
+        )
+        cache = self.cache(library)
+        cache.refresh()
+        return pdf_dir, local_dir, library, cache
+
+    def test_deferred_persistence_coalesces_refreshes_and_preserves_standalone_immediate_save(self):
+        library = FakeLibrary([make_item("A", title="article alpha " * 2, version=10)])
+        cache = self.cache(library)
+
+        with patch.object(cache, "_save", wraps=cache._save) as save_spy:
+            # Standalone refresh outside deferred mode persists immediately
+            self.assertEqual(cache.refresh(), "full")
+            self.assertEqual(save_spy.call_count, 1)
+            self.assertFalse(cache._dirty_on_disk)
+
+            # Unchanged refresh inside deferred mode writes zero times
+            with cache.deferred_persistence():
+                self.assertTrue(cache.defer_saves)
+                self.assertEqual(cache.refresh(), "unchanged")
+                self.assertFalse(cache._dirty_on_disk)
+                self.assertFalse(cache.flush())
+            self.assertFalse(cache.defer_saves)
+            self.assertEqual(save_spy.call_count, 1)
+
+            # Multiple incremental and full refreshes inside deferred mode write once on exit
+            with cache.deferred_persistence():
+                library.upsert(make_item("B", title="article beta " * 2))
+                self.assertEqual(cache.refresh(), "incremental")
+                library.upsert(make_item("C", title="article gamma " * 2))
+                self.assertEqual(cache.refresh(), "incremental")
+                library.version = 5
+                self.assertEqual(cache.refresh(), "full")
+                self.assertTrue(cache._dirty_on_disk)
+                self.assertEqual(save_spy.call_count, 1)
+
+            self.assertFalse(cache.defer_saves)
+            self.assertFalse(cache._dirty_on_disk)
+            self.assertEqual(save_spy.call_count, 2)
+
+        with open(self.path, encoding="utf-8") as handle:
+            persisted = json.load(handle)
+        self.assertEqual(persisted["version"], 5)
+        self.assertEqual(set(persisted["items"]), {"A", "B", "C"})
+
+    def test_deferred_persistence_flushes_dirty_state_on_exception(self):
+        library = FakeLibrary([make_item("A", title="article alpha " * 2, version=10)])
+        cache = self.cache(library)
+        cache.refresh()
+
+        with patch.object(cache, "_save", wraps=cache._save) as save_spy:
+            with self.assertRaisesRegex(RuntimeError, "simulated abort"):
+                with cache.deferred_persistence():
+                    library.upsert(make_item("B", title="article beta " * 2))
+                    self.assertEqual(cache.refresh(), "incremental")
+                    self.assertEqual(save_spy.call_count, 0)
+                    raise RuntimeError("simulated abort")
+
+            self.assertFalse(cache.defer_saves)
+            self.assertFalse(cache._dirty_on_disk)
+            self.assertEqual(save_spy.call_count, 1)
+
+        with open(self.path, encoding="utf-8") as handle:
+            persisted = json.load(handle)
+        self.assertEqual(set(persisted["items"]), {"A", "B"})
+
+    def test_sync_cycle_saves_snapshot_at_most_once_on_mutations_zero_on_steady_state_and_flushes_on_abort(self):
+        import io
+        from contextlib import ExitStack, redirect_stdout
+
+        pdf_dir, local_dir, library, cache = self._build_sync_fixture()
+
+        def run_sync(*, extra_patches=()):
+            with ExitStack() as stack:
+                for ctx in (
+                    patch.object(zsync, "TARGET_FOLDER", pdf_dir),
+                    patch.object(zsync, "LOCAL_COPY_DIR", local_dir),
+                    patch.object(zsync, "ensure_single_instance"),
+                    patch.object(zsync, "check_environment_requirements"),
+                    patch.object(zsync, "connect_zotero_client", return_value=library),
+                    patch.object(zsync, "get_library_cache", return_value=cache),
+                    patch.object(zsync, "publish_sync_status"),
+                    patch.object(zsync, "finalize_execution"),
+                    patch.object(zsync, "preprocess_drive_duplicate_folders"),
+                    patch.object(zsync, "normalize_standalone_attachment_names", return_value=False),
+                    patch.object(zsync, "recognize_standalone_pdf_attachments", return_value=False),
+                    patch.object(zsync, "enforce_attachment_metadata_filenames", return_value=False),
+                    patch.object(zsync, "reconcile_collection_folder_renames", return_value=False),
+                    patch.object(zsync, "ensure_drive_content_collections", return_value=False),
+                    patch.object(zsync, "ensure_unified_vault_collection_directories"),
+                    patch.object(zsync, "ensure_desktop_recognizer_available", return_value=False),
+                    patch.object(zsync, "probe_pdf_content_read", return_value=True),
+                    patch.object(zsync, "materialize_zotero_attachments_to_drive"),
+                    patch.object(zsync, "reconcile_drive_collection_paths"),
+                    patch.object(zsync, "prune_superseded_collections", return_value=False),
+                    patch.object(zsync, "web_cache_enabled", return_value=False),
+                    patch.object(zsync, "write_folder_ledger_if_clean"),
+                    redirect_stdout(io.StringIO()),
+                    *extra_patches,
+                ):
+                    stack.enter_context(ctx)
+                zsync.run_sync_mode()
+
+        # 1) Steady-state sync: 0 snapshot disk writes
+        with patch.object(cache, "_save", wraps=cache._save) as save_spy:
+            run_sync()
+            self.assertEqual(save_spy.call_count, 0)
+
+        # 2) Multi-phase mutating sync (4 incremental refreshes): 0 mid-sync saves, 1 flush on exit
+        mid_sync_save_counts = []
+
+        def mutate_standalone(zot, attachments, stats):
+            library.upsert(make_item("ATTNEW01", item_type="attachment", title="b.pdf", parent="PARNEW01", date_added="2026-01-02T00:00:00Z"))
+            return True
+
+        def mutate_canonical(zot, attachments, parent_items_by_key, stats, **kwargs):
+            mid_sync_save_counts.append(save_spy.call_count)
+            library.upsert(make_item("ATTEXT01", item_type="attachment", title="extra.pdf", parent="PARNEW01", date_added="2026-01-03T00:00:00Z"))
+            return True
+
+        def mutate_collections(zot, collections, *args, **kwargs):
+            mid_sync_save_counts.append(save_spy.call_count)
+            library.upsert_collection(make_collection("COLNEW01", "Pesquisa Atualizada", num_items=1))
+            return True
+
+        def mutate_cleanup(zot, stats, key_to_path, refresh=True):
+            mid_sync_save_counts.append(save_spy.call_count)
+            library.upsert(make_item("PARNEW01", title="newer article title long enough to index v2", date_added="2026-01-01T00:00:00Z"))
+            return True
+
+        with patch.object(cache, "_save", wraps=cache._save) as save_spy:
+            run_sync(
+                extra_patches=(
+                    patch.object(zsync, "normalize_standalone_attachment_names", side_effect=mutate_standalone),
+                    patch.object(zsync, "enforce_attachment_metadata_filenames", side_effect=mutate_canonical),
+                    patch.object(zsync, "reconcile_collection_folder_renames", side_effect=mutate_collections),
+                    patch.object(zsync, "run_safe_bibliographic_duplicate_cleanup", side_effect=mutate_cleanup),
+                )
+            )
+            self.assertEqual(mid_sync_save_counts, [0, 0, 0])
+            self.assertEqual(save_spy.call_count, 1)
+
+        with open(self.path, encoding="utf-8") as handle:
+            persisted = json.load(handle)
+        self.assertEqual(persisted["version"], library.version)
+        self.assertIn("ATTEXT01", persisted["items"])
+
+        # 3) Aborted sync after early mutation still flushes dirty snapshot once
+        def mutate_then_abort(zot, attachments, stats):
+            library.upsert(make_item("ATTABT01", item_type="attachment", title="abort.pdf", parent="PARNEW01", date_added="2026-01-04T00:00:00Z"))
+            return True
+
+        def raise_abort(*args, **kwargs):
+            raise zsync.SyncAbortError("forced abort", stage="test")
+
+        with patch.object(cache, "_save", wraps=cache._save) as save_spy:
+            with self.assertRaises(SystemExit):
+                run_sync(
+                    extra_patches=(
+                        patch.object(zsync, "normalize_standalone_attachment_names", side_effect=mutate_then_abort),
+                        patch.object(zsync, "enforce_attachment_metadata_filenames", side_effect=raise_abort),
+                    )
+                )
+            self.assertEqual(save_spy.call_count, 1)
+
+        with open(self.path, encoding="utf-8") as handle:
+            persisted_abort = json.load(handle)
+        self.assertIn("ATTABT01", persisted_abort["items"])
+
+    def test_post_metadata_re_evaluation_coalesces_attachment_and_bibliographic_refresh(self):
+        import io
+        from contextlib import ExitStack, redirect_stdout
+
+        pdf_dir, local_dir, library, cache = self._build_sync_fixture(
+            drive_pdf_bytes=b"%PDF-1.4 updated content in drive",
+            local_pdf_bytes=b"%PDF-1.4 stale content in storage",
+        )
+        version_calls_during_re_eval = []
+
+        def fake_re_eval(*args, **kwargs):
+            version_calls_during_re_eval.append(("before", library.calls.count("version")))
+            library.upsert(
+                make_item("PARNEW01", title="re-evaluated title long enough to index", date_added="2026-01-01T00:00:00Z")
+            )
+            return True
+
+        def spy_no_ocr(*args, **kwargs):
+            version_calls_during_re_eval.append(("after", library.calls.count("version")))
+            return []
+
+        library.calls.clear()
+        with ExitStack() as stack:
+            for ctx in (
+                patch.object(zsync, "TARGET_FOLDER", pdf_dir),
+                patch.object(zsync, "LOCAL_COPY_DIR", local_dir),
+                patch.object(zsync, "HASH_CACHE", {}),
+                patch.object(zsync, "ensure_single_instance"),
+                patch.object(zsync, "check_environment_requirements"),
+                patch.object(zsync, "connect_zotero_client", return_value=library),
+                patch.object(zsync, "get_library_cache", return_value=cache),
+                patch.object(zsync, "publish_sync_status"),
+                patch.object(zsync, "finalize_execution"),
+                patch.object(zsync, "preprocess_drive_duplicate_folders"),
+                patch.object(zsync, "normalize_standalone_attachment_names", return_value=False),
+                patch.object(zsync, "recognize_standalone_pdf_attachments", return_value=False),
+                patch.object(zsync, "enforce_attachment_metadata_filenames", return_value=False),
+                patch.object(zsync, "reconcile_collection_folder_renames", return_value=False),
+                patch.object(zsync, "ensure_drive_content_collections", return_value=False),
+                patch.object(zsync, "ensure_unified_vault_collection_directories"),
+                patch.object(zsync, "ensure_desktop_recognizer_available", return_value=False),
+                patch.object(zsync, "probe_pdf_content_read", return_value=True),
+                patch.object(zsync, "re_evaluate_updated_content_metadata", side_effect=fake_re_eval),
+                patch.object(zsync, "sync_no_ocr_tags", side_effect=spy_no_ocr),
+                patch.object(zsync, "materialize_zotero_attachments_to_drive"),
+                patch.object(zsync, "reconcile_drive_collection_paths"),
+                patch.object(zsync, "prune_superseded_collections", return_value=False),
+                patch.object(zsync, "web_cache_enabled", return_value=False),
+                patch.object(zsync, "write_folder_ledger_if_clean"),
+                redirect_stdout(io.StringIO()),
+            ):
+                stack.enter_context(ctx)
+            zsync.run_sync_mode()
+
+        self.assertEqual(len(version_calls_during_re_eval), 2)
+        before_count = version_calls_during_re_eval[0][1]
+        after_count = version_calls_during_re_eval[1][1]
+        # collect_all_attachments(refresh=True) + collect_all_bibliographic_items(refresh=False) -> 1 version check
+        self.assertEqual(after_count - before_count, 1)
+
+    def test_scoped_view_invalidation_keeps_unrelated_views_and_full_or_load_clears_all(self):
+        library = FakeLibrary(
+            [
+                make_item("BIB1", title="First Bibliographic Article Title Over Twenty Chars", date_added="2026-01-01T00:00:00Z", version=10),
+                make_item("UNTITLED1", title="", date_added="2026-01-02T00:00:00Z", version=10),
+                make_item("ATT1", item_type="attachment", title="a.pdf", parent="BIB1", date_added="2026-01-03T00:00:00Z", version=10),
+            ],
+            [
+                make_collection("C1", "Tema Um", version=10, num_items=1),
+            ],
+        )
+        cache = self.cache(library)
+        cache.refresh()
+
+        att_v0 = cache.attachments(read_only=True)
+        bib_v0 = cache.bibliographic_items(read_only=True)
+        bib_u_v0 = cache.bibliographic_items(read_only=True, include_untitled=True)
+        idx_v0 = cache.bibliographic_parent_index(read_only=True)
+        all_v0 = cache.all_items(read_only=True)
+        col_v0 = cache.collections(read_only=True)
+
+        # 1) Collection-only incremental update: only `collections` view is invalidated
+        library.upsert_collection(make_collection("C2", "Tema Dois", num_items=0))
+        with patch.object(zsync.ZoteroLibraryCache, "_sort_items", wraps=zsync.ZoteroLibraryCache._sort_items) as sort_spy, \
+                patch.object(zsync, "build_bibliographic_parent_index", wraps=zsync.build_bibliographic_parent_index) as idx_spy:
+            self.assertEqual(cache.refresh(), "incremental")
+            self.assertIs(cache.attachments(read_only=True), att_v0)
+            self.assertIs(cache.bibliographic_items(read_only=True), bib_v0)
+            self.assertIs(cache.bibliographic_items(read_only=True, include_untitled=True), bib_u_v0)
+            self.assertIs(cache.bibliographic_parent_index(read_only=True), idx_v0)
+            self.assertIs(cache.all_items(read_only=True), all_v0)
+            col_v1 = cache.collections(read_only=True)
+            self.assertIsNot(col_v1, col_v0)
+            self.assertEqual([c["key"] for c in col_v1], ["C1", "C2"])
+            sort_spy.assert_not_called()
+            idx_spy.assert_not_called()
+
+        # 2) Attachment-only incremental update (no collection change): bibliographic & collections views survive
+        library.upsert(make_item("ATT2", item_type="attachment", title="b.pdf", parent="BIB1", date_added="2026-01-04T00:00:00Z"))
+        with patch.object(zsync.ZoteroLibraryCache, "_sort_items", wraps=zsync.ZoteroLibraryCache._sort_items) as sort_spy, \
+                patch.object(zsync, "build_bibliographic_parent_index", wraps=zsync.build_bibliographic_parent_index) as idx_spy:
+            self.assertEqual(cache.refresh(), "incremental")
+            att_v1 = cache.attachments(read_only=True)
+            self.assertIsNot(att_v1, att_v0)
+            self.assertEqual([i["key"] for i in att_v1], ["ATT2", "ATT1"])
+            self.assertIs(cache.bibliographic_items(read_only=True), bib_v0)
+            self.assertIs(cache.bibliographic_items(read_only=True, include_untitled=True), bib_u_v0)
+            self.assertIs(cache.bibliographic_parent_index(read_only=True), idx_v0)
+            self.assertIs(cache.collections(read_only=True), col_v1)
+            all_v1 = cache.all_items(read_only=True)
+            self.assertIsNot(all_v1, all_v0)
+            self.assertEqual(sort_spy.call_count, 2)  # attachments + all_items only
+            idx_spy.assert_not_called()
+
+        # 3) Attachment-only update that changes collection membership invalidates `collections` meta.numItems too
+        library.upsert(make_item("ATT2", item_type="attachment", title="b.pdf", parent="BIB1", date_added="2026-01-04T00:00:00Z", collections=["C1"]))
+        self.assertEqual(cache.refresh(), "incremental")
+        self.assertIs(cache.bibliographic_items(read_only=True), bib_v0)
+        self.assertIs(cache.bibliographic_parent_index(read_only=True), idx_v0)
+        col_v2 = cache.collections(read_only=True)
+        self.assertIsNot(col_v2, col_v1)
+        c1_after = {c["key"]: c for c in col_v2}["C1"]
+        self.assertNotIn("numItems", c1_after.get("meta", {}))
+
+        # 4) Bibliographic-only incremental update: `attachments` view survives
+        att_v2 = cache.attachments(read_only=True)
+        library.upsert(make_item("BIB2", title="Second Bibliographic Article Title Over Twenty Chars", date_added="2026-01-05T00:00:00Z"))
+        self.assertEqual(cache.refresh(), "incremental")
+        self.assertIs(cache.attachments(read_only=True), att_v2)
+        self.assertIsNot(cache.bibliographic_items(read_only=True), bib_v0)
+        self.assertIsNot(cache.bibliographic_parent_index(read_only=True), idx_v0)
+
+        # 5) Full reload and _load() invalidate every cached view
+        library.version = 1
+        self.assertEqual(cache.refresh(), "full")
+        self.assertEqual(cache._views, {})
+        cache.attachments(read_only=True)
+        cache.bibliographic_items(read_only=True)
+        cache.collections(read_only=True)
+        cache._load()
+        self.assertEqual(cache._views, {})
+
+
 if __name__ == "__main__":
     unittest.main()
