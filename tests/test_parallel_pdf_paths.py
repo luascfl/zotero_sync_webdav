@@ -442,7 +442,10 @@ class ParallelPdfPathsTests(unittest.TestCase):
                     return_value=subprocess.CompletedProcess(["pdftotext"], 0, stdout="Line 1\nLine 2\n", stderr=""),
                 ) as mock_run:
                     preview = zsync.extract_pdf_content_preview("ABCD1234", "sample.pdf")
-                self.assertEqual(preview, "Line 1 | Line 2")
+                self.assertEqual(
+                    preview,
+                    {"status": "ok", "reason": "extracted", "text": "Line 1 | Line 2"},
+                )
                 self.assertEqual(mock_run.call_args.args[0][0], "pdftotext")
 
                 # Explicit binary path invokes that binary.
@@ -456,10 +459,13 @@ class ParallelPdfPathsTests(unittest.TestCase):
                         "sample.pdf",
                         pdftotext_bin="/opt/bin/pdftotext",
                     )
-                self.assertEqual(preview, "Custom Bin")
+                self.assertEqual(
+                    preview,
+                    {"status": "ok", "reason": "extracted", "text": "Custom Bin"},
+                )
                 self.assertEqual(mock_run.call_args.args[0][0], "/opt/bin/pdftotext")
 
-                # pdftotext_bin=None skips subprocess and returns exact missing-binary string.
+                # pdftotext_bin=None skips subprocess and returns structured missing-binary result.
                 with mock.patch.object(
                     zsync.subprocess,
                     "run",
@@ -467,12 +473,20 @@ class ParallelPdfPathsTests(unittest.TestCase):
                 ):
                     self.assertEqual(
                         zsync.extract_pdf_content_preview("ABCD1234", "sample.pdf", pdftotext_bin=None),
-                        "(pdftotext não instalado)",
+                        {
+                            "status": "unverified",
+                            "reason": "pdftotext_missing",
+                            "text": zsync.i18n.t("dup.preview_pdftotext_missing"),
+                        },
                     )
                     # Confinement/missing-file check still runs before binary check.
                     self.assertEqual(
                         zsync.extract_pdf_content_preview("ABCD1234", "../../escape.pdf", pdftotext_bin=None),
-                        "(arquivo não encontrado no storage local)",
+                        {
+                            "status": "unverified",
+                            "reason": "unsafe_path",
+                            "text": zsync.i18n.t("dup.preview_missing_local"),
+                        },
                     )
 
     def test_duplicate_cleanup_parallel_deduplicated_single_which_and_deterministic_order(self):
@@ -493,8 +507,8 @@ class ParallelPdfPathsTests(unittest.TestCase):
                     adir = storage / akey
                     adir.mkdir(parents=True, exist_ok=True)
                     pdf = adir / fname
-                    pdf.write_bytes(b"%PDF-1.4\n")
                     text = f"Content Group {gidx}" if (gidx != 2 or akey == keeper_key) else "Different Protected Text"
+                    pdf.write_bytes(b"%PDF-1.4\n" + text.encode("utf-8"))
                     pdf_payloads[str(pdf)] = (text, delay)
                 to_delete = [
                     {"key": dup_key, "filename": fname, "dateAdded": "2024-02-01T00:00:00Z", "parentItem": f"P{gidx}"}
