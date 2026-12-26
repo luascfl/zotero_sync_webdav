@@ -58,6 +58,7 @@ import math
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from operator import itemgetter
@@ -6927,10 +6928,72 @@ class ZoteroLibraryCache:
         self._loaded = False
         self._revision = 0
         self._views: dict[str, tuple[int, list[dict]]] = {}
+        self._defer_save_depth = 0
+        self._dirty_on_disk = False
 
-    def _bump_revision(self) -> None:
+    _DOMAIN_VIEWS: dict[str, tuple[str, ...]] = {
+        "attachments": ("attachments", "all_items"),
+        "bibliographic": (
+            "bibliographic_items",
+            "bibliographic_items_with_untitled",
+            "bibliographic_parent_index",
+            "all_items",
+        ),
+        "other_items": ("all_items",),
+        "collections": ("collections",),
+    }
+
+    @classmethod
+    def _classify_item_domain(cls, item: dict) -> str:
+        data = item.get("data") or {}
+        if data.get("itemType") == "attachment":
+            return "attachments"
+        if cls._is_bibliographic_item(item, include_untitled=True):
+            return "bibliographic"
+        return "other_items"
+
+    def _bump_revision(self, *, domains: Iterable[str] | None = None) -> None:
         self._revision += 1
-        self._views.clear()
+        if domains is None:
+            self._views.clear()
+            return
+        invalidated: set[str] = set()
+        for domain in domains:
+            invalidated.update(self._DOMAIN_VIEWS.get(domain, ()))
+        for view_name in invalidated:
+            self._views.pop(view_name, None)
+        for view_name, (_, view) in list(self._views.items()):
+            self._views[view_name] = (self._revision, view)
+
+    @property
+    def defer_saves(self) -> bool:
+        return self._defer_save_depth > 0
+
+    def _persist_or_mark_dirty(self) -> None:
+        if self._defer_save_depth > 0:
+            self._dirty_on_disk = True
+        else:
+            self._save()
+            self._dirty_on_disk = False
+
+    def flush(self) -> bool:
+        """Persiste o snapshot no disco se houver alterações pendentes em memória."""
+        if not self._dirty_on_disk:
+            return False
+        self._save()
+        self._dirty_on_disk = False
+        return True
+
+    @contextmanager
+    def deferred_persistence(self) -> Iterator[ZoteroLibraryCache]:
+        """Adia gravações em disco durante o bloco e faz flush único ao sair."""
+        self._defer_save_depth += 1
+        try:
+            yield self
+        finally:
+            self._defer_save_depth = max(0, self._defer_save_depth - 1)
+            if self._defer_save_depth == 0:
+                self.flush()
 
     def has_snapshot(self) -> bool:
         return self._loaded and (self.last_mode != "none" or self.version > 0 or self._revision > 0)
@@ -6957,6 +7020,7 @@ class ZoteroLibraryCache:
             logging.warning("[SNAPSHOT] Snapshot ignorado (%s); será feita recarga completa.", exc)
             return
         self.items, self.collections_by_key, self.version, self.full_at = items, collections, version, full_at
+        self._dirty_on_disk = False
         self._bump_revision()
 
     def _save(self) -> None:
@@ -6993,7 +7057,7 @@ class ZoteroLibraryCache:
         self.full_at = self._now()
         self.last_mode = "full"
         self._bump_revision()
-        self._save()
+        self._persist_or_mark_dirty()
         logging.info(
             "[SNAPSHOT] Recarga completa: %d itens, %d coleções na versão %d.",
             len(self.items), len(self.collections_by_key), version,
@@ -7009,6 +7073,7 @@ class ZoteroLibraryCache:
         deleted_feed = self.zot.deleted(since=self.version) or {}
         removed = 0
         affected_collections: set[str] = set()
+        changed_domains: set[str] = set()
         for item in changed:
             key = item.get("key")
             if not key:
@@ -7019,15 +7084,21 @@ class ZoteroLibraryCache:
             new_cols = set(data.get("collections") or [])
             if data.get("deleted"):
                 affected_collections.update(old_cols | new_cols)
-                removed += self.items.pop(key, None) is not None
+                if self.items.pop(key, None) is not None:
+                    removed += 1
+                    changed_domains.add(self._classify_item_domain(old_item))
             else:
                 if old_cols != new_cols:
                     affected_collections.update(old_cols ^ new_cols)
+                if old_item is not None:
+                    changed_domains.add(self._classify_item_domain(old_item))
+                changed_domains.add(self._classify_item_domain(item))
                 self.items[key] = item
         for key in deleted_feed.get("items", []):
             old_item = self.items.pop(key, None)
             if old_item is not None:
                 removed += 1
+                changed_domains.add(self._classify_item_domain(old_item))
                 affected_collections.update((old_item.get("data") or {}).get("collections") or [])
         removed_collections = 0
         for col in changed_collections:
@@ -7037,11 +7108,16 @@ class ZoteroLibraryCache:
             if not key:
                 continue
             if (col.get("data") or {}).get("deleted"):
-                removed_collections += self.collections_by_key.pop(key, None) is not None
+                if self.collections_by_key.pop(key, None) is not None:
+                    removed_collections += 1
+                    changed_domains.add("collections")
             else:
                 self.collections_by_key[key] = col
+                changed_domains.add("collections")
         for key in deleted_feed.get("collections", []):
-            removed_collections += self.collections_by_key.pop(key, None) is not None
+            if self.collections_by_key.pop(key, None) is not None:
+                removed_collections += 1
+                changed_domains.add("collections")
         for col_key in affected_collections:
             col = self.collections_by_key.get(col_key)
             if isinstance(col, dict):
@@ -7052,10 +7128,11 @@ class ZoteroLibraryCache:
                     updated_meta.pop("numItems", None)
                     updated_col["meta"] = updated_meta
                     self.collections_by_key[col_key] = updated_col
+                    changed_domains.add("collections")
         self.version = version
         self.last_mode = "incremental"
-        self._bump_revision()
-        self._save()
+        self._bump_revision(domains=changed_domains)
+        self._persist_or_mark_dirty()
         logging.info(
             "[SNAPSHOT] Incremental: %d itens alterados, %d itens removidos, %d coleções alteradas, "
             "%d coleções removidas, %d itens e %d coleções na versão %d.",
@@ -18899,6 +18976,36 @@ def _execute_sync_body(
             stage="Falha ao conectar à Zotero API",
         ) from e
 
+    library_cache = _get_active_library_cache_for_deferred_persistence(zot)
+    with library_cache.deferred_persistence() if library_cache is not None else nullcontext():
+        return _execute_sync_with_zotero(
+            zot,
+            stats,
+            drive_scan,
+            tie_conflicts,
+            allow_bulk_drive_delete=allow_bulk_drive_delete,
+        )
+
+
+def _get_active_library_cache_for_deferred_persistence(zot: zotero.Zotero) -> ZoteroLibraryCache | None:
+    """Obtém o cache ativo quando ele suporta persistência adiada por ciclo de sync."""
+    try:
+        cache = get_library_cache(zot)
+    except Exception:
+        return None
+    if hasattr(cache, "deferred_persistence") and hasattr(cache, "flush"):
+        return cache
+    return None
+
+
+def _execute_sync_with_zotero(
+    zot: zotero.Zotero,
+    stats: dict,
+    drive_scan: DriveScan,
+    tie_conflicts: list[dict[str, str]],
+    *,
+    allow_bulk_drive_delete: bool = False,
+) -> tuple[SyncOutcome, str | None]:
     # 2. Collect ALL existing Zotero attachments
     print(i18n.t("sync.collecting_attachments"))
     snapshot_dirty = False
@@ -19896,7 +20003,7 @@ def _execute_sync_body(
                 bibliographic_items = collect_all_bibliographic_items(
                     zot,
                     stats,
-                    refresh=True,
+                    refresh=False,
                     read_only=True,
                 )
                 parent_items_by_key = build_item_by_key(bibliographic_items)
