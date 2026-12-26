@@ -325,6 +325,13 @@ vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: boo
 					el.parentNode ? el.parentNode.className : "",
 				])
 			),
+			metricHidden: Object.fromEntries(
+				Object.entries(statusState.metrics).map(([k, el]) => [
+					k,
+					Boolean(el.parentNode && el.parentNode.hidden),
+				])
+			),
+			secondaryRowHidden: Boolean(statusState.summaryRowSecondary && statusState.summaryRowSecondary.hidden),
 			summaryText: collectText(statusState.summarySection),
 			alertHidden: statusState.alertBox.hidden,
 			alertClass: statusState.alertBox.className,
@@ -608,18 +615,22 @@ class SyncStatusTests(unittest.TestCase):
         for label in (
             "Added",
             "Existing",
-            "Moved to trash",
             "Pending",
             "Queue",
             "Errors",
-            "Blocked deletes",
             "Duplicate blocks",
             "Reviews",
             "Duplicate groups",
+        ):
+            self.assertIn(label, rendered["summaryText"])
+        for hidden_label in (
+            "Moved to trash",
+            "Blocked deletes",
             "Title reviews",
             "No OCR",
         ):
-            self.assertIn(label, rendered["summaryText"])
+            self.assertNotIn(hidden_label, rendered["summaryText"])
+        self.assertFalse(rendered["secondaryRowHidden"])
         self.assertFalse(rendered["alertHidden"])
         self.assertIn("Last error: Falha ao importar pending.pdf", rendered["alertTitle"])
         self.assertTrue(rendered["hasRefreshButton"])
@@ -2454,6 +2465,406 @@ class SyncStatusTests(unittest.TestCase):
         self.assertEqual(snapshot["lastError"], "Mount rclone sem leitura")
         self.assertIn("completedAt", snapshot)
         mock_notify.assert_called_once_with(stats, None, outcome=outcome)
+
+    def test_healthy_sync_hides_zero_valued_conditional_and_exception_metrics(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            snapshot = {
+                "state": "completed",
+                "stage": "Sincronização finalizada",
+                "updatedAt": "2026-12-16T11:30:00Z",
+                "completedAt": "2026-12-16T11:30:00Z",
+                "progress": {"processed": 25, "total": 25},
+                "counts": {
+                    "added": 4,
+                    "existing": 21,
+                    "driveDeletedTrashed": 0,
+                    "pending": 0,
+                    "pendingImports": 0,
+                    "errors": 0,
+                    "driveDeleteBlocked": 0,
+                    "duplicateBlocks": 0,
+                    "duplicateReview": 0,
+                    "duplicateGroups": 0,
+                    "titleReview": 0,
+                    "noOcr": 0,
+                },
+            }
+            rendered = self._run_status_harness(
+                home,
+                {"mode": "render", "nowMs": 1797420660000, "snapshot": snapshot},
+            )
+
+        self.assertFalse(rendered["summaryHidden"])
+        self.assertTrue(rendered["secondaryRowHidden"])
+        self.assertFalse(rendered["metricHidden"]["added"])
+        self.assertFalse(rendered["metricHidden"]["existing"])
+        for zero_key in (
+            "driveDeletedTrashed",
+            "pending",
+            "pendingImports",
+            "errors",
+            "driveDeleteBlocked",
+            "duplicateBlocks",
+            "duplicateReview",
+            "duplicateGroups",
+            "titleReview",
+            "noOcr",
+        ):
+            self.assertTrue(rendered["metricHidden"][zero_key], f"{zero_key} should be hidden when 0")
+        self.assertIn("Added", rendered["summaryText"])
+        self.assertIn("Existing", rendered["summaryText"])
+        for hidden_label in (
+            "Moved to trash",
+            "Pending",
+            "Queue",
+            "Errors",
+            "Blocked deletes",
+            "Duplicate blocks",
+            "Reviews",
+            "Duplicate groups",
+            "Title reviews",
+            "No OCR",
+        ):
+            self.assertNotIn(hidden_label, rendered["summaryText"])
+
+    def test_metric_visibility_transitions_and_locale_switch_preserve_hidden_state(self):
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node is required to test bootstrap.js status window")
+        script = textwrap.dedent(
+            """
+            const assert = require("assert");
+            const fs = require("fs");
+            const vm = require("vm");
+
+            const bootstrapPath = process.argv[1];
+            const homeDir = process.argv[2];
+
+            function makeElement(tagName) {
+                const attrs = new Map();
+                const listeners = new Map();
+                const el = {
+                    tagName: String(tagName || "").toUpperCase(),
+                    id: "",
+                    className: "",
+                    textContent: "",
+                    hidden: false,
+                    disabled: false,
+                    type: "",
+                    max: 0,
+                    value: 0,
+                    children: [],
+                    parentNode: null,
+                    style: {},
+                    get firstChild() { return this.children[0] || null; },
+                    appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
+                    remove() {
+                        if (this.parentNode) {
+                            this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+                            this.parentNode = null;
+                        }
+                    },
+                    setAttribute(n, v) { attrs.set(n, String(v)); },
+                    getAttribute(n) { return attrs.has(n) ? attrs.get(n) : null; },
+                    hasAttribute(n) { return attrs.has(n); },
+                    removeAttribute(n) { attrs.delete(n); },
+                    classList: {
+                        toggle(cls, force) {
+                            const parts = new Set(String(el.className || "").split(/\\s+/).filter(Boolean));
+                            const shouldAdd = force === undefined ? !parts.has(cls) : Boolean(force);
+                            if (shouldAdd) parts.add(cls); else parts.delete(cls);
+                            el.className = Array.from(parts).join(" ");
+                            return shouldAdd;
+                        },
+                        contains(cls) { return String(el.className || "").split(/\\s+/).includes(cls); },
+                    },
+                    addEventListener(type, fn) {
+                        if (!listeners.has(type)) listeners.set(type, []);
+                        listeners.get(type).push(fn);
+                    },
+                    click() {
+                        for (const fn of listeners.get("click") || []) fn();
+                    },
+                };
+                return el;
+            }
+
+            const head = makeElement("head");
+            const body = makeElement("body");
+            const doc = {
+                documentElement: makeElement("html"),
+                title: "",
+                head,
+                body,
+                createElement: makeElement,
+                getElementById() { return null; },
+            };
+            const win = {
+                document: doc,
+                setInterval() { return 1; },
+                clearInterval() {},
+                close() {},
+            };
+            let storedLocale = "en";
+            const sandbox = {
+                console, Map, Set, Date, Number, Error, JSON, String, Array, Boolean, Math,
+                Ci: { nsIFile: "nsIFile" },
+                Services: { dirsvc: { get: () => ({ path: homeDir }) } },
+                Zotero: {
+                    debug() {},
+                    logError() {},
+                    getMainWindows() { return []; },
+                    Prefs: {
+                        get() { return storedLocale; },
+                        set(_k, v) { storedLocale = v; },
+                    },
+                    File: {
+                        async getContentsAsync() { throw Object.assign(new Error("missing"), { name: "NotFoundError" }); },
+                    },
+                },
+            };
+
+            vm.createContext(sandbox);
+            vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: bootstrapPath });
+
+            const statusState = { window: win, timer: null, refreshing: false };
+            sandbox.buildStatusWindow(statusState);
+
+            const nowMs = 1797420660000;
+            const makeSnap = (counts) => ({
+                state: "completed",
+                stage: "Done",
+                updatedAt: "2026-12-16T11:30:00Z",
+                completedAt: "2026-12-16T11:30:00Z",
+                progress: { processed: 10, total: 10 },
+                counts: Object.assign({ added: 2, existing: 8 }, counts),
+            });
+
+            // 1. Clean sync hides conditional + exception metrics and rowSecondary.
+            sandbox.renderStatusWindow(statusState, makeSnap({}), nowMs);
+            assert.strictEqual(statusState.metrics.added.parentNode.hidden, false);
+            assert.strictEqual(statusState.metrics.existing.parentNode.hidden, false);
+            assert.strictEqual(statusState.summaryRowSecondary.hidden, true);
+
+            // 2. Each conditional primary counter reveals immediately when > 0 and re-hides when 0.
+            for (const key of ["driveDeletedTrashed", "pending", "pendingImports"]) {
+                sandbox.renderStatusWindow(statusState, makeSnap({ [key]: 3 }), nowMs);
+                assert.strictEqual(statusState.metrics[key].parentNode.hidden, false, `${key} should be visible when > 0`);
+                assert.strictEqual(statusState.summaryRowSecondary.hidden, true, `${key} must not reveal rowSecondary`);
+                sandbox.renderStatusWindow(statusState, makeSnap({}), nowMs);
+                assert.strictEqual(statusState.metrics[key].parentNode.hidden, true, `${key} should re-hide when 0`);
+            }
+
+            // 3. Each exception counter reveals itself with expected tone + rowSecondary, then collapses when back to 0.
+            const exceptionTones = {
+                errors: "is-error",
+                driveDeleteBlocked: "is-warning",
+                duplicateBlocks: "is-warning",
+                duplicateReview: "is-warning",
+                duplicateGroups: "is-warning",
+                titleReview: "is-warning",
+                noOcr: "is-warning",
+            };
+            for (const [key, toneClass] of Object.entries(exceptionTones)) {
+                sandbox.renderStatusWindow(statusState, makeSnap({ [key]: 1 }), nowMs);
+                assert.strictEqual(statusState.metrics[key].parentNode.hidden, false, `${key} should be visible when > 0`);
+                assert.strictEqual(statusState.metrics[key].parentNode.classList.contains(toneClass), true, `${key} missing ${toneClass}`);
+                assert.strictEqual(statusState.summaryRowSecondary.hidden, false, `${key} should reveal rowSecondary`);
+                sandbox.renderStatusWindow(statusState, makeSnap({}), nowMs);
+                assert.strictEqual(statusState.metrics[key].parentNode.hidden, true, `${key} should re-hide when 0`);
+                assert.strictEqual(statusState.summaryRowSecondary.hidden, true, `rowSecondary should collapse when ${key} returns to 0`);
+            }
+
+            // 4. Locale switch updates visible labels while preserving hidden states.
+            sandbox.renderStatusWindow(statusState, makeSnap({ pending: 2 }), nowMs);
+            assert.strictEqual(statusState.metrics.added.parentNode.firstChild.textContent, "Added: ");
+            assert.strictEqual(statusState.metrics.existing.parentNode.firstChild.textContent, "Existing: ");
+            assert.strictEqual(statusState.metrics.pending.parentNode.firstChild.textContent, "Pending: ");
+            assert.strictEqual(statusState.metrics.pending.parentNode.hidden, false);
+            assert.strictEqual(statusState.metrics.errors.parentNode.hidden, true);
+            assert.strictEqual(statusState.summaryRowSecondary.hidden, true);
+
+            statusState.langToggleButton.click();
+            assert.strictEqual(statusState.metrics.added.parentNode.firstChild.textContent, "Adicionados: ");
+            assert.strictEqual(statusState.metrics.existing.parentNode.firstChild.textContent, "Existentes: ");
+            assert.strictEqual(statusState.metrics.pending.parentNode.firstChild.textContent, "Pendências: ");
+            assert.strictEqual(statusState.metrics.added.parentNode.hidden, false);
+            assert.strictEqual(statusState.metrics.existing.parentNode.hidden, false);
+            assert.strictEqual(statusState.metrics.pending.parentNode.hidden, false);
+            assert.strictEqual(statusState.metrics.driveDeletedTrashed.parentNode.hidden, true);
+            assert.strictEqual(statusState.metrics.errors.parentNode.hidden, true);
+            assert.strictEqual(statusState.summaryRowSecondary.hidden, true);
+
+            statusState.langToggleButton.click();
+            assert.strictEqual(statusState.metrics.added.parentNode.firstChild.textContent, "Added: ");
+            assert.strictEqual(statusState.metrics.errors.parentNode.hidden, true);
+            assert.strictEqual(statusState.summaryRowSecondary.hidden, true);
+            """
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            proc = subprocess.run(
+                [node, "-e", script, str(PLUGIN_BOOTSTRAP_PATH), temp_dir],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Metric transition/locale test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+    def test_rendered_status_window_clean_sync_stays_single_row_and_start_aligned_at_560x430(self):
+        browser = _find_chromium_binary()
+        if not browser:
+            self.skipTest("Chrome/Chromium is required to verify rendered 560x430 metric layout")
+
+        bootstrap_src = PLUGIN_BOOTSTRAP_PATH.read_text(encoding="utf-8")
+        clean_snapshot = {
+            "state": "completed",
+            "stage": "Sincronização finalizada",
+            "updatedAt": "2026-12-16T11:30:00Z",
+            "completedAt": "2026-12-16T11:30:00Z",
+            "progress": {"processed": 40, "total": 40},
+            "counts": {"added": 4, "existing": 36},
+        }
+        warning_snapshot = {
+            "state": "completed",
+            "stage": "Sincronização finalizada com avisos",
+            "updatedAt": "2026-12-16T11:30:00Z",
+            "completedAt": "2026-12-16T11:30:00Z",
+            "progress": {"processed": 40, "total": 40},
+            "counts": {
+                "added": 4,
+                "existing": 33,
+                "pending": 1,
+                "errors": 1,
+                "titleReview": 2,
+            },
+        }
+
+        def build_doc(snapshot):
+            return f"""<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Status</title></head>
+<body>
+<script>
+window.Zotero = {{
+  debug() {{}},
+  logError() {{}},
+  getMainWindows() {{ return []; }},
+  Server: {{ Endpoints: {{}} }},
+  File: {{ getContentsAsync: async () => {json.dumps(json.dumps(snapshot))} }},
+}};
+window.IOUtils = {{ readUTF8: async () => {json.dumps(json.dumps(snapshot))} }};
+window.Services = {{ dirsvc: {{ get: () => ({{ path: "/tmp" }}) }} }};
+window.Ci = {{ nsIFile: {{}} }};
+</script>
+<script>
+{bootstrap_src}
+</script>
+<script>
+readSyncStatusSnapshot = async () => ({json.dumps(snapshot)});
+const statusState = {{
+  window: {{
+    document,
+    setInterval: () => 1,
+    clearInterval: () => {{}},
+    close: () => {{}},
+  }},
+  timer: null,
+  refreshing: false,
+}};
+buildStatusWindow(statusState);
+renderStatusWindow(statusState, {json.dumps(snapshot)}, 1797420660000);
+window.__layoutMetrics = () => {{
+  const main = document.querySelector("main");
+  const rows = Array.from(document.querySelectorAll(".status-summary-row"));
+  const addedRect = statusState.metrics.added.parentNode.getBoundingClientRect();
+  const existingRect = statusState.metrics.existing.parentNode.getBoundingClientRect();
+  const secondaryRect = statusState.summaryRowSecondary.getBoundingClientRect();
+  const visibleMetrics = Object.entries(statusState.metrics)
+    .filter(([, el]) => !el.parentNode.hidden)
+    .map(([key]) => key);
+  return {{
+    mainScrollHeight: main.scrollHeight,
+    mainClientHeight: main.clientHeight,
+    rowCount: rows.length,
+    secondaryHeight: Math.round(secondaryRect.height),
+    secondaryHidden: statusState.summaryRowSecondary.hidden,
+    addedTop: Math.round(addedRect.top),
+    existingTop: Math.round(existingRect.top),
+    addedRight: Math.round(addedRect.right),
+    existingLeft: Math.round(existingRect.left),
+    gapBetweenCore: Math.round(existingRect.left - addedRect.right),
+    visibleMetrics,
+  }};
+}};
+</script>
+</body>
+</html>
+"""
+
+        clean_srcdoc = html.escape(build_doc(clean_snapshot), quote=True)
+        warning_srcdoc = html.escape(build_doc(warning_snapshot), quote=True)
+        wrapper_html = f"""<!doctype html>
+<html><body style="margin:0;">
+<iframe id="clean" srcdoc="{clean_srcdoc}" style="width:560px;height:430px;border:0;display:block;"></iframe>
+<iframe id="warning" srcdoc="{warning_srcdoc}" style="width:560px;height:430px;border:0;display:block;"></iframe>
+<script>
+window.addEventListener("load", () => {{
+  const payload = {{
+    clean: document.getElementById("clean").contentWindow.__layoutMetrics(),
+    warning: document.getElementById("warning").contentWindow.__layoutMetrics(),
+  }};
+  document.documentElement.dataset.metrics = JSON.stringify(payload);
+}});
+</script>
+</body></html>
+"""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wrapper_path = Path(tmp) / "summary_layout_check.html"
+            wrapper_path.write_text(wrapper_html, encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    browser,
+                    "--headless",
+                    "--no-sandbox",
+                    "--disable-gpu",
+                    "--virtual-time-budget=2000",
+                    "--dump-dom",
+                    wrapper_path.as_uri(),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        self.assertEqual(proc.returncode, 0, f"Headless browser failed:\n{proc.stderr}")
+        match = re.search(r'data-metrics="([^"]+)"', proc.stdout)
+        self.assertIsNotNone(match, "Headless browser did not emit layout metrics")
+        metrics = json.loads(html.unescape(match.group(1)))
+
+        clean = metrics["clean"]
+        self.assertEqual(clean["visibleMetrics"], ["added", "existing"])
+        self.assertTrue(clean["secondaryHidden"])
+        self.assertEqual(clean["secondaryHeight"], 0)
+        self.assertEqual(clean["addedTop"], clean["existingTop"], f"Core metrics wrapped: {clean}")
+        self.assertLess(clean["gapBetweenCore"], 60, f"Core metrics drifted apart: {clean}")
+        self.assertLessEqual(
+            clean["mainScrollHeight"],
+            clean["mainClientHeight"],
+            f"Clean sync introduced vertical scrollbar at 560x430: {clean}",
+        )
+
+        warning = metrics["warning"]
+        self.assertEqual(
+            warning["visibleMetrics"],
+            ["added", "existing", "pending", "errors", "titleReview"],
+        )
+        self.assertFalse(warning["secondaryHidden"])
+        self.assertGreater(warning["secondaryHeight"], 0)
 
 
 class StatusWindowAccessibilityTests(unittest.TestCase):
