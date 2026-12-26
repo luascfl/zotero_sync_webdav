@@ -466,5 +466,414 @@ class BuildDuplicatesReportTests(unittest.TestCase):
         self.assertEqual({owner["key"] for owner in group["owners"]}, {"P1", "P2"})
 
 
+class _BatchFakeResponse:
+    def __init__(self, payload: dict):
+        self._payload = payload
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self._payload
+
+
+class _BatchCapableZotero:
+    """Fake Zotero client supporting 50-item batch updates (`update_items`) and batch trash (`client.post`)."""
+
+    def __init__(
+        self,
+        items_by_key: dict[str, dict] | None = None,
+        *,
+        fail_update_keys: set[str] | None = None,
+        conflict_update_keys: set[str] | None = None,
+        fail_trash_keys: set[str] | None = None,
+        fresh_items_by_key: dict[str, dict] | None = None,
+    ):
+        self.endpoint = "https://api.zotero.org"
+        self.library_type = "users"
+        self.library_id = "42"
+        self.items_by_key = dict(items_by_key or {})
+        self.fresh_items_by_key = dict(fresh_items_by_key or {})
+        self.fail_update_keys = set(fail_update_keys or set())
+        self.conflict_update_keys = set(conflict_update_keys or set())
+        self.fail_trash_keys = set(fail_trash_keys or set())
+
+        self.update_items_batches: list[list[dict]] = []
+        self.update_item_calls: list[dict] = []
+        self.post_batches: list[list[dict]] = []
+        self.patch_calls: list[tuple[str, dict]] = []
+        self.item_calls: list[str] = []
+        self.items_query_calls: list[str] = []
+        self.children_calls: list[str] = []
+        self.request = None
+        self.client = SimpleNamespace(post=self._post, patch=self._patch)
+
+    def default_headers(self):
+        return {"Authorization": "Bearer test"}
+
+    def delete_item(self, *args, **kwargs):
+        raise AssertionError("permanent delete_item is forbidden")
+
+    def item(self, key: str):
+        self.item_calls.append(key)
+        if key in self.fresh_items_by_key:
+            return self.fresh_items_by_key[key]
+        if key in self.items_by_key:
+            return self.items_by_key[key]
+        raise KeyError(key)
+
+    def items(self, **kwargs):
+        item_key = kwargs.get("itemKey")
+        if item_key:
+            self.items_query_calls.append(item_key)
+            keys = [k for k in item_key.split(",") if k]
+            return [self.items_by_key[k] for k in keys if k in self.items_by_key]
+        return list(self.items_by_key.values())
+
+    def children(self, key: str):
+        self.children_calls.append(key)
+        return []
+
+    def update_item(self, payload: dict):
+        self.update_item_calls.append(dict(payload))
+        key = payload.get("key")
+        if key in self.fail_update_keys:
+            return False
+        return True
+
+    def update_items(self, payloads: list[dict]):
+        self.update_items_batches.append([dict(p) for p in payloads])
+        successful = {}
+        failed = {}
+        for idx, payload in enumerate(payloads):
+            key = payload.get("key")
+            if key in self.conflict_update_keys:
+                self.conflict_update_keys.remove(key)
+                failed[str(idx)] = {"code": 412, "message": "Precondition Failed"}
+            elif key in self.fail_update_keys:
+                failed[str(idx)] = {"code": 400, "message": f"forced update failure for {key}"}
+            else:
+                new_version = (payload.get("version") or 1) + 1
+                updated = dict(payload)
+                updated["version"] = new_version
+                successful[str(idx)] = {"key": key, "version": new_version, "data": updated}
+        resp = _BatchFakeResponse({"successful": successful, "unchanged": {}, "failed": failed})
+        self.request = resp
+        return True
+
+    def _post(self, url: str, *, headers: dict, json: list[dict]):
+        assert url == "https://api.zotero.org/users/42/items"
+        self.post_batches.append([dict(p) for p in json])
+        successful = {}
+        failed = {}
+        for idx, payload in enumerate(json):
+            assert payload.get("deleted") == 1
+            key = payload.get("key")
+            if key in self.fail_trash_keys:
+                failed[str(idx)] = {"code": 400, "message": f"forced trash failure for {key}"}
+            else:
+                successful[str(idx)] = {"key": key, "version": (payload.get("version") or 1) + 1}
+        return _BatchFakeResponse({"successful": successful, "unchanged": {}, "failed": failed})
+
+    def _patch(self, url: str, *, headers: dict, json: dict):
+        self.patch_calls.append((url, dict(json)))
+        return _BatchFakeResponse({})
+
+
+class BatchedDuplicateCleanupRegressionTests(IsolatedAuditTestCase):
+    LONG_TITLE = "Um titulo suficientemente longo para identificar duplicata bibliografica em lote"
+
+    def test_60_doi_duplicates_with_children_and_20_title_only_uses_bounded_batches_and_no_sleep(self):
+        items = []
+        children_map = {}
+        summaries = {}
+        for idx in range(60):
+            keep_key = f"DKEEP{idx:03d}"
+            dup_key = f"DDUP{idx:03d}"
+            child_key = f"DCHD{idx:03d}"
+            doi = f"10.1000/batch-{idx:03d}"
+            title = f"Artigo DOI {idx:03d} {self.LONG_TITLE}"
+            keeper = make_bibliographic_item(keep_key, title, doi=doi, date_added="2024-01-01T00:00:00Z")
+            dup = make_bibliographic_item(dup_key, title, doi=doi, date_added="2025-01-01T00:00:00Z")
+            dup["data"]["collections"] = [f"COL{idx:03d}"]
+            dup["data"]["tags"] = [{"tag": f"tag-{idx:03d}"}]
+            items.extend([keeper, dup])
+            keep_child_item = {
+                "key": f"KCHD{idx:03d}",
+                "version": 4,
+                "data": {"key": f"KCHD{idx:03d}", "version": 4, "itemType": "attachment", "parentItem": keep_key},
+            }
+            child_item = {
+                "key": child_key,
+                "version": 5,
+                "data": {"key": child_key, "version": 5, "itemType": "attachment", "parentItem": dup_key},
+            }
+            children_map[keep_key] = [keep_child_item]
+            children_map[dup_key] = [child_item]
+            summaries[keep_key] = {"pdf_hashes": {f"h-{idx}"}, "pdf_filenames": [f"{idx}.pdf"]}
+            summaries[dup_key] = {"pdf_hashes": {f"h-{idx}"}, "pdf_filenames": [f"{idx}.pdf"]}
+
+        for idx in range(20):
+            keep_key = f"TKEEP{idx:03d}"
+            dup_key = f"TDUP{idx:03d}"
+            title = f"Artigo Sem DOI {idx:03d} {self.LONG_TITLE}"
+            items.append(make_bibliographic_item(keep_key, title, date_added="2024-01-01T00:00:00Z"))
+            items.append(make_bibliographic_item(dup_key, title, date_added="2025-01-01T00:00:00Z"))
+            children_map[keep_key] = []
+            children_map[dup_key] = []
+            summaries[keep_key] = {"pdf_hashes": {f"th-{idx}"}, "pdf_filenames": [f"t{idx}.pdf"]}
+            summaries[dup_key] = {}
+
+        zot = _BatchCapableZotero()
+        zot.children = lambda key: children_map[key]
+        stats = {"errors": 0}
+
+        def summarize(children, _key_to_path):
+            if children:
+                parent_key = children[0]["data"]["parentItem"]
+                return summaries[parent_key]
+            return {}
+
+        with patch.object(zsync, "collect_all_bibliographic_items", return_value=items), \
+                patch.object(zsync, "summarize_duplicate_children", side_effect=summarize), \
+                patch.object(zsync.time, "sleep") as sleep_mock:
+            changed = zsync.run_safe_bibliographic_duplicate_cleanup(zot, stats, {})
+
+        self.assertTrue(changed)
+        # Before (serial): 60 keeper merges + 20 review tags + 60 child PATCHes + 60 parent PATCHes = 200 write requests.
+        serial_baseline_writes = 60 + 20 + 60 + 60
+        batched_writes = len(zot.update_items_batches) + len(zot.post_batches)
+        self.assertLessEqual(len(zot.update_items_batches), 2)
+        self.assertEqual(len(zot.post_batches), 4)
+        self.assertLess(batched_writes, serial_baseline_writes)
+        self.assertEqual(len(zot.update_item_calls), 0)
+        self.assertEqual(len(zot.patch_calls), 0)
+        sleep_mock.assert_not_called()
+
+        # Verify two-phase ordering: first 2 trash batches are strictly children, last 2 are strictly parents.
+        first_phase_keys = {p["key"] for batch in zot.post_batches[:2] for p in batch}
+        second_phase_keys = {p["key"] for batch in zot.post_batches[2:] for p in batch}
+        self.assertEqual(first_phase_keys, {f"DCHD{idx:03d}" for idx in range(60)})
+        self.assertEqual(second_phase_keys, {f"DDUP{idx:03d}" for idx in range(60)})
+
+        self.assertEqual(stats["auto_removed_bibliographic_duplicates"], 60)
+        self.assertEqual(stats["merged_duplicate_metadata"], 60)
+        self.assertEqual(stats["review_tags_applied"], 20)
+        self.assertEqual(stats["auto_duplicate_cleanup_skipped"], 20)
+        self.assertEqual(stats["errors"], 0)
+        self.assertEqual(len(self.audit_lines()), 60)
+
+    def test_three_doi_duplicates_consolidate_metadata_into_single_keeper_update(self):
+        title = "Grupo com tres duplicatas " + self.LONG_TITLE
+        keeper = make_bibliographic_item("KEEP1", title, doi="10.1000/multi", date_added="2024-01-01T00:00:00Z")
+        keeper["data"]["collections"] = ["COL0"]
+        keeper["data"]["tags"] = [{"tag": "base"}]
+        keeper["data"]["relations"] = {"dc:relation": "http://example.org/base"}
+
+        dup1 = make_bibliographic_item("DUP1", title, doi="10.1000/multi", date_added="2025-01-01T00:00:00Z")
+        dup1["data"]["collections"] = ["COL1"]
+        dup1["data"]["tags"] = [{"tag": "t1"}]
+        dup1["data"]["relations"] = {"dc:relation": "http://example.org/r1"}
+
+        dup2 = make_bibliographic_item("DUP2", title, doi="10.1000/multi", date_added="2025-01-02T00:00:00Z")
+        dup2["data"]["collections"] = ["COL2"]
+        dup2["data"]["tags"] = [{"tag": "t2"}]
+        dup2["data"]["relations"] = {"dc:replaces": "http://example.org/r2"}
+
+        dup3 = make_bibliographic_item("DUP3", title, doi="10.1000/multi", date_added="2025-01-03T00:00:00Z")
+        dup3["data"]["collections"] = ["COL3"]
+        dup3["data"]["tags"] = [{"tag": "t3"}]
+        dup3["data"]["relations"] = {"dc:relation": "http://example.org/r3"}
+
+        zot = _BatchCapableZotero()
+        stats = {"errors": 0}
+        with patch.object(zsync, "collect_all_bibliographic_items", return_value=[keeper, dup1, dup2, dup3]), \
+                patch.object(zsync.time, "sleep") as sleep_mock:
+            changed = zsync.run_safe_bibliographic_duplicate_cleanup(zot, stats, {})
+
+        self.assertTrue(changed)
+        sleep_mock.assert_not_called()
+        self.assertEqual(len(zot.update_items_batches), 1)
+        self.assertEqual(len(zot.update_items_batches[0]), 1)
+        updated_keeper = zot.update_items_batches[0][0]
+        self.assertEqual(updated_keeper["key"], "KEEP1")
+        self.assertEqual(updated_keeper["collections"], ["COL0", "COL1", "COL2", "COL3"])
+        self.assertEqual({t["tag"] for t in updated_keeper["tags"]}, {"base", "t1", "t2", "t3"})
+        self.assertEqual(
+            updated_keeper["relations"]["dc:relation"],
+            ["http://example.org/base", "http://example.org/r1", "http://example.org/r3"],
+        )
+        self.assertEqual(updated_keeper["relations"]["dc:replaces"], "http://example.org/r2")
+        self.assertEqual(stats["auto_removed_bibliographic_duplicates"], 3)
+        self.assertEqual(stats["merged_duplicate_metadata"], 1)
+
+    def test_keeper_update_failure_and_child_trash_failure_skip_parent_and_log_partial(self):
+        # Group A: keeper update fails -> DUP_A must NOT be trashed.
+        keep_a = make_bibliographic_item("KEEP_A", "Grupo A " + self.LONG_TITLE, doi="10.1000/a", date_added="2024-01-01T00:00:00Z")
+        dup_a = make_bibliographic_item("DUP_A", "Grupo A " + self.LONG_TITLE, doi="10.1000/a", date_added="2025-01-01T00:00:00Z")
+        dup_a["data"]["collections"] = ["COL_NEW"]
+
+        # Group B: DUP_B has 2 children (C_B_OK succeeds, C_B_FAIL fails) -> DUP_B skipped and _partial logged.
+        keep_b = make_bibliographic_item("KEEP_B", "Grupo B " + self.LONG_TITLE, doi="10.1000/b", date_added="2024-01-01T00:00:00Z")
+        dup_b = make_bibliographic_item("DUP_B", "Grupo B " + self.LONG_TITLE, doi="10.1000/b", date_added="2025-01-01T00:00:00Z")
+
+        # Group C: healthy group succeeds alongside failures.
+        keep_c = make_bibliographic_item("KEEP_C", "Grupo C " + self.LONG_TITLE, doi="10.1000/c", date_added="2024-01-01T00:00:00Z")
+        dup_c = make_bibliographic_item("DUP_C", "Grupo C " + self.LONG_TITLE, doi="10.1000/c", date_added="2025-01-01T00:00:00Z")
+
+        children_map = {
+            "KEEP_A": [],
+            "DUP_A": [],
+            "KEEP_B": [],
+            "DUP_B": [
+                {"key": "C_B_OK", "version": 2, "data": {"key": "C_B_OK", "version": 2}},
+                {"key": "C_B_FAIL", "version": 3, "data": {"key": "C_B_FAIL", "version": 3}},
+            ],
+            "KEEP_C": [],
+            "DUP_C": [],
+        }
+        zot = _BatchCapableZotero(
+            fail_update_keys={"KEEP_A"},
+            fail_trash_keys={"C_B_FAIL"},
+        )
+        zot.children = lambda key: children_map[key]
+        stats = {"errors": 0}
+
+        with patch.object(zsync, "collect_all_bibliographic_items", return_value=[keep_a, dup_a, keep_b, dup_b, keep_c, dup_c]), \
+                patch.object(zsync, "summarize_duplicate_children", return_value={}), \
+                patch.object(zsync.time, "sleep") as sleep_mock:
+            changed = zsync.run_safe_bibliographic_duplicate_cleanup(zot, stats, {})
+
+        self.assertTrue(changed)
+        sleep_mock.assert_not_called()
+        trashed_keys = [p["key"] for batch in zot.post_batches for p in batch]
+        self.assertNotIn("DUP_A", trashed_keys)
+        self.assertNotIn("DUP_B", trashed_keys)
+        self.assertIn("DUP_C", trashed_keys)
+        self.assertEqual(stats["auto_removed_bibliographic_duplicates"], 1)
+        self.assertEqual(stats["errors"], 2)
+        self.assertEqual(stats["auto_duplicate_cleanup_skipped"], 2)
+
+        audit = {line["item_key"]: line for line in self.audit_lines()}
+        self.assertEqual(audit["DUP_B"]["action"], "bibliographic_duplicate_trashed_partial")
+        self.assertEqual(audit["DUP_B"]["children_trashed"], ["C_B_OK"])
+        self.assertEqual(audit["DUP_C"]["action"], "bibliographic_duplicate_trashed")
+
+    def test_http_412_conflict_retries_keeper_merge_and_review_tag_with_fresh_items(self):
+        doi_keep = make_bibliographic_item("KEEP412", "Conflito DOI " + self.LONG_TITLE, doi="10.1000/412", date_added="2024-01-01T00:00:00Z")
+        doi_dup = make_bibliographic_item("DUP412", "Conflito DOI " + self.LONG_TITLE, doi="10.1000/412", date_added="2025-01-01T00:00:00Z")
+        doi_dup["data"]["collections"] = ["COL_DUP"]
+
+        tit_keep = make_bibliographic_item("TKEEP412", "Conflito Titulo " + self.LONG_TITLE, date_added="2024-01-01T00:00:00Z")
+        tit_dup = make_bibliographic_item("TDUP412", "Conflito Titulo " + self.LONG_TITLE, date_added="2025-01-01T00:00:00Z")
+
+        fresh_keep = make_bibliographic_item("KEEP412", "Conflito DOI " + self.LONG_TITLE, doi="10.1000/412", date_added="2024-01-01T00:00:00Z")
+        fresh_keep["version"] = 9
+        fresh_keep["data"]["version"] = 9
+        fresh_keep["data"]["collections"] = ["COL_REMOTE"]
+
+        fresh_tit_dup = make_bibliographic_item("TDUP412", "Conflito Titulo " + self.LONG_TITLE, date_added="2025-01-01T00:00:00Z")
+        fresh_tit_dup["version"] = 7
+        fresh_tit_dup["data"]["version"] = 7
+        fresh_tit_dup["data"]["tags"] = [{"tag": "remote-tag"}]
+
+        zot = _BatchCapableZotero(
+            conflict_update_keys={"KEEP412", "TDUP412"},
+            fresh_items_by_key={"KEEP412": fresh_keep, "TDUP412": fresh_tit_dup},
+        )
+        stats = {"errors": 0}
+        with patch.object(zsync, "collect_all_bibliographic_items", return_value=[doi_keep, doi_dup, tit_keep, tit_dup]), \
+                patch.object(zsync, "summarize_duplicate_children", return_value={}), \
+                patch.object(zsync.time, "sleep") as sleep_mock:
+            changed = zsync.run_safe_bibliographic_duplicate_cleanup(zot, stats, {})
+
+        self.assertTrue(changed)
+        sleep_mock.assert_not_called()
+        self.assertEqual(set(zot.item_calls), {"KEEP412", "TDUP412"})
+        retried_by_key = {call["key"]: call for call in zot.update_item_calls}
+        self.assertEqual(retried_by_key["KEEP412"]["version"], 9)
+        self.assertEqual(retried_by_key["KEEP412"]["collections"], ["COL_DUP", "COL_REMOTE"])
+        self.assertEqual(retried_by_key["TDUP412"]["version"], 7)
+        self.assertEqual(
+            {t["tag"] for t in retried_by_key["TDUP412"]["tags"]},
+            {"remote-tag", zsync.REVIEW_DUPLICATE_TAG},
+        )
+        self.assertEqual(stats["auto_removed_bibliographic_duplicates"], 1)
+        self.assertEqual(stats["review_tags_applied"], 1)
+        self.assertEqual(stats["errors"], 0)
+
+    def test_delete_attachment_keys_60_preloaded_uses_two_post_batches_and_zero_item_or_sleep_calls(self):
+        keys = [f"ATT{idx:03d}" for idx in range(60)]
+        items_by_key = {
+            key: {"key": key, "version": idx + 1, "data": {"key": key, "version": idx + 1, "itemType": "attachment"}}
+            for idx, key in enumerate(keys)
+        }
+        zot = _BatchCapableZotero(items_by_key=items_by_key)
+
+        with patch.object(zsync.time, "sleep") as sleep_mock:
+            ok, err = zsync.delete_attachment_keys(zot, keys, dry_run=False, items_by_key=items_by_key)
+
+        self.assertEqual((ok, err), (60, 0))
+        # Before (serial): 3 * 60 = 180 requests + 18s sleep. After: 2 POST /items batch requests + 0s sleep.
+        self.assertEqual(len(zot.post_batches), 2)
+        self.assertEqual([len(batch) for batch in zot.post_batches], [50, 10])
+        self.assertEqual(zot.item_calls, [])
+        self.assertEqual(zot.children_calls, [])
+        self.assertEqual(zot.patch_calls, [])
+        sleep_mock.assert_not_called()
+
+        audit = self.audit_lines()
+        self.assertEqual(len(audit), 60)
+        self.assertEqual([line["item_key"] for line in audit], keys)
+        self.assertTrue(all(line["action"] == "manual_duplicate_attachment" for line in audit))
+
+    def test_delete_attachment_keys_fetches_missing_items_in_batch_and_trashes_cached_annotations_first(self):
+        att1 = {"key": "ATT1", "version": 4, "data": {"key": "ATT1", "version": 4, "itemType": "attachment"}}
+        ann1 = {
+            "key": "ANN1",
+            "version": 8,
+            "data": {"key": "ANN1", "version": 8, "itemType": "annotation", "parentItem": "ATT1"},
+        }
+        zot = _BatchCapableZotero(items_by_key={"ATT1": att1, "ANN1": ann1})
+        zot.last_modified_version = lambda: 10
+        zot.collections = lambda **kwargs: []
+        zot.everything = lambda results: results
+
+        snapshot_path = os.path.join(self.work, "att_snapshot.json")
+        cache = zsync.ZoteroLibraryCache(zot, path=snapshot_path)
+        cache.refresh()
+
+        with patch.object(zsync, "get_library_cache", return_value=cache), \
+                patch.object(zsync.time, "sleep") as sleep_mock:
+            ok, err = zsync.delete_attachment_keys(zot, ["ATT1"], dry_run=False)
+
+        self.assertEqual((ok, err), (1, 0))
+        sleep_mock.assert_not_called()
+        self.assertEqual(zot.items_query_calls, ["ATT1"])
+        self.assertEqual(zot.item_calls, [])
+        # Two-phase trash: ANN1 first, ATT1 second.
+        self.assertEqual([[p["key"] for p in batch] for batch in zot.post_batches], [["ANN1"], ["ATT1"]])
+        (line,) = self.audit_lines()
+        self.assertEqual(line["action"], "manual_duplicate_attachment")
+        self.assertEqual(line["item_key"], "ATT1")
+        self.assertEqual(line["children_trashed"], ["ANN1"])
+
+    def test_build_duplicate_groups_preserves_raw_item_payload(self):
+        att_a = {
+            "key": "A1",
+            "version": 1,
+            "data": {"key": "A1", "filename": "Artigo.pdf", "dateAdded": "2024-01-01T00:00:00Z", "parentItem": "P1"},
+        }
+        att_b = {
+            "key": "A2",
+            "version": 2,
+            "data": {"key": "A2", "filename": "Artigo.pdf", "dateAdded": "2025-01-01T00:00:00Z", "parentItem": "P2"},
+        }
+        groups = zsync.build_duplicate_groups([att_a, att_b])
+        self.assertEqual(len(groups), 1)
+        self.assertIs(groups[0]["keeper"]["item"], att_a)
+        self.assertIs(groups[0]["to_delete"][0]["item"], att_b)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2232,8 +2232,8 @@ function getStatusWindowStyles() {
 		"  display: flex;",
 		"  flex-wrap: wrap;",
 		"  align-items: center;",
-		"  justify-content: space-between;",
-		"  gap: 6px 10px;",
+		"  justify-content: flex-start;",
+		"  gap: 6px 14px;",
 		"  font-size: 0.92rem;",
 		"  font-variant-numeric: tabular-nums;",
 		"  min-width: 0;",
@@ -2519,6 +2519,14 @@ function setMetricTone(valueEl, tone) {
 			+ (isWarning ? " is-warning" : "")
 			+ (isError ? " is-error" : "");
 	}
+}
+
+function setMetricVisible(valueEl, visible) {
+	let container = valueEl && valueEl.parentNode;
+	if (!container) {
+		return;
+	}
+	container.hidden = !visible;
 }
 
 function setButtonHighlighted(button, highlighted) {
@@ -2907,28 +2915,54 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	if (!unavailable) {
 		statusState.metrics.added.textContent = formatCount(addedCount);
 		setMetricTone(statusState.metrics.added, null);
+		setMetricVisible(statusState.metrics.added, true);
 		statusState.metrics.existing.textContent = formatCount(existingCount);
 		setMetricTone(statusState.metrics.existing, null);
+		setMetricVisible(statusState.metrics.existing, true);
 		statusState.metrics.driveDeletedTrashed.textContent = formatCount(driveDeletedTrashedCount);
 		setMetricTone(statusState.metrics.driveDeletedTrashed, null);
+		setMetricVisible(statusState.metrics.driveDeletedTrashed, driveDeletedTrashedCount > 0);
 		statusState.metrics.pending.textContent = formatCount(pendingCount);
 		setMetricTone(statusState.metrics.pending, pendingCount > 0 ? "warning" : null);
+		setMetricVisible(statusState.metrics.pending, pendingCount > 0);
 		statusState.metrics.pendingImports.textContent = formatCount(pendingImportsCount);
 		setMetricTone(statusState.metrics.pendingImports, pendingImportsCount > 0 ? "warning" : null);
+		setMetricVisible(statusState.metrics.pendingImports, pendingImportsCount > 0);
 		statusState.metrics.errors.textContent = formatCount(errorsCount);
 		setMetricTone(statusState.metrics.errors, errorsCount > 0 ? "error" : null);
+		setMetricVisible(statusState.metrics.errors, errorsCount > 0);
 		statusState.metrics.driveDeleteBlocked.textContent = formatCount(driveDeleteBlockedCount);
 		setMetricTone(statusState.metrics.driveDeleteBlocked, driveDeleteBlockedCount > 0 ? "warning" : null);
+		setMetricVisible(statusState.metrics.driveDeleteBlocked, driveDeleteBlockedCount > 0);
 		statusState.metrics.duplicateBlocks.textContent = formatCount(duplicateBlocksCount);
 		setMetricTone(statusState.metrics.duplicateBlocks, duplicateBlocksCount > 0 ? "warning" : null);
+		setMetricVisible(statusState.metrics.duplicateBlocks, duplicateBlocksCount > 0);
 		statusState.metrics.duplicateReview.textContent = formatCount(duplicateReviewCount);
 		setMetricTone(statusState.metrics.duplicateReview, duplicateReviewCount > 0 ? "warning" : null);
+		setMetricVisible(statusState.metrics.duplicateReview, duplicateReviewCount > 0);
 		statusState.metrics.duplicateGroups.textContent = formatCount(duplicateGroupsCount);
 		setMetricTone(statusState.metrics.duplicateGroups, duplicateGroupsCount > 0 ? "warning" : null);
+		setMetricVisible(statusState.metrics.duplicateGroups, duplicateGroupsCount > 0);
 		statusState.metrics.titleReview.textContent = formatCount(titleReviewCount);
 		setMetricTone(statusState.metrics.titleReview, titleReviewCount > 0 ? "warning" : null);
+		setMetricVisible(statusState.metrics.titleReview, titleReviewCount > 0);
 		statusState.metrics.noOcr.textContent = formatCount(noOcrCount);
 		setMetricTone(statusState.metrics.noOcr, noOcrCount > 0 ? "warning" : null);
+		setMetricVisible(statusState.metrics.noOcr, noOcrCount > 0);
+		let hasExceptionMetrics = errorsCount > 0
+			|| driveDeleteBlockedCount > 0
+			|| duplicateBlocksCount > 0
+			|| duplicateReviewCount > 0
+			|| duplicateGroupsCount > 0
+			|| titleReviewCount > 0
+			|| noOcrCount > 0;
+		let secondaryRow = statusState.summaryRowSecondary
+			|| (statusState.metrics.errors
+				&& statusState.metrics.errors.parentNode
+				&& statusState.metrics.errors.parentNode.parentNode);
+		if (secondaryRow) {
+			secondaryRow.hidden = !hasExceptionMetrics;
+		}
 	}
 
 	if (activeNotice) {
@@ -3330,6 +3364,9 @@ function buildStatusWindow(statusState) {
 	statusState.summarySection = appendStatusElement(doc, main, "section", "", "status-summary");
 	let rowPrimary = appendStatusElement(doc, statusState.summarySection, "div", "", "status-summary-row");
 	let rowSecondary = appendStatusElement(doc, statusState.summarySection, "div", "", "status-summary-row");
+	rowSecondary.hidden = true;
+	statusState.summaryRowPrimary = rowPrimary;
+	statusState.summaryRowSecondary = rowSecondary;
 	statusState.metrics = {
 		added: appendStatusMetric(doc, rowPrimary, t("metric.added")),
 		existing: appendStatusMetric(doc, rowPrimary, t("metric.existing")),
@@ -3344,6 +3381,20 @@ function buildStatusWindow(statusState) {
 		titleReview: appendStatusMetric(doc, rowSecondary, t("metric.title_review")),
 		noOcr: appendStatusMetric(doc, rowSecondary, t("metric.no_ocr")),
 	};
+	for (let key of [
+		"driveDeletedTrashed",
+		"pending",
+		"pendingImports",
+		"errors",
+		"driveDeleteBlocked",
+		"duplicateBlocks",
+		"duplicateReview",
+		"duplicateGroups",
+		"titleReview",
+		"noOcr",
+	]) {
+		setMetricVisible(statusState.metrics[key], false);
+	}
 
 	statusState.alertBox = appendStatusElement(doc, main, "div", "", "status-alert is-error");
 	statusState.alertBox.hidden = true;
