@@ -742,6 +742,193 @@ class ZoteroBatchWriteRegressionTests(unittest.TestCase):
         self.assertEqual(target_none["version"], 4)
         self.assertEqual(item_none["version"], 4)
 
+    def test_batch_mutate_item_tag_add_and_short_circuit(self):
+        item_needs = {
+            "key": "A1",
+            "version": 2,
+            "data": {"key": "A1", "version": 2, "title": "Alpha", "tags": [{"tag": "keep"}]},
+        }
+        item_already = {
+            "key": "A2",
+            "version": 3,
+            "data": {"key": "A2", "version": 3, "title": "Beta", "tags": [{"tag": "revisar-titulo"}]},
+        }
+        item_second = {
+            "key": "A3",
+            "version": 4,
+            "data": {"key": "A3", "version": 4, "title": "Gamma", "tags": []},
+        }
+        captured_batches = []
+        captured_rebuilders = []
+
+        def fake_batch(_zot, pending, rebuild_on_conflict=None):
+            captured_batches.append(pending)
+            captured_rebuilders.append(rebuild_on_conflict)
+            # Payloads must be cloned so original item tags are not mutated before confirmation.
+            self.assertEqual(item_needs["data"]["tags"], [{"tag": "keep"}])
+            confirmed = {}
+            for entry in pending:
+                payload = dict(entry["payload"])
+                payload["extra_server_field"] = "synced"
+                confirmed[entry["key"]] = {"data": payload, "version": payload["version"] + 1}
+            return {"confirmed": confirmed, "failed": {}}
+
+        fake_zot = unittest.mock.Mock()
+        with unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_batch):
+            confirmed_keys = zsync._batch_mutate_item_tag(
+                fake_zot,
+                [("A1", item_needs), ("A2", item_already), ("A3", item_second)],
+                "revisar-titulo",
+                remove=False,
+                failure_log_format="[TEST] Falha ao aplicar em %s: %s",
+                replace_item_data=True,
+            )
+
+        self.assertEqual(confirmed_keys, ["A1", "A3"])
+        self.assertEqual(len(captured_batches), 1)
+        self.assertEqual([entry["key"] for entry in captured_batches[0]], ["A1", "A3"])
+        self.assertEqual(item_needs["version"], 3)
+        self.assertEqual(item_needs["data"]["version"], 3)
+        self.assertEqual(item_needs["data"]["extra_server_field"], "synced")
+        self.assertEqual(item_needs["data"]["tags"], [{"tag": "keep"}, {"tag": "revisar-titulo"}])
+        self.assertEqual(item_second["version"], 5)
+        self.assertEqual(item_second["data"]["tags"], [{"tag": "revisar-titulo"}])
+        # Conflict rebuilder should be configured for add mode.
+        rebuilt = captured_rebuilders[0]({}, {"data": {"key": "A1", "version": 9, "tags": []}})
+        self.assertEqual(rebuilt["tags"], [{"tag": "revisar-titulo"}])
+
+        # Short-circuit when no candidate needs a change or tag_name is empty.
+        with unittest.mock.patch.object(zsync, "update_zotero_items_batch") as mock_batch:
+            self.assertEqual(
+                zsync._batch_mutate_item_tag(
+                    fake_zot,
+                    [("A1", item_needs), ("A2", item_already)],
+                    "revisar-titulo",
+                    remove=False,
+                    failure_log_format="[TEST] Falha ao aplicar em %s: %s",
+                ),
+                [],
+            )
+            self.assertEqual(
+                zsync._batch_mutate_item_tag(
+                    fake_zot,
+                    [("A1", item_needs)],
+                    "",
+                    remove=False,
+                    failure_log_format="[TEST] Falha ao aplicar em %s: %s",
+                ),
+                [],
+            )
+            mock_batch.assert_not_called()
+
+    def test_batch_mutate_item_tag_remove_failures_and_mutation_modes(self):
+        # 1. Partial failure logging in remove mode with replace_item_data=False (in-place tag update).
+        original_data_ok = {
+            "key": "R1",
+            "version": 5,
+            "title": "Keep Me",
+            "tags": [{"tag": "revisar-duplicata"}, {"tag": "manter"}],
+        }
+        item_ok = {"key": "R1", "version": 5, "data": original_data_ok}
+        item_fail = {
+            "key": "R2",
+            "version": 6,
+            "data": {"key": "R2", "version": 6, "tags": [{"tag": "revisar-duplicata"}]},
+        }
+        item_fallback = {
+            "key": "R3",
+            "version": 7,
+            "data": {"key": "R3", "version": 7, "tags": [{"tag": "revisar-duplicata"}, {"tag": "stay"}]},
+        }
+        item_untagged = {
+            "key": "R4",
+            "version": 8,
+            "data": {"key": "R4", "version": 8, "tags": [{"tag": "other"}]},
+        }
+
+        def fake_partial_batch(_zot, pending, rebuild_on_conflict=None):
+            rebuilt = rebuild_on_conflict({}, {"data": {"key": "R1", "version": 9, "tags": [{"tag": "revisar-duplicata"}]}})
+            self.assertEqual(rebuilt["tags"], [])
+            return {
+                "confirmed": {
+                    "R1": {
+                        "data": {"key": "R1", "version": 6, "tags": [{"tag": "manter"}], "serverOnly": True},
+                        "version": 6,
+                    },
+                    "R3": {
+                        # Omitting "tags" exercises fallback to expected_tags.
+                        "data": {"key": "R3", "version": 8},
+                        "version": 8,
+                    },
+                },
+                "failed": {
+                    "R2": RuntimeError("boom-412"),
+                },
+            }
+
+        fake_zot = unittest.mock.Mock()
+        with (
+            unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_partial_batch),
+            self.assertLogs(level="WARNING") as captured_logs,
+        ):
+            confirmed = zsync._batch_mutate_item_tag(
+                fake_zot,
+                [("R1", item_ok), ("R2", item_fail), ("R3", item_fallback), ("R4", item_untagged)],
+                "revisar-duplicata",
+                remove=True,
+                failure_log_format="[TAG] Falha ao remover tag de revisão do item %s: %s",
+                mutate_items=True,
+                replace_item_data=False,
+            )
+
+        self.assertEqual(confirmed, ["R1", "R3"])
+        self.assertTrue(
+            any("[TAG] Falha ao remover tag de revisão do item R2: boom-412" in msg for msg in captured_logs.output)
+        )
+        # In-place update preserves item["data"] dict identity and does not inject serverOnly.
+        self.assertIs(item_ok["data"], original_data_ok)
+        self.assertEqual(item_ok["data"]["tags"], [{"tag": "manter"}])
+        self.assertEqual(item_ok["data"]["version"], 6)
+        self.assertEqual(item_ok["version"], 6)
+        self.assertNotIn("serverOnly", item_ok["data"])
+        # Failed item remains untouched.
+        self.assertEqual(item_fail["data"]["tags"], [{"tag": "revisar-duplicata"}])
+        self.assertEqual(item_fail["version"], 6)
+        # Fallback to expected_tags when confirmed data omits "tags".
+        self.assertEqual(item_fallback["data"]["tags"], [{"tag": "stay"}])
+        self.assertEqual(item_fallback["version"], 8)
+
+        # 2. mutate_items=False returns confirmed keys without mutating local items.
+        item_nomut = {
+            "key": "NM1",
+            "version": 2,
+            "data": {"key": "NM1", "version": 2, "tags": [{"tag": "revisar-duplicata"}, {"tag": "keep"}]},
+        }
+
+        def fake_nomut_batch(_zot, pending, rebuild_on_conflict=None):
+            return {
+                "confirmed": {
+                    "NM1": {"data": {"key": "NM1", "version": 3, "tags": [{"tag": "keep"}]}, "version": 3},
+                },
+                "failed": {},
+            }
+
+        with unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_nomut_batch):
+            confirmed_nomut = zsync._batch_mutate_item_tag(
+                fake_zot,
+                [("NM1", item_nomut)],
+                "revisar-duplicata",
+                remove=True,
+                failure_log_format="[TAG] Falha ao remover tag de revisão do item %s: %s",
+                mutate_items=False,
+                replace_item_data=False,
+            )
+
+        self.assertEqual(confirmed_nomut, ["NM1"])
+        self.assertEqual(item_nomut["version"], 2)
+        self.assertEqual(item_nomut["data"]["version"], 2)
+        self.assertEqual(item_nomut["data"]["tags"], [{"tag": "revisar-duplicata"}, {"tag": "keep"}])
+
     def test_cow_reconcile_pass1_main_loop_pass2_avoids_412_and_preserves_cache_for_50_and_250_items(self):
         for total_moved, expected_requests in ((50, 1), (250, 5)):
             with self.subTest(total_moved=total_moved):
@@ -1127,6 +1314,484 @@ class ZoteroBatchWriteRegressionTests(unittest.TestCase):
         self.assertFalse(changed_412_again)
         self.assertEqual(len(zot_412.update_item_calls), 1)
         self.assertEqual(zot_412.item_calls, ["ITEM2"])
+
+
+class LoopBatchedCollectionUpdateTests(unittest.TestCase):
+    """End-to-end and unit regressions for batching PDF-loop collection updates."""
+
+    def _run_sync_with_fixtures(
+        self,
+        *,
+        drive_dir: Path,
+        storage_dir: Path,
+        quarantine_dir: Path,
+        zot: BatchCountingZotero,
+        attachments: list[dict],
+        bibliographic_items: list[dict],
+        collections: list[dict],
+        desktop_available: bool = False,
+        desktop_import_side_effect=None,
+        select_parent_side_effect=None,
+        extra_patches: list | None = None,
+    ):
+        from contextlib import ExitStack
+
+        existing_filenames = {}
+        existing_filenames_aggressive = {}
+        for att in attachments:
+            fname = att["data"].get("filename") or att["data"].get("title") or ""
+            info = {
+                "original": fname,
+                "key": att["key"],
+                "dateModified": att["data"].get("dateModified"),
+            }
+            existing_filenames[zsync.normalize_filename(fname)] = info
+            existing_filenames_aggressive[zsync.normalize_aggressive(fname)] = info
+
+        patches = [
+            patch.object(zsync, "TARGET_FOLDER", str(drive_dir)),
+            patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+            patch.object(zsync, "QUARANTINE_DIR", str(quarantine_dir)),
+            patch.object(zsync, "HASH_CACHE", {}),
+            patch.object(zsync, "ensure_single_instance"),
+            patch.object(zsync, "purge_quarantine"),
+            patch.object(zsync, "purge_old_logs"),
+            patch.object(zsync, "preflight_checks", return_value=[]),
+            patch.object(zsync, "publish_sync_status"),
+            patch.object(zsync, "preprocess_drive_duplicate_folders"),
+            patch.object(zsync, "check_environment_requirements"),
+            patch.object(zsync, "connect_zotero_client", return_value=zot),
+            patch.object(
+                zsync,
+                "collect_all_attachments",
+                return_value=(attachments, existing_filenames, existing_filenames_aggressive),
+            ),
+            patch.object(zsync, "normalize_standalone_attachment_names", return_value=False),
+            patch.object(zsync, "recognize_standalone_pdf_attachments", return_value=False),
+            patch.object(zsync, "collect_all_bibliographic_items", return_value=bibliographic_items),
+            patch.object(zsync, "enforce_attachment_metadata_filenames", return_value=False),
+            patch.object(zsync, "fetch_zotero_collections", return_value=collections),
+            patch.object(zsync, "reconcile_collection_folder_renames", return_value=False),
+            patch.object(zsync, "ensure_drive_content_collections", return_value=False),
+            patch.object(zsync, "ensure_unified_vault_collection_directories"),
+            patch.object(zsync, "ensure_desktop_recognizer_available", return_value=desktop_available),
+            patch.object(zsync, "reconcile_drive_collection_paths", return_value={}),
+            patch.object(zsync, "probe_pdf_content_read", return_value=True),
+            patch.object(zsync, "sync_no_ocr_tags", return_value=[]),
+            patch.object(zsync, "run_safe_bibliographic_duplicate_cleanup", return_value=False),
+            patch.object(zsync, "clear_stale_review_duplicate_tags"),
+            patch.object(zsync, "materialize_zotero_attachments_to_drive"),
+            patch.object(zsync, "prune_superseded_collections", return_value=False),
+            patch.object(zsync, "web_cache_enabled", return_value=False),
+            patch.object(zsync, "write_folder_ledger_if_clean"),
+            patch.object(zsync, "apply_run_events_to_stats"),
+            patch.object(zsync, "update_pending_import_queue_files"),
+            patch.object(zsync, "save_hash_cache"),
+        ]
+        if desktop_import_side_effect is not None:
+            patches.append(
+                patch.object(zsync, "import_attachment_via_desktop", side_effect=desktop_import_side_effect)
+            )
+        if select_parent_side_effect is not None:
+            patches.append(
+                patch.object(zsync, "select_parent_for_new_attachment", side_effect=select_parent_side_effect)
+            )
+        if extra_patches:
+            patches.extend(extra_patches)
+
+        with ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            return zsync.run_sync_mode(
+                notification_policy={
+                    "announce_start": False,
+                    "announce_completion": False,
+                }
+            )
+
+    def _make_collections(self) -> list[dict]:
+        return [
+            {
+                "key": "COLA0001",
+                "version": 1,
+                "data": {"key": "COLA0001", "version": 1, "name": "FolderA", "parentCollection": False},
+            },
+            {
+                "key": "COLB0002",
+                "version": 1,
+                "data": {"key": "COLB0002", "version": 1, "name": "FolderB", "parentCollection": False},
+            },
+        ]
+
+    def test_execute_sync_body_batches_100_matched_pdfs_into_2_posts_and_preserves_drive_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive_dir = Path(tmp) / "drive"
+            storage_dir = Path(tmp) / "storage"
+            quarantine_dir = Path(tmp) / "quarantine"
+            (drive_dir / "FolderA").mkdir(parents=True)
+            (drive_dir / "FolderB").mkdir(parents=True)
+            storage_dir.mkdir()
+            quarantine_dir.mkdir()
+
+            parents = []
+            attachments = []
+            for idx in range(100):
+                pkey = f"PAR{idx:05d}"
+                akey = f"ATT{idx:05d}"
+                fname = f"Article_{idx:03d}.pdf"
+                content = f"%PDF-1.4\narticle-{idx:03d}\n%%EOF\n".encode("utf-8")
+                (drive_dir / "FolderB" / fname).write_bytes(content)
+                att_dir = storage_dir / akey
+                att_dir.mkdir()
+                (att_dir / fname).write_bytes(content)
+
+                parents.append(
+                    {
+                        "key": pkey,
+                        "version": 4,
+                        "data": {
+                            "key": pkey,
+                            "version": 4,
+                            "itemType": "journalArticle",
+                            "title": f"Article {idx:03d}",
+                            "collections": ["COLA0001"],
+                        },
+                    }
+                )
+                attachments.append(_make_attachment(akey, fname, parent=pkey, version=2))
+
+            original_parents_snapshot = copy.deepcopy(parents)
+            zot = BatchCountingZotero(parents)
+
+            self._run_sync_with_fixtures(
+                drive_dir=drive_dir,
+                storage_dir=storage_dir,
+                quarantine_dir=quarantine_dir,
+                zot=zot,
+                attachments=attachments,
+                bibliographic_items=parents,
+                collections=self._make_collections(),
+            )
+
+            self.assertEqual(len(zot.update_items_calls), 2)
+            self.assertEqual([len(call) for call in zot.update_items_calls], [50, 50])
+            self.assertEqual(len(zot.update_item_calls), 0)
+            self.assertEqual(len(zot.item_calls), 0)
+            self.assertEqual(parents, original_parents_snapshot)
+            for idx in range(100):
+                pkey = f"PAR{idx:05d}"
+                fname = f"Article_{idx:03d}.pdf"
+                self.assertEqual(zot.items_by_key[pkey]["data"]["collections"], ["COLB0002"])
+                self.assertTrue((drive_dir / "FolderB" / fname).exists())
+                self.assertFalse((drive_dir / "FolderA" / fname).exists())
+
+    def test_execute_sync_body_caso4_50_cached_parents_zero_gets_and_1_post(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive_dir = Path(tmp) / "drive"
+            storage_dir = Path(tmp) / "storage"
+            quarantine_dir = Path(tmp) / "quarantine"
+            (drive_dir / "FolderB").mkdir(parents=True)
+            storage_dir.mkdir()
+            quarantine_dir.mkdir()
+
+            parents = []
+            parent_by_filename = {}
+            for idx in range(50):
+                pkey = f"PAR{idx:05d}"
+                fname = f"Import_{idx:03d}.pdf"
+                content = f"%PDF-1.4\nimport-{idx:03d}\n%%EOF\n".encode("utf-8")
+                (drive_dir / "FolderB" / fname).write_bytes(content)
+                parent_item = {
+                    "key": pkey,
+                    "version": 6,
+                    "data": {
+                        "key": pkey,
+                        "version": 6,
+                        "itemType": "journalArticle",
+                        "title": f"Import {idx:03d}",
+                        "collections": ["COLA0001"],
+                    },
+                }
+                parents.append(parent_item)
+                parent_by_filename[fname] = {
+                    "key": pkey,
+                    "score": 0.99,
+                    "title": parent_item["data"]["title"],
+                    "item": parent_item,
+                }
+
+            original_parents_snapshot = copy.deepcopy(parents)
+            zot = BatchCountingZotero(parents)
+            imported_counter = {"n": 0}
+
+            def fake_select_parent(file_name, _index):
+                match = parent_by_filename.get(file_name)
+                return (match, [match]) if match else (None, [])
+
+            def fake_desktop_import(file_path, _col_key, parent_key=None, auto_recognize=False):
+                imported_counter["n"] += 1
+                new_att_key = f"NEW{imported_counter['n']:05d}"
+                return {
+                    "attachmentKey": new_att_key,
+                    "attachmentFilename": os.path.basename(file_path),
+                    "parentKey": parent_key,
+                }
+
+            self._run_sync_with_fixtures(
+                drive_dir=drive_dir,
+                storage_dir=storage_dir,
+                quarantine_dir=quarantine_dir,
+                zot=zot,
+                attachments=[],
+                bibliographic_items=parents,
+                collections=self._make_collections(),
+                desktop_available=True,
+                desktop_import_side_effect=fake_desktop_import,
+                select_parent_side_effect=fake_select_parent,
+            )
+
+            self.assertEqual(len(zot.item_calls), 0)
+            self.assertEqual(len(zot.update_items_calls), 1)
+            self.assertEqual(len(zot.update_items_calls[0]), 50)
+            self.assertEqual(len(zot.update_item_calls), 0)
+            self.assertEqual(parents, original_parents_snapshot)
+            for idx in range(50):
+                pkey = f"PAR{idx:05d}"
+                self.assertEqual(zot.items_by_key[pkey]["data"]["collections"], ["COLB0002"])
+
+    def test_execute_sync_body_standalone_updates_rebuild_all_attachments_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive_dir = Path(tmp) / "drive"
+            storage_dir = Path(tmp) / "storage"
+            quarantine_dir = Path(tmp) / "quarantine"
+            (drive_dir / "FolderA").mkdir(parents=True)
+            (drive_dir / "FolderB").mkdir(parents=True)
+            storage_dir.mkdir()
+            quarantine_dir.mkdir()
+
+            attachments = []
+            for idx in range(60):
+                akey = f"STD{idx:05d}"
+                fname = f"Standalone_{idx:03d}.pdf"
+                content = f"%PDF-1.4\nstandalone-{idx:03d}\n%%EOF\n".encode("utf-8")
+                (drive_dir / "FolderB" / fname).write_bytes(content)
+                att_dir = storage_dir / akey
+                att_dir.mkdir()
+                (att_dir / fname).write_bytes(content)
+
+                att = _make_attachment(akey, fname, parent=None, version=3)
+                att["data"]["collections"] = ["COLA0001"]
+                attachments.append(att)
+
+            original_attachments_snapshot = copy.deepcopy(attachments)
+            zot = BatchCountingZotero(attachments)
+
+            with patch.object(
+                zsync,
+                "_apply_standalone_attachment_updates",
+                wraps=zsync._apply_standalone_attachment_updates,
+            ) as apply_mock:
+                self._run_sync_with_fixtures(
+                    drive_dir=drive_dir,
+                    storage_dir=storage_dir,
+                    quarantine_dir=quarantine_dir,
+                    zot=zot,
+                    attachments=attachments,
+                    bibliographic_items=[],
+                    collections=self._make_collections(),
+                )
+
+            self.assertEqual(apply_mock.call_count, 1)
+            self.assertEqual(len(apply_mock.call_args[0][2]), 60)
+            self.assertEqual(len(zot.update_items_calls), 2)
+            self.assertEqual([len(call) for call in zot.update_items_calls], [50, 10])
+            self.assertEqual(len(zot.update_item_calls), 0)
+            self.assertEqual(len(zot.item_calls), 0)
+            self.assertEqual(attachments, original_attachments_snapshot)
+            for idx in range(60):
+                akey = f"STD{idx:05d}"
+                fname = f"Standalone_{idx:03d}.pdf"
+                self.assertEqual(zot.items_by_key[akey]["data"]["collections"], ["COLB0002"])
+                self.assertTrue((drive_dir / "FolderB" / fname).exists())
+                self.assertFalse((drive_dir / "FolderA" / fname).exists())
+
+    def test_execute_sync_body_deduplicates_shared_parent_and_skips_trashed_and_ambiguous(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive_dir = Path(tmp) / "drive"
+            storage_dir = Path(tmp) / "storage"
+            quarantine_dir = Path(tmp) / "quarantine"
+            (drive_dir / "FolderA").mkdir(parents=True)
+            (drive_dir / "FolderB").mkdir(parents=True)
+            storage_dir.mkdir()
+            quarantine_dir.mkdir()
+
+            shared_parent = {
+                "key": "PAR00001",
+                "version": 5,
+                "data": {
+                    "key": "PAR00001",
+                    "version": 5,
+                    "itemType": "book",
+                    "title": "Shared Parent",
+                    "collections": ["COLA0001"],
+                },
+            }
+            trashed_parent = {
+                "key": "PAR00002",
+                "version": 5,
+                "data": {
+                    "key": "PAR00002",
+                    "version": 5,
+                    "itemType": "book",
+                    "title": "Trashed Parent",
+                    "collections": ["COLA0001"],
+                    "deleted": True,
+                },
+            }
+            ambiguous_parent = {
+                "key": "PAR00003",
+                "version": 5,
+                "data": {
+                    "key": "PAR00003",
+                    "version": 5,
+                    "itemType": "book",
+                    "title": "Ambiguous Parent",
+                    "collections": ["COLA0001"],
+                },
+            }
+
+            attachments = []
+            # Two PDFs under the same parent in FolderB -> deduplicated to 1 write.
+            for idx in (1, 2):
+                akey = f"ATT0000{idx}"
+                fname = f"Shared_{idx}.pdf"
+                content = f"%PDF-1.4\nshared-{idx}\n%%EOF\n".encode("utf-8")
+                (drive_dir / "FolderB" / fname).write_bytes(content)
+                (storage_dir / akey).mkdir()
+                (storage_dir / akey / fname).write_bytes(content)
+                attachments.append(_make_attachment(akey, fname, parent="PAR00001", version=2))
+
+            # Trashed parent PDF in FolderB -> skipped.
+            trashed_content = b"%PDF-1.4\ntrashed\n%%EOF\n"
+            (drive_dir / "FolderB" / "Trashed.pdf").write_bytes(trashed_content)
+            (storage_dir / "ATT00003").mkdir()
+            (storage_dir / "ATT00003" / "Trashed.pdf").write_bytes(trashed_content)
+            attachments.append(_make_attachment("ATT00003", "Trashed.pdf", parent="PAR00002", version=2))
+
+            # Ambiguous filename present in both FolderA and FolderB -> skipped.
+            amb_content = b"%PDF-1.4\nambiguous\n%%EOF\n"
+            (drive_dir / "FolderA" / "DuplicateName.pdf").write_bytes(amb_content)
+            (drive_dir / "FolderB" / "DuplicateName.pdf").write_bytes(amb_content)
+            (storage_dir / "ATT00004").mkdir()
+            (storage_dir / "ATT00004" / "DuplicateName.pdf").write_bytes(amb_content)
+            attachments.append(_make_attachment("ATT00004", "DuplicateName.pdf", parent="PAR00003", version=2))
+
+            parents = [shared_parent, trashed_parent, ambiguous_parent]
+            zot = BatchCountingZotero(parents)
+
+            self._run_sync_with_fixtures(
+                drive_dir=drive_dir,
+                storage_dir=storage_dir,
+                quarantine_dir=quarantine_dir,
+                zot=zot,
+                attachments=attachments,
+                bibliographic_items=parents,
+                collections=self._make_collections(),
+            )
+
+            self.assertEqual(len(zot.update_items_calls), 1)
+            self.assertEqual([p["key"] for p in zot.update_items_calls[0]], ["PAR00001"])
+            self.assertEqual(zot.items_by_key["PAR00001"]["data"]["collections"], ["COLB0002"])
+            self.assertEqual(zot.items_by_key["PAR00002"]["data"]["collections"], ["COLA0001"])
+            self.assertEqual(zot.items_by_key["PAR00003"]["data"]["collections"], ["COLA0001"])
+            self.assertTrue((drive_dir / "FolderB" / "Shared_1.pdf").exists())
+            self.assertTrue((drive_dir / "FolderB" / "Shared_2.pdf").exists())
+            self.assertFalse((drive_dir / "FolderA" / "Shared_1.pdf").exists())
+            self.assertFalse((drive_dir / "FolderA" / "Shared_2.pdf").exists())
+
+    def test_flush_loop_collection_updates_412_conflict_retry_and_error_logging(self):
+        collection_by_key = {
+            "COLA0001": {"relative_path": "FolderA"},
+            "COLB0002": {"relative_path": "FolderB"},
+        }
+        parent_ok = {
+            "key": "PAR00001",
+            "version": 4,
+            "data": {"key": "PAR00001", "version": 4, "collections": ["COLA0001"]},
+        }
+        parent_conflict = {
+            "key": "PAR00002",
+            "version": 4,
+            "data": {"key": "PAR00002", "version": 4, "collections": ["COLA0001"]},
+        }
+        parent_reject = {
+            "key": "PAR00003",
+            "version": 4,
+            "data": {"key": "PAR00003", "version": 4, "collections": ["COLA0001"]},
+        }
+        standalone_ok = _make_attachment("STD00001", "Solo.pdf", parent=None, version=3)
+        standalone_ok["data"]["collections"] = ["COLA0001"]
+
+        parent_items_by_key = {
+            "PAR00001": parent_ok,
+            "PAR00002": parent_conflict,
+            "PAR00003": parent_reject,
+        }
+        all_attachments = [standalone_ok]
+        attachment_items_by_key = {"STD00001": standalone_ok}
+
+        zot = BatchCountingZotero(
+            [parent_ok, parent_conflict, parent_reject, standalone_ok],
+            conflict_keys_once={"PAR00002"},
+            reject_keys={"PAR00003"},
+        )
+
+        pending: dict[str, dict] = {}
+        zsync._queue_loop_collection_update(
+            pending, zot, "PAR00001", "COLB0002", collection_by_key,
+            item=parent_ok, is_parent=True, marks_post_pass1_mutated=False,
+        )
+        zsync._queue_loop_collection_update(
+            pending, zot, "PAR00002", "COLB0002", collection_by_key,
+            item=parent_conflict, is_parent=True, marks_post_pass1_mutated=True,
+        )
+        zsync._queue_loop_collection_update(
+            pending, zot, "PAR00003", "COLB0002", collection_by_key,
+            item=parent_reject, is_parent=True, marks_post_pass1_mutated=True,
+        )
+        zsync._queue_loop_collection_update(
+            pending, zot, "STD00001", "COLB0002", collection_by_key,
+            item=standalone_ok, is_parent=False, marks_post_pass1_mutated=True,
+        )
+
+        logged_events = []
+        with patch.object(
+            zsync,
+            "log_event",
+            side_effect=lambda code, *args, **kwargs: logged_events.append((code, kwargs.get("subject"))),
+        ):
+            updated_attachments, any_updated, any_post_pass1_mutated = zsync._flush_loop_collection_updates(
+                zot,
+                pending,
+                collection_by_key,
+                parent_items_by_key,
+                all_attachments,
+                attachment_items_by_key,
+            )
+
+        self.assertTrue(any_updated)
+        self.assertTrue(any_post_pass1_mutated)
+        self.assertEqual(len(zot.update_items_calls), 1)
+        self.assertEqual(zot.item_calls, ["PAR00002"])
+        self.assertEqual(len(zot.update_item_calls), 1)
+        self.assertEqual(zot.items_by_key["PAR00001"]["data"]["collections"], ["COLB0002"])
+        self.assertEqual(zot.items_by_key["PAR00002"]["data"]["collections"], ["COLB0002"])
+        self.assertEqual(zot.items_by_key["STD00001"]["data"]["collections"], ["COLB0002"])
+        self.assertEqual(parent_items_by_key["PAR00002"]["data"]["collections"], ["COLB0002"])
+        self.assertEqual(updated_attachments[0]["data"]["collections"], ["COLB0002"])
+        self.assertIsNot(updated_attachments[0], standalone_ok)
+        self.assertEqual(standalone_ok["data"]["collections"], ["COLA0001"])
+        self.assertIn(("ZSW-COLL-001", "PAR00003"), logged_events)
 
 
 if __name__ == "__main__":
