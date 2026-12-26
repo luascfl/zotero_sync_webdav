@@ -5953,6 +5953,344 @@ class BibliographicMatchingTests(unittest.TestCase):
             pdf_path.write_bytes(b"%PDF-1.4 sample resized")
             self.assertIsNone(zsync._get_stat_matched_cache_entry(str(pdf_path), cache))
 
+    def test_reconcile_post_recognition_titles_batch_all_stages_and_review_tag(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            storage_dir = root / "storage"
+            review_state_path = root / "review_state.json"
+
+            # Stage 3a (imported_file): local storage PDF
+            att_pdf_dir = storage_dir / "ATTPDF01"
+            att_pdf_dir.mkdir(parents=True)
+            pdf_storage_path = att_pdf_dir / "LUIZ CARLOS DOS SANTOS.pdf"
+            pdf_storage_path.write_bytes(b"%PDF-1.4")
+
+            # Stage 3b (linked_file): linked PDF on disk
+            linked_pdf_path = root / "linked_section.pdf"
+            linked_pdf_path.write_bytes(b"%PDF-1.4")
+
+            items_by_key = {
+                # Stage 1: (PDF) prefix stripping
+                "PARPREF1": {
+                    "key": "PARPREF1",
+                    "version": 1,
+                    "data": {
+                        "key": "PARPREF1",
+                        "version": 1,
+                        "itemType": "journalArticle",
+                        "title": "(PDF) Introdução ao debate sobre cotas",
+                        "DOI": "10.1590/S0104-71832005000100010",
+                        "date": "2025",
+                        "creators": [],
+                    },
+                },
+                "ATTPREF1": {
+                    "key": "ATTPREF1",
+                    "version": 1,
+                    "data": {
+                        "key": "ATTPREF1",
+                        "version": 1,
+                        "parentItem": "PARPREF1",
+                        "itemType": "attachment",
+                        "linkMode": "imported_file",
+                        "filename": "(PDF) Introdução ao debate sobre cotas - 2025.pdf",
+                    },
+                },
+                # Stage 2: preserve meaningful original filename over author-name parent title
+                "PARORIG1": {
+                    "key": "PARORIG1",
+                    "version": 1,
+                    "data": {
+                        "key": "PARORIG1",
+                        "version": 1,
+                        "itemType": "journalArticle",
+                        "title": "LUIZ CARLOS DOS SANTOS",
+                        "creators": [{"creatorType": "author", "firstName": "LUIZ CARLOS DOS", "lastName": "SANTOS"}],
+                        "date": "2002",
+                        "libraryCatalog": "Zotero",
+                    },
+                },
+                "ATTORIG1": {
+                    "key": "ATTORIG1",
+                    "version": 1,
+                    "data": {
+                        "key": "ATTORIG1",
+                        "version": 1,
+                        "parentItem": "PARORIG1",
+                        "itemType": "attachment",
+                        "linkMode": "imported_file",
+                        "filename": "LUIZ CARLOS DOS SANTOS - SANTOS 2002.pdf",
+                    },
+                },
+                # Stage 3a: local storage PDF extraction when parent title is empty and filename is author name
+                "PARPDF01": {
+                    "key": "PARPDF01",
+                    "version": 1,
+                    "data": {
+                        "key": "PARPDF01",
+                        "version": 1,
+                        "itemType": "journalArticle",
+                        "title": "",
+                        "creators": [{"creatorType": "author", "firstName": "LUIZ CARLOS DOS", "lastName": "SANTOS"}],
+                        "date": "2002",
+                        "libraryCatalog": "Zotero",
+                    },
+                },
+                "ATTPDF01": {
+                    "key": "ATTPDF01",
+                    "version": 1,
+                    "data": {
+                        "key": "ATTPDF01",
+                        "version": 1,
+                        "parentItem": "PARPDF01",
+                        "itemType": "attachment",
+                        "linkMode": "imported_file",
+                        "filename": "LUIZ CARLOS DOS SANTOS.pdf",
+                    },
+                },
+                # Stage 3b: linked_file PDF extraction with section_heading (allow_pdf_metadata=False)
+                "PARLINK1": {
+                    "key": "PARLINK1",
+                    "version": 1,
+                    "data": {
+                        "key": "PARLINK1",
+                        "version": 1,
+                        "itemType": "journalArticle",
+                        "title": "3. ANTECEDENTES PESSOAIS",
+                        "libraryCatalog": "Zotero",
+                        "creators": [],
+                        "date": "2020",
+                    },
+                },
+                "ATTLINK1": {
+                    "key": "ATTLINK1",
+                    "version": 1,
+                    "data": {
+                        "key": "ATTLINK1",
+                        "version": 1,
+                        "parentItem": "PARLINK1",
+                        "itemType": "attachment",
+                        "linkMode": "linked_file",
+                        "path": str(linked_pdf_path),
+                        "filename": "12345.pdf",
+                    },
+                },
+                # Stage 4: bare URL title repaired via PDF URL slug fallback
+                "PARURL01": {
+                    "key": "PARURL01",
+                    "version": 1,
+                    "data": {
+                        "key": "PARURL01",
+                        "version": 1,
+                        "itemType": "webpage",
+                        "title": "web.cs.ucla.edu/classes/spring18/cs130/hw/IBM-design-thinking-field-guide-v3.4.pdf?native-view#",
+                        "url": "https://web.cs.ucla.edu/classes/spring18/cs130/hw/IBM-Design-Thinking-Field-Guide-v3.4.pdf?native-view#",
+                        "creators": [],
+                    },
+                },
+                "ATTURL01": {
+                    "key": "ATTURL01",
+                    "version": 1,
+                    "data": {
+                        "key": "ATTURL01",
+                        "version": 1,
+                        "parentItem": "PARURL01",
+                        "itemType": "attachment",
+                        "linkMode": "imported_file",
+                        "filename": "web.cs.ucla.edu-classes-spring18-cs130-hw-IBM-design-thinking-field-guide-v3.4.p -  .pdf",
+                    },
+                },
+                # Unrepairable: review tag applied and recorded in review state
+                "PARREV01": {
+                    "key": "PARREV01",
+                    "version": 1,
+                    "data": {
+                        "key": "PARREV01",
+                        "version": 1,
+                        "itemType": "journalArticle",
+                        "title": "",
+                        "creators": [],
+                        "tags": [],
+                    },
+                },
+                "ATTREV01": {
+                    "key": "ATTREV01",
+                    "version": 1,
+                    "data": {
+                        "key": "ATTREV01",
+                        "version": 1,
+                        "parentItem": "PARREV01",
+                        "itemType": "attachment",
+                        "linkMode": "imported_file",
+                        "filename": "12345.pdf",
+                    },
+                },
+            }
+
+            class FakeZot:
+                def __init__(self, store):
+                    self.store = store
+                    self.batch_calls = []
+
+                def items(self, itemKey=""):
+                    keys = [k for k in str(itemKey).split(",") if k]
+                    self.batch_calls.append(keys)
+                    return [self.store[k] for k in keys if k in self.store]
+
+            fake_zot = FakeZot(items_by_key)
+            extract_calls = []
+
+            # Deliberately omit source_url from signature to verify _EXTRACT_PDF_TITLE_IMPL guard
+            def fake_extract_pdf(path, *, rejected_titles=None, allow_pdf_metadata=True):
+                extract_calls.append(
+                    {
+                        "path": path,
+                        "rejected_titles": list(rejected_titles or []),
+                        "allow_pdf_metadata": allow_pdf_metadata,
+                    }
+                )
+                if Path(path) == pdf_storage_path:
+                    return ("ESTUDO COMPARATIVO DE EDUCAÇÃO POPULAR: Brasil e Nicarágua", "pdf_first_page")
+                if Path(path) == linked_pdf_path:
+                    return ("A Reforma Agrária na América Latina Contemporânea", "pdf_first_page")
+                return ("", "")
+
+            recorded_updates = {}
+            recorded_renames = []
+
+            def fake_batch_update(_zot, pending, rebuild_on_conflict=None):
+                confirmed = {}
+                for entry in pending:
+                    payload = dict(entry["payload"])
+                    payload["version"] = int(payload.get("version", 0)) + 1
+                    recorded_updates[entry["key"]] = {
+                        "action": entry["action"],
+                        "payload": payload,
+                    }
+                    confirmed[entry["key"]] = {"data": payload, "version": payload["version"]}
+                return {"confirmed": confirmed, "failed": {}}
+
+            def fake_flush_renames(_zot, candidates):
+                recorded_renames.extend(candidates)
+
+            recognized_entries = [
+                {
+                    "attachment_key": "ATTPREF1",
+                    "parent_key": "PARPREF1",
+                    "original_filename": "(PDF) Introdução ao debate sobre cotas - 2025.pdf",
+                },
+                {
+                    "attachment_key": "ATTORIG1",
+                    "parent_key": "PARORIG1",
+                    "original_filename": "Educação popular no Brasil.pdf",
+                },
+                {
+                    "attachment_key": "ATTPDF01",
+                    "parent_key": "PARPDF01",
+                    "original_filename": "LUIZ CARLOS DOS SANTOS.pdf",
+                },
+                {
+                    "attachment_key": "ATTLINK1",
+                    "parent_key": "PARLINK1",
+                    "original_filename": "12345.pdf",
+                },
+                {
+                    "attachment_key": "ATTURL01",
+                    "parent_key": "PARURL01",
+                    "original_filename": "web.cs.ucla.edu-classes-spring18-cs130-hw-IBM-design-thinking-field-guide-v3.4.p -  .pdf",
+                },
+                {
+                    "attachment_key": "ATTREV01",
+                    "parent_key": "PARREV01",
+                    "original_filename": "12345.pdf",
+                },
+            ]
+
+            with (
+                unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+                unittest.mock.patch.object(zsync, "TITLE_REVIEW_STATE_FILE", str(review_state_path)),
+                unittest.mock.patch.object(zsync, "get_attachment_file_path", return_value=str(linked_pdf_path)),
+                unittest.mock.patch.object(zsync, "extract_title_candidate_from_pdf", side_effect=fake_extract_pdf),
+                unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_batch_update),
+                unittest.mock.patch.object(
+                    zsync,
+                    "_flush_attachment_filename_renames_batch",
+                    side_effect=fake_flush_renames,
+                ),
+            ):
+                repaired_count = zsync._reconcile_post_recognition_titles_batch(fake_zot, recognized_entries)
+
+            self.assertEqual(repaired_count, 5)
+            # Two batch fetches: parents first, then attachments
+            self.assertEqual(len(fake_zot.batch_calls), 2)
+            self.assertEqual(recorded_updates["PARPREF1"]["action"], "repair")
+            self.assertEqual(recorded_updates["PARPREF1"]["payload"]["title"], "Introdução ao debate sobre cotas")
+            self.assertEqual(recorded_updates["PARORIG1"]["action"], "repair")
+            self.assertEqual(recorded_updates["PARORIG1"]["payload"]["title"], "Educação popular no Brasil")
+            self.assertEqual(recorded_updates["PARPDF01"]["action"], "repair")
+            self.assertEqual(
+                recorded_updates["PARPDF01"]["payload"]["title"],
+                "ESTUDO COMPARATIVO DE EDUCAÇÃO POPULAR: Brasil e Nicarágua",
+            )
+            self.assertEqual(recorded_updates["PARLINK1"]["action"], "repair")
+            self.assertEqual(
+                recorded_updates["PARLINK1"]["payload"]["title"],
+                "A Reforma Agrária na América Latina Contemporânea",
+            )
+            self.assertEqual(recorded_updates["PARURL01"]["action"], "repair")
+            self.assertEqual(recorded_updates["PARURL01"]["payload"]["title"], "IBM Design Thinking Field Guide v3.4")
+
+            # Verify PDF extraction was only invoked for Stage 3 items (not Stage 1/2/4)
+            self.assertEqual(len(extract_calls), 2)
+            by_path = {Path(c["path"]): c for c in extract_calls}
+            self.assertTrue(by_path[pdf_storage_path]["allow_pdf_metadata"])
+            self.assertIn("LUIZ CARLOS DOS SANTOS", by_path[pdf_storage_path]["rejected_titles"])
+            self.assertFalse(by_path[linked_pdf_path]["allow_pdf_metadata"])
+            self.assertIn("3. ANTECEDENTES PESSOAIS", by_path[linked_pdf_path]["rejected_titles"])
+
+            # Verify unrepairable item received review tag and review state persistence
+            self.assertEqual(recorded_updates["PARREV01"]["action"], "tag")
+            self.assertIn(
+                {"tag": zsync.REVIEW_TITLE_TAG},
+                recorded_updates["PARREV01"]["payload"]["tags"],
+            )
+            saved_state = json.loads(review_state_path.read_text(encoding="utf-8"))
+            self.assertIn("PARREV01", saved_state["tagged"])
+
+            # Verify attachment renames were queued for repaired items whose names changed
+            renamed_keys = {c["key"] for c in recorded_renames}
+            self.assertIn("ATTORIG1", renamed_keys)
+            self.assertIn("ATTPDF01", renamed_keys)
+
+    def test_reconcile_post_recognition_pdf_prefix_unmeaningful_skips_attachment_fetch(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            review_state_path = Path(temp_dir) / "review_state.json"
+            fake_zot = unittest.mock.Mock()
+            fake_zot.update_item.return_value = True
+            parent = {
+                "key": "PAR_PREF_BAD",
+                "version": 1,
+                "data": {
+                    "key": "PAR_PREF_BAD",
+                    "version": 1,
+                    "itemType": "journalArticle",
+                    "title": "(PDF) 123",
+                    "creators": [],
+                    "tags": [],
+                },
+            }
+            with unittest.mock.patch.object(zsync, "TITLE_REVIEW_STATE_FILE", str(review_state_path)):
+                restored, final_name = zsync.reconcile_post_recognition_institutional_title(
+                    fake_zot,
+                    "ATT_SHOULD_NOT_FETCH",
+                    "PAR_PREF_BAD",
+                    "123.pdf",
+                    parent_item=parent,
+                )
+            self.assertFalse(restored)
+            self.assertEqual(final_name, "123.pdf")
+            fake_zot.item.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

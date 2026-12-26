@@ -65,7 +65,7 @@ LOGGING_METHODS = frozenset(
 )
 
 INDIRECT_DIAGNOSTIC_KWARGS = frozenset(
-    {"error_message", "log_message", "error_label", "log_prefix"}
+    {"error_message", "log_message", "error_label", "log_prefix", "failure_log_format"}
 )
 
 

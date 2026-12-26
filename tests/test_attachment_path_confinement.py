@@ -432,19 +432,46 @@ class AttachmentPathConfinementTests(unittest.TestCase):
         escape_link.symlink_to(canary)
 
         with mock.patch.object(zsync.subprocess, "run") as mock_run:
-            self.assertEqual(
-                zsync.extract_pdf_content_preview("ABCD1234", "../../outside/canary.pdf"),
-                "(arquivo não encontrado no storage local)",
-            )
-            self.assertEqual(
-                zsync.extract_pdf_content_preview("../outside", "canary.pdf"),
-                "(arquivo não encontrado no storage local)",
-            )
-            self.assertEqual(
-                zsync.extract_pdf_content_preview("ABCD1234", "escape.pdf"),
-                "(arquivo não encontrado no storage local)",
-            )
+            for bad_key, bad_filename in (
+                ("ABCD1234", "../../outside/canary.pdf"),
+                ("../outside", "canary.pdf"),
+                ("ABCD1234", "escape.pdf"),
+            ):
+                preview = zsync.extract_pdf_content_preview(bad_key, bad_filename)
+                self.assertEqual(preview["status"], "unverified")
+                self.assertEqual(preview["reason"], "unsafe_path")
+                self.assertEqual(preview["text"], zsync.i18n.t("dup.preview_missing_local"))
             mock_run.assert_not_called()
+
+    def test_duplicate_hash_verification_blocks_traversal_and_symlinks(self):
+        key_dir = self.local_storage / "ABCD1234"
+        key_dir.mkdir()
+        canary = self.outside_dir / "canary.pdf"
+        canary.write_bytes(b"%PDF-1.4 secret")
+        (key_dir / "escape.pdf").symlink_to(canary)
+
+        valid_dir = self.local_storage / "KEEP0001"
+        valid_dir.mkdir()
+        (valid_dir / "escape.pdf").write_bytes(b"%PDF-1.4 secret")
+
+        keeper = {"key": "KEEP0001", "filename": "escape.pdf", "md5": ""}
+        bad_candidates = [
+            {"key": "ABCD1234", "filename": "../../outside/canary.pdf", "md5": ""},
+            {"key": "../outside", "filename": "canary.pdf", "md5": ""},
+            {"key": "ABCD1234", "filename": "escape.pdf", "md5": ""},
+        ]
+
+        with mock.patch.object(zsync, "compute_sha256", wraps=zsync.compute_sha256) as hash_spy:
+            for cand in bad_candidates:
+                classification, reason = zsync.classify_duplicate_candidate(keeper, cand)
+                self.assertEqual(classification, "unverified")
+                self.assertEqual(reason, "unsafe_path")
+
+        # compute_sha256 must never be invoked for any escaping/symlinked path
+        for call in hash_spy.call_args_list:
+            hashed_path = str(call.args[0])
+            self.assertNotIn("outside", hashed_path)
+            self.assertNotIn("ABCD1234", hashed_path)
 
     def test_resolve_direct_local_pdf_accepts_regular_and_rejects_symlinks_and_unsafe_names(self):
         key_dir = self.local_storage / "ABCD1234"
