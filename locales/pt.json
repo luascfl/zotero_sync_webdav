@@ -357,6 +357,8 @@
   "notify.body.drive_deleted_trashed": "Lixeira: {count}",
   "notify.body.drive_deleted_trashed_plural": "Movidos para a lixeira do Zotero: {count} itens (recuperáveis na Lixeira do Zotero).",
   "notify.body.drive_deleted_trashed_singular": "Movidos para a lixeira do Zotero: 1 item (recuperável na Lixeira do Zotero).",
+  "notify.body.duplicate_blocks_plural": "Bloqueios de duplicata: {count} envios de cópia bloqueados. Abra o log diário para ver os nomes dos arquivos.",
+  "notify.body.duplicate_blocks_singular": "Bloqueios de duplicata: 1 envio de cópia bloqueado. Abra o log diário para ver o nome do arquivo.",
   "notify.body.error_detail": "Erro: {detail}",
   "notify.body.errors": "Erros: {count}",
   "notify.body.existing": "Existentes: {count}",
