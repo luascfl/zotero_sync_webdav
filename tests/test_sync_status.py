@@ -4653,6 +4653,8 @@ class PhaseScopedStatusProgressTests(unittest.TestCase):
                 *,
                 phase=None,
                 phase_progress=None,
+                stage_key=None,
+                stage_params=None,
             ):
                 published.append(
                     zsync.build_sync_status_snapshot(
@@ -4662,6 +4664,8 @@ class PhaseScopedStatusProgressTests(unittest.TestCase):
                         completed_at,
                         phase=phase,
                         phase_progress=phase_progress,
+                        stage_key=stage_key,
+                        stage_params=stage_params,
                     )
                 )
 
@@ -4838,7 +4842,9 @@ class PhaseScopedStatusProgressTests(unittest.TestCase):
                 self.assertEqual(snap["phase"], "materialize_downloads")
                 self.assertEqual(snap["phaseProgress"]["mode"], "determinate")
                 self.assertEqual(snap["phaseProgress"]["total"], 12)
-                self.assertEqual(snap["phaseProgress"]["label"], "Anexos baixados")
+                self.assertEqual(snap["phaseProgress"]["label"], "Attachments downloaded")
+                self.assertEqual(snap["phaseProgress"]["labelKey"], "progress.attachments_downloaded")
+                self.assertEqual(snap["stageKey"], "stage.downloading_attachment_progress")
                 self.assertEqual(snap["progress"], {"processed": 40, "total": 40})
                 self.assertTrue(snap["updatedAt"])
 

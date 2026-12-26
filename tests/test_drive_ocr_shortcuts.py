@@ -1698,6 +1698,8 @@ class DriveOcrShortcutErrorPropagationTest(unittest.TestCase):
             *,
             phase=None,
             phase_progress=None,
+            stage_key=None,
+            stage_params=None,
         ):
             snap = zsync.build_sync_status_snapshot(
                 stats,
@@ -1706,6 +1708,8 @@ class DriveOcrShortcutErrorPropagationTest(unittest.TestCase):
                 completed_at,
                 phase=phase,
                 phase_progress=phase_progress,
+                stage_key=stage_key,
+                stage_params=stage_params,
             )
             published.append(snap)
             if phase == "ocr_shortcuts":

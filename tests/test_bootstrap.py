@@ -1029,7 +1029,7 @@ class BootstrapTests(unittest.TestCase):
                     rclone_state="active",
                 )
             self.assertEqual(self._last_rc, 0)
-            self.assertIn("ativo e autenticado (HTTP 200)", output_ok)
+            self.assertIn("active and authenticated (HTTP 200)", output_ok)
 
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp) / "home"

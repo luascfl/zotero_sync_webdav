@@ -154,13 +154,13 @@ class RepairTitlesWriteFailureTests(unittest.TestCase):
             (
                 "en",
                 "title repair",
-                "All 2 planned Zotero write(s) failed",
+                "All 2 planned Zotero writes failed",
                 "ZOTERO_API_KEY",
             ),
             (
                 "pt",
                 "reparo de título",
-                "Todas as 2 gravação(ões) planejada(s) no Zotero falharam",
+                "Todas as 2 gravações planejadas no Zotero falharam",
                 "ZOTERO_API_KEY",
             ),
         ):
@@ -210,8 +210,8 @@ class RepairTitlesWriteFailureTests(unittest.TestCase):
             return {"confirmed": confirmed, "failed": failed}
 
         for lang, expected_summary in (
-            ("en", "Repairs incomplete: 1 write(s) succeeded, 1 failed."),
-            ("pt", "Reparos incompletos: 1 gravação(ões) concluída(s), 1 falha(s)."),
+            ("en", "Repairs incomplete: 1 write succeeded, 1 failed."),
+            ("pt", "Reparos incompletos: 1 gravação concluída, 1 falha."),
         ):
             with self.subTest(lang=lang), self.assertLogs(level="WARNING"):
                 rc, output = self._run_repair_mode(

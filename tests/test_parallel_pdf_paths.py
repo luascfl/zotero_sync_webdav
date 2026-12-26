@@ -580,7 +580,7 @@ class ParallelPdfPathsTests(unittest.TestCase):
             # Group order is preserved deterministically.
             positions = [output.index(f"paper_{i}.pdf") for i in range(4)]
             self.assertEqual(positions, sorted(positions))
-            self.assertIn("3 confirmed duplicate attachment(s) for Zotero trash", output)
+            self.assertIn("3 confirmed duplicate attachments for Zotero trash", output)
             self.assertIn("2 protected due to different content", output)
 
     def test_benchmark_parallel_speedup_over_serial_for_multi_pdf_batches(self):
