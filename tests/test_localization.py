@@ -119,6 +119,13 @@ class LocaleCatalogParityTests(unittest.TestCase):
                     f"Plugin placeholder mismatch for key {key}",
                 )
 
+        for locale_name, catalog in (("en", en), ("pt-BR", pt)):
+            with self.subTest(locale=locale_name):
+                self.assertTrue(
+                    catalog["lang.toggle_aria"].startswith(catalog["lang.toggle_label"]),
+                    f"lang.toggle_aria for {locale_name} must start with lang.toggle_label (WCAG 2.2 SC 2.5.3)",
+                )
+
     @unittest.skipUnless(shutil.which("node"), "node is required to inspect bootstrap.js LOCALE_CATALOGS")
     def test_bootstrap_builtin_locale_catalogs_match_bundled_json_files(self):
         en_file = json.loads((PLUGIN_LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
@@ -550,6 +557,15 @@ class PluginLocalizationToggleTests(unittest.TestCase):
                 assert.strictEqual(state1.stage.textContent, "Synchronization finished");
                 assert.strictEqual(state1.metrics.existing.textContent, new Intl.NumberFormat("en").format(1234));
                 assert.strictEqual(state1.langToggleButton.textContent, "PT-BR");
+                assert.strictEqual(
+                    state1.langToggleButton.getAttribute("aria-label"),
+                    "PT-BR: Switch language to Portuguese (Brazil)",
+                );
+                assert.ok(
+                    state1.langToggleButton
+                        .getAttribute("aria-label")
+                        .startsWith(state1.langToggleButton.textContent),
+                );
 
                 // 2. Active running snapshot resolves stageKey + labelKey in EN, then live-toggles to pt-BR.
                 ctx.renderStatusWindow(state1, runningSnapshot, Date.parse("2026-12-22T10:01:00Z"));
@@ -568,6 +584,15 @@ class PluginLocalizationToggleTests(unittest.TestCase):
                 assert.strictEqual(state1.progressLabel.textContent, "Anexos baixados: 5 de 12 (42%)");
                 assert.strictEqual(state1.metrics.added.textContent, new Intl.NumberFormat("pt-BR").format(1200));
                 assert.strictEqual(state1.langToggleButton.textContent, "EN");
+                assert.strictEqual(
+                    state1.langToggleButton.getAttribute("aria-label"),
+                    "EN: Mudar idioma para inglês (English)",
+                );
+                assert.ok(
+                    state1.langToggleButton
+                        .getAttribute("aria-label")
+                        .startsWith(state1.langToggleButton.textContent),
+                );
 
                 // 4. New status window respects persisted pt-BR preference.
                 const doc2 = makeDoc();
@@ -579,6 +604,12 @@ class PluginLocalizationToggleTests(unittest.TestCase):
                 assert.strictEqual(state2.title.textContent, "Última sincronização concluída");
                 assert.strictEqual(state2.stage.textContent, "Sincronização concluída");
                 assert.strictEqual(state2.metrics.existing.textContent, new Intl.NumberFormat("pt-BR").format(1234));
+                assert.strictEqual(state2.langToggleButton.textContent, "EN");
+                assert.ok(
+                    state2.langToggleButton
+                        .getAttribute("aria-label")
+                        .startsWith(state2.langToggleButton.textContent),
+                );
 
                 // 5. Clicking toggle again switches back to en and persists pref.
                 state2.langToggleButton.click();
@@ -587,6 +618,12 @@ class PluginLocalizationToggleTests(unittest.TestCase):
                 assert.strictEqual(state2.title.textContent, "Last synchronization completed");
                 assert.strictEqual(state2.stage.textContent, "Synchronization finished");
                 assert.strictEqual(state2.metrics.existing.textContent, new Intl.NumberFormat("en").format(1234));
+                assert.strictEqual(state2.langToggleButton.textContent, "PT-BR");
+                assert.ok(
+                    state2.langToggleButton
+                        .getAttribute("aria-label")
+                        .startsWith(state2.langToggleButton.textContent),
+                );
 
                 // 6. Legacy snapshot without stageKey/labelKey falls back to stage/label.
                 const legacySnapshot = {

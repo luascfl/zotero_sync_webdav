@@ -380,7 +380,10 @@ class DriveOcrShortcutsTest(unittest.TestCase):
             self.assertFalse(remote_exists["value"])
             self.assertEqual(stats5["no_ocr_shortcuts_removed"], 1)
             self.assertEqual(stats5["no_ocr_folder_removed"], 1)
-            self.assertEqual(zsync.load_drive_ocr_shortcut_state(state_path), {})
+            self.assertEqual(
+                zsync.load_drive_ocr_shortcut_state_record(state_path),
+                ({}, False),
+            )
 
     def test_sync_drive_no_ocr_shortcut_folder_skips_empty_drive_and_non_rclone(self):
         called = []
@@ -662,13 +665,12 @@ class DriveOcrShortcutsTest(unittest.TestCase):
                 )],
             )
 
-    def test_drive_ocr_shortcut_state_record_persists_folder_exists_and_preserves_loader(self):
+    def test_drive_ocr_shortcut_state_record_persists_folder_exists(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_path = str(Path(tmp) / "state.json")
 
             # Missing file -> empty dict and folder_exists=None.
             self.assertEqual(zsync.load_drive_ocr_shortcut_state_record(state_path), ({}, None))
-            self.assertEqual(zsync.load_drive_ocr_shortcut_state(state_path), {})
 
             # Legacy payload without folder_exists -> folder_exists=None.
             Path(state_path).write_text(
@@ -684,17 +686,12 @@ class DriveOcrShortcutsTest(unittest.TestCase):
                 zsync.load_drive_ocr_shortcut_state_record(state_path),
                 ({"a.pdf": {"relpath": "Col/a.pdf"}}, None),
             )
-            self.assertEqual(
-                zsync.load_drive_ocr_shortcut_state(state_path),
-                {"a.pdf": {"relpath": "Col/a.pdf"}},
-            )
 
-            # Saving with folder_exists=False persists boolean field while preserving dict loader.
+            # Saving with folder_exists=False persists boolean False.
             zsync.save_drive_ocr_shortcut_state({}, path=state_path, folder_exists=False)
             raw = json.loads(Path(state_path).read_text(encoding="utf-8"))
             self.assertIs(raw["folder_exists"], False)
             self.assertEqual(zsync.load_drive_ocr_shortcut_state_record(state_path), ({}, False))
-            self.assertEqual(zsync.load_drive_ocr_shortcut_state(state_path), {})
 
             # Saving with folder_exists=True persists boolean True.
             zsync.save_drive_ocr_shortcut_state(
