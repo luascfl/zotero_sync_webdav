@@ -439,7 +439,7 @@ class RepairTitlesWriteFailureTests(unittest.TestCase):
         self.assertIn(i18n.t("repair.none_found", lang="en"), out_none)
 
     def test_error_summary_redacts_api_keys(self):
-        secret_key = "SUPERSECRETZOTEROKEY999"
+        dummy_key = "dummy-zotero-key"
         attachments = [
             _make_attachment("ATT001", "Estudo Clinico Detalhado 01 - Silva 2024.pdf", parent="PAR001"),
         ]
@@ -449,14 +449,14 @@ class RepairTitlesWriteFailureTests(unittest.TestCase):
                 "confirmed": {},
                 "failed": {
                     entry["key"]: RuntimeError(
-                        f"403 Forbidden for Zotero-API-Key: {secret_key} "
-                        f"(https://api.zotero.org/users/1/items?key=INLINEKEY123)"
+                        f"403 Forbidden for Zotero-API-Key: {dummy_key} "
+                        f"(https://api.zotero.org/users/1/items?key=dummy-inline-key)"
                     )
                     for entry in entries
                 },
             }
 
-        with patch.object(zsync, "API_KEY", secret_key), self.assertLogs(level="WARNING"):
+        with patch.object(zsync, "API_KEY", dummy_key), self.assertLogs(level="WARNING"):
             rc, output = self._run_repair_mode(
                 attachments=attachments,
                 bibliographic_items=[_make_institutional_parent("PAR001")],
@@ -469,8 +469,8 @@ class RepairTitlesWriteFailureTests(unittest.TestCase):
                 ],
             )
         self.assertEqual(rc, 1)
-        self.assertNotIn(secret_key, output)
-        self.assertNotIn("INLINEKEY123", output)
+        self.assertNotIn(dummy_key, output)
+        self.assertNotIn("dummy-inline-key", output)
         self.assertIn("***", output)
 
 
