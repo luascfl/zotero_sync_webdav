@@ -102,7 +102,7 @@ class ZoteroWatchModeTests(unittest.TestCase):
         self.assertTrue(retry_policy["completion"])
         mock_log_event.assert_called_once_with(
             "ZSW-SYS-003",
-            "Sync terminou com código %s; o watcher continua e tenta de novo em %ds.",
+            "Sync exited with code %s; watcher will continue and retry in %ds.",
             1,
             9,
         )

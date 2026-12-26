@@ -697,15 +697,15 @@ class AttachmentPathConfinementTests(unittest.TestCase):
 
         warning_messages = captured_logs.output
         self.assertEqual(
-            sum("key=ABCD1234" in msg and "fora do limite permitido" in msg for msg in warning_messages),
+            sum("key=ABCD1234" in msg and "outside allowed boundary" in msg for msg in warning_messages),
             1,
         )
         self.assertEqual(
-            sum("key=ABCD5678" in msg and "fora do limite permitido" in msg for msg in warning_messages),
+            sum("key=ABCD5678" in msg and "outside allowed boundary" in msg for msg in warning_messages),
             1,
         )
         self.assertEqual(
-            sum("Chave Zotero inválida rejeitada" in msg and "../../escaped_att" in msg for msg in warning_messages),
+            sum("Invalid Zotero key rejected" in msg and "../../escaped_att" in msg for msg in warning_messages),
             1,
         )
 
@@ -823,7 +823,7 @@ class AttachmentPathConfinementTests(unittest.TestCase):
         self.assertEqual(stats["renamed_webdav"], 0)
         self.assertTrue(
             any(
-                "[PATH] Caminho destino no Drive fora do limite permitido rejeitado: key=KEY00002 relpath='../../escaped_relocate/paper.pdf'"
+                "[PATH] Drive destination path outside allowed boundary rejected: key=KEY00002 relpath='../../escaped_relocate/paper.pdf'"
                 in msg
                 for msg in logs.output
             )

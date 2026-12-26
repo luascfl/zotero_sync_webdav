@@ -148,7 +148,7 @@ class DriveScanTests(unittest.TestCase):
             hash_index = zsync.build_drive_hash_index(self.root, [ok_path, skip_path], stats)
 
         self.assertEqual(stats["recoverable_hash_skips"], 1)
-        self.assertTrue(any("Hash skip recuperável durante índice final" in msg for msg in logs.output))
+        self.assertTrue(any("Recoverable hash skip during final index" in msg for msg in logs.output))
         self.assertEqual(list(hash_index.keys()), ["hash-ok"])
         entry = hash_index["hash-ok"][0]
         self.assertEqual(entry["path"], ok_path)

@@ -50,7 +50,7 @@ This repository contains automation scripts for a personal Linux Zotero/WebDAV w
   ```
 - Diagnostics:
   ```bash
-  python3 zotero_sync_webdav.py diagnostico
+  python3 zotero_sync_webdav.py diagnose
   ```
 - Desktop recognizer plugin health check (authenticated):
   ```bash
@@ -58,15 +58,15 @@ This repository contains automation scripts for a personal Linux Zotero/WebDAV w
   ```
 - Duplicate removal dry run (mutating subcommands default to dry-run; pass `--apply` to commit changes):
   ```bash
-  python3 zotero_sync_webdav.py remove-duplicatas --dry-run
+  python3 zotero_sync_webdav.py remove-duplicates --dry-run
   ```
-- Duplicate removal real run (moves attachments to the Zotero trash, recoverable from the app; `--executar` remains as a deprecated alias for `--apply`):
+- Duplicate removal real run (moves attachments to the Zotero trash, recoverable from the app):
   ```bash
-  python3 zotero_sync_webdav.py remove-duplicatas --apply
+  python3 zotero_sync_webdav.py remove-duplicates --apply
   ```
 - Read-only duplicates report (same-content PDFs classified against Zotero collections, plus bibliographic duplicates; changes nothing):
   ```bash
-  python3 zotero_sync_webdav.py duplicatas-relatorio
+  python3 zotero_sync_webdav.py duplicates-report
   ```
 - Setup autostart:
   ```bash
@@ -79,8 +79,8 @@ This repository contains automation scripts for a personal Linux Zotero/WebDAV w
   ```
 - Retroactive institutional/header title repair (preview by default; pass `--apply` to update Zotero items):
   ```bash
-  python3 zotero_sync_webdav.py reparar-titulos --dry-run
-  python3 zotero_sync_webdav.py reparar-titulos --apply
+  python3 zotero_sync_webdav.py repair-titles --dry-run
+  python3 zotero_sync_webdav.py repair-titles --apply
   ```
 
 

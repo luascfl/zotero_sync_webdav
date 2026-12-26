@@ -554,7 +554,7 @@ class BootstrapSecurityHarnessTests(unittest.TestCase):
                     assert.strictEqual(discardMissing.status, 500);
                     assert.strictEqual(
                         JSON.parse(discardMissing.body).error,
-                        "Somente anexos standalone podem ser descartados"
+                        "Only standalone attachments can be discarded"
                     );
 
                     // 5xx errors (503 on /ping, 500 non-Error on /recognize, 500 Error on /discard)

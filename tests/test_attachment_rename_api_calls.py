@@ -644,7 +644,7 @@ class AttachmentRenameApiCallTests(unittest.TestCase):
         self.assertEqual(drive_aggressive_index[zsync.normalize_aggressive(canonical_name_2)], expected_drive_2)
         self.assertTrue(
             any(
-                f"[ZOT->DRIVE] Drive consolidado pelo nome canônico de metadados: '{canonical_name}'." in msg
+                f"[ZOT->DRIVE] Drive consolidated to metadata canonical name: '{canonical_name}'." in msg
                 for msg in cm.output
             )
         )
@@ -749,7 +749,7 @@ class AttachmentRenameApiCallTests(unittest.TestCase):
         self.assertEqual(drive_aggressive_index[zsync.normalize_aggressive(protected_name)], drive_path)
         self.assertTrue(
             any(
-                f"[ZOT->DRIVE] Nome protegido por metadados de outro anexo preservado para hash compartilhado: '{protected_name}'."
+                f"[ZOT->DRIVE] Metadata-protected name of another attachment preserved for shared hash: '{protected_name}'."
                 in msg
                 for msg in cm.output
             )
@@ -822,7 +822,7 @@ class AttachmentRenameApiCallTests(unittest.TestCase):
         self.assertEqual(drive_aggressive_index[zsync.normalize_aggressive(zotero_clean_name)], expected_drive)
         self.assertTrue(
             any(
-                f"[ZOT->DRIVE] Nome de cópia no drive consolidado pelo canônico Zotero: '{zotero_clean_name}'."
+                f"[ZOT->DRIVE] Drive copy name consolidated to Zotero canonical name: '{zotero_clean_name}'."
                 in msg
                 for msg in cm.output
             )
@@ -900,7 +900,7 @@ class AttachmentRenameApiCallTests(unittest.TestCase):
         self.assertEqual(drive_aggressive_index[zsync.normalize_aggressive(zotero_name)], expected_drive)
         self.assertTrue(
             any(
-                f"[ZOT->DRIVE] Drive renomeado pelo Zotero mais recente: '{zotero_name}'." in msg
+                f"[ZOT->DRIVE] Drive renamed from newer Zotero name: '{zotero_name}'." in msg
                 for msg in cm.output
             )
         )
