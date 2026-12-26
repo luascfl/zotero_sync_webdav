@@ -180,7 +180,7 @@ def summarize_rows(rows: Iterable[dict], storage_settings: dict) -> dict:
     }
 
     for row in rows:
-        mode = row["link_mode"] or "<vazio>"
+        mode = row["link_mode"] or "empty"
         backend = row["managed_backend"] or "unknown"
 
         mode_bucket = summary["mode_breakdown"].setdefault(
@@ -267,7 +267,7 @@ def print_human_report(summary: dict, rows: list[dict], top_limit: int) -> None:
     print()
     print(i18n.t("audit.link_mode.header"))
     for mode, bucket in sorted(summary["mode_breakdown"].items()):
-        display_mode = i18n.t("audit.empty_mode") if mode == "<vazio>" else mode
+        display_mode = i18n.t("audit.empty_mode") if mode == "empty" else mode
         print(
             i18n.t(
                 "audit.link_mode.row",

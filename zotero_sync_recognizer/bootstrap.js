@@ -58,20 +58,52 @@ var LOCALE_CATALOGS = {
 		"notice.review_titles_purpose": "title review",
 		"notice.review_titles_unavailable": "Could not open title review in Zotero.",
 		"notice.review_unavailable_helper": "The main Zotero window is currently unavailable. Try again with the library open.",
+		"progress.attachments_downloaded": "Attachments downloaded",
+		"progress.bibliographic_cleanup": "Cleaning bibliographic duplicates...",
 		"progress.default_label": "Items processed",
 		"progress.determinate": "{label}: {completed} of {total} ({percent}%)",
+		"progress.materialize_zotero_to_drive": "Checking missing attachments on Drive...",
 		"progress.no_pdfs": "No PDFs currently processing.",
+		"progress.ocr_audit": "Checking PDFs without OCR...",
+		"progress.ocr_shortcuts": "Updating OCR shortcuts on Drive...",
 		"progress.pdfs": "PDFs processed: {processed} of {total} ({percent}%)",
+		"progress.pdfs_processed": "PDFs processed",
 		"progress.preparing": "Preparing files for synchronization...",
+		"progress.prune_collections": "Cleaning superseded collections...",
+		"progress.reconcile_collections": "Reconciling collections with Drive...",
 		"progress.running_fallback": "Synchronization in progress...",
+		"progress.stale_review_tags": "Cleaning stale review tags...",
 		"progress.unavailable": "Open the log if the synchronizer is not running.",
+		"progress.web_cache": "Updating web reading cache...",
 		"readonly.note": "This window is read-only and never starts a synchronization.",
 		"snapshot.error_invalid": "The local status file contains invalid or incomplete data.",
 		"snapshot.error_missing": "The local status file has not been created by the synchronizer yet.",
 		"snapshot.error_not_found": "Could not locate the local status file.",
 		"snapshot.error_unreadable": "Could not read the local status file.",
+		"stage.bibliographic_cleanup": "Cleaning bibliographic duplicates",
+		"stage.collect_attachments_failed": "Failed to collect Zotero attachments",
+		"stage.collect_bibliographic_failed": "Failed to collect bibliographic items",
+		"stage.completed": "Synchronization finished",
+		"stage.downloading_attachment_progress": "Downloading attachment {current} of {total}",
+		"stage.failed": "Synchronization failed",
+		"stage.materialize_zotero_to_drive": "Syncing attachments from Zotero to Drive",
+		"stage.ocr_audit": "Checking PDFs without OCR",
+		"stage.ocr_shortcuts": "Updating OCR shortcuts on Drive",
+		"stage.preflight_unavailable": "Prerequisites unavailable",
+		"stage.preparing": "Preparing synchronization",
+		"stage.probe_read_failed": "Failed to read target folder/mount content",
+		"stage.process_folder_failed": "Failed to process folder files",
+		"stage.processing_pdf_progress": "Processing PDF {current} of {total}",
+		"stage.processing_pdfs": "Processing PDFs",
+		"stage.prune_collections": "Cleaning superseded collections",
+		"stage.reconcile_collections": "Reconciling collections with Drive",
+		"stage.stale_review_tags": "Cleaning stale review tags",
+		"stage.target_unavailable": "Target folder unavailable",
 		"stage.unavailable": "The synchronizer has not published a local status yet.",
+		"stage.unexpected_error": "Unexpected synchronization error",
 		"stage.waiting": "Waiting for the next update.",
+		"stage.web_cache": "Updating web reading cache",
+		"stage.zotero_connect_failed": "Failed to connect to Zotero API",
 		"status.completed": "Last synchronization completed",
 		"status.completed_warnings": "Synchronization completed with warnings",
 		"status.failed": "Synchronization interrupted",
@@ -86,8 +118,8 @@ var LOCALE_CATALOGS = {
 		"warning.drive_deleted_trashed_many": "{count} items deleted on Drive were moved to Zotero Trash and remain recoverable there.",
 		"warning.drive_deleted_trashed_one": "1 item deleted on Drive was moved to Zotero Trash and remains recoverable there.",
 		"warning.drive_deleted_trashed_title": "Items moved to Zotero Trash",
-		"warning.dup_blocks_many": "{count} duplicate blocks require attention. Click 'Review duplicates' to select the tagged items in Zotero.",
-		"warning.dup_blocks_one": "1 duplicate block requires attention. Click 'Review duplicates' to select the tagged items in Zotero.",
+		"warning.dup_blocks_many": "{count} copy-variant uploads were blocked as possible duplicates. Click 'Open log' to see the filenames in the daily log.",
+		"warning.dup_blocks_one": "1 copy-variant upload was blocked as a possible duplicate. Click 'Open log' to see the filename in the daily log.",
 		"warning.dup_groups_many": "{count} duplicate bibliographic groups detected. Open the daily log or review duplicates in Zotero.",
 		"warning.dup_groups_one": "1 duplicate bibliographic group detected. Open the daily log or review duplicates in Zotero.",
 		"warning.dup_review_blocks_many": " ({count} blocks)",
@@ -155,20 +187,52 @@ var LOCALE_CATALOGS = {
 		"notice.review_titles_purpose": "revisão de títulos",
 		"notice.review_titles_unavailable": "Não foi possível abrir a revisão de títulos no Zotero.",
 		"notice.review_unavailable_helper": "A janela principal do Zotero não está disponível no momento. Tente novamente com a biblioteca aberta.",
+		"progress.attachments_downloaded": "Anexos baixados",
+		"progress.bibliographic_cleanup": "Limpando duplicatas bibliográficas...",
 		"progress.default_label": "Itens processados",
 		"progress.determinate": "{label}: {completed} de {total} ({percent}%)",
+		"progress.materialize_zotero_to_drive": "Verificando anexos ausentes no Drive...",
 		"progress.no_pdfs": "Nenhum PDF em processamento.",
+		"progress.ocr_audit": "Verificando PDFs sem OCR...",
+		"progress.ocr_shortcuts": "Atualizando atalhos OCR no Drive...",
 		"progress.pdfs": "PDFs processados: {processed} de {total} ({percent}%)",
+		"progress.pdfs_processed": "PDFs processados",
 		"progress.preparing": "Preparando arquivos para sincronização...",
+		"progress.prune_collections": "Limpando coleções substituídas...",
+		"progress.reconcile_collections": "Reconciliando coleções com o Drive...",
 		"progress.running_fallback": "Sincronização em andamento...",
+		"progress.stale_review_tags": "Limpando tags de revisão antigas...",
 		"progress.unavailable": "Abra o log se o sincronizador não estiver em execução.",
+		"progress.web_cache": "Atualizando cache de leitura web...",
 		"readonly.note": "Esta janela é somente leitura e nunca inicia uma sincronização.",
 		"snapshot.error_invalid": "O arquivo de status local contém dados inválidos ou incompletos.",
 		"snapshot.error_missing": "O arquivo de status local ainda não foi criado pelo sincronizador.",
 		"snapshot.error_not_found": "Não foi possível localizar o arquivo de status local.",
 		"snapshot.error_unreadable": "Não foi possível ler o arquivo de status local.",
+		"stage.bibliographic_cleanup": "Limpando duplicatas bibliográficas",
+		"stage.collect_attachments_failed": "Falha ao coletar anexos do Zotero",
+		"stage.collect_bibliographic_failed": "Falha ao coletar itens bibliográficos",
+		"stage.completed": "Sincronização concluída",
+		"stage.downloading_attachment_progress": "Baixando anexo {current} de {total}",
+		"stage.failed": "Falha na sincronização",
+		"stage.materialize_zotero_to_drive": "Sincronizando anexos do Zotero para o Drive",
+		"stage.ocr_audit": "Verificando PDFs sem OCR",
+		"stage.ocr_shortcuts": "Atualizando atalhos OCR no Drive",
+		"stage.preflight_unavailable": "Pré-requisitos indisponíveis",
+		"stage.preparing": "Preparando sincronização",
+		"stage.probe_read_failed": "Falha ao ler o conteúdo da pasta alvo/montagem",
+		"stage.process_folder_failed": "Falha ao processar arquivos da pasta",
+		"stage.processing_pdf_progress": "Processando PDF {current} de {total}",
+		"stage.processing_pdfs": "Processando PDFs",
+		"stage.prune_collections": "Limpando coleções substituídas",
+		"stage.reconcile_collections": "Reconciliando coleções com o Drive",
+		"stage.stale_review_tags": "Limpando tags de revisão antigas",
+		"stage.target_unavailable": "Pasta alvo indisponível",
 		"stage.unavailable": "O sincronizador ainda não publicou um status local.",
+		"stage.unexpected_error": "Erro inesperado na sincronização",
 		"stage.waiting": "Aguardando próxima atualização.",
+		"stage.web_cache": "Atualizando cache de leitura web",
+		"stage.zotero_connect_failed": "Falha ao conectar à Zotero API",
 		"status.completed": "Última sincronização concluída",
 		"status.completed_warnings": "Sincronização concluída com avisos",
 		"status.failed": "Sincronização interrompida",
@@ -183,8 +247,8 @@ var LOCALE_CATALOGS = {
 		"warning.drive_deleted_trashed_many": "{count} itens excluídos no Drive foram movidos para a Lixeira do Zotero e continuam recuperáveis por lá.",
 		"warning.drive_deleted_trashed_one": "1 item excluído no Drive foi movido para a Lixeira do Zotero e continua recuperável por lá.",
 		"warning.drive_deleted_trashed_title": "Itens movidos para a Lixeira do Zotero",
-		"warning.dup_blocks_many": "{count} bloqueios de duplicata exigem atenção. Clique em 'Revisar duplicatas' para selecionar os itens marcados no Zotero.",
-		"warning.dup_blocks_one": "1 bloqueio de duplicata exige atenção. Clique em 'Revisar duplicatas' para selecionar os itens marcados no Zotero.",
+		"warning.dup_blocks_many": "{count} envios de cópia foram bloqueados como possíveis duplicatas. Clique em 'Abrir log' para ver os nomes dos arquivos no log diário.",
+		"warning.dup_blocks_one": "1 envio de cópia foi bloqueado como possível duplicata. Clique em 'Abrir log' para ver o nome do arquivo no log diário.",
 		"warning.dup_groups_many": "{count} grupos bibliográficos duplicados detectados. Abra o log diário ou revise duplicatas no Zotero.",
 		"warning.dup_groups_one": "1 grupo bibliográfico duplicado detectado. Abra o log diário ou revise duplicatas no Zotero.",
 		"warning.dup_review_blocks_many": " ({count} bloqueios)",
@@ -1937,14 +2001,14 @@ function buildCompletedWarningGuidance(counts) {
 				: t("warning.dup_review_many", { count: duplicateReview, blocks: blocksText })
 		);
 	}
-	else if (duplicateBlocks > 0) {
+	if (duplicateBlocks > 0) {
 		parts.push(
 			duplicateBlocks == 1
 				? t("warning.dup_blocks_one")
 				: t("warning.dup_blocks_many", { count: duplicateBlocks })
 		);
 	}
-	else if (duplicateGroups > 0) {
+	else if (duplicateReview <= 0 && duplicateGroups > 0) {
 		parts.push(
 			duplicateGroups == 1
 				? t("warning.dup_groups_one")
@@ -2168,8 +2232,8 @@ function getStatusWindowStyles() {
 		"  display: flex;",
 		"  flex-wrap: wrap;",
 		"  align-items: center;",
-		"  justify-content: space-between;",
-		"  gap: 6px 10px;",
+		"  justify-content: flex-start;",
+		"  gap: 6px 14px;",
 		"  font-size: 0.92rem;",
 		"  font-variant-numeric: tabular-nums;",
 		"  min-width: 0;",
@@ -2457,6 +2521,14 @@ function setMetricTone(valueEl, tone) {
 	}
 }
 
+function setMetricVisible(valueEl, visible) {
+	let container = valueEl && valueEl.parentNode;
+	if (!container) {
+		return;
+	}
+	container.hidden = !visible;
+}
+
 function setButtonHighlighted(button, highlighted) {
 	if (!button) {
 		return;
@@ -2596,6 +2668,43 @@ function dismissTransientNotice(statusState, nowMs = Date.now()) {
 	}
 }
 
+function hasLocaleKey(key, locale = null) {
+	if (typeof key != "string" || !key) {
+		return false;
+	}
+	let resolved = locale ? normalizeLocale(locale) : getPreferredLocale();
+	let catalog = LOCALE_CATALOGS[resolved] || LOCALE_CATALOGS[DEFAULT_LOCALE] || {};
+	let fallback = LOCALE_CATALOGS[DEFAULT_LOCALE] || {};
+	return (
+		Object.prototype.hasOwnProperty.call(catalog, key) ||
+		Object.prototype.hasOwnProperty.call(fallback, key)
+	);
+}
+
+function resolveSnapshotText(key, params, fallbackText) {
+	if (typeof key == "string" && key && hasLocaleKey(key)) {
+		let resolvedParams = params && typeof params == "object" ? params : null;
+		return t(key, resolvedParams);
+	}
+	return fallbackText ? String(fallbackText) : "";
+}
+
+function formatCount(value) {
+	let numeric = Number(value || 0);
+	if (!Number.isFinite(numeric)) {
+		numeric = 0;
+	}
+	try {
+		if (typeof Intl != "undefined" && Intl && typeof Intl.NumberFormat == "function") {
+			return new Intl.NumberFormat(getPreferredLocale()).format(numeric);
+		}
+	}
+	catch (_e) {
+		// Fall back to String() if Intl.NumberFormat is unavailable.
+	}
+	return String(numeric);
+}
+
 function resolveStatusProgress(snapshot) {
 	let unavailable = snapshot && snapshot.state == "unavailable";
 	if (unavailable) {
@@ -2612,13 +2721,22 @@ function resolveStatusProgress(snapshot) {
 	let phaseProgress = snapshot && snapshot.phaseProgress && typeof snapshot.phaseProgress == "object"
 		? snapshot.phaseProgress
 		: null;
+	let resolvedStage = resolveSnapshotText(
+		snapshot && snapshot.stageKey,
+		snapshot && snapshot.stageParams,
+		snapshot && snapshot.stage
+	);
 
 	if (isRunning && phaseProgress) {
 		let mode = phaseProgress.mode ? String(phaseProgress.mode) : "";
-		let label = phaseProgress.label ? String(phaseProgress.label) : "";
+		let label = resolveSnapshotText(
+			phaseProgress.labelKey,
+			phaseProgress.labelParams,
+			phaseProgress.label
+		);
 		if (mode == "indeterminate") {
-			let fallbackLabel = snapshot.stage
-				? snapshot.stage + "..."
+			let fallbackLabel = resolvedStage
+				? resolvedStage + "..."
 				: t("progress.running_fallback");
 			return {
 				indeterminate: true,
@@ -2645,8 +2763,8 @@ function resolveStatusProgress(snapshot) {
 					}),
 				};
 			}
-			let fallbackLabel = snapshot.stage
-				? snapshot.stage + "..."
+			let fallbackLabel = resolvedStage
+				? resolvedStage + "..."
 				: t("progress.preparing");
 			return {
 				indeterminate: true,
@@ -2686,6 +2804,10 @@ function buildStatusRenderKey(snapshot, stale, activeNotice) {
 		snapshot && snapshot.reason ? snapshot.reason : "",
 		snapshot && snapshot.message ? snapshot.message : "",
 		snapshot && snapshot.stage ? snapshot.stage : "",
+		snapshot && snapshot.stageKey ? String(snapshot.stageKey) : "",
+		snapshot && snapshot.stageParams && typeof snapshot.stageParams == "object"
+			? snapshot.stageParams
+			: null,
 		snapshot && snapshot.phase ? snapshot.phase : "",
 		snapshot && snapshot.lastError ? snapshot.lastError : "",
 		snapshot && snapshot.updatedAt ? snapshot.updatedAt : "",
@@ -2694,6 +2816,10 @@ function buildStatusRenderKey(snapshot, stale, activeNotice) {
 		Number(progress.total || 0),
 		phaseProgress.mode ? String(phaseProgress.mode) : "",
 		phaseProgress.label ? String(phaseProgress.label) : "",
+		phaseProgress.labelKey ? String(phaseProgress.labelKey) : "",
+		phaseProgress.labelParams && typeof phaseProgress.labelParams == "object"
+			? phaseProgress.labelParams
+			: null,
 		phaseProgress.completed !== undefined && phaseProgress.completed !== null
 			? Number(phaseProgress.completed)
 			: "",
@@ -2744,9 +2870,10 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	let hasAttention = !unavailable && hasAttentionCounts(counts);
 	let completedWarning = snapshot.state == "completed" ? buildCompletedWarningGuidance(counts) : null;
 	let titleText = statusTitle(snapshot.state, stale, hasAttention);
+	let resolvedStage = resolveSnapshotText(snapshot.stageKey, snapshot.stageParams, snapshot.stage);
 	let stageText = unavailable
 		? t("stage.unavailable")
-		: (snapshot.stage || t("stage.waiting"));
+		: (resolvedStage || t("stage.waiting"));
 	let progressText = resolvedProgress.text;
 
 	statusState.title.textContent = titleText;
@@ -2786,30 +2913,56 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 
 	statusState.summarySection.hidden = unavailable;
 	if (!unavailable) {
-		statusState.metrics.added.textContent = String(addedCount);
+		statusState.metrics.added.textContent = formatCount(addedCount);
 		setMetricTone(statusState.metrics.added, null);
-		statusState.metrics.existing.textContent = String(existingCount);
+		setMetricVisible(statusState.metrics.added, true);
+		statusState.metrics.existing.textContent = formatCount(existingCount);
 		setMetricTone(statusState.metrics.existing, null);
-		statusState.metrics.driveDeletedTrashed.textContent = String(driveDeletedTrashedCount);
+		setMetricVisible(statusState.metrics.existing, true);
+		statusState.metrics.driveDeletedTrashed.textContent = formatCount(driveDeletedTrashedCount);
 		setMetricTone(statusState.metrics.driveDeletedTrashed, null);
-		statusState.metrics.pending.textContent = String(pendingCount);
+		setMetricVisible(statusState.metrics.driveDeletedTrashed, driveDeletedTrashedCount > 0);
+		statusState.metrics.pending.textContent = formatCount(pendingCount);
 		setMetricTone(statusState.metrics.pending, pendingCount > 0 ? "warning" : null);
-		statusState.metrics.pendingImports.textContent = String(pendingImportsCount);
+		setMetricVisible(statusState.metrics.pending, pendingCount > 0);
+		statusState.metrics.pendingImports.textContent = formatCount(pendingImportsCount);
 		setMetricTone(statusState.metrics.pendingImports, pendingImportsCount > 0 ? "warning" : null);
-		statusState.metrics.errors.textContent = String(errorsCount);
+		setMetricVisible(statusState.metrics.pendingImports, pendingImportsCount > 0);
+		statusState.metrics.errors.textContent = formatCount(errorsCount);
 		setMetricTone(statusState.metrics.errors, errorsCount > 0 ? "error" : null);
-		statusState.metrics.driveDeleteBlocked.textContent = String(driveDeleteBlockedCount);
+		setMetricVisible(statusState.metrics.errors, errorsCount > 0);
+		statusState.metrics.driveDeleteBlocked.textContent = formatCount(driveDeleteBlockedCount);
 		setMetricTone(statusState.metrics.driveDeleteBlocked, driveDeleteBlockedCount > 0 ? "warning" : null);
-		statusState.metrics.duplicateBlocks.textContent = String(duplicateBlocksCount);
+		setMetricVisible(statusState.metrics.driveDeleteBlocked, driveDeleteBlockedCount > 0);
+		statusState.metrics.duplicateBlocks.textContent = formatCount(duplicateBlocksCount);
 		setMetricTone(statusState.metrics.duplicateBlocks, duplicateBlocksCount > 0 ? "warning" : null);
-		statusState.metrics.duplicateReview.textContent = String(duplicateReviewCount);
+		setMetricVisible(statusState.metrics.duplicateBlocks, duplicateBlocksCount > 0);
+		statusState.metrics.duplicateReview.textContent = formatCount(duplicateReviewCount);
 		setMetricTone(statusState.metrics.duplicateReview, duplicateReviewCount > 0 ? "warning" : null);
-		statusState.metrics.duplicateGroups.textContent = String(duplicateGroupsCount);
+		setMetricVisible(statusState.metrics.duplicateReview, duplicateReviewCount > 0);
+		statusState.metrics.duplicateGroups.textContent = formatCount(duplicateGroupsCount);
 		setMetricTone(statusState.metrics.duplicateGroups, duplicateGroupsCount > 0 ? "warning" : null);
-		statusState.metrics.titleReview.textContent = String(titleReviewCount);
+		setMetricVisible(statusState.metrics.duplicateGroups, duplicateGroupsCount > 0);
+		statusState.metrics.titleReview.textContent = formatCount(titleReviewCount);
 		setMetricTone(statusState.metrics.titleReview, titleReviewCount > 0 ? "warning" : null);
-		statusState.metrics.noOcr.textContent = String(noOcrCount);
+		setMetricVisible(statusState.metrics.titleReview, titleReviewCount > 0);
+		statusState.metrics.noOcr.textContent = formatCount(noOcrCount);
 		setMetricTone(statusState.metrics.noOcr, noOcrCount > 0 ? "warning" : null);
+		setMetricVisible(statusState.metrics.noOcr, noOcrCount > 0);
+		let hasExceptionMetrics = errorsCount > 0
+			|| driveDeleteBlockedCount > 0
+			|| duplicateBlocksCount > 0
+			|| duplicateReviewCount > 0
+			|| duplicateGroupsCount > 0
+			|| titleReviewCount > 0
+			|| noOcrCount > 0;
+		let secondaryRow = statusState.summaryRowSecondary
+			|| (statusState.metrics.errors
+				&& statusState.metrics.errors.parentNode
+				&& statusState.metrics.errors.parentNode.parentNode);
+		if (secondaryRow) {
+			secondaryRow.hidden = !hasExceptionMetrics;
+		}
 	}
 
 	if (activeNotice) {
@@ -2876,7 +3029,7 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	statusState.updated.textContent = t("updated.label", {
 		timestamp: formatTimestamp(snapshot.updatedAt || snapshot.completedAt),
 	});
-	let hasDuplicateReview = !unavailable && (duplicateReviewCount > 0 || duplicateBlocksCount > 0);
+	let hasDuplicateReview = !unavailable && duplicateReviewCount > 0;
 	let hasTitleReview = !unavailable && titleReviewCount > 0;
 	let hasNoOcrReview = !unavailable && noOcrCount > 0;
 	let urgentLogPriority = stale || failed || Boolean(snapshot.lastError);
@@ -2884,7 +3037,7 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	let highlightReviewTitles = !urgentLogPriority && !highlightReviewDuplicates && hasTitleReview;
 	let highlightReviewNoOcr = !urgentLogPriority && !highlightReviewDuplicates && !highlightReviewTitles && hasNoOcrReview;
 	let hasLogDirectedCompletedWarning = snapshot.state == "completed"
-		&& (errorsCount > 0 || pendingCount > 0 || duplicateGroupsCount > 0 || driveDeleteBlockedCount > 0);
+		&& (errorsCount > 0 || pendingCount > 0 || duplicateBlocksCount > 0 || duplicateGroupsCount > 0 || driveDeleteBlockedCount > 0);
 	let highlightOpenLog = urgentLogPriority
 		|| (!highlightReviewDuplicates && !highlightReviewTitles && !highlightReviewNoOcr && hasLogDirectedCompletedWarning);
 	if (statusState.reviewDuplicatesButton) {
@@ -3211,6 +3364,9 @@ function buildStatusWindow(statusState) {
 	statusState.summarySection = appendStatusElement(doc, main, "section", "", "status-summary");
 	let rowPrimary = appendStatusElement(doc, statusState.summarySection, "div", "", "status-summary-row");
 	let rowSecondary = appendStatusElement(doc, statusState.summarySection, "div", "", "status-summary-row");
+	rowSecondary.hidden = true;
+	statusState.summaryRowPrimary = rowPrimary;
+	statusState.summaryRowSecondary = rowSecondary;
 	statusState.metrics = {
 		added: appendStatusMetric(doc, rowPrimary, t("metric.added")),
 		existing: appendStatusMetric(doc, rowPrimary, t("metric.existing")),
@@ -3225,6 +3381,20 @@ function buildStatusWindow(statusState) {
 		titleReview: appendStatusMetric(doc, rowSecondary, t("metric.title_review")),
 		noOcr: appendStatusMetric(doc, rowSecondary, t("metric.no_ocr")),
 	};
+	for (let key of [
+		"driveDeletedTrashed",
+		"pending",
+		"pendingImports",
+		"errors",
+		"driveDeleteBlocked",
+		"duplicateBlocks",
+		"duplicateReview",
+		"duplicateGroups",
+		"titleReview",
+		"noOcr",
+	]) {
+		setMetricVisible(statusState.metrics[key], false);
+	}
 
 	statusState.alertBox = appendStatusElement(doc, main, "div", "", "status-alert is-error");
 	statusState.alertBox.hidden = true;

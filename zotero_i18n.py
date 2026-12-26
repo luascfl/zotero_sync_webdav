@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Standard-library JSON localization helper for Zotero Sync.
 
-Supports English ("en", default) and Portuguese ("pt", also accepting "pt-BR").
+Supports English ("en", default) and Brazilian Portuguese ("pt-BR", also accepting "pt").
 Language precedence: explicit CLI --lang > ZOTERO_LANG env var > "en".
 """
 
@@ -16,16 +16,16 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_LANG = "en"
-SUPPORTED_LANGS = ("en", "pt")
+SUPPORTED_LANGS = ("en", "pt-BR")
 LOCALE_DIR = Path(__file__).resolve().parent / "locales"
 
 _EXPLICIT_LANG: str | None = None
 
 
 def normalize_lang(value: str | None, *, strict: bool = False) -> str:
-    """Normalize a language code to 'en' or 'pt'.
+    """Normalize a language code to 'en' or 'pt-BR'.
 
-    Accepts 'en', 'pt', and 'pt-BR' (and 'pt_BR') case-insensitively.
+    Accepts 'en', 'pt', 'pt-BR', and 'pt_BR' case-insensitively.
     When strict=True, raises ValueError on unrecognized values.
     """
     if value is None:
@@ -36,7 +36,7 @@ def normalize_lang(value: str | None, *, strict: bool = False) -> str:
     if cleaned in ("en", "en-us", "en-gb"):
         return "en"
     if cleaned in ("pt", "pt-br", "pt-pt"):
-        return "pt"
+        return "pt-BR"
     if strict:
         raise ValueError(
             f"Unsupported language '{value}'. Supported values: en, pt, pt-BR."
@@ -82,7 +82,7 @@ def get_explicit_lang() -> str | None:
 
 
 def get_lang() -> str:
-    """Return the currently active language ('en' or 'pt')."""
+    """Return the currently active language ('en' or 'pt-BR')."""
     if _EXPLICIT_LANG is not None:
         return _EXPLICIT_LANG
     return resolve_lang()
@@ -146,3 +146,18 @@ def t(key: str, /, *, lang: str | None = None, **kwargs: Any) -> str:
     if kwargs:
         return template.format(**kwargs)
     return template
+
+
+def tn(
+    one_key: str,
+    many_key: str,
+    count: int,
+    /,
+    *,
+    lang: str | None = None,
+    **kwargs: Any,
+) -> str:
+    """Translate a singular or plural message key selected by count."""
+    key = one_key if count == 1 else many_key
+    params = {"count": count, **kwargs}
+    return t(key, lang=lang, **params)

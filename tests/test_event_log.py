@@ -249,7 +249,7 @@ class QueryTests(EventCase):
         self.assertIn("timeout em a", by_code)
         self.assertIn("timeout em b", by_code)
         self.assertNotIn("conflito x", by_code)
-        self.assertIn("2 event(s)", by_code)
+        self.assertIn("2 events", by_code)
         by_run = self.query(run=first)
         self.assertIn("conflito x", by_run)
         self.assertNotIn("timeout em b", by_run)
@@ -261,8 +261,8 @@ class QueryTests(EventCase):
         self.assertNotIn("timeout em a", last)
         limited = self.query(limit=1)
         self.assertEqual(limited.count("ZSW-HASH-001"), 1)
-        self.assertIn("-- 3 event(s) (showing last 1)", limited)
-        self.assertEqual(self.query(code="ZSW-COLL-001").strip(), "-- 0 event(s)")
+        self.assertIn("-- 3 events (showing last 1)", limited)
+        self.assertEqual(self.query(code="ZSW-COLL-001").strip(), "-- 0 events")
 
 
 class RetentionTests(EventCase):

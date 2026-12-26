@@ -519,7 +519,7 @@ class DuplicateCleanupInteractiveTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             delete_mock.assert_not_called()
             output = out.getvalue()
-            self.assertIn("0 confirmed duplicate attachment(s)", output)
+            self.assertIn("0 confirmed duplicate attachments", output)
             self.assertIn("1 protected (unverified)", output)
             self.assertIn("Protected (unverified:", output)
 
@@ -567,7 +567,7 @@ class DuplicateCleanupInteractiveTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             delete_mock.assert_called_once_with(client, ["CLD00002", "SCN00002"], dry_run=False)
             output = out.getvalue()
-            self.assertIn("2 confirmed duplicate attachment(s)", output)
+            self.assertIn("2 confirmed duplicate attachments", output)
             self.assertIn("0 protected due to different content", output)
             self.assertIn("0 protected (unverified)", output)
 
@@ -606,7 +606,7 @@ class DuplicateCleanupInteractiveTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             delete_mock.assert_not_called()
             output = out.getvalue()
-            self.assertIn("0 confirmed duplicate attachment(s)", output)
+            self.assertIn("0 confirmed duplicate attachments", output)
             self.assertIn("1 protected due to different content", output)
             self.assertIn("0 protected (unverified)", output)
             self.assertIn("Protected (different content)", output)
@@ -648,7 +648,7 @@ class DuplicateCleanupInteractiveTests(unittest.TestCase):
             (
                 "en",
                 (
-                    "1 confirmed duplicate attachment(s) for Zotero trash | 1 protected due to different content | 1 protected (unverified).",
+                    "1 confirmed duplicate attachment for Zotero trash | 1 protected due to different content | 1 protected (unverified).",
                     "Confirmed duplicates to move to Zotero trash: 1",
                     "Protected attachments (different content): 1",
                     "Protected attachments (unverified): 1",
@@ -658,7 +658,7 @@ class DuplicateCleanupInteractiveTests(unittest.TestCase):
             (
                 "pt",
                 (
-                    "1 anexo(s) duplicado(s) confirmado(s) para a lixeira do Zotero | 1 protegido(s) por conteúdo diferente | 1 protegido(s) (não verificado).",
+                    "1 anexo duplicado confirmado para a lixeira do Zotero | 1 protegido por conteúdo diferente | 1 protegido (não verificado).",
                     "Duplicatas confirmadas a mover para a lixeira do Zotero: 1",
                     "Anexos protegidos (conteúdo diferente): 1",
                     "Anexos protegidos (não verificados): 1",
@@ -708,7 +708,7 @@ class DuplicateCleanupInteractiveTests(unittest.TestCase):
 
         self.assertEqual(rc, 1)
         delete_mock.assert_called_once_with(client, ["DUP1"], dry_run=False)
-        self.assertIn("1 error(s)", out.getvalue())
+        self.assertIn("1 error", out.getvalue())
 
         # main() propagates the return code from run_duplicate_cleanup_mode
         with mock.patch.object(zsync, "run_duplicate_cleanup_mode", return_value=1):

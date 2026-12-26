@@ -1082,7 +1082,7 @@ def run_events_mode(code: str | None, run: str | None, days: int, limit: int) ->
     for row in selected[-limit:]:
         print(f"{row['ts'][:19]} {row['run_id']} {row['severity']:<7} {row['code']} {row['message']}")
     shown = min(len(selected), limit)
-    footer = i18n.t("events.footer", count=len(selected)) + (
+    footer = i18n.tn("events.footer_one", "events.footer_many", len(selected)) + (
         i18n.t("events.footer_run", run_id=run) if run else ""
     )
     print(footer + (i18n.t("events.footer_shown", shown=shown) if shown < len(selected) else ""))
@@ -1347,6 +1347,8 @@ def build_phase_progress(
     completed: int | None = None,
     total: int | None = None,
     label: str | None = None,
+    label_key: str | None = None,
+    label_params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Constrói metadados aditivos de progresso da fase atual para sync_status.json."""
     normalized_mode = "determinate" if mode == "determinate" else "indeterminate"
@@ -1356,6 +1358,10 @@ def build_phase_progress(
         payload["total"] = max(0, int(total or 0))
     if label:
         payload["label"] = str(label)
+    if label_key:
+        payload["labelKey"] = str(label_key)
+    if isinstance(label_params, dict) and label_params:
+        payload["labelParams"] = dict(label_params)
     return payload
 
 
@@ -1379,13 +1385,14 @@ def build_sync_status_snapshot(
     *,
     phase: str | None = None,
     phase_progress: dict | None = None,
+    stage_key: str | None = None,
+    stage_params: dict[str, Any] | None = None,
 ) -> dict:
     """Constrói o contrato local consumido pelo painel da extensão Zotero."""
     total = int(stats.get("folder_total_pdfs", 0) or 0)
     processed = int(stats.get("processed", 0) or 0)
     review_count = max(
         int(stats.get("review_tags_applied", 0) or 0),
-        int(stats.get("blocked_duplicate_risk", 0) or 0),
         int(stats.get("auto_duplicate_cleanup_skipped", 0) or 0),
     )
     title_review_count = max(
@@ -1418,6 +1425,10 @@ def build_sync_status_snapshot(
             "driveDeleteBlocked": int(stats.get("drive_deleted_blocked_safety_cap", 0) or 0),
         },
     }
+    if stage_key:
+        snapshot["stageKey"] = str(stage_key)
+    if isinstance(stage_params, dict) and stage_params:
+        snapshot["stageParams"] = dict(stage_params)
     if phase:
         snapshot["phase"] = str(phase)
     if isinstance(phase_progress, dict):
@@ -1426,6 +1437,8 @@ def build_sync_status_snapshot(
             completed=phase_progress.get("completed"),
             total=phase_progress.get("total"),
             label=phase_progress.get("label"),
+            label_key=phase_progress.get("labelKey"),
+            label_params=phase_progress.get("labelParams"),
         )
     if stats.get("last_error"):
         snapshot["lastError"] = str(stats["last_error"])
@@ -1442,6 +1455,8 @@ def publish_sync_status(
     *,
     phase: str | None = None,
     phase_progress: dict | None = None,
+    stage_key: str | None = None,
+    stage_params: dict[str, Any] | None = None,
 ) -> None:
     """Publica status local por troca atômica, sem afetar o fluxo da sync."""
     snapshot = build_sync_status_snapshot(
@@ -1451,6 +1466,8 @@ def publish_sync_status(
         completed_at,
         phase=phase,
         phase_progress=phase_progress,
+        stage_key=stage_key,
+        stage_params=stage_params,
     )
     target = Path(SYNC_STATUS_FILE)
     temporary = target.with_name(f".{target.name}.tmp")
@@ -1474,6 +1491,8 @@ class SyncOutcome:
     stage: str
     error_message: str | None = None
     notification_urgency: str = "normal"
+    stage_key: str | None = None
+    stage_params: dict[str, Any] | None = None
 
 
 class SyncAbortError(Exception):
@@ -1483,14 +1502,18 @@ class SyncAbortError(Exception):
         self,
         error_message: str,
         *,
-        stage: str = "Falha na sincronização",
+        stage: str | None = None,
+        stage_key: str | None = None,
+        stage_params: dict[str, Any] | None = None,
         exit_code: int = 1,
         terminal_state: str = "failed",
         notification_urgency: str = "critical",
     ) -> None:
         super().__init__(error_message)
         self.error_message = error_message
-        self.stage = stage
+        self.stage = stage if stage is not None else i18n.t("sync.stage.failed")
+        self.stage_key = stage_key if stage_key is not None else ("stage.failed" if stage is None else None)
+        self.stage_params = dict(stage_params) if isinstance(stage_params, dict) and stage_params else None
         self.exit_code = exit_code
         self.terminal_state = terminal_state
         self.notification_urgency = notification_urgency
@@ -1502,6 +1525,8 @@ class SyncAbortError(Exception):
             stage=self.stage,
             error_message=self.error_message,
             notification_urgency=self.notification_urgency,
+            stage_key=self.stage_key,
+            stage_params=self.stage_params,
         )
 
 
@@ -1509,6 +1534,9 @@ def derive_sync_outcome(
     stats: dict,
     terminal_state: str | None = None,
     stage: str | None = None,
+    *,
+    stage_key: str | None = None,
+    stage_params: dict[str, Any] | None = None,
 ) -> SyncOutcome:
     """Deriva um SyncOutcome consistente a partir de stats e estado terminal."""
     errors = int(stats.get("errors", 0) or 0)
@@ -1518,12 +1546,16 @@ def derive_sync_outcome(
         resolved_state = "failed"
     last_error = str(stats["last_error"]) if stats.get("last_error") else None
     default_stage = i18n.t("sync.stage.failed") if is_failed else i18n.t("sync.stage.completed")
+    default_stage_key = "stage.failed" if is_failed else "stage.completed"
+    resolved_stage_key = stage_key if stage_key is not None else (None if stage else default_stage_key)
     return SyncOutcome(
         terminal_state=resolved_state,
         exit_code=1 if is_failed else 0,
         stage=stage or default_stage,
         error_message=last_error if is_failed else None,
         notification_urgency="critical" if is_failed else "normal",
+        stage_key=resolved_stage_key,
+        stage_params=dict(stage_params) if isinstance(stage_params, dict) and stage_params else None,
     )
 
 
@@ -1596,9 +1628,9 @@ def build_completion_notification_body(
         body_parts.append(i18n.t("notify.body.queue", count=pending_count))
     review_count = max(
         int(stats.get('review_tags_applied', 0) or 0),
-        int(stats.get('blocked_duplicate_risk', 0) or 0),
         int(stats.get('auto_duplicate_cleanup_skipped', 0) or 0),
     )
+    duplicate_blocks_count = int(stats.get('blocked_duplicate_risk', 0) or 0)
     body = " • ".join(body_parts)
     if trashed_count > 0:
         if trashed_count == 1:
@@ -1618,6 +1650,14 @@ def build_completion_notification_body(
             count=review_count,
             tag=REVIEW_DUPLICATE_TAG,
         )
+    if duplicate_blocks_count > 0:
+        if duplicate_blocks_count == 1:
+            body += "\n" + i18n.t("notify.body.duplicate_blocks_singular")
+        else:
+            body += "\n" + i18n.t(
+                "notify.body.duplicate_blocks_plural",
+                count=duplicate_blocks_count,
+            )
     title_review_count = max(
         int(stats.get('title_review_tags_applied', 0) or 0),
         int(stats.get('title_review_needed', 0) or 0),
@@ -1725,6 +1765,8 @@ def finalize_execution(
         resolved_outcome.stage,
         completed_at,
         phase=terminal_phase,
+        stage_key=resolved_outcome.stage_key,
+        stage_params=resolved_outcome.stage_params,
     )
 
     if LOG_FILE_PATH:
@@ -6460,6 +6502,89 @@ def duplicate_item_can_be_deleted(
         return False, "item duplicado tem PDF não redundante no mestre"
     return True, "seguro"
 
+def _merge_duplicate_metadata_into_data(
+    base_data: dict,
+    duplicate_entries: Iterable[dict],
+) -> tuple[dict, bool]:
+    """Aplica coleções, tags e relações de duplicatas em uma cópia de `base_data`.
+
+    Retorna `(merged_data, changed)`.
+    """
+    data = dict(base_data)
+    changed = False
+
+    current_collections = list(data.get('collections') or [])
+    merged_collections_set = set(current_collections)
+    for duplicate_entry in duplicate_entries:
+        merged_collections_set.update(duplicate_entry.get('collections') or [])
+    merged_collections = sorted(merged_collections_set)
+    if merged_collections != current_collections:
+        data['collections'] = merged_collections
+        changed = True
+
+    current_tags = list(data.get('tags') or [])
+    by_tag = {
+        tag.get('tag'): tag
+        for tag in current_tags
+        if isinstance(tag, dict) and tag.get('tag')
+    }
+    tags_changed = False
+    for duplicate_entry in duplicate_entries:
+        for tag in duplicate_entry.get('tags') or []:
+            if not isinstance(tag, dict):
+                continue
+            tag_name = tag.get('tag')
+            if tag_name and tag_name not in by_tag:
+                by_tag[tag_name] = tag
+                tags_changed = True
+    if tags_changed:
+        data['tags'] = list(by_tag.values())
+        changed = True
+
+    current_relations = dict(data.get('relations') or {})
+    merged_relations = {key: value for key, value in current_relations.items()}
+    relations_changed = False
+    for duplicate_entry in duplicate_entries:
+        for predicate, duplicate_value in (duplicate_entry.get('relations') or {}).items():
+            if not predicate or not duplicate_value:
+                continue
+            current_value = merged_relations.get(predicate)
+            if not current_value:
+                merged_relations[predicate] = duplicate_value
+                relations_changed = True
+                continue
+            current_values = current_value if isinstance(current_value, list) else [current_value]
+            duplicate_values = duplicate_value if isinstance(duplicate_value, list) else [duplicate_value]
+            combined = list(current_values)
+            for value in duplicate_values:
+                if value not in combined:
+                    combined.append(value)
+                    relations_changed = True
+            merged_relations[predicate] = combined if len(combined) > 1 else combined[0]
+    if relations_changed:
+        data['relations'] = merged_relations
+        changed = True
+
+    return data, changed
+
+
+def _make_keeper_metadata_conflict_rebuilder(
+    duplicate_entries_by_keeper_key: dict[str, list[dict]],
+) -> Callable[[dict, dict], dict | None | bool]:
+    """Reconstrói payload de mesclagem do mestre após conflito HTTP 412."""
+    def _rebuild(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
+        fresh_data = dict(fresh_item.get("data") or fresh_item)
+        if fresh_data.get("deleted"):
+            return False
+        duplicates = duplicate_entries_by_keeper_key.get(batch_entry["key"]) or []
+        merged_data, changed = _merge_duplicate_metadata_into_data(fresh_data, duplicates)
+        if not changed:
+            return None
+        return merged_data
+
+    return _rebuild
+
+
 def merge_duplicate_metadata_into_keeper(
     zot: zotero.Zotero,
     keeper_entry: dict,
@@ -6470,48 +6595,12 @@ def merge_duplicate_metadata_into_keeper(
     if not keeper_item:
         return True
 
-    data = dict(keeper_item.get('data') or keeper_item)
-    changed = False
-
-    current_collections = list(data.get('collections') or [])
-    merged_collections = sorted(set(current_collections) | set(duplicate_entry.get('collections') or []))
-    if merged_collections != current_collections:
-        data['collections'] = merged_collections
-        changed = True
-
-    current_tags = list(data.get('tags') or [])
-    by_tag = {tag.get('tag'): tag for tag in current_tags if tag.get('tag')}
-    for tag in duplicate_entry.get('tags') or []:
-        tag_name = tag.get('tag')
-        if tag_name and tag_name not in by_tag:
-            by_tag[tag_name] = tag
-            changed = True
+    base_data = dict(keeper_item.get('data') or keeper_item)
+    merged_data, changed = _merge_duplicate_metadata_into_data(base_data, [duplicate_entry])
     if changed:
-        data['tags'] = list(by_tag.values())
-
-    current_relations = dict(data.get('relations') or {})
-    merged_relations = {key: value for key, value in current_relations.items()}
-    for predicate, duplicate_value in (duplicate_entry.get('relations') or {}).items():
-        if not predicate or not duplicate_value:
-            continue
-        current_value = merged_relations.get(predicate)
-        if not current_value:
-            merged_relations[predicate] = duplicate_value
-            changed = True
-            continue
-        current_values = current_value if isinstance(current_value, list) else [current_value]
-        duplicate_values = duplicate_value if isinstance(duplicate_value, list) else [duplicate_value]
-        combined = list(current_values)
-        for value in duplicate_values:
-            if value not in combined:
-                combined.append(value)
-                changed = True
-        merged_relations[predicate] = combined if len(combined) > 1 else combined[0]
-    if changed:
-        data['relations'] = merged_relations
         if keeper_item.get('data') is not None:
-            keeper_item['data'] = data
-        zot.update_item(sanitize_zotero_update_payload(data))
+            keeper_item['data'] = merged_data
+        zot.update_item(sanitize_zotero_update_payload(merged_data))
     return True
 
 
@@ -7733,7 +7822,13 @@ def classify_duplicate_candidate(
     return "unverified", "no_fingerprint"
 
 
-def extract_pdf_content_preview(key: str, filename: str, max_lines: int = 5) -> dict[str, str]:
+def extract_pdf_content_preview(
+    key: str,
+    filename: str,
+    max_lines: int = 5,
+    *,
+    pdftotext_bin: str | None | object = _PDF_BIN_UNSET,
+) -> dict[str, str]:
     """Extrai as primeiras linhas de texto de um PDF no storage local para preview estruturado."""
     pdf_path, path_reason = _resolve_confined_local_storage_pdf(
         key,
@@ -7746,9 +7841,19 @@ def extract_pdf_content_preview(key: str, filename: str, max_lines: int = 5) -> 
             "reason": path_reason,
             "text": i18n.t("dup.preview_missing_local"),
         }
+    if pdftotext_bin is _PDF_BIN_UNSET:
+        executable = "pdftotext"
+    elif not pdftotext_bin:
+        return {
+            "status": "unverified",
+            "reason": "pdftotext_missing",
+            "text": i18n.t("dup.preview_pdftotext_missing"),
+        }
+    else:
+        executable = str(pdftotext_bin)
     try:
         result = subprocess.run(
-            ["pdftotext", pdf_path, "-", "-l", "1"],
+            [executable, pdf_path, "-", "-l", "1"],
             capture_output=True, text=True, timeout=10,
         )
         if result.returncode != 0:
@@ -7783,6 +7888,9 @@ def extract_pdf_content_preview(key: str, filename: str, max_lines: int = 5) -> 
         }
 
 
+_EXTRACT_PDF_PREVIEW_IMPL = extract_pdf_content_preview
+
+
 def build_duplicate_groups(attachments: list[dict]) -> list[dict]:
     """Agrupa anexos PDF duplicados por nome normalizado."""
     by_basic: dict[str, list[dict]] = {}
@@ -7801,6 +7909,7 @@ def build_duplicate_groups(attachments: list[dict]) -> list[dict]:
             'filename': filename,
             'dateAdded': data.get('dateAdded', '?'),
             'parentItem': data.get('parentItem', ''),
+            'item': item,
             'md5': str(data.get('md5') or '').strip(),
         }
         norm_basic = normalize_filename(filename)
@@ -7890,7 +7999,7 @@ def print_diagnostic_report(duplicate_groups: list[dict], missing_result: dict) 
     print(f"{'═'*60}")
 
     print(f"\n{'━'*60}")
-    print(i18n.t("diag.section_duplicates", count=len(duplicate_groups)))
+    print(i18n.tn("diag.section_duplicates_one", "diag.section_duplicates_many", len(duplicate_groups)))
     print(f"{'━'*60}")
     if not duplicate_groups:
         print(i18n.t("diag.no_duplicates"))
@@ -8253,28 +8362,161 @@ def move_item_to_zotero_trash(
     return trashed_children
 
 
-def delete_attachment_keys(zot: zotero.Zotero, keys: list[str], dry_run: bool) -> tuple[int, int]:
+def delete_attachment_keys(
+    zot: zotero.Zotero,
+    keys: list[str],
+    dry_run: bool,
+    *,
+    items_by_key: dict[str, dict] | None = None,
+) -> tuple[int, int]:
     """Move attachments to the Zotero trash by key, with optional dry-run."""
     deleted_ok = 0
     deleted_err = 0
-    for key in keys:
-        if dry_run:
+    if dry_run:
+        for key in keys:
             print(i18n.t("dup.delete_dry_run", key=key))
             deleted_ok += 1
+        return deleted_ok, deleted_err
+
+    if not keys:
+        return 0, 0
+
+    if not _supports_batch_trash_post(zot):
+        for key in keys:
+            try:
+                item_obj = items_by_key.get(key) if isinstance(items_by_key, dict) else None
+                trash_kwargs: dict[str, object] = {
+                    "action": "manual_duplicate_attachment",
+                    "reason": "remove-duplicatas --apply",
+                }
+                if isinstance(item_obj, dict):
+                    trash_kwargs["item"] = item_obj
+                move_item_to_zotero_trash(zot, key, **trash_kwargs)
+                print(i18n.t("dup.delete_moved", key=key))
+                deleted_ok += 1
+            except Exception as exc:
+                print(i18n.t("dup.delete_failed", key=key, error=exc))
+                deleted_err += 1
+        return deleted_ok, deleted_err
+
+    resolved_items: dict[str, dict] = {}
+    if isinstance(items_by_key, dict):
+        for key, item_obj in items_by_key.items():
+            if isinstance(item_obj, dict):
+                resolved_items[key] = item_obj
+
+    missing_keys = [key for key in keys if key not in resolved_items]
+    if missing_keys:
+        fetched_items = _fetch_zotero_items_by_keys(
+            zot,
+            missing_keys,
+            log_prefix="[DUP]",
+            item_label="anexo",
+        )
+        resolved_items.update(fetched_items)
+
+    children_by_parent: dict[str, list[dict]] = {}
+    try:
+        cache = get_library_cache(zot)
+        if cache.last_mode in {'full', 'incremental', 'unchanged'}:
+            children_by_parent = cache.children_for_parents(set(keys))
+    except Exception:
+        children_by_parent = {}
+
+    # Phase 1: batch-trash any non-deleted child items (e.g., annotations) found in warm cache.
+    non_deleted_children_by_key: dict[str, list[dict]] = {}
+    phase1_entries: list[dict] = []
+    phase1_seen: set[str] = set()
+    for key in keys:
+        non_deleted_children: list[dict] = []
+        for child in children_by_parent.get(key) or []:
+            if not isinstance(child, dict):
+                continue
+            child_data = child.get("data") or {}
+            if isinstance(child_data, dict) and child_data.get("deleted"):
+                continue
+            child_key = child.get("key") or (child_data.get("key") if isinstance(child_data, dict) else None)
+            if not child_key:
+                continue
+            non_deleted_children.append(child)
+            if child_key not in phase1_seen:
+                phase1_seen.add(child_key)
+                phase1_entries.append({"key": child_key, "item": child})
+        non_deleted_children_by_key[key] = non_deleted_children
+
+    if phase1_entries:
+        phase1_result = trash_zotero_items_batch(zot, phase1_entries)
+        phase1_confirmed: set[str] = phase1_result["confirmed"]
+        phase1_failed: dict[str, object] = phase1_result["failed"]
+    else:
+        phase1_confirmed = set()
+        phase1_failed = {}
+
+    child_failure_by_key: dict[str, tuple[object, list[str]]] = {}
+    trashed_children_by_key: dict[str, list[str]] = {}
+    phase2_entries: list[dict] = []
+    phase2_seen: set[str] = set()
+    for key in keys:
+        child_keys = [
+            child.get("key") or (child.get("data") or {}).get("key")
+            for child in non_deleted_children_by_key.get(key) or []
+        ]
+        confirmed_child_keys = [ck for ck in child_keys if ck in phase1_confirmed]
+        failed_child_keys = [ck for ck in child_keys if ck not in phase1_confirmed]
+        trashed_children_by_key[key] = confirmed_child_keys
+        if failed_child_keys:
+            first_failed = failed_child_keys[0]
+            err = phase1_failed.get(first_failed, "falha ao mover filho do anexo para a lixeira")
+            child_failure_by_key[key] = (err, confirmed_child_keys)
             continue
-        try:
-            move_item_to_zotero_trash(
-                zot,
-                key,
-                action="manual_duplicate_attachment",
-                reason="remove-duplicatas --apply",
-            )
+        if key not in phase2_seen:
+            phase2_seen.add(key)
+            phase2_entries.append({"key": key, "item": resolved_items.get(key)})
+
+    # Phase 2: batch-trash eligible attachments whose children all succeeded.
+    if phase2_entries:
+        phase2_result = trash_zotero_items_batch(zot, phase2_entries)
+        phase2_confirmed: set[str] = phase2_result["confirmed"]
+        phase2_failed: dict[str, object] = phase2_result["failed"]
+    else:
+        phase2_confirmed = set()
+        phase2_failed = {}
+
+    for key in keys:
+        if key in child_failure_by_key:
+            err, confirmed_child_keys = child_failure_by_key[key]
+            if confirmed_child_keys:
+                record_duplicate_action(
+                    {
+                        "action": "manual_duplicate_attachment_partial",
+                        "reason": "remove-duplicatas --apply",
+                        "item_key": key,
+                        "kept_key": None,
+                        "title": "",
+                        "children_trashed": list(confirmed_child_keys),
+                    }
+                )
+            print(i18n.t("dup.delete_failed", key=key, error=err))
+            deleted_err += 1
+            continue
+
+        record_base = {
+            "reason": "remove-duplicatas --apply",
+            "item_key": key,
+            "kept_key": None,
+            "title": "",
+            "children_trashed": list(trashed_children_by_key.get(key) or []),
+        }
+        if key in phase2_confirmed:
+            record_duplicate_action({**record_base, "action": "manual_duplicate_attachment"})
             print(i18n.t("dup.delete_moved", key=key))
             deleted_ok += 1
-            time.sleep(0.3)
-        except Exception as exc:
-            print(i18n.t("dup.delete_failed", key=key, error=exc))
+        else:
+            err = phase2_failed.get(key, "falha ao mover anexo para a lixeira")
+            record_duplicate_action({**record_base, "action": "manual_duplicate_attachment_partial"})
+            print(i18n.t("dup.delete_failed", key=key, error=err))
             deleted_err += 1
+
     return deleted_ok, deleted_err
 
 
@@ -8333,6 +8575,10 @@ def run_safe_bibliographic_duplicate_cleanup(
         except Exception as exc:
             logging.warning("[DUP-BIB] Falha ao ler filhos do snapshot (%s); usando zot.children().", exc)
 
+    # Phase 1: classify all duplicate groups in memory and consolidate keeper metadata merges.
+    preserved_review_entries: list[dict] = []
+    group_deletion_plans: list[dict] = []
+
     for group in groups:
         child_summaries: dict[str, dict] = {}
         children_by_key: dict[str, list[dict]] = {}
@@ -8366,6 +8612,7 @@ def run_safe_bibliographic_duplicate_cleanup(
             keeper.get('title', '')[:120],
         )
 
+        group_deletable_duplicates: list[dict] = []
         for duplicate in group['items']:
             duplicate_key = duplicate['key']
             if duplicate_key == keeper_key:
@@ -8385,13 +8632,13 @@ def run_safe_bibliographic_duplicate_cleanup(
             if not can_delete:
                 stats['auto_duplicate_cleanup_skipped'] += 1
                 record_current_review_duplicate(stats, duplicate_key)
-                if add_review_tag_to_item(
-                    zot,
-                    duplicate_key,
-                    f"duplicata bibliográfica preservada: {reason}",
-                    item=copy.deepcopy(duplicate.get('item')),
-                ):
-                    stats['review_tags_applied'] += 1
+                preserved_review_entries.append(
+                    {
+                        "key": duplicate_key,
+                        "reason": reason,
+                        "item": duplicate.get('item'),
+                    }
+                )
                 logging.warning(
                     "[DUP-BIB] Duplicata key=%s não removida: %s.",
                     duplicate_key,
@@ -8399,26 +8646,256 @@ def run_safe_bibliographic_duplicate_cleanup(
                 )
                 continue
 
-            try:
-                keeper_copy = dict(keeper)
-                if keeper.get('item') is not None:
-                    keeper_copy['item'] = copy.deepcopy(keeper['item'])
-                before_collections = set((keeper_copy.get('item') or {}).get('data', {}).get('collections') or [])
-                before_tags = {
-                    tag.get('tag')
-                    for tag in (keeper_copy.get('item') or {}).get('data', {}).get('tags', [])
-                    if tag.get('tag')
-                }
-                merge_duplicate_metadata_into_keeper(zot, keeper_copy, duplicate)
-                after_collections = set((keeper_copy.get('item') or {}).get('data', {}).get('collections') or [])
-                after_tags = {
-                    tag.get('tag')
-                    for tag in (keeper_copy.get('item') or {}).get('data', {}).get('tags', [])
-                    if tag.get('tag')
-                }
-                if before_collections != after_collections or before_tags != after_tags:
-                    stats['merged_duplicate_metadata'] += 1
+            group_deletable_duplicates.append(duplicate)
 
+        if group_deletable_duplicates:
+            keeper_item = keeper.get('item')
+            if keeper_item:
+                base_data = dict(keeper_item.get('data') or keeper_item)
+                merged_data, keeper_changed = _merge_duplicate_metadata_into_data(
+                    base_data,
+                    group_deletable_duplicates,
+                )
+            else:
+                merged_data, keeper_changed = None, False
+            group_deletion_plans.append(
+                {
+                    "keeper": keeper,
+                    "keeper_key": keeper_key,
+                    "keeper_changed": keeper_changed,
+                    "merged_data": merged_data,
+                    "duplicates": group_deletable_duplicates,
+                    "children_by_key": children_by_key,
+                    "keeper_update_ok": not keeper_changed,
+                    "keeper_update_error": None,
+                }
+            )
+
+    # Phase 2: apply consolidated keeper metadata merges and preserved-duplicate review tags.
+    supports_batch_update = callable(getattr(zot, "update_items", None))
+    if supports_batch_update:
+        pending_updates: list[dict] = []
+        seen_update_keys: set[str] = set()
+        duplicates_by_keeper_key: dict[str, list[dict]] = {}
+
+        for plan in group_deletion_plans:
+            if not plan["keeper_changed"] or plan["merged_data"] is None:
+                continue
+            keeper_key = plan["keeper_key"]
+            duplicates_by_keeper_key[keeper_key] = plan["duplicates"]
+            if keeper_key not in seen_update_keys:
+                seen_update_keys.add(keeper_key)
+                pending_updates.append(
+                    {
+                        "kind": "keeper_merge",
+                        "key": keeper_key,
+                        "payload": plan["merged_data"],
+                        "plan": plan,
+                    }
+                )
+
+        review_missing_data_keys = [
+            entry["key"]
+            for entry in preserved_review_entries
+            if not (isinstance(entry.get("item"), dict) and entry["item"].get("data"))
+        ]
+        fetched_review_items = (
+            _fetch_zotero_items_by_keys(
+                zot,
+                review_missing_data_keys,
+                log_prefix="[DUP-BIB]",
+                item_label="item",
+            )
+            if review_missing_data_keys
+            else {}
+        )
+
+        for entry in preserved_review_entries:
+            item_key = entry["key"]
+            item_obj = entry.get("item")
+            if not (isinstance(item_obj, dict) and item_obj.get("data")):
+                item_obj = fetched_review_items.get(item_key)
+                entry["item"] = item_obj
+            if not isinstance(item_obj, dict):
+                logging.warning(
+                    "[TAG] Falha ao marcar item %s para revisão manual: item não encontrado.",
+                    item_key,
+                )
+                continue
+            if _item_has_tag(item_obj, REVIEW_DUPLICATE_TAG):
+                continue
+            item_data = dict(item_obj.get("data") or item_obj)
+            tags = list(item_data.get("tags") or [])
+            tags.append({"tag": REVIEW_DUPLICATE_TAG})
+            item_data["tags"] = tags
+            if item_key not in seen_update_keys:
+                seen_update_keys.add(item_key)
+                pending_updates.append(
+                    {
+                        "kind": "review_tag",
+                        "key": item_key,
+                        "payload": item_data,
+                        "entry": entry,
+                    }
+                )
+
+        if pending_updates:
+            tag_rebuilder = _make_tag_conflict_rebuilder(REVIEW_DUPLICATE_TAG)
+            keeper_rebuilder = _make_keeper_metadata_conflict_rebuilder(duplicates_by_keeper_key)
+
+            def _rebuild_cleanup_update(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
+                if batch_entry.get("kind") == "review_tag":
+                    return tag_rebuilder(batch_entry, fresh_item)
+                return keeper_rebuilder(batch_entry, fresh_item)
+
+            update_result = update_zotero_items_batch(
+                zot,
+                pending_updates,
+                rebuild_on_conflict=_rebuild_cleanup_update,
+            )
+            confirmed_updates = update_result["confirmed"]
+            failed_updates = update_result["failed"]
+
+            for update_entry in pending_updates:
+                key = update_entry["key"]
+                confirmed_info = confirmed_updates.get(key)
+                if update_entry["kind"] == "keeper_merge":
+                    plan = update_entry["plan"]
+                    if confirmed_info is not None:
+                        keeper = plan["keeper"]
+                        keeper_item = keeper.get("item")
+                        if isinstance(keeper_item, dict):
+                            applied_data = dict(confirmed_info["data"])
+                            if keeper_item.get("data") is not None:
+                                keeper_item["data"] = applied_data
+                            _propagate_confirmed_version(
+                                keeper_item,
+                                keeper_item.get("data") if isinstance(keeper_item.get("data"), dict) else applied_data,
+                                confirmed_info["version"],
+                            )
+                        plan["keeper_update_ok"] = True
+                        if not confirmed_info.get("unchanged"):
+                            stats['merged_duplicate_metadata'] += 1
+                    else:
+                        plan["keeper_update_ok"] = False
+                        plan["keeper_update_error"] = failed_updates.get(
+                            key,
+                            "falha ao atualizar metadados do mestre",
+                        )
+                else:
+                    review_entry = update_entry["entry"]
+                    if confirmed_info is not None:
+                        if not confirmed_info.get("unchanged"):
+                            item_obj = review_entry.get("item")
+                            if isinstance(item_obj, dict):
+                                target_data = item_obj.setdefault("data", {})
+                                target_data["tags"] = list(
+                                    confirmed_info["data"].get("tags", update_entry["payload"]["tags"])
+                                )
+                                _propagate_confirmed_version(item_obj, target_data, confirmed_info["version"])
+                            stats['review_tags_applied'] += 1
+                            logging.info(
+                                "[TAG] Item %s marcado com '%s' para revisão manual: %s",
+                                key,
+                                REVIEW_DUPLICATE_TAG,
+                                f"duplicata bibliográfica preservada: {review_entry['reason']}",
+                            )
+                    else:
+                        exc = failed_updates.get(key)
+                        logging.warning(
+                            "[TAG] Falha ao marcar item %s para revisão manual: %s",
+                            key,
+                            exc,
+                        )
+    else:
+        for entry in preserved_review_entries:
+            if add_review_tag_to_item(
+                zot,
+                entry["key"],
+                f"duplicata bibliográfica preservada: {entry['reason']}",
+                item=copy.deepcopy(entry.get("item")),
+            ):
+                stats['review_tags_applied'] += 1
+
+        for plan in group_deletion_plans:
+            if not plan["keeper_changed"]:
+                plan["keeper_update_ok"] = True
+                continue
+            keeper = plan["keeper"]
+            keeper_copy = dict(keeper)
+            if keeper.get('item') is not None:
+                keeper_copy['item'] = copy.deepcopy(keeper['item'])
+            consolidated_duplicate = {
+                "collections": sorted(
+                    {
+                        col
+                        for dup in plan["duplicates"]
+                        for col in (dup.get("collections") or [])
+                    }
+                ),
+                "tags": [
+                    tag
+                    for dup in plan["duplicates"]
+                    for tag in (dup.get("tags") or [])
+                ],
+                "relations": (plan["merged_data"] or {}).get("relations") or {},
+            }
+            try:
+                merge_duplicate_metadata_into_keeper(zot, keeper_copy, consolidated_duplicate)
+                if keeper_copy.get('item') is not None:
+                    keeper['item'] = keeper_copy['item']
+                plan["keeper_update_ok"] = True
+                stats['merged_duplicate_metadata'] += 1
+            except Exception as exc:
+                plan["keeper_update_ok"] = False
+                plan["keeper_update_error"] = exc
+
+    # Phase 3: gate duplicate deletion on keeper merge confirmation.
+    eligible_deletions: list[dict] = []
+    for plan in group_deletion_plans:
+        if not plan["keeper_update_ok"]:
+            for duplicate in plan["duplicates"]:
+                stats['errors'] += 1
+                stats['auto_duplicate_cleanup_skipped'] += 1
+                logging.error(
+                    "[DUP-BIB] Falha ao remover duplicata key=%s: %s",
+                    duplicate['key'],
+                    plan["keeper_update_error"],
+                )
+            continue
+
+        keeper_key = plan["keeper_key"]
+        children_by_key = plan["children_by_key"]
+        for duplicate in plan["duplicates"]:
+            dup_key = duplicate['key']
+            dup_children = children_by_key.get(dup_key) or []
+            non_deleted_children = [
+                child
+                for child in dup_children
+                if isinstance(child, dict)
+                and not (child.get("data") or {}).get("deleted")
+                and (child.get("key") or (child.get("data") or {}).get("key"))
+            ]
+            eligible_deletions.append(
+                {
+                    "duplicate": duplicate,
+                    "duplicate_key": dup_key,
+                    "keeper_key": keeper_key,
+                    "children": dup_children,
+                    "non_deleted_children": non_deleted_children,
+                }
+            )
+
+    if not eligible_deletions:
+        return changed
+
+    # Phase 4: trash eligible duplicates in two batch phases (children first, then parents).
+    if not _supports_batch_trash_post(zot):
+        for del_plan in eligible_deletions:
+            duplicate = del_plan["duplicate"]
+            duplicate_key = del_plan["duplicate_key"]
+            keeper_key = del_plan["keeper_key"]
+            try:
                 move_item_to_zotero_trash(
                     zot,
                     duplicate_key,
@@ -8426,7 +8903,7 @@ def run_safe_bibliographic_duplicate_cleanup(
                     reason=f"duplicata por DOI; mestre={keeper_key}",
                     kept_key=keeper_key,
                     title=duplicate.get('title', ''),
-                    children=children_by_key.get(duplicate_key),
+                    children=del_plan["children"],
                     item=duplicate.get('item'),
                 )
                 stats['auto_removed_bibliographic_duplicates'] += 1
@@ -8437,11 +8914,98 @@ def run_safe_bibliographic_duplicate_cleanup(
                     duplicate.get('title', '')[:120],
                     keeper_key,
                 )
-                time.sleep(0.3)
             except Exception as exc:
                 stats['errors'] += 1
                 stats['auto_duplicate_cleanup_skipped'] += 1
                 logging.error("[DUP-BIB] Falha ao remover duplicata key=%s: %s", duplicate_key, exc)
+        return changed
+
+    # Phase 4a: batch-trash all non-deleted child items across eligible duplicates.
+    child_entries: list[dict] = []
+    child_seen: set[str] = set()
+    for del_plan in eligible_deletions:
+        for child in del_plan["non_deleted_children"]:
+            child_key = child.get("key") or (child.get("data") or {}).get("key")
+            if child_key and child_key not in child_seen:
+                child_seen.add(child_key)
+                child_entries.append({"key": child_key, "item": child})
+
+    if child_entries:
+        child_result = trash_zotero_items_batch(zot, child_entries)
+        confirmed_children: set[str] = child_result["confirmed"]
+        failed_children: dict[str, object] = child_result["failed"]
+    else:
+        confirmed_children = set()
+        failed_children = {}
+
+    # Phase 4b: keep only duplicate parents whose children were all confirmed trashed.
+    phase2_deletions: list[dict] = []
+    phase2_entries: list[dict] = []
+    for del_plan in eligible_deletions:
+        duplicate = del_plan["duplicate"]
+        duplicate_key = del_plan["duplicate_key"]
+        keeper_key = del_plan["keeper_key"]
+        child_keys = [
+            child.get("key") or (child.get("data") or {}).get("key")
+            for child in del_plan["non_deleted_children"]
+        ]
+        trashed_child_keys = [ck for ck in child_keys if ck in confirmed_children]
+        failed_child_keys = [ck for ck in child_keys if ck not in confirmed_children]
+        if failed_child_keys:
+            first_failed = failed_child_keys[0]
+            err = failed_children.get(first_failed, "falha ao mover filho da duplicata para a lixeira")
+            if trashed_child_keys:
+                record_duplicate_action(
+                    {
+                        "action": "bibliographic_duplicate_trashed_partial",
+                        "reason": f"duplicata por DOI; mestre={keeper_key}",
+                        "item_key": duplicate_key,
+                        "kept_key": keeper_key,
+                        "title": duplicate.get('title', '')[:200],
+                        "children_trashed": list(trashed_child_keys),
+                    }
+                )
+            stats['errors'] += 1
+            stats['auto_duplicate_cleanup_skipped'] += 1
+            logging.error("[DUP-BIB] Falha ao remover duplicata key=%s: %s", duplicate_key, err)
+            continue
+        del_plan["trashed_child_keys"] = trashed_child_keys
+        phase2_deletions.append(del_plan)
+        phase2_entries.append({"key": duplicate_key, "item": duplicate.get("item")})
+
+    # Phase 4c: batch-trash eligible duplicate parents.
+    if phase2_entries:
+        parent_result = trash_zotero_items_batch(zot, phase2_entries)
+        confirmed_parents: set[str] = parent_result["confirmed"]
+        failed_parents: dict[str, object] = parent_result["failed"]
+
+        for del_plan in phase2_deletions:
+            duplicate = del_plan["duplicate"]
+            duplicate_key = del_plan["duplicate_key"]
+            keeper_key = del_plan["keeper_key"]
+            record_base = {
+                "reason": f"duplicata por DOI; mestre={keeper_key}",
+                "item_key": duplicate_key,
+                "kept_key": keeper_key,
+                "title": duplicate.get('title', '')[:200],
+                "children_trashed": list(del_plan["trashed_child_keys"]),
+            }
+            if duplicate_key in confirmed_parents:
+                record_duplicate_action({**record_base, "action": "bibliographic_duplicate_trashed"})
+                stats['auto_removed_bibliographic_duplicates'] += 1
+                changed = True
+                logging.info(
+                    "[DUP-BIB] Duplicata bibliográfica movida para a lixeira do Zotero: key=%s title='%s' | mestre=%s.",
+                    duplicate_key,
+                    duplicate.get('title', '')[:120],
+                    keeper_key,
+                )
+            else:
+                record_duplicate_action({**record_base, "action": "bibliographic_duplicate_trashed_partial"})
+                err = failed_parents.get(duplicate_key, "falha ao mover duplicata para a lixeira")
+                stats['errors'] += 1
+                stats['auto_duplicate_cleanup_skipped'] += 1
+                logging.error("[DUP-BIB] Falha ao remover duplicata key=%s: %s", duplicate_key, err)
 
     return changed
 
@@ -8617,7 +9181,7 @@ def print_duplicates_report(groups: list[dict], bibliographic_groups: list[dict]
         'stray': i18n.t("dup.report.role.stray"),
         'review': i18n.t("dup.report.role.review"),
     }
-    print(i18n.t("dup.report.drive_header", count=len(groups)))
+    print(i18n.tn("dup.report.drive_header_one", "dup.report.drive_header_many", len(groups)))
     for group in groups:
         digest = f" sha256 {group['sha256'][:12]}" if group['sha256'] else ''
         print(f"\n[{verdict_labels.get(group['verdict'], group['verdict'])}] {group['kind']}{digest}")
@@ -8628,9 +9192,9 @@ def print_duplicates_report(groups: list[dict], bibliographic_groups: list[dict]
             collections = '; '.join(owner['collections']) or i18n.t("dup.report.no_collection")
             print(i18n.t("dup.report.owner_line", key=owner["key"], title=owner["title"][:60], collections=collections))
     strays = sum(1 for group in groups if group['verdict'] == 'stray')
-    print(i18n.t("dup.report.summary", strays=strays, manual=len(groups) - strays))
+    print(i18n.tn("dup.report.summary_one", "dup.report.summary_many", strays, manual=len(groups) - strays))
     print(i18n.t("dup.report.note"))
-    print(i18n.t("dup.report.bib_header", count=len(bibliographic_groups)))
+    print(i18n.tn("dup.report.bib_header_one", "dup.report.bib_header_many", len(bibliographic_groups)))
     for group in bibliographic_groups:
         mode = i18n.t("dup.report.bib_auto") if group['auto_removable'] else i18n.t("dup.report.bib_report_only")
         print(f"\n[{group['identity_kind']}] {mode}")
@@ -9007,7 +9571,7 @@ def print_empty_drive_folders_plan(plan: dict, dry_run: bool) -> None:
 
     if duplicate_groups:
         print(f"\n{'─'*60}")
-        print(i18n.t("dup.folders_duplicate_header", count=len(duplicate_groups)))
+        print(i18n.tn("dup.folders_duplicate_header_one", "dup.folders_duplicate_header_many", len(duplicate_groups)))
         print(f"{'─'*60}\n")
         for group in duplicate_groups:
             keeper = group['keeper']
@@ -9122,13 +9686,37 @@ def run_duplicate_cleanup_mode(execute: bool) -> int:
     total_different = 0
     total_unverified = 0
 
+    preview_targets: list[tuple[str, str]] = []
+    seen_preview_targets: set[tuple[str, str]] = set()
+    for group in groups:
+        for item in [group['keeper']] + group['to_delete']:
+            target = (item['key'], item['filename'])
+            if target not in seen_preview_targets:
+                seen_preview_targets.add(target)
+                preview_targets.append(target)
+
+    previews_by_target: dict[tuple[str, str], dict[str, str] | str] = {}
+    if preview_targets:
+        use_default_preview = extract_pdf_content_preview is _EXTRACT_PDF_PREVIEW_IMPL
+        pdftotext_bin: str | None = shutil.which("pdftotext") if use_default_preview else None
+
+        def _extract_preview_job(target: tuple[str, str]) -> dict[str, str] | str:
+            key, filename = target
+            if use_default_preview:
+                return extract_pdf_content_preview(key, filename, pdftotext_bin=pdftotext_bin)
+            return extract_pdf_content_preview(key, filename)
+
+        with ThreadPoolExecutor(max_workers=OCR_SCAN_WORKERS) as executor:
+            preview_results = list(executor.map(_extract_preview_job, preview_targets))
+        previews_by_target = dict(zip(preview_targets, preview_results))
+
     for group in groups:
         keeper = group['keeper']
         all_items = [keeper] + group['to_delete']
         # Build content preview for each item (for human inspection only)
         item_previews: dict[str, dict[str, str]] = {}
         for item in all_items:
-            raw_preview = extract_pdf_content_preview(item['key'], item['filename'])
+            raw_preview = previews_by_target[(item['key'], item['filename'])]
             if isinstance(raw_preview, dict):
                 item_previews[item['key']] = raw_preview
             else:
@@ -9174,10 +9762,10 @@ def run_duplicate_cleanup_mode(execute: bool) -> int:
         print(
             i18n.t(
                 "dup.found_groups",
-                groups=len(analyzed_groups),
-                confirmed=len(all_true_duplicates),
-                different=total_different,
-                unverified=total_unverified,
+                groups=i18n.tn("dup.found_groups_count_one", "dup.found_groups_count_many", len(analyzed_groups)),
+                confirmed=i18n.tn("dup.found_confirmed_one", "dup.found_confirmed_many", len(all_true_duplicates)),
+                different=i18n.tn("dup.found_different_one", "dup.found_different_many", total_different),
+                unverified=i18n.tn("dup.found_unverified_one", "dup.found_unverified_many", total_unverified),
             )
         )
     else:
@@ -9226,9 +9814,9 @@ def run_duplicate_cleanup_mode(execute: bool) -> int:
             preview_text = preview_info['text'] if isinstance(preview_info, dict) else str(preview_info)
             print(f"    📄 {preview_text}")
         if has_different_content:
-            print(i18n.t("dup.protected_notice", count=len(different_content)))
+            print(i18n.tn("dup.protected_notice_one", "dup.protected_notice_many", len(different_content)))
         if has_unverified:
-            print(i18n.t("dup.unverified_notice", count=len(unverified_items)))
+            print(i18n.tn("dup.unverified_notice_one", "dup.unverified_notice_many", len(unverified_items)))
         if not true_duplicates and not has_different_content and not has_unverified:
             print(i18n.t("dup.nothing_to_remove"))
         print()
@@ -9237,6 +9825,11 @@ def run_duplicate_cleanup_mode(execute: bool) -> int:
     deleted_err = 0
     attachments_cancelled = False
     keys_to_delete = [item['key'] for item in all_true_duplicates]
+    items_by_key = {
+        item['key']: item['item']
+        for item in all_true_duplicates
+        if isinstance(item.get('item'), dict)
+    }
 
     if keys_to_delete:
         if dry_run:
@@ -9265,7 +9858,19 @@ def run_duplicate_cleanup_mode(execute: bool) -> int:
                 else:
                     if confirm in ('sim', 's', 'yes', 'y'):
                         print()
-                        deleted_ok, deleted_err = delete_attachment_keys(client, keys_to_delete, dry_run=False)
+                        if items_by_key:
+                            deleted_ok, deleted_err = delete_attachment_keys(
+                                client,
+                                keys_to_delete,
+                                dry_run=False,
+                                items_by_key=items_by_key,
+                            )
+                        else:
+                            deleted_ok, deleted_err = delete_attachment_keys(
+                                client,
+                                keys_to_delete,
+                                dry_run=False,
+                            )
                     else:
                         attachments_cancelled = True
                         print(i18n.t("dup.confirm_attachments_cancelled"))
@@ -9273,11 +9878,17 @@ def run_duplicate_cleanup_mode(execute: bool) -> int:
     print(f"\n{'═'*60}")
     if dry_run:
         print(i18n.t("dup.attachments_dry_run_header"))
-        print(i18n.t("dup.attachments_dry_run_count", count=deleted_ok))
+        print(i18n.tn("dup.attachments_dry_run_count_one", "dup.attachments_dry_run_count_many", deleted_ok))
     elif attachments_cancelled:
         print(i18n.t("dup.attachments_cancelled"))
     else:
-        print(i18n.t("dup.attachments_done", ok=deleted_ok, errors=deleted_err))
+        print(
+            i18n.t(
+                "dup.attachments_done",
+                moved=i18n.tn("dup.attachments_moved_one", "dup.attachments_moved_many", deleted_ok),
+                errors=i18n.tn("dup.attachments_errors_one", "dup.attachments_errors_many", deleted_err),
+            )
+        )
     print(f"{'═'*60}")
 
     # --- Duplicate/empty Drive folder cleanup ---
@@ -9336,11 +9947,23 @@ def run_duplicate_cleanup_mode(execute: bool) -> int:
     else:
         print(f"\n{'─'*60}")
         if dry_run:
-            print(i18n.t("dup.folders_dry_run", removed=folders_removed, skipped=folders_skipped))
+            print(
+                i18n.t(
+                    "dup.folders_dry_run",
+                    would_remove=i18n.tn("dup.folders_would_remove_one", "dup.folders_would_remove_many", folders_removed),
+                    preserved=i18n.tn("dup.folders_preserved_one", "dup.folders_preserved_many", folders_skipped),
+                )
+            )
         elif folders_cancelled:
-            print(i18n.t("dup.folders_cancelled", skipped=folders_skipped))
+            print(i18n.tn("dup.folders_cancelled_one", "dup.folders_cancelled_many", folders_skipped))
         else:
-            print(i18n.t("dup.folders_done", removed=folders_removed, skipped=folders_skipped))
+            print(
+                i18n.t(
+                    "dup.folders_done",
+                    removed=i18n.tn("dup.folders_removed_one", "dup.folders_removed_many", folders_removed),
+                    preserved=i18n.tn("dup.folders_preserved_one", "dup.folders_preserved_many", folders_skipped),
+                )
+            )
         print(f"{'─'*60}")
     if dry_run:
         print(i18n.t("dup.dry_run_complete"))
@@ -9939,12 +10562,12 @@ def _check_systemd_user_available() -> tuple[bool, str]:
 
 
 def _print_manual_scheduling_guidance(script_path: Path) -> None:
-    """Print clear English instructions for manual or scheduled sync without systemd."""
-    print("  Manual and scheduled execution options:")
-    print(f"    - Run sync manually: python3 {script_path} sync")
-    print(f"    - Linux/macOS cron (every 2 hours): 0 */2 * * * python3 {script_path} sync")
-    print("    - macOS: create a LaunchAgent plist under ~/Library/LaunchAgents/")
-    print("    - Windows: schedule a task in Task Scheduler running python3 zotero_sync_webdav.py sync")
+    """Print localized instructions for manual or scheduled sync without systemd."""
+    print(i18n.t("setup.manual.header"))
+    print(i18n.t("setup.manual.run_sync", script=script_path))
+    print(i18n.t("setup.manual.cron", script=script_path))
+    print(i18n.t("setup.manual.macos"))
+    print(i18n.t("setup.manual.windows"))
 
 
 def run_setup_autostart_mode(
@@ -9965,7 +10588,7 @@ def run_setup_autostart_mode(
     if unknown_args:
         unknown_display = " ".join(unknown_args)
         print(
-            i18n.t("setup.error.unknown_args", args=unknown_display),
+            i18n.tn("setup.error.unknown_args_one", "setup.error.unknown_args_many", len(unknown_args), args=unknown_display),
             file=sys.stderr,
         )
         return 2
@@ -12269,6 +12892,8 @@ def _fetch_zotero_items_by_keys(
 def _reconcile_post_recognition_titles_batch(
     zot: zotero.Zotero,
     recognized_entries: list[dict],
+    *,
+    pdf_title_cache: dict[str, dict] | None = None,
 ) -> int:
     """Reconcilia em lote títulos pós-reconhecimento, tags de revisão e renomeios de anexos."""
     if not recognized_entries:
@@ -12328,24 +12953,108 @@ def _reconcile_post_recognition_titles_batch(
     pending_parent_updates: list[dict] = []
     review_warnings: list[dict] = []
 
+    use_default_extractor = extract_title_candidate_from_pdf is _EXTRACT_PDF_TITLE_IMPL
+    # Phase 1: resolve attachment paths, serve cache hits on the main thread, and queue uncached jobs.
+    uncached_jobs: list[tuple[str, list[str], bool, str, bool]] = []
     for entry in bad_entries:
-        parent_key = entry["parent_key"]
         parent_item = entry["parent_item"]
         attachment_key = entry["attachment_key"]
         attachment_item = attachment_items_by_key.get(attachment_key) if attachment_key else None
         entry["attachment_item"] = attachment_item
-        replacement_title = entry["replacement_title"]
+        entry["pdf_job_idx"] = None
+        if not entry["replacement_title"] and attachment_key and attachment_item is not None:
+            att_data = attachment_item.get('data', {})
+            if att_data.get('linkMode') == 'linked_file':
+                local_path = get_attachment_file_path(attachment_item)
+            else:
+                key_dir = resolve_local_storage_key_dir(attachment_key)
+                local_path = get_latest_pdf_path(key_dir) if key_dir else None
+            if local_path and os.path.exists(local_path):
+                rejected_titles = (
+                    parent_creator_names(parent_item)
+                    + ([entry["previous_title"]] if entry["previous_title"] else [])
+                    + ([entry["original_title"]] if entry["original_title"] else [])
+                )
+                allow_pdf_metadata = entry["bad_reason"] != "section_heading"
+                source_url = entry["source_url"]
+                if use_default_extractor and pdf_title_cache is not None:
+                    rejected_key = _normalize_rejected_title_keys(rejected_titles)
+                    hit, (candidate, _source) = _get_cached_pdf_title(
+                        local_path,
+                        pdf_title_cache,
+                        rejected_key=rejected_key,
+                        allow_pdf_metadata=allow_pdf_metadata,
+                        source_url=source_url,
+                    )
+                    if hit:
+                        if candidate and should_preserve_original_title_over_parent(parent_item, candidate):
+                            entry["replacement_title"] = candidate
+                        continue
+                job_idx = len(uncached_jobs)
+                uncached_jobs.append(
+                    (
+                        local_path,
+                        rejected_titles,
+                        allow_pdf_metadata,
+                        source_url,
+                        use_default_extractor,
+                    )
+                )
+                entry["pdf_job_idx"] = job_idx
 
-        if not replacement_title:
-            replacement_title = _resolve_post_recognition_title_from_attachment_or_url(
-                parent_item,
-                bad_reason=entry["bad_reason"],
-                previous_title=entry["previous_title"],
-                original_title=entry["original_title"],
-                source_url=entry["source_url"],
-                attachment_key=attachment_key,
-                attachment_item=attachment_item,
+    # Phase 2: extract uncached PDFs concurrently with isolated per-call caches.
+    job_results: list[tuple[str | None, str, dict[str, dict] | None]] = []
+    if uncached_jobs:
+        pdftotext_bin: str | None = None
+        pdfinfo_bin: str | None = None
+        if use_default_extractor:
+            pdftotext_bin = shutil.which("pdftotext")
+            if any(job[2] for job in uncached_jobs):
+                pdfinfo_bin = shutil.which("pdfinfo")
+
+        def _extract_post_recognition_title_job(
+            job: tuple[str, list[str], bool, str, bool],
+        ) -> tuple[str | None, str, dict[str, dict] | None]:
+            local_path, rejected_titles, allow_pdf_metadata, source_url, is_default = job
+            if is_default:
+                local_cache: dict[str, dict] | None = {} if pdf_title_cache is not None else None
+                candidate, source = extract_title_candidate_from_pdf(
+                    local_path,
+                    rejected_titles=rejected_titles,
+                    allow_pdf_metadata=allow_pdf_metadata,
+                    source_url=source_url,
+                    pdftotext_bin=pdftotext_bin,
+                    pdfinfo_bin=pdfinfo_bin,
+                    pdf_title_cache=local_cache,
+                )
+                return candidate, source, local_cache
+            candidate, source = extract_title_candidate_from_pdf(
+                local_path,
+                rejected_titles=rejected_titles,
+                allow_pdf_metadata=allow_pdf_metadata,
             )
+            return candidate, source, None
+
+        with ThreadPoolExecutor(max_workers=OCR_SCAN_WORKERS) as executor:
+            job_results = list(executor.map(_extract_post_recognition_title_job, uncached_jobs))
+
+    # Phase 3: merge caches on the main thread and assemble updates in deterministic order.
+    for entry in bad_entries:
+        parent_key = entry["parent_key"]
+        parent_item = entry["parent_item"]
+        replacement_title = entry["replacement_title"]
+        job_idx = entry.get("pdf_job_idx")
+        if job_idx is not None:
+            candidate, _source, local_cache = job_results[job_idx]
+            if pdf_title_cache is not None and local_cache:
+                pdf_title_cache.update(local_cache)
+            if not replacement_title and candidate and should_preserve_original_title_over_parent(parent_item, candidate):
+                replacement_title = candidate
+
+        if not replacement_title and entry.get("source_url"):
+            slug_candidate = extract_title_candidate_from_pdf_url(entry["source_url"])
+            if slug_candidate and should_preserve_original_title_over_parent(parent_item, slug_candidate):
+                replacement_title = slug_candidate
 
         if replacement_title:
             parent_data = dict(parent_item.get('data', parent_item))
@@ -12559,6 +13268,8 @@ def recognize_standalone_pdf_attachments(
     attachments: list[dict],
     stats: dict,
     zot: zotero.Zotero | None = None,
+    *,
+    pdf_title_cache: dict[str, dict] | None = None,
 ) -> bool:
     """Aciona o Zotero Desktop para reconhecer PDFs standalone."""
     stats.setdefault('desktop_recognition_requested', 0)
@@ -12625,7 +13336,14 @@ def recognize_standalone_pdf_attachments(
                     }
                 )
         if recognized_entries:
-            restored_count = _reconcile_post_recognition_titles_batch(zot, recognized_entries)
+            cache_before = dict(pdf_title_cache) if pdf_title_cache is not None else None
+            restored_count = _reconcile_post_recognition_titles_batch(
+                zot,
+                recognized_entries,
+                pdf_title_cache=pdf_title_cache,
+            )
+            if pdf_title_cache is not None and pdf_title_cache != cache_before:
+                save_pdf_title_cache(pdf_title_cache)
         if fallback_entries:
             restored_count += _enrich_fallback_parents_from_catalog_card_batch(zot, fallback_entries)
 
@@ -12700,6 +13418,7 @@ def re_evaluate_updated_content_metadata(
 
     working_parents = dict(parent_items_by_key)
     changed = False
+    active_pdf_cache = pdf_title_cache
 
     # Phase 1: Desktop plugin re-recognition for bare fallback document parents (non-fatal if closed).
     rerec_keys: list[str] = []
@@ -12750,7 +13469,16 @@ def re_evaluate_updated_content_metadata(
                         }
                     )
             if rerecognized_entries:
-                _reconcile_post_recognition_titles_batch(zot, rerecognized_entries)
+                if active_pdf_cache is None:
+                    active_pdf_cache = load_pdf_title_cache()
+                cache_before = dict(active_pdf_cache)
+                _reconcile_post_recognition_titles_batch(
+                    zot,
+                    rerecognized_entries,
+                    pdf_title_cache=active_pdf_cache,
+                )
+                if active_pdf_cache != cache_before:
+                    save_pdf_title_cache(active_pdf_cache)
             if affected_att_keys:
                 refreshed_atts = _fetch_zotero_items_by_keys(
                     zot,
@@ -12792,7 +13520,8 @@ def re_evaluate_updated_content_metadata(
     if not target_attachments or not target_parents:
         return changed
 
-    active_pdf_cache = pdf_title_cache if pdf_title_cache is not None else load_pdf_title_cache()
+    if active_pdf_cache is None:
+        active_pdf_cache = load_pdf_title_cache()
     active_catalog_cache = catalog_card_cache if catalog_card_cache is not None else load_catalog_card_cache()
 
     repaired = repair_institutional_parent_titles(
@@ -14604,16 +15333,20 @@ def materialize_zotero_attachments_to_drive(
             prefetched_downloads[dl_key] = dl_path
             completed_downloads += 1
             if should_publish_progress_update(completed_downloads, total_planned_downloads):
+                stage_params = {"current": completed_downloads, "total": total_planned_downloads}
                 publish_sync_status(
                     stats,
                     "running",
-                    f"Baixando anexo {completed_downloads} de {total_planned_downloads}",
+                    i18n.t("sync.stage.downloading_attachment_progress", **stage_params),
                     phase="materialize_downloads",
+                    stage_key="stage.downloading_attachment_progress",
+                    stage_params=stage_params,
                     phase_progress=build_phase_progress(
                         "determinate",
                         completed=completed_downloads,
                         total=total_planned_downloads,
-                        label="Anexos baixados",
+                        label=i18n.t("sync.progress.attachments_downloaded"),
+                        label_key="progress.attachments_downloaded",
                     ),
                 )
 
@@ -14659,16 +15392,20 @@ def materialize_zotero_attachments_to_drive(
                 if total_sequential_downloads > 0:
                     sequential_downloads_done += 1
                     if should_publish_progress_update(sequential_downloads_done, total_sequential_downloads):
+                        stage_params = {"current": sequential_downloads_done, "total": total_sequential_downloads}
                         publish_sync_status(
                             stats,
                             "running",
-                            f"Baixando anexo {sequential_downloads_done} de {total_sequential_downloads}",
+                            i18n.t("sync.stage.downloading_attachment_progress", **stage_params),
                             phase="materialize_downloads",
+                            stage_key="stage.downloading_attachment_progress",
+                            stage_params=stage_params,
                             phase_progress=build_phase_progress(
                                 "determinate",
                                 completed=sequential_downloads_done,
                                 total=total_sequential_downloads,
-                                label="Anexos baixados",
+                                label=i18n.t("sync.progress.attachments_downloaded"),
+                                label_key="progress.attachments_downloaded",
                             ),
                         )
 
@@ -15202,7 +15939,7 @@ def read_json_file(path: Path) -> dict:
 
 def write_json_file(path: Path, payload: dict, dry_run: bool) -> None:
     if dry_run:
-        obsidian_log(f"[dry-run] escrever JSON em {path}")
+        obsidian_log(i18n.t("obsidian.dry_run.write_json", path=path))
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -15215,7 +15952,7 @@ def backup_existing_path(path: Path, dry_run: bool) -> Path | None:
         return None
     backup = path.parent / f"{path.name}.backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
     if dry_run:
-        obsidian_log(f"[dry-run] backup {path} -> {backup}")
+        obsidian_log(i18n.t("obsidian.dry_run.backup", path=path, backup=backup))
         return backup
     shutil.move(str(path), str(backup))
     return backup
@@ -15245,7 +15982,7 @@ def copy_tree_checked(src: Path, dst: Path, dry_run: bool) -> None:
     if dst.exists() or dst.is_symlink():
         validate_tree_no_symlinks(dst, "destino")
     if dry_run:
-        obsidian_log(f"[dry-run] copiar árvore {src} -> {dst}")
+        obsidian_log(i18n.t("obsidian.dry_run.copy_tree", src=src, dst=dst))
         return
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(src, dst, dirs_exist_ok=True)
@@ -15304,7 +16041,7 @@ def copy_file_checked(
             )
 
     if dry_run:
-        obsidian_log(f"[dry-run] copiar arquivo {src} -> {dst}")
+        obsidian_log(i18n.t("obsidian.dry_run.copy_file", src=src, dst=dst))
         return
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst)
@@ -15333,32 +16070,32 @@ def inspect_obsidian_config(kind: str, app_dir: Path) -> dict:
         return report
 
     if not app_dir.exists():
-        report["errors"].append("diretório do app não existe")
+        report["errors"].append(i18n.t("obsidian.inspect.err_app_dir_missing"))
         return report
 
     obsidian_json_path = app_dir / "obsidian.json"
     if not obsidian_json_path.exists():
-        report["errors"].append("obsidian.json não encontrado")
+        report["errors"].append(i18n.t("obsidian.inspect.err_json_missing"))
         return report
 
     report["obsidian_json_exists"] = True
     try:
         payload = json.loads(obsidian_json_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        report["errors"].append(f"obsidian.json inválido: {exc}")
+        report["errors"].append(i18n.t("obsidian.inspect.err_json_invalid", error=exc))
         return report
 
     report["obsidian_json_valid"] = True
     vaults = payload.get("vaults", {})
     if not isinstance(vaults, dict):
-        report["errors"].append("campo 'vaults' não é objeto")
+        report["errors"].append(i18n.t("obsidian.inspect.err_vaults_not_object"))
         return report
 
     report["vault_total"] = len(vaults)
     for vault_id, vault_info in vaults.items():
         vault_path_raw = str(vault_info.get("path", "")).strip()
         if not vault_path_raw:
-            report["vault_missing_paths"].append(f"{vault_id}:<vazio>")
+            report["vault_missing_paths"].append(f"{vault_id}:empty")
             continue
         vault_path = Path(vault_path_raw).expanduser()
         if vault_path.exists():
@@ -15377,27 +16114,36 @@ def inspect_obsidian_config(kind: str, app_dir: Path) -> dict:
 
 
 def print_obsidian_report(title: str, report: dict) -> None:
-    obsidian_log(f"{title} | kind={report['kind']} | app={report['app_dir']}")
+    obsidian_log(i18n.t("obsidian.report.header", title=title, kind=report["kind"], app_dir=report["app_dir"]))
     if report["skipped"]:
-        obsidian_log("Verificação ignorada: windows em Linux (no-op)")
+        obsidian_log(i18n.t("obsidian.report.skipped_windows"))
         return
     obsidian_log(
-        "Resumo: "
-        f"app_dir_exists={report['app_dir_exists']} "
-        f"obsidian_json_exists={report['obsidian_json_exists']} "
-        f"obsidian_json_valid={report['obsidian_json_valid']} "
-        f"vault_total={report['vault_total']} "
-        f"vault_existing_path={report['vault_existing_path']} "
-        f"vault_with_obsidian_dir={report['vault_with_obsidian_dir']} "
-        f"vault_with_remotely_save={report['vault_with_remotely_save']}"
+        i18n.t(
+            "obsidian.report.summary",
+            app_dir_exists=report["app_dir_exists"],
+            obsidian_json_exists=report["obsidian_json_exists"],
+            obsidian_json_valid=report["obsidian_json_valid"],
+            vault_total=report["vault_total"],
+            vault_existing_path=report["vault_existing_path"],
+            vault_with_obsidian_dir=report["vault_with_obsidian_dir"],
+            vault_with_remotely_save=report["vault_with_remotely_save"],
+        )
     )
     for err in report["errors"]:
-        obsidian_log(f"Erro: {err}")
+        obsidian_log(i18n.t("obsidian.report.error", error=err))
     missing = report["vault_missing_paths"]
     if missing:
         preview = ", ".join(missing[:5])
         suffix = " ..." if len(missing) > 5 else ""
-        obsidian_log(f"Vaults com path ausente/ inválido ({len(missing)}): {preview}{suffix}")
+        obsidian_log(
+            i18n.t(
+                "obsidian.report.missing_paths",
+                count=len(missing),
+                preview=preview,
+                suffix=suffix,
+            )
+        )
 
 
 def sanitize_obsidian_folder_name(name: str, fallback: str) -> str:
@@ -17433,9 +18179,9 @@ def mirror_zotero_collections_to_obsidian(
 ) -> dict:
     target_root = Path(target_root)
     collections = fetch_zotero_collections(zot, refresh=True, read_only=True)
-    obsidian_log(f"Coleções encontradas: {len(collections)}")
-    obsidian_log(f"Destino Obsidian: {target_root}")
-    obsidian_log(f"Modo: {'APPLY' if apply_changes else 'DRY-RUN'}")
+    obsidian_log(i18n.t("obsidian.mirror.collections_found", count=len(collections)))
+    obsidian_log(i18n.t("obsidian.mirror.target", target=target_root))
+    obsidian_log(i18n.t("obsidian.mirror.mode", mode="APPLY" if apply_changes else "DRY-RUN"))
 
     by_key, children, _ = build_collection_path_model(collections)
 
@@ -17475,9 +18221,13 @@ def mirror_zotero_collections_to_obsidian(
     if apply_changes:
         target_root.mkdir(parents=True, exist_ok=True)
     mirror_subtree(None, target_root)
-    obsidian_log(f"pastas já existentes: {existed}")
-    obsidian_log(f"pastas criadas{' (simuladas)' if not apply_changes else ''}: {created}")
-    obsidian_log(f"colisões de nome resolvidas: {collisions}")
+    obsidian_log(i18n.t("obsidian.mirror.existing_folders", count=existed))
+    obsidian_log(
+        i18n.t("obsidian.mirror.created_folders", count=created)
+        if apply_changes
+        else i18n.t("obsidian.mirror.created_folders_simulated", count=created)
+    )
+    obsidian_log(i18n.t("obsidian.mirror.collisions_resolved", count=collisions))
     return {
         "existing": existed,
         "created": created,
@@ -17490,11 +18240,11 @@ def mirror_zotero_collections_to_obsidian(
 
 def run_obsidian_verify_mode(args: argparse.Namespace) -> None:
     if obsidian_is_windows_noop(args.kind):
-        obsidian_log("kind=windows em Linux, nenhuma ação executada (no-op)")
+        obsidian_log(i18n.t("obsidian.verify.windows_noop"))
         return
     kind, app_dir = resolve_obsidian_app_dir(args.kind, args.app_dir)
     report = inspect_obsidian_config(kind, app_dir)
-    print_obsidian_report("Verificação", report)
+    print_obsidian_report(i18n.t("obsidian.report.title_verify"), report)
     if args.strict and not report["ready"]:
         obsidian_fail("Verificação falhou em modo --strict")
 
@@ -17513,15 +18263,15 @@ def resolve_cli_dry_run(args: argparse.Namespace) -> bool:
 
 def run_obsidian_export_mode(args: argparse.Namespace) -> None:
     if obsidian_is_windows_noop(args.source):
-        obsidian_log("source=windows em Linux, nenhuma ação executada (no-op)")
+        obsidian_log(i18n.t("obsidian.export.windows_noop"))
         return
     dry_run = resolve_cli_dry_run(args)
-    obsidian_log(f"Modo (export): {'DRY-RUN (simulação)' if dry_run else 'APPLY (execução real)'}")
+    obsidian_log(i18n.t("obsidian.export.mode_dry_run") if dry_run else i18n.t("obsidian.export.mode_apply"))
     source_kind, app_dir = resolve_obsidian_app_dir(args.source, args.app_dir)
     if app_dir.is_symlink():
         obsidian_fail(f"Symlink não permitido em origem: {app_dir}")
     source_report = inspect_obsidian_config(source_kind, app_dir)
-    print_obsidian_report("Pré-verificação (export)", source_report)
+    print_obsidian_report(i18n.t("obsidian.report.title_pre_export"), source_report)
     if not source_report["ready"]:
         obsidian_fail("Configuração de origem inválida para exportar")
 
@@ -17580,7 +18330,7 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
             exported += 1
         else:
             skipped += 1
-            obsidian_log(f"Aviso: vault '{vault_id}' sem pasta .obsidian em {obsidian_dir}")
+            obsidian_log(i18n.t("obsidian.export.warn_no_obsidian_dir", vault_id=vault_id, path=obsidian_dir))
 
     manifest = {
         "created_at": datetime.now(UTC).isoformat(),
@@ -17591,13 +18341,11 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
         "skipped_vault_count": skipped,
     }
     write_json_file(out_dir / "manifest.json", manifest, dry_run)
-    obsidian_log(f"Bundle exportado em: {out_dir}")
-    obsidian_log(f"Vaults exportados: {exported}, ignorados: {skipped}")
+    obsidian_log(i18n.t("obsidian.export.done_dir", out_dir=out_dir))
+    obsidian_log(i18n.t("obsidian.export.done_counts", exported=exported, skipped=skipped))
     if dry_run:
         obsidian_log(
-            f"[DRY-RUN] Simulação concluída: nenhum arquivo foi escrito. "
-            f"Para aplicar de fato, rode novamente com --apply "
-            f"(ex.: python3 {Path(__file__).name} obsidian-export --out {args.out} --apply)."
+            i18n.t("obsidian.export.dry_run_done", script=Path(__file__).name, out=args.out)
         )
 
 
@@ -17635,11 +18383,11 @@ def ensure_unified_vault_registry_entry(
 
 def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
     if obsidian_is_windows_noop(args.target):
-        obsidian_log("target=windows em Linux, nenhuma ação executada (no-op)")
+        obsidian_log(i18n.t("obsidian.apply.windows_noop"))
         return
 
     dry_run = resolve_cli_dry_run(args)
-    obsidian_log(f"Modo (apply): {'DRY-RUN (simulação)' if dry_run else 'APPLY (execução real)'}")
+    obsidian_log(i18n.t("obsidian.apply.mode_dry_run") if dry_run else i18n.t("obsidian.apply.mode_apply"))
 
     bundle_dir = Path(args.bundle).expanduser()
     if bundle_dir.is_symlink():
@@ -17660,7 +18408,7 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
         obsidian_fail(f"Symlink não permitido em destino: {target_app_dir}")
     map_pairs = parse_path_map_entries(args.map)
     pre_report = inspect_obsidian_config(target_kind, target_app_dir)
-    print_obsidian_report("Pré-verificação (apply)", pre_report)
+    print_obsidian_report(i18n.t("obsidian.report.title_pre_apply"), pre_report)
     target_obsidian_json_path = target_app_dir / "obsidian.json"
     if target_obsidian_json_path.is_symlink():
         obsidian_fail(f"Symlink não permitido em destino: {target_obsidian_json_path}")
@@ -17712,7 +18460,7 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
 
         original_path = str(vault_info.get("path", "")).strip()
         if not original_path:
-            obsidian_log(f"Aviso: vault '{vault_id}' sem path válido. Ignorando")
+            obsidian_log(i18n.t("obsidian.apply.warn_invalid_path", vault_id=vault_id))
             continue
 
         try:
@@ -17775,12 +18523,12 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
         if not local_vault_path.exists():
             if args.create_missing_vaults:
                 if dry_run:
-                    obsidian_log(f"[dry-run] criar vault ausente: {local_vault_path}")
+                    obsidian_log(i18n.t("obsidian.dry_run.create_missing_vault", path=local_vault_path))
                 else:
                     local_vault_path.mkdir(parents=True, exist_ok=True)
             else:
                 obsidian_log(
-                    f"Aviso: vault '{vault_id}' não existe em {local_vault_path}. Use --create-missing-vaults para criar"
+                    i18n.t("obsidian.apply.warn_missing_vault", vault_id=vault_id, path=local_vault_path)
                 )
                 continue
 
@@ -17797,7 +18545,7 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
         if source_obsidian_dir.exists():
             copy_tree_checked(source_obsidian_dir, target_obsidian_dir, dry_run)
         else:
-            obsidian_log(f"Aviso: bundle sem .obsidian para vault '{vault_id}'")
+            obsidian_log(i18n.t("obsidian.apply.warn_bundle_no_obsidian", vault_id=vault_id))
 
         target_vaults[vault_id] = {
             **vault_info,
@@ -17809,7 +18557,7 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
             unified_root,
         )
         if unified_vault_added:
-            obsidian_log(f"Vault unificado registrado: {unified_root}")
+            obsidian_log(i18n.t("obsidian.apply.unified_registered", root=unified_root))
 
 
     rewritten = {
@@ -17818,21 +18566,19 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
     }
     write_json_file(target_obsidian_json_path, rewritten, dry_run)
     post_report = inspect_obsidian_config(target_kind, target_app_dir)
-    print_obsidian_report("Pós-verificação (apply)", post_report)
-    obsidian_log(f"Configuração aplicada em: {target_app_dir}")
-    obsidian_log(f"Vaults configurados: {len(target_vaults)}")
+    print_obsidian_report(i18n.t("obsidian.report.title_post_apply"), post_report)
+    obsidian_log(i18n.t("obsidian.apply.done_dir", target_dir=target_app_dir))
+    obsidian_log(i18n.t("obsidian.apply.done_count", count=len(target_vaults)))
     if dry_run and not getattr(args, "_suppress_dry_run_reminder", False):
         obsidian_log(
-            f"[DRY-RUN] Simulação concluída: nenhuma alteração foi gravada. "
-            f"Para aplicar de fato, rode novamente com --apply "
-            f"(ex.: python3 {Path(__file__).name} obsidian-apply --bundle {args.bundle} --apply)."
+            i18n.t("obsidian.apply.dry_run_done", script=Path(__file__).name, bundle=args.bundle)
         )
 
 
 def run_obsidian_mirror_mode(args: argparse.Namespace) -> None:
     dry_run = resolve_cli_dry_run(args)
     apply_changes = not dry_run
-    obsidian_log("Conectando ao Zotero para espelhar coleções no vault unificado...")
+    obsidian_log(i18n.t("obsidian.mirror.connecting"))
     zot = connect_zotero_client()
     try:
         target_root = resolve_unified_vault_root()
@@ -17840,10 +18586,7 @@ def run_obsidian_mirror_mode(args: argparse.Namespace) -> None:
         obsidian_fail(str(exc))
     mirror_zotero_collections_to_obsidian(zot, target_root, apply_changes)
     if dry_run and not getattr(args, "_suppress_dry_run_reminder", False):
-        obsidian_log(
-            f"[DRY-RUN] Simulação concluída: nenhuma pasta foi criada. "
-            f"Para aplicar de fato, rode: python3 {Path(__file__).name} obsidian-mirror --apply"
-        )
+        obsidian_log(i18n.t("obsidian.mirror.dry_run_done", script=Path(__file__).name))
 
 
 def run_obsidian_setup_mode(args: argparse.Namespace) -> None:
@@ -17866,14 +18609,12 @@ def run_obsidian_setup_mode(args: argparse.Namespace) -> None:
     )
     run_obsidian_apply_mode(apply_args)
     if getattr(args, "skip_mirror", False):
-        obsidian_log("Espelho de coleções ignorado (--skip-mirror).")
+        obsidian_log(i18n.t("obsidian.setup.skip_mirror"))
     else:
         run_obsidian_mirror_mode(mirror_args)
     if dry_run:
         obsidian_log(
-            f"[DRY-RUN] Simulação concluída: nenhuma alteração foi aplicada. "
-            f"Para aplicar de fato, rode novamente com --apply "
-            f"(ex.: python3 {Path(__file__).name} obsidian-setup --bundle {args.bundle} --apply)."
+            i18n.t("obsidian.setup.dry_run_done", script=Path(__file__).name, bundle=args.bundle)
         )
 
 
@@ -17885,20 +18626,21 @@ def _report_bootstrap_plugin_status(script_path: Path, timeout_seconds: int = 2)
         timeout_seconds=timeout_seconds,
     )
     if status == 200:
-        print("  ✔ Plugin Zotero Desktop (zotero-sync-recognizer.xpi): ativo e autenticado (HTTP 200)")
+        print(i18n.t("bootstrap.plugin.ok"))
         return True
     if status == 401:
-        print("  ⚠ Plugin Zotero Desktop respondeu HTTP 401 (falha de autenticação).")
+        print(i18n.t("bootstrap.plugin.auth_error"))
         print(
-            f"    Reinicie o Zotero Desktop para recarregar {PLUGIN_AUTH_TOKEN_FILE} "
-            f"e verifique com: python3 {script_path.name} plugin-ping"
+            i18n.t(
+                "bootstrap.plugin.auth_error_hint",
+                token_file=PLUGIN_AUTH_TOKEN_FILE,
+                script=script_path.name,
+            )
         )
         return False
-    print("  ℹ Plugin Zotero Desktop (zotero-sync-recognizer.xpi): não alcançável no momento.")
-    print(
-        f"    Para instalar no Zotero Desktop: Tools -> Plugins -> Install Plugin From File... ({xpi_path})"
-    )
-    print(f"    Depois, com o Zotero aberto, verifique com: python3 {script_path.name} plugin-ping")
+    print(i18n.t("bootstrap.plugin.unreachable"))
+    print(i18n.t("bootstrap.plugin.install_hint", xpi=xpi_path))
+    print(i18n.t("bootstrap.plugin.verify_hint", script=script_path.name))
     return False
 
 
@@ -18226,7 +18968,7 @@ def run_bootstrap(*, reconfigure: bool = False) -> int:
                 print(f"    python3 {script_path.name} setup-autostart")
         autostart_ok = timer_active and watcher_ok
     print()
-    print("Plugin Zotero Desktop (zotero-sync-recognizer.xpi)")
+    print(i18n.t("bootstrap.section.plugin"))
     print("-" * 40)
     _report_bootstrap_plugin_status(script_path)
     print()
@@ -18926,6 +19668,7 @@ def run_sync_mode(
             stage=i18n.t("preflight.stage_unavailable"),
             error_message=pf_errors[0],
             notification_urgency="critical",
+            stage_key="stage.preflight_unavailable",
         )
         finalize_execution(
             pf_stats,
@@ -19012,11 +19755,13 @@ def run_sync_mode(
     publish_sync_status(
         stats,
         "running",
-        "Preparando sincronização",
+        i18n.t("sync.stage.preparing"),
         phase="preparing",
+        stage_key="stage.preparing",
         phase_progress=build_phase_progress(
             "indeterminate",
-            label="Preparando arquivos para sincronização...",
+            label=i18n.t("sync.progress.preparing"),
+            label_key="progress.preparing",
         ),
     )
 
@@ -19036,9 +19781,10 @@ def run_sync_mode(
         outcome = SyncOutcome(
             terminal_state="failed",
             exit_code=1,
-            stage="Erro inesperado na sincronização",
+            stage=i18n.t("sync.stage.unexpected_error"),
             error_message=message,
             notification_urgency="critical",
+            stage_key="stage.unexpected_error",
         )
 
     notify_completion = (
@@ -19089,7 +19835,8 @@ def _execute_sync_body(
         logging.error(f"Falha ao conectar à Zotero API. Verifique suas credenciais. Erro: {e}")
         raise SyncAbortError(
             f"Falha ao conectar à Zotero API: {e}",
-            stage="Falha ao conectar à Zotero API",
+            stage=i18n.t("sync.stage.zotero_connect_failed"),
+            stage_key="stage.zotero_connect_failed",
         ) from e
 
     library_cache = _get_active_library_cache_for_deferred_persistence(zot)
@@ -19149,7 +19896,8 @@ def _execute_sync_with_zotero(
         logging.error(f"Erro ao coletar anexos do Zotero: {e}")
         raise SyncAbortError(
             f"Erro ao coletar anexos do Zotero: {e}",
-            stage="Falha ao coletar anexos do Zotero",
+            stage=i18n.t("sync.stage.collect_attachments_failed"),
+            stage_key="stage.collect_attachments_failed",
         ) from e
 
     standalone_names_changed = normalize_standalone_attachment_names(
@@ -19167,10 +19915,12 @@ def _execute_sync_with_zotero(
         stats['zotero_unique_filenames'] = len(existing_filenames)
         snapshot_dirty = False
 
+    pdf_title_cache = load_pdf_title_cache()
     desktop_recognition_changed = recognize_standalone_pdf_attachments(
         all_attachments,
         stats,
         zot=zot,
+        pdf_title_cache=pdf_title_cache,
     )
     if desktop_recognition_changed:
         logging.info("[DESKTOP] Recarregando anexos após reconhecimento local de PDFs standalone.")
@@ -19214,7 +19964,8 @@ def _execute_sync_with_zotero(
         )
         raise SyncAbortError(
             "Não foi possível coletar os itens bibliográficos.",
-            stage="Falha ao coletar itens bibliográficos",
+            stage=i18n.t("sync.stage.collect_bibliographic_failed"),
+            stage_key="stage.collect_bibliographic_failed",
         ) from e
 
     missing_parent_keys = {
@@ -19245,7 +19996,6 @@ def _execute_sync_with_zotero(
     if title_review_state_dirty:
         save_title_review_state(title_review_state)
 
-    pdf_title_cache = load_pdf_title_cache()
     repaired_titles = repair_institutional_parent_titles(
         zot,
         all_attachments,
@@ -19394,6 +20144,7 @@ def _execute_sync_with_zotero(
         raise SyncAbortError(
             message,
             stage=i18n.t("preflight.stage_target_unavailable"),
+            stage_key="stage.target_unavailable",
         )
 
     try:
@@ -19409,13 +20160,15 @@ def _execute_sync_with_zotero(
         publish_sync_status(
             stats,
             "running",
-            "Processando PDFs",
+            i18n.t("sync.stage.processing_pdfs"),
             phase="drive_scan",
+            stage_key="stage.processing_pdfs",
             phase_progress=build_phase_progress(
                 "determinate",
                 completed=int(stats.get("processed", 0) or 0),
                 total=int(stats.get("folder_total_pdfs", 0) or 0),
-                label="PDFs processados",
+                label=i18n.t("sync.progress.pdfs_processed"),
+                label_key="progress.pdfs_processed",
             ),
         )
 
@@ -19426,7 +20179,8 @@ def _execute_sync_with_zotero(
             )
             raise SyncAbortError(
                 "Failed to read content from the first PDF in the target folder.",
-                stage="Failed to read target folder/mount content",
+                stage=i18n.t("sync.stage.probe_read_failed"),
+                stage_key="stage.probe_read_failed",
             )
 
         # 4. Processar cada PDF da pasta WebDAV
@@ -19472,16 +20226,20 @@ def _execute_sync_with_zotero(
             )
             logging.info("[LOOP] Processando %d/%d: '%s'.", index, total_files_to_process, relative_drive_path)
             if should_publish_progress_update(index, total_files_to_process):
+                stage_params = {"current": index, "total": total_files_to_process}
                 publish_sync_status(
                     stats,
                     "running",
-                    f"Processando PDF {index} de {total_files_to_process}",
+                    i18n.t("sync.stage.processing_pdf_progress", **stage_params),
                     phase="drive_scan",
+                    stage_key="stage.processing_pdf_progress",
+                    stage_params=stage_params,
                     phase_progress=build_phase_progress(
                         "determinate",
                         completed=index,
                         total=total_files_to_process,
-                        label="PDFs processados",
+                        label=i18n.t("sync.progress.pdfs_processed"),
+                        label_key="progress.pdfs_processed",
                     ),
                 )
             norm_local = normalize_filename(file_name)
@@ -20107,6 +20865,7 @@ def _execute_sync_with_zotero(
                 dismissed_parent_keys=dismissed_title_keys,
                 drive_info_by_att_key=updated_content_drive_info,
                 drive_scan=drive_scan,
+                pdf_title_cache=pdf_title_cache,
             )
             if updated_meta_changed:
                 post_pass1_mutated = True
@@ -20133,11 +20892,13 @@ def _execute_sync_with_zotero(
         publish_sync_status(
             stats,
             "running",
-            "Verificando PDFs sem OCR",
+            i18n.t("sync.stage.ocr_audit"),
             phase="ocr_audit",
+            stage_key="stage.ocr_audit",
             phase_progress=build_phase_progress(
                 "indeterminate",
-                label="Verificando PDFs sem OCR...",
+                label=i18n.t("sync.progress.ocr_audit"),
+                label_key="progress.ocr_audit",
             ),
         )
         no_ocr_entries = sync_no_ocr_tags(
@@ -20154,11 +20915,13 @@ def _execute_sync_with_zotero(
         publish_sync_status(
             stats,
             "running",
-            "Limpando duplicatas bibliográficas",
+            i18n.t("sync.stage.bibliographic_cleanup"),
             phase="bibliographic_cleanup",
+            stage_key="stage.bibliographic_cleanup",
             phase_progress=build_phase_progress(
                 "indeterminate",
-                label="Limpando duplicatas bibliográficas...",
+                label=i18n.t("sync.progress.bibliographic_cleanup"),
+                label_key="progress.bibliographic_cleanup",
             ),
         )
         before_cleanup_review_tags = stats['review_tags_applied']
@@ -20192,11 +20955,13 @@ def _execute_sync_with_zotero(
         publish_sync_status(
             stats,
             "running",
-            "Limpando tags de revisão antigas",
+            i18n.t("sync.stage.stale_review_tags"),
             phase="stale_review_tags",
+            stage_key="stage.stale_review_tags",
             phase_progress=build_phase_progress(
                 "indeterminate",
-                label="Limpando tags de revisão antigas...",
+                label=i18n.t("sync.progress.stale_review_tags"),
+                label_key="progress.stale_review_tags",
             ),
         )
         try:
@@ -20224,11 +20989,13 @@ def _execute_sync_with_zotero(
         publish_sync_status(
             stats,
             "running",
-            "Sincronizando anexos do Zotero para o Drive",
+            i18n.t("sync.stage.materialize_zotero_to_drive"),
             phase="materialize_zotero_to_drive",
+            stage_key="stage.materialize_zotero_to_drive",
             phase_progress=build_phase_progress(
                 "indeterminate",
-                label="Verificando anexos ausentes no Drive...",
+                label=i18n.t("sync.progress.materialize_zotero_to_drive"),
+                label_key="progress.materialize_zotero_to_drive",
             ),
         )
         drive_paths = drive_scan.paths()
@@ -20334,11 +21101,13 @@ def _execute_sync_with_zotero(
             publish_sync_status(
                 stats,
                 "running",
-                "Reconciliando coleções com o Drive",
+                i18n.t("sync.stage.reconcile_collections"),
                 phase="reconcile_collections",
+                stage_key="stage.reconcile_collections",
                 phase_progress=build_phase_progress(
                     "indeterminate",
-                    label="Reconciliando coleções com o Drive...",
+                    label=i18n.t("sync.progress.reconcile_collections"),
+                    label_key="progress.reconcile_collections",
                 ),
             )
             before_post_collection_updates = stats['drive_authoritative_collection_updates']
@@ -20367,11 +21136,13 @@ def _execute_sync_with_zotero(
         publish_sync_status(
             stats,
             "running",
-            "Limpando coleções substituídas",
+            i18n.t("sync.stage.prune_collections"),
             phase="prune_collections",
+            stage_key="stage.prune_collections",
             phase_progress=build_phase_progress(
                 "indeterminate",
-                label="Limpando coleções substituídas...",
+                label=i18n.t("sync.progress.prune_collections"),
+                label_key="progress.prune_collections",
             ),
         )
         collections = fetch_zotero_collections(zot, refresh=snapshot_dirty, read_only=True)
@@ -20387,18 +21158,21 @@ def _execute_sync_with_zotero(
         logging.error(f"Erro ao processar arquivos da pasta: {e}")
         raise SyncAbortError(
             f"Erro ao processar arquivos da pasta: {e}",
-            stage="Falha ao processar arquivos da pasta",
+            stage=i18n.t("sync.stage.process_folder_failed"),
+            stage_key="stage.process_folder_failed",
         ) from e
     if web_cache_enabled():
         try:
             publish_sync_status(
                 stats,
                 "running",
-                "Atualizando cache de leitura web",
+                i18n.t("sync.stage.web_cache"),
                 phase="web_cache",
+                stage_key="stage.web_cache",
                 phase_progress=build_phase_progress(
                     "indeterminate",
-                    label="Atualizando cache de leitura web...",
+                    label=i18n.t("sync.progress.web_cache"),
+                    label_key="progress.web_cache",
                 ),
             )
             cache_attachments, _, _ = collect_all_attachments(
@@ -20448,11 +21222,13 @@ def _execute_sync_with_zotero(
         publish_sync_status(
             stats,
             "running",
-            "Atualizando atalhos OCR no Drive",
+            i18n.t("sync.stage.ocr_shortcuts"),
             phase="ocr_shortcuts",
+            stage_key="stage.ocr_shortcuts",
             phase_progress=build_phase_progress(
                 "indeterminate",
-                label="Atualizando atalhos OCR no Drive...",
+                label=i18n.t("sync.progress.ocr_shortcuts"),
+                label_key="progress.ocr_shortcuts",
             ),
         )
         sync_drive_no_ocr_shortcut_folder(
@@ -20816,14 +21592,21 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
 
     mode_label = i18n.t("repair.mode_dry_run") if dry_run else i18n.t("repair.mode_apply")
     if planned:
-        print(i18n.t("repair.planned_header", mode=mode_label, count=len(planned)))
+        print(i18n.tn("repair.planned_header_one", "repair.planned_header_many", len(planned), mode=mode_label))
         for entry in planned:
             print(
                 f"  - {entry['parent_key']} ({entry['source']}): "
                 f"'{entry['old_title']}' -> '{entry['new_title']}'"
             )
     if catalog_enrichments:
-        print(f"Enriquecimento por ficha catalográfica / ISSN [{mode_label}]: {len(catalog_enrichments)} item(ns)")
+        print(
+            i18n.tn(
+                "repair.catalog_header_one",
+                "repair.catalog_header_many",
+                len(catalog_enrichments),
+                mode=mode_label,
+            )
+        )
         for entry in catalog_enrichments:
             meta = entry.get("metadata") or {}
             details = []
@@ -20839,11 +21622,12 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
             )
     if manual_reviews:
         print(
-            i18n.t(
-                "repair.manual_header",
+            i18n.tn(
+                "repair.manual_header_one",
+                "repair.manual_header_many",
+                len(manual_reviews),
                 mode=mode_label,
                 tag=REVIEW_TITLE_TAG,
-                count=len(manual_reviews),
             )
         )
         for entry in manual_reviews:
@@ -20857,7 +21641,14 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
                 )
             )
     if has_write_failures:
-        print(i18n.t("repair.failed_header", mode=mode_label, count=write_failure_count))
+        print(
+            i18n.tn(
+                "repair.failed_header_one",
+                "repair.failed_header_many",
+                write_failure_count,
+                mode=mode_label,
+            )
+        )
         for failure in write_failures:
             print(
                 i18n.t(
@@ -20877,12 +21668,26 @@ def run_repair_titles_mode(dry_run: bool = True) -> int:
             print(
                 i18n.t(
                     "repair.partial_failure_done",
-                    succeeded=succeeded_writes,
-                    failed=write_failure_count,
+                    succeeded_part=i18n.tn(
+                        "repair.partial_failure_succeeded_one",
+                        "repair.partial_failure_succeeded_many",
+                        succeeded_writes,
+                    ),
+                    failed_part=i18n.tn(
+                        "repair.partial_failure_failed_one",
+                        "repair.partial_failure_failed_many",
+                        write_failure_count,
+                    ),
                 )
             )
         else:
-            print(i18n.t("repair.all_failed_done", count=write_failure_count))
+            print(
+                i18n.tn(
+                    "repair.all_failed_done_one",
+                    "repair.all_failed_done_many",
+                    write_failure_count,
+                )
+            )
         print(i18n.t("repair.recovery_hint"))
         return 1
     if dry_run:
