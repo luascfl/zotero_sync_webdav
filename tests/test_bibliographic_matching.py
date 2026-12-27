@@ -6291,6 +6291,150 @@ class BibliographicMatchingTests(unittest.TestCase):
             self.assertEqual(final_name, "123.pdf")
             fake_zot.item.assert_not_called()
 
+    def test_reconcile_post_recognition_titles_batch_populates_restored_names_and_skips_unmeaningful_pdf_prefix(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            storage_dir = Path(temp_dir) / "storage"
+            storage_dir.mkdir()
+            review_state_path = Path(temp_dir) / "review_state.json"
+
+            # Item 1: Institutional title repaired from original filename
+            par_ok = {
+                "key": "PAROK001",
+                "version": 1,
+                "data": {
+                    "key": "PAROK001",
+                    "version": 1,
+                    "itemType": "journalArticle",
+                    "title": "Universidade de São Paulo",
+                    "creators": [],
+                    "tags": [],
+                },
+            }
+            att_ok = {
+                "key": "ATTOK001",
+                "version": 1,
+                "data": {
+                    "key": "ATTOK001",
+                    "version": 1,
+                    "itemType": "attachment",
+                    "parentItem": "PAROK001",
+                    "linkMode": "imported_file",
+                    "filename": "Universidade de São Paulo.pdf",
+                    "title": "Universidade de São Paulo.pdf",
+                    "contentType": "application/pdf",
+                },
+            }
+            # Item 2: Unmeaningful (PDF) prefix with URL -> must skip attachment fetch, PDF extraction, and URL slug
+            par_pref_bad = {
+                "key": "PARPFB01",
+                "version": 1,
+                "data": {
+                    "key": "PARPFB01",
+                    "version": 1,
+                    "itemType": "journalArticle",
+                    "title": "(PDF) 123",
+                    "url": "https://example.org/valid-slug-should-not-be-used.pdf",
+                    "creators": [],
+                    "tags": [],
+                },
+            }
+            att_pref_bad = {
+                "key": "ATTPFB01",
+                "version": 1,
+                "data": {
+                    "key": "ATTPFB01",
+                    "version": 1,
+                    "itemType": "attachment",
+                    "parentItem": "PARPFB01",
+                    "linkMode": "imported_file",
+                    "filename": "123.pdf",
+                    "title": "123.pdf",
+                    "contentType": "application/pdf",
+                },
+            }
+            (storage_dir / "ATTPFB01").mkdir()
+            (storage_dir / "ATTPFB01" / "123.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+            items_db = {
+                "PAROK001": par_ok,
+                "ATTOK001": att_ok,
+                "PARPFB01": par_pref_bad,
+                "ATTPFB01": att_pref_bad,
+            }
+
+            class FakeBatchZot:
+                def __init__(self):
+                    self.batch_calls = []
+
+                def items(self, itemKey=None, **kwargs):
+                    keys = [k.strip() for k in str(itemKey or "").split(",") if k.strip()]
+                    self.batch_calls.append(keys)
+                    return [items_db[k] for k in keys if k in items_db]
+
+                def item(self, key):
+                    raise AssertionError(f"Unexpected single-item GET for {key}")
+
+            fake_zot = FakeBatchZot()
+            extract_calls = []
+            recorded_updates = {}
+
+            def fake_extract_pdf(path, **kwargs):
+                extract_calls.append(path)
+                return ("Should Not Extract", "pdf_text")
+
+            def fake_batch_update(zot_client, entries, **kwargs):
+                confirmed = {}
+                for e in entries:
+                    recorded_updates[e["key"]] = e
+                    confirmed[e["key"]] = {"data": dict(e["payload"]), "version": 2}
+                return {"confirmed": confirmed, "failed": {}}
+
+            recognized_entries = [
+                {
+                    "attachment_key": "ATTOK001",
+                    "parent_key": "PAROK001",
+                    "original_filename": "Políticas públicas de saúde no Brasil.pdf",
+                },
+                {
+                    "attachment_key": "ATTPFB01",
+                    "parent_key": "PARPFB01",
+                    "original_filename": "123.pdf",
+                },
+            ]
+            restored_names: dict[str, str] = {}
+
+            real_classify = zsync.classify_bad_parent_title_reason
+
+            def fake_classify(parent_item):
+                if parent_item.get("key") == "PARPFB01":
+                    return "pdf_title_prefix"
+                return real_classify(parent_item)
+
+            with (
+                unittest.mock.patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+                unittest.mock.patch.object(zsync, "TITLE_REVIEW_STATE_FILE", str(review_state_path)),
+                unittest.mock.patch.object(zsync, "classify_bad_parent_title_reason", side_effect=fake_classify),
+                unittest.mock.patch.object(zsync, "extract_title_candidate_from_pdf", side_effect=fake_extract_pdf),
+                unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_batch_update),
+                unittest.mock.patch.object(zsync, "_flush_attachment_filename_renames_batch", return_value=[]),
+            ):
+                repaired_count = zsync._reconcile_post_recognition_titles_batch(
+                    fake_zot,
+                    recognized_entries,
+                    restored_names_by_attachment=restored_names,
+                )
+
+            self.assertEqual(repaired_count, 1)
+            self.assertEqual(
+                restored_names,
+                {"ATTOK001": "Políticas públicas de saúde no Brasil.pdf"},
+            )
+            self.assertEqual(extract_calls, [])
+            # Attachment batch fetch should only request ATTOK001, skipping ATTPFB01
+            self.assertEqual(len(fake_zot.batch_calls), 2)
+            self.assertEqual(fake_zot.batch_calls[1], ["ATTOK001"])
+            self.assertEqual(recorded_updates["PARPFB01"]["action"], "tag")
+
 
 if __name__ == "__main__":
     unittest.main()

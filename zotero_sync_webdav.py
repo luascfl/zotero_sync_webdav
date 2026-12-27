@@ -12890,6 +12890,7 @@ def _reconcile_post_recognition_titles_batch(
     recognized_entries: list[dict],
     *,
     pdf_title_cache: dict[str, dict] | None = None,
+    restored_names_by_attachment: dict[str, str] | None = None,
 ) -> int:
     """Reconcilia em lote títulos pós-reconhecimento, tags de revisão e renomeios de anexos."""
     if not recognized_entries:
@@ -12941,7 +12942,12 @@ def _reconcile_post_recognition_titles_batch(
 
     attachment_items_by_key = _fetch_zotero_items_by_keys(
         zot,
-        (entry["attachment_key"] for entry in bad_entries if entry["attachment_key"]),
+        (
+            entry["attachment_key"]
+            for entry in bad_entries
+            if entry["attachment_key"]
+            and (entry["replacement_title"] or entry["bad_reason"] != "pdf_title_prefix")
+        ),
         log_prefix="[DESKTOP]",
         item_label="anexo",
     )
@@ -12958,7 +12964,12 @@ def _reconcile_post_recognition_titles_batch(
         attachment_item = attachment_items_by_key.get(attachment_key) if attachment_key else None
         entry["attachment_item"] = attachment_item
         entry["pdf_job_idx"] = None
-        if not entry["replacement_title"] and attachment_key and attachment_item is not None:
+        if (
+            not entry["replacement_title"]
+            and entry["bad_reason"] != "pdf_title_prefix"
+            and attachment_key
+            and attachment_item is not None
+        ):
             att_data = attachment_item.get('data', {})
             if att_data.get('linkMode') == 'linked_file':
                 local_path = get_attachment_file_path(attachment_item)
@@ -13047,7 +13058,7 @@ def _reconcile_post_recognition_titles_batch(
             if not replacement_title and candidate and should_preserve_original_title_over_parent(parent_item, candidate):
                 replacement_title = candidate
 
-        if not replacement_title and entry.get("source_url"):
+        if not replacement_title and entry["bad_reason"] != "pdf_title_prefix" and entry.get("source_url"):
             slug_candidate = extract_title_candidate_from_pdf_url(entry["source_url"])
             if slug_candidate and should_preserve_original_title_over_parent(parent_item, slug_candidate):
                 replacement_title = slug_candidate
@@ -13139,6 +13150,8 @@ def _reconcile_post_recognition_titles_batch(
             parent_item["data"] = updated_data
             restored_name = canonical_parent_pdf_filename(parent_item) or os.path.basename(entry["original_filename"])
             attachment_key = entry["attachment_key"]
+            if restored_names_by_attachment is not None and attachment_key:
+                restored_names_by_attachment[attachment_key] = restored_name
             attachment_item = entry["attachment_item"]
             if attachment_key and attachment_item is not None:
                 current_att_name = os.path.basename(get_filename_from_item(attachment_item) or '')
@@ -20205,6 +20218,7 @@ def _execute_sync_with_zotero(
         updated_content_attachment_keys: list[str] = []
         updated_content_drive_info: dict[str, tuple[str, str]] = {}
         pending_loop_collection_updates: dict[str, dict] = {}
+        pending_case4_title_reconciliations: list[dict] = []
         _tqdm = _require_tqdm()
         for index, file_path in enumerate(_tqdm(files_to_process, desc="Verificando arquivos locais"), start=1):
             stats['processed'] += 1
@@ -20750,25 +20764,16 @@ def _execute_sync_with_zotero(
 
                 final_name = desktop_result.get("attachmentFilename") or file_name
                 final_parent_key = desktop_result.get("parentKey") or parent_key or ""
-                if not parent_key and final_parent_key:
-                    restored, restored_name = reconcile_post_recognition_institutional_title(
-                        zot,
-                        new_key,
-                        final_parent_key,
-                        file_name,
-                        str(desktop_result.get("parentTitle") or ""),
-                    )
-                    if restored:
-                        final_name = restored_name
+                defer_case4_reconciliation = bool(not parent_key and final_parent_key)
                 info = {
-                    'original': final_name,
+                    'original': file_name if defer_case4_reconciliation else final_name,
                     'key': new_key,
                     'dateModified': None,
                     'relative_path': relative_drive_path,
                     'collection_key': drive_collection_key,
                 }
 
-                if final_name != file_name:
+                if not defer_case4_reconciliation and final_name != file_name:
                     new_drive_path = enforce_drive_canonical_name(file_path, final_name, file_hash, stats)
                     if new_drive_path != file_path:
                         existing_filenames.pop(norm_local, None)
@@ -20786,6 +20791,23 @@ def _execute_sync_with_zotero(
                 local_path = get_latest_pdf_path(new_key_dir) if new_key_dir else None
                 if local_path and os.path.exists(local_path):
                     register_local_hash(hash_index, key_to_path, new_key, local_path, info)
+
+                if defer_case4_reconciliation:
+                    pending_case4_title_reconciliations.append(
+                        {
+                            "attachment_key": new_key,
+                            "parent_key": final_parent_key,
+                            "original_filename": file_name,
+                            "recognized_parent_title": str(desktop_result.get("parentTitle") or ""),
+                            "desktop_filename": final_name,
+                            "file_path": file_path,
+                            "file_hash": file_hash,
+                            "norm_local": norm_local,
+                            "norm_local_aggressive": norm_local_aggressive,
+                            "info": info,
+                            "local_path": local_path,
+                        }
+                    )
 
                 if parent_key and drive_collection_key and final_parent_key == parent_key and normalize_aggressive(file_name) not in ambiguous_drive_names:
                     _queue_loop_collection_update(
@@ -20840,6 +20862,59 @@ def _execute_sync_with_zotero(
                 snapshot_dirty = True
             if loop_matched_collections_updated:
                 post_pass1_mutated = True
+
+        if pending_case4_title_reconciliations:
+            restored_names_by_attachment: dict[str, str] = {}
+            cache_before = dict(pdf_title_cache) if pdf_title_cache is not None else None
+            _reconcile_post_recognition_titles_batch(
+                zot,
+                pending_case4_title_reconciliations,
+                pdf_title_cache=pdf_title_cache,
+                restored_names_by_attachment=restored_names_by_attachment,
+            )
+            if pdf_title_cache is not None and pdf_title_cache != cache_before:
+                save_pdf_title_cache(pdf_title_cache)
+
+            for pending_entry in pending_case4_title_reconciliations:
+                att_key = pending_entry["attachment_key"]
+                orig_file_path = pending_entry["file_path"]
+                orig_file_name = pending_entry["original_filename"]
+                desired_name = restored_names_by_attachment.get(att_key) or pending_entry["desktop_filename"]
+                info = pending_entry["info"]
+                norm_local = pending_entry["norm_local"]
+                norm_local_aggressive = pending_entry["norm_local_aggressive"]
+
+                drive_changed = False
+                if desired_name and desired_name != orig_file_name:
+                    new_drive_path = enforce_drive_canonical_name(
+                        orig_file_path,
+                        desired_name,
+                        pending_entry["file_hash"],
+                        stats,
+                    )
+                    if new_drive_path != orig_file_path:
+                        if existing_filenames.get(norm_local) is info:
+                            existing_filenames.pop(norm_local, None)
+                        if existing_filenames_aggressive.get(norm_local_aggressive) is info:
+                            existing_filenames_aggressive.pop(norm_local_aggressive, None)
+                        new_file_name = os.path.basename(new_drive_path)
+                        new_norm_local = normalize_filename(new_file_name)
+                        new_norm_local_aggressive = normalize_aggressive(new_file_name)
+                        info['original'] = new_file_name
+                        info['relative_path'] = relpath_from_root(TARGET_FOLDER, new_drive_path)
+                        existing_filenames[new_norm_local] = info
+                        existing_filenames_aggressive[new_norm_local_aggressive] = info
+                        drive_scan.invalidate()
+                        drive_changed = True
+                    else:
+                        info['original'] = orig_file_name
+
+                new_key_dir = resolve_local_storage_key_dir(att_key)
+                current_local_path = get_latest_pdf_path(new_key_dir) if new_key_dir else None
+                if current_local_path and os.path.exists(current_local_path):
+                    if drive_changed or current_local_path != pending_entry.get("local_path"):
+                        if hash_index is not None:
+                            register_local_hash(hash_index, key_to_path, att_key, current_local_path, info)
 
         if updated_content_attachment_keys:
             updated_meta_changed = re_evaluate_updated_content_metadata(
