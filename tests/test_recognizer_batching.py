@@ -1242,6 +1242,458 @@ class RecognizerBatchingTests(unittest.TestCase):
             )
             self.assertIn("ALL_RERECOGNIZE_TESTS_OK", proc.stdout)
 
+    @unittest.skipUnless(shutil.which("node"), "node is required to execute bootstrap.js unit tests")
+    def test_rerecognize_fallback_attachments_batching_error_isolation_and_latency(self):
+        bootstrap_path = Path(__file__).resolve().parent.parent / "zotero_sync_recognizer" / "bootstrap.js"
+        harness_script = textwrap.dedent(
+            """
+            const assert = require("assert");
+            const fs = require("fs");
+            const path = require("path");
+            const { performance } = require("perf_hooks");
+            const vm = require("vm");
+
+            const bootstrapPath = process.argv[1];
+            const fakeHome = process.argv[2];
+            const bootstrapCode = fs.readFileSync(bootstrapPath, "utf8");
+
+            function delay(ms) {
+                return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
+            }
+
+            function createHarness({ dbDelayMs = 0, recognizeDelayMs = 0 } = {}) {
+                const itemsByKey = new Map();
+                const itemsByID = new Map();
+                const endpoints = {};
+                let nextID = 9000;
+
+                const stats = {
+                    getAsyncCalls: [],
+                    recognizeItemsCalls: [],
+                    executeTransactionCalls: 0,
+                    saveCalls: [],
+                    saveTxCalls: [],
+                    txSaveBatches: [],
+                };
+                let currentTxSaves = null;
+
+                function makeItem({
+                    id,
+                    key,
+                    itemType = "document",
+                    title = "",
+                    isAttachment = false,
+                    parentID = null,
+                    fields = {},
+                    creators = [],
+                    collections = [],
+                    tags = [],
+                    notes = [],
+                    attachments = null,
+                }) {
+                    const itemFields = { title, ...fields };
+                    const itemCollections = collections.slice();
+                    const itemTags = tags.slice();
+                    const item = {
+                        id,
+                        key,
+                        itemType,
+                        libraryID: 1,
+                        parentID,
+                        parentItemID: parentID,
+                        deleted: false,
+                        _isAttachment: isAttachment,
+                        getField(k) { return itemFields[k] || ""; },
+                        setField(k, v) { itemFields[k] = v; },
+                        isAttachment() { return this._isAttachment; },
+                        getCreators() { return creators.slice(); },
+                        getCollections() { return itemCollections.slice(); },
+                        addToCollection(cid) { if (!itemCollections.includes(cid)) itemCollections.push(cid); },
+                        getTags() { return itemTags.slice(); },
+                        addTag(tag, type) { itemTags.push(type !== undefined ? { tag, type } : { tag }); },
+                        getNotes() { return notes.slice(); },
+                        getAttachments() {
+                            if (attachments !== null) return attachments.slice();
+                            return Array.from(itemsByID.values())
+                                .filter((it) => it._isAttachment && (it.parentItemID === this.id || it.parentID === this.id))
+                                .map((it) => it.id);
+                        },
+                        async save() {
+                            stats.saveCalls.push(this.key);
+                            if (currentTxSaves) {
+                                currentTxSaves.push(this.key);
+                            }
+                            itemsByKey.set(`1:${this.key}`, this);
+                            itemsByID.set(this.id, this);
+                        },
+                        async saveTx() {
+                            await delay(dbDelayMs);
+                            stats.saveTxCalls.push(this.key);
+                            itemsByKey.set(`1:${this.key}`, this);
+                            itemsByID.set(this.id, this);
+                        },
+                    };
+                    itemsByKey.set(`1:${key}`, item);
+                    itemsByID.set(id, item);
+                    return item;
+                }
+
+                const recognitionBehavior = new Map();
+                const Zotero = {
+                    debug() {},
+                    logError(err) { throw err; },
+                    getMainWindows: () => [],
+                    Libraries: { userLibraryID: 1 },
+                    Server: { Endpoints: endpoints },
+                    DB: {
+                        executeTransaction: async (fn) => {
+                            await delay(dbDelayMs);
+                            stats.executeTransactionCalls += 1;
+                            const batch = [];
+                            currentTxSaves = batch;
+                            try {
+                                await fn();
+                            }
+                            finally {
+                                currentTxSaves = null;
+                                stats.txSaveBatches.push(batch);
+                            }
+                        },
+                    },
+                    Items: {
+                        getByLibraryAndKeyAsync: async (lib, key) => itemsByKey.get(`${lib}:${key}`) || null,
+                        getAsync: async (idOrIds) => {
+                            await delay(dbDelayMs);
+                            stats.getAsyncCalls.push(Array.isArray(idOrIds) ? Array.from(idOrIds) : idOrIds);
+                            if (Array.isArray(idOrIds)) {
+                                return idOrIds.map((id) => itemsByID.get(id)).filter(Boolean);
+                            }
+                            return itemsByID.get(idOrIds) || null;
+                        },
+                    },
+                    RecognizeDocument: {
+                        canRecognize: () => true,
+                        recognizeItems: async (items) => {
+                            await delay(recognizeDelayMs);
+                            stats.recognizeItemsCalls.push(Array.from(items, (it) => it.key));
+                            for (const item of items) {
+                                const spec = recognitionBehavior.get(item.key);
+                                if (!spec) continue;
+                                if (spec.throwError) {
+                                    throw new Error(spec.throwError);
+                                }
+                                if (spec.reuseParentID) {
+                                    item.parentID = spec.reuseParentID;
+                                    item.parentItemID = spec.reuseParentID;
+                                    continue;
+                                }
+                                const newParent = makeItem({
+                                    id: nextID++,
+                                    key: spec.parentKey,
+                                    itemType: spec.itemType || "document",
+                                    title: spec.title || "",
+                                    fields: spec.fields || {},
+                                    creators: spec.creators || [],
+                                });
+                                item.parentID = newParent.id;
+                                item.parentItemID = newParent.id;
+                            }
+                        },
+                    },
+                };
+
+                const IOUtils = {
+                    readUTF8: async (p) => fs.promises.readFile(p, "utf8"),
+                    writeUTF8: async (p, data) => fs.promises.writeFile(p, data, "utf8"),
+                    makeDirectory: async (p, opts) => fs.promises.mkdir(p, { recursive: true, mode: (opts && opts.permissions) || 0o700 }),
+                    setPermissions: async (p, mode) => fs.promises.chmod(p, mode),
+                };
+
+                const Services = {
+                    dirsvc: { get: () => ({ path: fakeHome }) },
+                };
+
+                const ctx = vm.createContext({
+                    Zotero,
+                    IOUtils,
+                    Services,
+                    Ci: { nsIFile: {} },
+                    PathUtils: { join: (...parts) => path.join(...parts), parent: (p) => path.dirname(p) },
+                    setTimeout,
+                    clearTimeout,
+                    console,
+                    Map,
+                    Set,
+                    Array,
+                    Object,
+                    JSON,
+                    String,
+                    Number,
+                    Boolean,
+                    Date,
+                    Math,
+                    RegExp,
+                    Promise,
+                    Error,
+                });
+                vm.runInContext(bootstrapCode, ctx, { filename: bootstrapPath });
+                ctx.startup();
+
+                async function invoke(endpointPath, body, token) {
+                    const EndpointCtor = endpoints[endpointPath];
+                    assert(EndpointCtor, `Missing endpoint ${endpointPath}`);
+                    const ep = new EndpointCtor();
+                    const [status, _contentType, respBody] = await ep.init({
+                        headers: {
+                            host: "127.0.0.1:23119",
+                            "content-type": "application/json",
+                            "x-zotero-sync-token": token,
+                        },
+                        data: body,
+                    });
+                    return { status, json: JSON.parse(respBody) };
+                }
+
+                return { makeItem, recognitionBehavior, itemsByKey, invoke, stats };
+            }
+
+            (async () => {
+                const tokenDir = path.join(fakeHome, ".config", "zotero_sync_webdav");
+                fs.mkdirSync(tokenDir, { recursive: true });
+                const token = "test-token-rerecognize-batch";
+                fs.writeFileSync(path.join(tokenDir, "plugin_auth_token"), token, "utf8");
+
+                // 1. Multi-attachment mixed batch: rollback, skips, promotion (normal + institutional header), same-parent rollback
+                const h1 = createHarness();
+
+                const oldRb = h1.makeItem({ id: 100, key: "OLD_RB", itemType: "document", title: "weak_scan" });
+                const attRb = h1.makeItem({ id: 101, key: "ATT_RB", isAttachment: true, parentID: oldRb.id, title: "weak_scan.pdf" });
+                h1.recognitionBehavior.set("ATT_RB", { parentKey: "WEAK_NEW", itemType: "document", title: "weak_scan" });
+
+                h1.makeItem({ id: 102, key: "DOC_ONLY", itemType: "document", title: "Not an attachment" });
+                h1.makeItem({ id: 103, key: "ATT_ORPHAN", isAttachment: true, parentID: null, title: "orphan.pdf" });
+
+                const book = h1.makeItem({ id: 104, key: "BOOK_NONFB", itemType: "book", title: "Real Book", fields: { ISBN: "978-0-12-345678-9" } });
+                h1.makeItem({ id: 105, key: "ATT_NONFB", isAttachment: true, parentID: book.id, title: "Real Book.pdf" });
+
+                const oldP1 = h1.makeItem({
+                    id: 106,
+                    key: "OLD_P1",
+                    itemType: "document",
+                    title: "scan1",
+                    collections: ["COL_1"],
+                    tags: [{ tag: "keep-me", type: 0 }, { tag: "zotero-sync: revisar titulo", type: 0 }],
+                });
+                const attP1 = h1.makeItem({ id: 107, key: "ATT_P1", isAttachment: true, parentID: oldP1.id, title: "scan1.pdf" });
+                h1.recognitionBehavior.set("ATT_P1", {
+                    parentKey: "NEW_P1",
+                    itemType: "journalArticle",
+                    title: "Promoted Paper One",
+                    fields: { DOI: "10.1000/one", libraryCatalog: "DOI.org (Crossref)" },
+                    creators: [{ firstName: "Ada", lastName: "Lovelace" }],
+                });
+
+                const oldP2 = h1.makeItem({
+                    id: 108,
+                    key: "OLD_P2",
+                    itemType: "document",
+                    title: "scan2",
+                    tags: [{ tag: "zotero-sync: revisar titulo", type: 0 }],
+                });
+                const attP2 = h1.makeItem({ id: 109, key: "ATT_P2", isAttachment: true, parentID: oldP2.id, title: "scan2.pdf" });
+                h1.recognitionBehavior.set("ATT_P2", {
+                    parentKey: "NEW_P2",
+                    itemType: "journalArticle",
+                    title: "Universidade de Sao Paulo",
+                    creators: [{ firstName: "Maria", lastName: "Souza" }],
+                });
+
+                const oldSame = h1.makeItem({ id: 110, key: "OLD_SAME", itemType: "document", title: "same_parent" });
+                const attSame = h1.makeItem({ id: 111, key: "ATT_SAME", isAttachment: true, parentID: oldSame.id, title: "same_parent.pdf" });
+                h1.recognitionBehavior.set("ATT_SAME", { reuseParentID: oldSame.id });
+
+                const mixedKeys = ["ATT_RB", "ATT_MISSING", "DOC_ONLY", "ATT_ORPHAN", "ATT_NONFB", "ATT_P1", "ATT_P2", "ATT_SAME"];
+                const res1 = await h1.invoke("/zoteroSyncRecognize/recognize", { itemKeys: mixedKeys, reRecognize: true }, token);
+                assert.strictEqual(res1.status, 200);
+                assert.strictEqual(res1.json.requested, 8);
+                assert.strictEqual(res1.json.processed, 4);
+                assert.strictEqual(res1.json.fallbackParents, 0);
+                assert.strictEqual(res1.json.skipped, 6);
+                assert.deepStrictEqual(res1.json.details, [
+                    { key: "ATT_RB", reason: "no_better_metadata" },
+                    { key: "ATT_MISSING", reason: "not_found" },
+                    { key: "DOC_ONLY", reason: "not_attachment" },
+                    { key: "ATT_ORPHAN", reason: "no_parent" },
+                    { key: "ATT_NONFB", reason: "parent_not_fallback" },
+                    { key: "ATT_SAME", reason: "no_better_metadata" },
+                ]);
+                assert.deepStrictEqual(
+                    res1.json.createdParents.map((p) => [p.attachmentKey, p.parentKey, p.replacedParentKey, p.source]),
+                    [
+                        ["ATT_P1", "NEW_P1", "OLD_P1", "rerecognized"],
+                        ["ATT_P2", "NEW_P2", "OLD_P2", "rerecognized"],
+                    ]
+                );
+
+                // Verify state transitions & tag/collection transfer
+                assert.strictEqual(attRb.parentID, oldRb.id);
+                assert.strictEqual(oldRb.deleted, false);
+                assert.strictEqual(h1.itemsByKey.get("1:WEAK_NEW").deleted, true);
+
+                assert.strictEqual(oldP1.deleted, true);
+                assert.deepStrictEqual(h1.itemsByKey.get("1:NEW_P1").getCollections(), ["COL_1"]);
+                assert.deepStrictEqual(h1.itemsByKey.get("1:NEW_P1").getTags().map((t) => t.tag), ["keep-me"]);
+                assert.strictEqual(attP1.parentID, h1.itemsByKey.get("1:NEW_P1").id);
+
+                assert.strictEqual(oldP2.deleted, true);
+                assert.deepStrictEqual(
+                    h1.itemsByKey.get("1:NEW_P2").getTags().map((t) => t.tag),
+                    ["zotero-sync: revisar titulo"]
+                );
+                assert.strictEqual(attP2.parentID, h1.itemsByKey.get("1:NEW_P2").id);
+
+                assert.strictEqual(oldSame.deleted, false);
+                assert.strictEqual(attSame.parentID, oldSame.id);
+
+                // Verify O(1) batching counts and exact write order inside finalize transaction
+                assert.strictEqual(h1.stats.getAsyncCalls.length, 3);
+                assert(h1.stats.getAsyncCalls.every((arg) => Array.isArray(arg)));
+                assert.strictEqual(h1.stats.recognizeItemsCalls.length, 1);
+                assert.deepStrictEqual(h1.stats.recognizeItemsCalls[0], ["ATT_RB", "ATT_P1", "ATT_P2", "ATT_SAME"]);
+                assert.strictEqual(h1.stats.executeTransactionCalls, 2);
+                assert.strictEqual(h1.stats.saveTxCalls.length, 0);
+                assert.deepStrictEqual(h1.stats.txSaveBatches[0], ["ATT_RB", "ATT_P1", "ATT_P2", "ATT_SAME"]);
+                assert.deepStrictEqual(
+                    h1.stats.txSaveBatches[1],
+                    ["ATT_RB", "WEAK_NEW", "NEW_P1", "OLD_P1", "NEW_P2", "OLD_P2", "ATT_SAME"]
+                );
+
+                // 2. Recognition error isolation: batch throw retries individually and restores only failed item
+                const h2 = createHarness();
+                const oldOk1 = h2.makeItem({ id: 200, key: "OLD_OK1", itemType: "document", title: "ok1" });
+                const attOk1 = h2.makeItem({ id: 201, key: "ATT_OK1", isAttachment: true, parentID: oldOk1.id, title: "ok1.pdf" });
+                h2.recognitionBehavior.set("ATT_OK1", {
+                    parentKey: "NEW_OK1",
+                    itemType: "journalArticle",
+                    title: "Recovered Paper 1",
+                    fields: { DOI: "10.1000/ok1" },
+                });
+
+                const oldBoom = h2.makeItem({ id: 202, key: "OLD_BOOM", itemType: "document", title: "boom" });
+                const attBoom = h2.makeItem({ id: 203, key: "ATT_BOOM", isAttachment: true, parentID: oldBoom.id, title: "boom.pdf" });
+                h2.recognitionBehavior.set("ATT_BOOM", { throwError: "pdf parse boom" });
+
+                const oldOk2 = h2.makeItem({ id: 204, key: "OLD_OK2", itemType: "document", title: "ok2" });
+                const attOk2 = h2.makeItem({ id: 205, key: "ATT_OK2", isAttachment: true, parentID: oldOk2.id, title: "ok2.pdf" });
+                h2.recognitionBehavior.set("ATT_OK2", {
+                    parentKey: "NEW_OK2",
+                    itemType: "journalArticle",
+                    title: "Recovered Paper 2",
+                    fields: { DOI: "10.1000/ok2" },
+                });
+
+                const res2 = await h2.invoke(
+                    "/zoteroSyncRecognize/recognize",
+                    { itemKeys: ["ATT_OK1", "ATT_BOOM", "ATT_OK2"], reRecognize: true },
+                    token
+                );
+                assert.strictEqual(res2.status, 200);
+                assert.strictEqual(res2.json.requested, 3);
+                assert.strictEqual(res2.json.processed, 3);
+                assert.strictEqual(res2.json.skipped, 1);
+                assert.deepStrictEqual(res2.json.details, [
+                    { key: "ATT_BOOM", reason: "recognize_error", error: "pdf parse boom" },
+                ]);
+                assert.deepStrictEqual(
+                    res2.json.createdParents.map((p) => p.parentKey),
+                    ["NEW_OK1", "NEW_OK2"]
+                );
+                assert.strictEqual(attBoom.parentID, oldBoom.id);
+                assert.strictEqual(oldBoom.deleted, false);
+                assert.strictEqual(attOk1.parentID, h2.itemsByKey.get("1:NEW_OK1").id);
+                assert.strictEqual(attOk2.parentID, h2.itemsByKey.get("1:NEW_OK2").id);
+                assert.strictEqual(oldOk1.deleted, true);
+                assert.strictEqual(oldOk2.deleted, true);
+                assert.strictEqual(h2.stats.executeTransactionCalls, 2);
+                assert.strictEqual(h2.stats.saveTxCalls.length, 0);
+                // Batch call failed after ATT_OK1 succeeded, so retry only runs ATT_BOOM and ATT_OK2
+                assert.deepStrictEqual(h2.stats.recognizeItemsCalls, [
+                    ["ATT_OK1", "ATT_BOOM", "ATT_OK2"],
+                    ["ATT_BOOM"],
+                    ["ATT_OK2"],
+                ]);
+
+                // 3. O(1) call counts and latency comparison at N=50 (2ms DB latency, 5ms recognize latency)
+                const N = 50;
+                const h3 = createHarness({ dbDelayMs: 2, recognizeDelayMs: 5 });
+                const keys50 = [];
+                for (let i = 0; i < N; i++) {
+                    const oldP = h3.makeItem({
+                        id: 1000 + i * 2,
+                        key: `OLDFB${i}`,
+                        itemType: "document",
+                        title: `scan_${i}`,
+                    });
+                    const att = h3.makeItem({
+                        id: 1001 + i * 2,
+                        key: `ATTFB${i}`,
+                        isAttachment: true,
+                        parentID: oldP.id,
+                        title: `scan_${i}.pdf`,
+                    });
+                    h3.recognitionBehavior.set(att.key, {
+                        parentKey: `NEWART${i}`,
+                        itemType: "journalArticle",
+                        title: `Article ${i}`,
+                        fields: { DOI: `10.1000/art.${i}` },
+                    });
+                    keys50.push(att.key);
+                }
+
+                const t0 = performance.now();
+                const res3 = await h3.invoke("/zoteroSyncRecognize/recognize", { itemKeys: keys50, reRecognize: true }, token);
+                const elapsedMs = performance.now() - t0;
+
+                assert.strictEqual(res3.status, 200);
+                assert.strictEqual(res3.json.requested, N);
+                assert.strictEqual(res3.json.processed, N);
+                assert.strictEqual(res3.json.createdParents.length, N);
+                assert.strictEqual(res3.json.skipped, 0);
+                assert.strictEqual(h3.stats.getAsyncCalls.length, 3);
+                assert.strictEqual(h3.stats.recognizeItemsCalls.length, 1);
+                assert.strictEqual(h3.stats.executeTransactionCalls, 2);
+                assert.strictEqual(h3.stats.saveTxCalls.length, 0);
+                // Serial baseline at N=50: 150*2ms getAsync + 150*2ms saveTx + 50*5ms recognize >= 850ms (~938ms observed)
+                const serialLowerBoundMs = N * 3 * 2 + N * 3 * 2 + N * 5;
+                assert(
+                    elapsedMs < serialLowerBoundMs / 3,
+                    `Expected batched N=${N} latency (${elapsedMs.toFixed(1)}ms) to be well below serial baseline (${serialLowerBoundMs}ms)`
+                );
+
+                console.log(
+                    `ALL_RERECOGNIZE_BATCHING_TESTS_OK elapsed_ms=${elapsedMs.toFixed(1)} serial_floor_ms=${serialLowerBoundMs}`
+                );
+            })().catch((err) => {
+                console.error(err && err.stack ? err.stack : err);
+                process.exit(1);
+            });
+            """
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                ["node", "-e", harness_script, str(bootstrap_path), tmp],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"Node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            self.assertIn("ALL_RERECOGNIZE_BATCHING_TESTS_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
