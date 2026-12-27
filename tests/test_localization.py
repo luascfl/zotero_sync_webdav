@@ -92,7 +92,7 @@ class LocaleCatalogParityTests(unittest.TestCase):
         en_plugin = json.loads((PLUGIN_LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
         pt_plugin = json.loads((PLUGIN_LOCALES_DIR / "pt-BR.json").read_text(encoding="utf-8"))
         source = (REPO_ROOT / "zotero_sync_webdav.py").read_text(encoding="utf-8")
-        key_pattern = re.compile(r'(?:stage_key|label_key)\s*=\s*["\']([^"\']+)["\']')
+        key_pattern = re.compile(r'(?:stage_key|label_key|error_key)\s*=\s*["\']([^"\']+)["\']')
         emitted_keys = set(key_pattern.findall(source)) | {"stage.completed", "stage.failed"}
         self.assertGreaterEqual(len(emitted_keys), 25)
         for key in sorted(emitted_keys):

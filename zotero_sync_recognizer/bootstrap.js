@@ -28,6 +28,9 @@ var LOCALE_CATALOGS = {
 		"btn.review_duplicates": "Review duplicates",
 		"btn.review_no_ocr": "Review no-OCR",
 		"btn.review_titles": "Review titles",
+		"error.desktop_import_exception": "Exception while importing '{filename}' via Zotero Desktop.",
+		"error.desktop_import_failed": "Failed to import '{filename}' via Zotero Desktop/WebDAV.",
+		"error.desktop_import_missing_key": "Importing '{filename}' did not return a Zotero key.",
 		"lang.toggle_aria": "PT-BR: Switch language to Portuguese (Brazil)",
 		"lang.toggle_label": "PT-BR",
 		"menu.status": "Zotero Sync Status",
@@ -157,6 +160,9 @@ var LOCALE_CATALOGS = {
 		"btn.review_duplicates": "Revisar duplicatas",
 		"btn.review_no_ocr": "Revisar sem OCR",
 		"btn.review_titles": "Revisar títulos",
+		"error.desktop_import_exception": "Exceção ao importar '{filename}' via Zotero Desktop.",
+		"error.desktop_import_failed": "Falha ao importar '{filename}' via Zotero Desktop/WebDAV.",
+		"error.desktop_import_missing_key": "A importação de '{filename}' não retornou uma chave Zotero.",
 		"lang.toggle_aria": "EN: Mudar idioma para inglês (English)",
 		"lang.toggle_label": "EN",
 		"menu.status": "Status da sincronização Zotero",
@@ -1954,22 +1960,33 @@ async function handleTaggedReviewButtonClick(statusState, options) {
 	}
 }
 
-function buildCompletedWarningGuidance(counts) {
-	let hasAttention = hasAttentionCounts(counts);
+function buildCompletedWarningGuidance(counts, options = null) {
+	let omitErrors = Boolean(options && options.omitErrors);
 	let driveDeletedTrashed = Number((counts && counts.driveDeletedTrashed) || 0);
 	let driveDeleteBlocked = Number((counts && counts.driveDeleteBlocked) || 0);
-	if (!hasAttention && driveDeletedTrashed <= 0) {
+	let duplicateReview = Number((counts && counts.duplicateReview) || 0);
+	let duplicateBlocks = Number((counts && counts.duplicateBlocks) || 0);
+	let duplicateGroups = Number((counts && counts.duplicateGroups) || 0);
+	let titleReview = Number((counts && counts.titleReview) || 0);
+	let noOcr = Number((counts && counts.noOcr) || 0);
+	let noOcrShortcuts = Number((counts && counts.noOcrShortcuts) || 0);
+	let pendingImports = Number((counts && counts.pendingImports) || 0);
+	let pending = Number((counts && counts.pending) || 0);
+	let errors = omitErrors ? 0 : Number((counts && counts.errors) || 0);
+	let hasGuidanceAttention = (
+		driveDeleteBlocked > 0
+		|| duplicateReview > 0
+		|| duplicateBlocks > 0
+		|| duplicateGroups > 0
+		|| titleReview > 0
+		|| noOcr > 0
+		|| pendingImports > 0
+		|| pending > 0
+		|| errors > 0
+	);
+	if (!hasGuidanceAttention && driveDeletedTrashed <= 0) {
 		return null;
 	}
-	let duplicateReview = Number(counts.duplicateReview || 0);
-	let duplicateBlocks = Number(counts.duplicateBlocks || 0);
-	let duplicateGroups = Number(counts.duplicateGroups || 0);
-	let titleReview = Number(counts.titleReview || 0);
-	let noOcr = Number(counts.noOcr || 0);
-	let noOcrShortcuts = Number(counts.noOcrShortcuts || 0);
-	let pendingImports = Number(counts.pendingImports || 0);
-	let pending = Number(counts.pending || 0);
-	let errors = Number(counts.errors || 0);
 	let parts = [];
 
 	if (driveDeleteBlocked > 0) {
@@ -2062,8 +2079,12 @@ function buildCompletedWarningGuidance(counts) {
 		);
 	}
 
+	if (!parts.length) {
+		return null;
+	}
+
 	return {
-		title: hasAttention
+		title: hasGuidanceAttention
 			? t("warning.title")
 			: t("warning.drive_deleted_trashed_title"),
 		helper: parts.join("\n"),
@@ -2596,6 +2617,15 @@ function clearAlertBoxWithoutSnapshot(statusState) {
 	if (statusState.alertDismissButton) {
 		statusState.alertDismissButton.hidden = true;
 	}
+	if (statusState.warningBox) {
+		statusState.warningBox.hidden = true;
+	}
+	if (statusState.warningTitle) {
+		statusState.warningTitle.textContent = "";
+	}
+	if (statusState.warningHelper) {
+		statusState.warningHelper.textContent = "";
+	}
 	statusState.lastAlertAnnouncement = updateLiveRegion(
 		statusState.alertLiveRegion,
 		statusState.lastAlertAnnouncement,
@@ -2810,6 +2840,10 @@ function buildStatusRenderKey(snapshot, stale, activeNotice) {
 			: null,
 		snapshot && snapshot.phase ? snapshot.phase : "",
 		snapshot && snapshot.lastError ? snapshot.lastError : "",
+		snapshot && snapshot.lastErrorKey ? String(snapshot.lastErrorKey) : "",
+		snapshot && snapshot.lastErrorParams && typeof snapshot.lastErrorParams == "object"
+			? snapshot.lastErrorParams
+			: null,
 		snapshot && snapshot.updatedAt ? snapshot.updatedAt : "",
 		snapshot && snapshot.completedAt ? snapshot.completedAt : "",
 		Number(progress.processed || 0),
@@ -2868,7 +2902,15 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	let counts = snapshot.counts || {};
 	let resolvedProgress = resolveStatusProgress(snapshot);
 	let hasAttention = !unavailable && hasAttentionCounts(counts);
-	let completedWarning = snapshot.state == "completed" ? buildCompletedWarningGuidance(counts) : null;
+	let resolvedLastError = resolveSnapshotText(
+		snapshot.lastErrorKey,
+		snapshot.lastErrorParams,
+		snapshot.lastError
+	);
+	let isTerminalStatus = snapshot.state == "completed" || snapshot.state == "failed";
+	let completedWarning = isTerminalStatus
+		? buildCompletedWarningGuidance(counts, { omitErrors: Boolean(resolvedLastError) })
+		: null;
 	let titleText = statusTitle(snapshot.state, stale, hasAttention);
 	let resolvedStage = resolveSnapshotText(snapshot.stageKey, snapshot.stageParams, snapshot.stage);
 	let stageText = unavailable
@@ -2965,6 +3007,7 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		}
 	}
 
+	let warningRenderedInPrimary = false;
 	if (activeNotice) {
 		statusState.alertBox.hidden = false;
 		statusState.alertBox.className = activeNotice.tone == "error"
@@ -2987,10 +3030,10 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 			statusState.alertDismissButton.hidden = true;
 		}
 	}
-	else if (snapshot.lastError) {
+	else if (resolvedLastError) {
 		statusState.alertBox.hidden = false;
 		statusState.alertBox.className = "status-alert is-error";
-		statusState.alertTitle.textContent = t("alert.last_error", { error: snapshot.lastError });
+		statusState.alertTitle.textContent = t("alert.last_error", { error: resolvedLastError });
 		statusState.alertHelper.textContent = stale
 			? t("alert.last_error_stale_helper")
 			: t("alert.last_error_helper");
@@ -3008,6 +3051,7 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		}
 	}
 	else if (completedWarning) {
+		warningRenderedInPrimary = true;
 		statusState.alertBox.hidden = false;
 		statusState.alertBox.className = "status-alert is-warning";
 		statusState.alertTitle.textContent = completedWarning.title;
@@ -3025,6 +3069,28 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		}
 	}
 
+	if (statusState.warningBox) {
+		if (!unavailable && completedWarning && !warningRenderedInPrimary) {
+			statusState.warningBox.hidden = false;
+			statusState.warningBox.className = "status-alert is-warning";
+			if (statusState.warningTitle) {
+				statusState.warningTitle.textContent = completedWarning.title;
+			}
+			if (statusState.warningHelper) {
+				statusState.warningHelper.textContent = completedWarning.helper;
+			}
+		}
+		else {
+			statusState.warningBox.hidden = true;
+			if (statusState.warningTitle) {
+				statusState.warningTitle.textContent = "";
+			}
+			if (statusState.warningHelper) {
+				statusState.warningHelper.textContent = "";
+			}
+		}
+	}
+
 	statusState.readonlyNote.hidden = !unavailable;
 	statusState.updated.textContent = t("updated.label", {
 		timestamp: formatTimestamp(snapshot.updatedAt || snapshot.completedAt),
@@ -3032,7 +3098,7 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 	let hasDuplicateReview = !unavailable && duplicateReviewCount > 0;
 	let hasTitleReview = !unavailable && titleReviewCount > 0;
 	let hasNoOcrReview = !unavailable && noOcrCount > 0;
-	let urgentLogPriority = stale || failed || Boolean(snapshot.lastError);
+	let urgentLogPriority = stale || failed || Boolean(resolvedLastError);
 	let highlightReviewDuplicates = !urgentLogPriority && hasDuplicateReview;
 	let highlightReviewTitles = !urgentLogPriority && !highlightReviewDuplicates && hasTitleReview;
 	let highlightReviewNoOcr = !urgentLogPriority && !highlightReviewDuplicates && !highlightReviewTitles && hasNoOcrReview;
@@ -3062,23 +3128,27 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 
 	let politeMessage = "";
 	let alertMessage = "";
+	let warningAnnouncement = completedWarning
+		? completedWarning.title + ": " + completedWarning.helper.replace(/\n+/g, " ")
+		: "";
 	if (failed) {
-		alertMessage = snapshot.lastError
-			? titleText + ". " + t("alert.last_error", { error: snapshot.lastError })
+		alertMessage = resolvedLastError
+			? titleText + ". " + t("alert.last_error", { error: resolvedLastError })
 			: titleText + ". " + stageText;
+		if (warningAnnouncement) {
+			politeMessage = warningAnnouncement;
+		}
 	}
 	else {
 		let politeParts = [titleText, stageText, progressText];
-		if (completedWarning && !snapshot.lastError && !stale) {
-			politeParts.push(
-				completedWarning.title + ": " + completedWarning.helper.replace(/\n+/g, " ")
-			);
+		if (completedWarning && !stale) {
+			politeParts.push(warningAnnouncement);
 		}
 		politeMessage = unavailable
 			? titleText + ". " + stageText
 			: politeParts.filter(Boolean).join(". ");
-		if (!unavailable && snapshot.lastError) {
-			alertMessage = t("alert.last_error", { error: snapshot.lastError });
+		if (!unavailable && resolvedLastError) {
+			alertMessage = t("alert.last_error", { error: resolvedLastError });
 		}
 		else if (stale) {
 			alertMessage = titleText + ". " + t("alert.stale_title");
@@ -3410,6 +3480,12 @@ function buildStatusWindow(statusState) {
 	statusState.alertDismissButton.addEventListener("click", () => {
 		dismissTransientNotice(statusState, Date.now());
 	});
+
+	statusState.warningBox = appendStatusElement(doc, main, "div", "", "status-alert is-warning");
+	statusState.warningBox.hidden = true;
+	let warningContent = appendStatusElement(doc, statusState.warningBox, "div", "", "status-alert-content");
+	statusState.warningTitle = appendStatusElement(doc, warningContent, "p", "", "status-alert-title");
+	statusState.warningHelper = appendStatusElement(doc, warningContent, "p", "", "status-alert-helper");
 
 	statusState.readonlyNote = appendStatusElement(
 		doc,
