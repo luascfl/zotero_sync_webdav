@@ -17056,6 +17056,7 @@ def plan_collection_folder_actions(
             vanished.append(key)
 
     proposals: list[tuple[str, str, str]] = []
+    unmatched_siblings_by_parent: dict[str, list[tuple[str, str, set[str]]]] = {}
     for key in vanished:
         zotero_names = pdf_names_by_collection.get(key) or set()
         if not zotero_names:
@@ -17066,31 +17067,38 @@ def plan_collection_folder_actions(
         except ValueError as exc:
             actions.append({'type': 'conflict', 'key': key, 'reason': f"caminho pai inseguro '{parent_rel}': {exc}"})
             continue
-        try:
-            siblings = sorted(os.scandir(parent_dir), key=lambda entry: entry.name)
-        except OSError:
-            continue
-        for entry in siblings:
-            if not entry.is_dir() or entry.name.startswith('.'):
-                continue
-            rel = f"{parent_rel}/{entry.name}" if parent_rel else entry.name
-            if normalize_relative_path_key(rel) in path_to_key:
-                continue
+        if parent_rel not in unmatched_siblings_by_parent:
+            cached_siblings: list[tuple[str, str, set[str]]] = []
             try:
-                drive_names = {
-                    normalize_aggressive(child.name)
-                    for child in os.scandir(entry.path)
-                    if child.is_file() and child.name.lower().endswith('.pdf')
-                }
+                with os.scandir(parent_dir) as parent_entries:
+                    siblings = sorted(parent_entries, key=lambda entry: entry.name)
             except OSError:
-                continue
+                siblings = []
+            for entry in siblings:
+                if not entry.is_dir() or entry.name.startswith('.'):
+                    continue
+                rel = f"{parent_rel}/{entry.name}" if parent_rel else entry.name
+                if normalize_relative_path_key(rel) in path_to_key:
+                    continue
+                try:
+                    with os.scandir(entry.path) as child_entries:
+                        drive_names = {
+                            normalize_aggressive(child.name)
+                            for child in child_entries
+                            if child.is_file() and child.name.lower().endswith('.pdf')
+                        }
+                except OSError:
+                    continue
+                cached_siblings.append((rel, entry.name, drive_names))
+            unmatched_siblings_by_parent[parent_rel] = cached_siblings
+        for rel, entry_name, drive_names in unmatched_siblings_by_parent[parent_rel]:
             matched = len(drive_names & zotero_names)
             if (
                 matched
                 and matched / len(drive_names) >= FOLDER_RENAME_MIN_OVERLAP
                 and matched / len(zotero_names) >= FOLDER_RENAME_MIN_OVERLAP
             ):
-                proposals.append((key, rel, entry.name))
+                proposals.append((key, rel, entry_name))
 
     per_key = _Counter(p[0] for p in proposals)
     per_dir = _Counter(p[1] for p in proposals)
