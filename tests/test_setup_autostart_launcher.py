@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import zotero_i18n as i18n
 import zotero_sync_webdav as zsync
 
 
@@ -119,12 +120,17 @@ class SetupAutostartLauncherTests(unittest.TestCase):
             self.assertEqual(
                 commands,
                 [
+                    ["systemctl", "--user", "show-environment"],
                     ["systemctl", "--user", "daemon-reload"],
                     ["systemctl", "--user", "enable", "zotero-sync.service"],
                     ["systemctl", "--user", "enable", "--now", "zotero-sync.timer"],
                     ["systemctl", "--user", "enable", "--now", "zotero-sync-watch.service"],
                 ],
             )
+            for call in mock_run.call_args_list:
+                self.assertTrue(call.kwargs.get("capture_output"))
+                self.assertTrue(call.kwargs.get("text"))
+                self.assertFalse(call.kwargs.get("check", True))
             # No legacy webdav-koofr.service unit created
             self.assertFalse(
                 (fake_home / ".config" / "systemd" / "user" / "webdav-koofr.service").exists()
@@ -591,6 +597,154 @@ class SetupAutostartLauncherTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("Skipping systemd installation", out_missing.getvalue())
             self.assertIn("Manual and scheduled execution options", out_missing.getvalue())
+            self.assertFalse((fake_home / ".local" / "bin" / "run_zotero_sync.sh").exists())
+            self.assertFalse((fake_home / ".config" / "systemd" / "user").exists())
+
+            out_bus_unavailable = io.StringIO()
+            bus_err = SimpleNamespace(
+                returncode=1,
+                stdout="",
+                stderr="Failed to connect to bus: No medium found\n",
+            )
+            with (
+                patch.object(zsync, "stage_desktop_recognizer_assets"),
+                patch.object(zsync.sys, "platform", "linux"),
+                patch.object(zsync.subprocess, "run", return_value=bus_err) as mock_run,
+                contextlib.redirect_stdout(out_bus_unavailable),
+            ):
+                rc = zsync.run_setup_autostart_mode([], home_dir=fake_home)
+            self.assertEqual(rc, 0)
+            self.assertIn(i18n.t("setup.skip_systemd_unavailable"), out_bus_unavailable.getvalue())
+            self.assertIn("Manual and scheduled execution options", out_bus_unavailable.getvalue())
+            self.assertEqual(
+                [call.args[0] for call in mock_run.call_args_list],
+                [["systemctl", "--user", "show-environment"]],
+            )
+            self.assertFalse((fake_home / ".local" / "bin" / "run_zotero_sync.sh").exists())
+            self.assertFalse((fake_home / ".config" / "systemd" / "user").exists())
+
+    def test_run_setup_autostart_mode_captures_stderr_for_daemon_reload_bus_unavailable_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            zsync.write_zotero_env_file(
+                env_file=env_file,
+                library_id="987654",
+                api_key="secret-token",
+                target_folder=str(fake_home / "sync_folder"),
+            )
+
+            responses = [
+                SimpleNamespace(returncode=0, stdout="", stderr=""),
+                SimpleNamespace(
+                    returncode=1,
+                    stdout="",
+                    stderr="System has not been booted with systemd as init system (PID 1). Can't operate.\n",
+                ),
+            ]
+            out = io.StringIO()
+            with (
+                patch.object(zsync, "stage_desktop_recognizer_assets"),
+                patch.object(zsync.sys, "platform", "linux"),
+                patch.object(zsync.subprocess, "run", side_effect=responses) as mock_run,
+                contextlib.redirect_stdout(out),
+            ):
+                rc = zsync.run_setup_autostart_mode([], home_dir=fake_home)
+
+            self.assertEqual(rc, 0)
+            self.assertIn(i18n.t("setup.skip_systemd_unavailable"), out.getvalue())
+            self.assertIn("Manual and scheduled execution options", out.getvalue())
+            self.assertEqual(
+                [call.args[0] for call in mock_run.call_args_list],
+                [
+                    ["systemctl", "--user", "show-environment"],
+                    ["systemctl", "--user", "daemon-reload"],
+                ],
+            )
+            self.assertTrue(mock_run.call_args_list[1].kwargs.get("capture_output"))
+            self.assertTrue(mock_run.call_args_list[1].kwargs.get("text"))
+
+    def test_render_launcher_script_localizes_and_safely_quotes_error_messages(self):
+        self.addCleanup(i18n.set_lang, None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            missing_source = fake_home / "missing_zotero_sync_webdav.py"
+
+            for lang, expected_env_msg, expected_script_msg in (
+                ("en", "Configuration file not found", "Source script not found"),
+                ("pt-BR", "Arquivo de configuração não encontrado", "Script fonte não encontrado"),
+            ):
+                with self.subTest(lang=lang):
+                    i18n.set_lang(lang)
+                    rendered = zsync.render_launcher_script(missing_source, "/usr/bin/python3")
+                    launcher_path = fake_home / f"run_zotero_sync_{lang}.sh"
+                    launcher_path.write_text(rendered, encoding="utf-8")
+                    os.chmod(launcher_path, 0o755)
+
+                    syntax_check = subprocess.run(
+                        ["bash", "-n", str(launcher_path)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(syntax_check.returncode, 0, syntax_check.stderr)
+
+                    # Missing env file error message
+                    res_missing_env = subprocess.run(
+                        [str(launcher_path)],
+                        env={"HOME": str(fake_home), "PATH": os.environ["PATH"]},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(res_missing_env.returncode, 1)
+                    self.assertIn(expected_env_msg, res_missing_env.stderr)
+
+                    # Create env file so script missing error is exercised
+                    env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+                    env_file.parent.mkdir(parents=True, exist_ok=True)
+                    env_file.write_text("ZOTERO_LIBRARY_ID=123\n", encoding="utf-8")
+                    try:
+                        res_missing_script = subprocess.run(
+                            [str(launcher_path)],
+                            env={"HOME": str(fake_home), "PATH": os.environ["PATH"]},
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(res_missing_script.returncode, 1)
+                        self.assertIn(expected_script_msg, res_missing_script.stderr)
+                    finally:
+                        env_file.unlink()
+
+            # Special shell characters in localized strings must remain inert and valid bash
+            canary = fake_home / "i18n_injection_canary"
+            tricky_msg = f"Can't find \"config\" %s \\n $(touch {canary}) `touch {canary}`"
+            with patch.object(zsync.i18n, "t", return_value=tricky_msg):
+                rendered_tricky = zsync.render_launcher_script(missing_source, "/usr/bin/python3")
+            tricky_launcher = fake_home / "run_zotero_sync_tricky.sh"
+            tricky_launcher.write_text(rendered_tricky, encoding="utf-8")
+            os.chmod(tricky_launcher, 0o755)
+
+            syntax_tricky = subprocess.run(
+                ["bash", "-n", str(tricky_launcher)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(syntax_tricky.returncode, 0, syntax_tricky.stderr)
+
+            res_tricky = subprocess.run(
+                [str(tricky_launcher)],
+                env={"HOME": str(fake_home), "PATH": os.environ["PATH"]},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_tricky.returncode, 1)
+            self.assertIn(tricky_msg, res_tricky.stderr)
+            self.assertFalse(canary.exists())
 
     def test_os_aware_default_zotero_paths_and_runtime_env_overrides(self):
         fake_home = Path("/tmp/synthetic-home")

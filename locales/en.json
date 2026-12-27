@@ -535,6 +535,8 @@
   "setup.error.unknown_args_many": "Error: unknown arguments for setup-autostart: {args}. Use --dry-run to preview without applying changes.",
   "setup.error.unknown_args_one": "Error: unknown argument for setup-autostart: {args}. Use --dry-run to preview without applying changes.",
   "setup.launcher": "  Launcher: {path}",
+  "setup.launcher.env_not_found": "Configuration file not found",
+  "setup.launcher.script_not_found": "Source script not found",
   "setup.manual.cron": "    - Linux/macOS cron (every 2 hours): 0 */2 * * * python3 {script} sync",
   "setup.manual.header": "  Manual and scheduled execution options:",
   "setup.manual.macos": "    - macOS: create a LaunchAgent plist under ~/Library/LaunchAgents/",
