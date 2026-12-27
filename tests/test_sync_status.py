@@ -397,6 +397,37 @@ def _find_chromium_binary():
     return None
 
 
+def _run_headless_chromium_dump_dom(
+    browser: str,
+    html_path: Path,
+    *,
+    timeout: int = 60,
+) -> subprocess.CompletedProcess:
+    """Run headless Chromium against html_path with an isolated temp profile."""
+    profile_dir = html_path.parent / "chrome_profile"
+    profile_dir.mkdir(exist_ok=True)
+    return subprocess.run(
+        [
+            browser,
+            "--headless",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--password-store=basic",
+            f"--user-data-dir={profile_dir}",
+            "--virtual-time-budget=2000",
+            "--dump-dom",
+            html_path.as_uri(),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
 class SyncStatusTests(unittest.TestCase):
     """Verify the local status snapshot consumed by the Zotero extension."""
 
@@ -3015,20 +3046,7 @@ window.addEventListener("load", () => {{
         with tempfile.TemporaryDirectory() as tmp:
             wrapper_path = Path(tmp) / "summary_layout_check.html"
             wrapper_path.write_text(wrapper_html, encoding="utf-8")
-            proc = subprocess.run(
-                [
-                    browser,
-                    "--headless",
-                    "--no-sandbox",
-                    "--disable-gpu",
-                    "--virtual-time-budget=2000",
-                    "--dump-dom",
-                    wrapper_path.as_uri(),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            proc = _run_headless_chromium_dump_dom(browser, wrapper_path)
 
         self.assertEqual(proc.returncode, 0, f"Headless browser failed:\n{proc.stderr}")
         match = re.search(r'data-metrics="([^"]+)"', proc.stdout)
@@ -3705,20 +3723,7 @@ window.addEventListener("load", () => {{
         with tempfile.TemporaryDirectory() as tmp:
             wrapper_path = Path(tmp) / "reflow_check.html"
             wrapper_path.write_text(wrapper_html, encoding="utf-8")
-            proc = subprocess.run(
-                [
-                    browser,
-                    "--headless",
-                    "--no-sandbox",
-                    "--disable-gpu",
-                    "--virtual-time-budget=2000",
-                    "--dump-dom",
-                    wrapper_path.as_uri(),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            proc = _run_headless_chromium_dump_dom(browser, wrapper_path)
 
         self.assertEqual(proc.returncode, 0, f"Headless browser failed:\n{proc.stderr}")
         match = re.search(r'data-metrics="([^"]+)"', proc.stdout)
@@ -3871,20 +3876,7 @@ window.addEventListener("load", () => {{
         with tempfile.TemporaryDirectory() as tmp:
             wrapper_path = Path(tmp) / "pinned_footer_check.html"
             wrapper_path.write_text(wrapper_html, encoding="utf-8")
-            proc = subprocess.run(
-                [
-                    browser,
-                    "--headless",
-                    "--no-sandbox",
-                    "--disable-gpu",
-                    "--virtual-time-budget=2000",
-                    "--dump-dom",
-                    wrapper_path.as_uri(),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            proc = _run_headless_chromium_dump_dom(browser, wrapper_path)
 
         self.assertEqual(proc.returncode, 0, f"Headless browser failed:\n{proc.stderr}")
         match = re.search(r'data-metrics="([^"]+)"', proc.stdout)
@@ -4011,20 +4003,7 @@ window.addEventListener("load", () => {{
         with tempfile.TemporaryDirectory() as tmp:
             wrapper_path = Path(tmp) / "dismiss_check.html"
             wrapper_path.write_text(wrapper_html, encoding="utf-8")
-            proc = subprocess.run(
-                [
-                    browser,
-                    "--headless",
-                    "--no-sandbox",
-                    "--disable-gpu",
-                    "--virtual-time-budget=2000",
-                    "--dump-dom",
-                    wrapper_path.as_uri(),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            proc = _run_headless_chromium_dump_dom(browser, wrapper_path)
 
         self.assertEqual(proc.returncode, 0, f"Headless browser failed:\n{proc.stderr}")
         match = re.search(r'data-metrics="([^"]+)"', proc.stdout)
