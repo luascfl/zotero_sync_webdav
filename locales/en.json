@@ -547,6 +547,7 @@
   "setup.python_script": "  Python script (no-copy): {path}",
   "setup.services_enabled": "  Enabled services: zotero-sync.service, zotero-sync.timer, and zotero-sync-watch.service",
   "setup.skip_systemd_missing_systemctl": "Skipping systemd installation: 'systemctl' command not found.",
+  "setup.skip_systemd_platform": "Skipping systemd installation: systemd --user is not available on {platform}.",
   "setup.skip_systemd_unavailable": "Skipping systemd installation: systemd --user session is unavailable.",
   "sync.already_running": "❌ Sync cancelled: Another instance is already running.",
   "sync.checking_folder": "\nChecking folder: {folder}",

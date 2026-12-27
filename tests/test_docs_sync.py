@@ -123,6 +123,18 @@ class DocumentationSyncTests(unittest.TestCase):
         self.assertIn("../README.md", reference_text)
         self.assertIn("../README.pt-BR.md", reference_text)
 
+        en_sections = re.findall(r"^## .+$", readme_en_text, re.MULTILINE)
+        pt_sections = re.findall(r"^## .+$", readme_pt_text, re.MULTILINE)
+        self.assertEqual(
+            len(en_sections),
+            len(pt_sections),
+            f"README.md ({len(en_sections)}) and README.pt-BR.md ({len(pt_sections)}) must have matching '##' section counts",
+        )
+        self.assertIn("- [Stitch Loop Context](#stitch-loop-context)", readme_en_text)
+        self.assertIn("## Stitch Loop Context", readme_en_text)
+        self.assertIn("- [Contexto do Stitch Loop](#contexto-do-stitch-loop)", readme_pt_text)
+        self.assertIn("## Contexto do Stitch Loop", readme_pt_text)
+
     def test_required_templates_and_license_exist_without_secrets_or_personal_paths(self):
         license_path = REPO_ROOT / "LICENSE"
         env_example_path = REPO_ROOT / ".env.example"

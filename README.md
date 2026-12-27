@@ -18,6 +18,7 @@ Python automation for Linux that keeps three systems in sync: your **Zotero** li
 - [Common Usage Examples](#common-usage-examples)
 - [Reference Documentation](#reference-documentation)
 - [Logging and Troubleshooting](#logging-and-troubleshooting)
+- [Stitch Loop Context](#stitch-loop-context)
 - [Testing and Verification](#testing-and-verification)
 - [How to Contribute](#how-to-contribute)
 - [License](#license)
