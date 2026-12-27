@@ -608,6 +608,120 @@ class MaterializeParallelDownloadsTests(unittest.TestCase):
             f"(serial={serial['elapsed_ms']:.1f}ms, parallel={parallel['elapsed_ms']:.1f}ms)",
         )
 
+    def test_phase2_reuses_phase1_targets_on_steady_state_run(self):
+        count = 25
+        attachments = [_make_attachment(f"STDY{i:04d}", f"Paper_{i:02d}_Édition.pdf") for i in range(count)]
+        drive_path_index: dict[str, str] = {}
+        drive_path_aggressive_index: dict[str, str] = {}
+        for item in attachments:
+            fname = item["data"]["filename"]
+            dest = str(self.target_folder / fname)
+            drive_path_index[zsync.normalize_relative_path_key(fname)] = dest
+            drive_path_aggressive_index[zsync.normalize_relative_path_aggressive_key(fname)] = dest
+
+        stats = _empty_stats()
+        main_zot = _FakeDownloadClient()
+        with (
+            patch.object(zsync, "TARGET_FOLDER", str(self.target_folder)),
+            patch.object(zsync, "LOCAL_COPY_DIR", str(self.local_storage)),
+            patch.object(zsync, "HASH_CACHE", {}),
+            patch.object(zsync, "attachment_target_location", wraps=zsync.attachment_target_location) as spy_loc,
+            patch.object(zsync, "normalize_relative_path_key", wraps=zsync.normalize_relative_path_key) as spy_norm,
+            patch.object(
+                zsync,
+                "normalize_relative_path_aggressive_key",
+                wraps=zsync.normalize_relative_path_aggressive_key,
+            ) as spy_agg,
+            patch.object(
+                zsync,
+                "resolve_local_storage_key_dir",
+                wraps=zsync.resolve_local_storage_key_dir,
+            ) as spy_local_dir,
+        ):
+            zsync.materialize_zotero_attachments_to_drive(
+                main_zot,
+                attachments,
+                {},
+                {},
+                {},
+                {},
+                drive_path_index,
+                drive_path_aggressive_index,
+                {},
+                {},
+                stats,
+                [],
+                download_workers=1,
+            )
+
+        self.assertLessEqual(spy_loc.call_count, count)
+        self.assertLessEqual(spy_norm.call_count, count)
+        self.assertLessEqual(spy_agg.call_count, count)
+        self.assertEqual(spy_loc.call_count, count)
+        self.assertEqual(spy_norm.call_count, count)
+        self.assertEqual(spy_agg.call_count, count)
+        self.assertEqual(spy_local_dir.call_count, 0)
+        self.assertEqual(main_zot.dump_calls, [])
+        self.assertEqual(stats["materialized_drive"], 0)
+        self.assertEqual(stats["errors"], 0)
+
+    def test_phase2_reuses_phase1_targets_and_local_checks_on_missing_file_run(self):
+        count = 12
+        attachments = [_make_attachment(f"MISS{i:04d}", f"Missing_{i:02d}_Édition.pdf") for i in range(count)]
+        # Pre-seed half of them in local storage so both cached-local and download paths are exercised
+        for i in range(0, count, 2):
+            key = attachments[i]["key"]
+            fname = attachments[i]["data"]["filename"]
+            local_pdf = self.local_storage / key / fname
+            local_pdf.parent.mkdir(parents=True)
+            local_pdf.write_bytes(f"%PDF-1.4 local {key}\n".encode())
+
+        stats = _empty_stats()
+        main_zot = _FakeDownloadClient()
+        with (
+            patch.object(zsync, "TARGET_FOLDER", str(self.target_folder)),
+            patch.object(zsync, "LOCAL_COPY_DIR", str(self.local_storage)),
+            patch.object(zsync, "HASH_CACHE", {}),
+            patch.object(zsync, "attachment_target_location", wraps=zsync.attachment_target_location) as spy_loc,
+            patch.object(zsync, "normalize_relative_path_key", wraps=zsync.normalize_relative_path_key) as spy_norm,
+            patch.object(
+                zsync,
+                "normalize_relative_path_aggressive_key",
+                wraps=zsync.normalize_relative_path_aggressive_key,
+            ) as spy_agg,
+            patch.object(
+                zsync,
+                "resolve_local_storage_key_dir",
+                wraps=zsync.resolve_local_storage_key_dir,
+            ) as spy_local_dir,
+        ):
+            zsync.materialize_zotero_attachments_to_drive(
+                main_zot,
+                attachments,
+                {},
+                {},
+                {},
+                {},
+                {},
+                {},
+                {},
+                {},
+                stats,
+                [],
+                download_workers=1,
+            )
+
+        self.assertLessEqual(spy_loc.call_count, count)
+        self.assertLessEqual(spy_norm.call_count, count)
+        self.assertLessEqual(spy_agg.call_count, count)
+        # resolve_local_storage_key_dir is called once per attachment in Phase 1, plus once inside
+        # download_zotero_attachment_to_local for each missing file (count // 2); Phase 2 adds 0 lookups.
+        self.assertEqual(spy_local_dir.call_count, count + (count // 2))
+        self.assertEqual(len(main_zot.dump_calls), count // 2)
+        self.assertEqual(stats["downloaded_zotero"], count // 2)
+        self.assertEqual(stats["materialized_drive"], count)
+        self.assertEqual(stats["errors"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

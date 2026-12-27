@@ -15128,8 +15128,6 @@ def materialize_zotero_attachments_to_drive(
                     resolved_target_root = None
         return resolved_target_root
 
-    resolved_drive_paths: dict[str, str] = {}
-
     def resolve_attachment_target(
         item: dict,
         seen_keys: set[str],
@@ -15171,7 +15169,7 @@ def materialize_zotero_attachments_to_drive(
         ):
             return None
 
-        desired_drive_path = resolved_drive_paths.get(key) or resolve_confined_path(
+        desired_drive_path = resolve_confined_path(
             TARGET_FOLDER,
             desired_relpath,
             resolved_base_root=get_resolved_target_root(),
@@ -15184,7 +15182,6 @@ def materialize_zotero_attachments_to_drive(
                     desired_relpath,
                 )
             return None
-        resolved_drive_paths[key] = desired_drive_path
         return (
             data,
             key,
@@ -15239,17 +15236,20 @@ def materialize_zotero_attachments_to_drive(
             drive_aggressive_index[norm_aggressive] = new_path
             logging.info(log_message, target_name)
 
-    # Fase 1: varredura em ordem original para coletar downloads ausentes (deduplicados por chave e caminho)
+    # Fase 1: varredura em ordem original para resolver alvos e coletar downloads ausentes (deduplicados por chave e caminho)
     phase1_seen_keys: set[str] = set()
     planned_rel_norms: set[str] = set()
     planned_rel_aggressives: set[str] = set()
     planned_downloads: list[tuple[str, dict, str]] = []
+    resolved_candidates: list[
+        tuple[dict, tuple[dict, str, str, str | None, str, str, str, str], bool, str | None, bool]
+    ] = []
 
     for item in attachments:
         resolved_target = resolve_attachment_target(
             item,
             phase1_seen_keys,
-            log_rejections=False,
+            log_rejections=True,
         )
         if resolved_target is None:
             continue
@@ -15267,6 +15267,7 @@ def materialize_zotero_attachments_to_drive(
         if (rel_norm and rel_norm in planned_rel_norms) or (
             rel_aggressive and rel_aggressive in planned_rel_aggressives
         ):
+            resolved_candidates.append((item, resolved_target, False, None, False))
             continue
 
         local_key_dir = resolve_local_storage_key_dir(key)
@@ -15275,7 +15276,9 @@ def materialize_zotero_attachments_to_drive(
             planned_rel_norms.add(rel_norm)
         if rel_aggressive:
             planned_rel_aggressives.add(rel_aggressive)
-        if local_path and os.path.exists(local_path):
+        has_local_file = bool(local_path and os.path.exists(local_path))
+        resolved_candidates.append((item, resolved_target, True, local_path, has_local_file))
+        if has_local_file:
             continue
 
         planned_downloads.append((key, item, filename))
@@ -15346,18 +15349,10 @@ def materialize_zotero_attachments_to_drive(
                 )
 
     # Fase 2: commit determinístico na thread principal em ordem original
-    seen_keys: set[str] = set()
     total_sequential_downloads = len(planned_downloads)
     sequential_downloads_done = 0
 
-    for item in attachments:
-        resolved_target = resolve_attachment_target(
-            item,
-            seen_keys,
-            log_rejections=True,
-        )
-        if resolved_target is None:
-            continue
+    for item, resolved_target, local_checked, cached_local_path, cached_has_local_file in resolved_candidates:
         (
             data,
             key,
@@ -15368,6 +15363,10 @@ def materialize_zotero_attachments_to_drive(
             rel_aggressive,
             desired_drive_path,
         ) = resolved_target
+        if (rel_norm and rel_norm in drive_path_index) or (
+            rel_aggressive and rel_aggressive in drive_path_aggressive_index
+        ):
+            continue
 
         norm = normalize_filename(filename)
         norm_aggressive = normalize_aggressive(filename)
@@ -15376,14 +15375,21 @@ def materialize_zotero_attachments_to_drive(
             if local_path:
                 stats['downloaded_zotero'] += 1
                 stats['local_copies'] += 1
+            has_local_file = bool(local_path and os.path.exists(local_path))
         else:
-            local_key_dir = resolve_local_storage_key_dir(key)
-            local_path = key_to_path.get(key) or (get_latest_pdf_path(local_key_dir) if local_key_dir else None)
-            if not local_path or not os.path.exists(local_path):
+            if local_checked:
+                local_path = cached_local_path
+                has_local_file = cached_has_local_file
+            else:
+                local_key_dir = resolve_local_storage_key_dir(key)
+                local_path = key_to_path.get(key) or (get_latest_pdf_path(local_key_dir) if local_key_dir else None)
+                has_local_file = bool(local_path and os.path.exists(local_path))
+            if not has_local_file:
                 local_path = download_zotero_attachment_to_local(zot, item, filename)
                 if local_path:
                     stats['downloaded_zotero'] += 1
                     stats['local_copies'] += 1
+                has_local_file = bool(local_path and os.path.exists(local_path))
                 if total_sequential_downloads > 0:
                     sequential_downloads_done += 1
                     if should_publish_progress_update(sequential_downloads_done, total_sequential_downloads):
@@ -15404,7 +15410,7 @@ def materialize_zotero_attachments_to_drive(
                             ),
                         )
 
-        if not local_path or not os.path.exists(local_path):
+        if not has_local_file or not local_path:
             stats['errors'] += 1
             logging.warning(
                 "[ZOT->DRIVE] Attachment %s exists in Zotero, but neither local file nor download is available. Not materialized.",
