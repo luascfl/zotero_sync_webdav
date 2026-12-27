@@ -2008,7 +2008,7 @@ function buildCompletedWarningGuidance(counts) {
 				: t("warning.dup_blocks_many", { count: duplicateBlocks })
 		);
 	}
-	else if (duplicateReview <= 0 && duplicateGroups > 0) {
+	if (duplicateReview <= 0 && duplicateGroups > 0) {
 		parts.push(
 			duplicateGroups == 1
 				? t("warning.dup_groups_one")
