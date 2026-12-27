@@ -10367,16 +10367,18 @@ def render_launcher_script(source_script: Path, python_bin: str) -> str:
     resolved_script = Path(source_script).resolve()
     quoted_python = shlex.quote(python_bin)
     quoted_script = shlex.quote(str(resolved_script))
+    quoted_env_not_found = shlex.quote(i18n.t("setup.launcher.env_not_found"))
+    quoted_script_not_found = shlex.quote(i18n.t("setup.launcher.script_not_found"))
     return (
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
         "\n"
         'ENV_FILE="$HOME/.config/zotero_sync_webdav/zotero_sync.env"\n'
-        '[[ -f "$ENV_FILE" ]] || { echo "Arquivo de configuração não encontrado: $ENV_FILE" >&2; exit 1; }\n'
+        f"[[ -f \"$ENV_FILE\" ]] || {{ printf '%s: %s\\n' {quoted_env_not_found} \"$ENV_FILE\" >&2; exit 1; }}\n"
         "\n"
         f"PYTHON_BIN={quoted_python}\n"
         f"SOURCE_SCRIPT={quoted_script}\n"
-        '[[ -f "$SOURCE_SCRIPT" ]] || { echo "Script fonte não encontrado: $SOURCE_SCRIPT" >&2; exit 1; }\n'
+        f"[[ -f \"$SOURCE_SCRIPT\" ]] || {{ printf '%s: %s\\n' {quoted_script_not_found} \"$SOURCE_SCRIPT\" >&2; exit 1; }}\n"
         "\n"
         'exec "$PYTHON_BIN" "$SOURCE_SCRIPT" "$@"\n'
     )
@@ -10714,6 +10716,20 @@ def run_setup_autostart_mode(
         _print_manual_scheduling_guidance(resolved_script)
         return 0
 
+    systemd_available, systemd_reason = _check_systemd_user_available()
+    if not systemd_available:
+        if systemd_reason == "systemctl command not found":
+            print(i18n.t("setup.skip_systemd_missing_systemctl"))
+            _print_manual_scheduling_guidance(resolved_script)
+            return 0
+        if (
+            _is_systemd_unavailable_stderr(systemd_reason)
+            or systemd_reason == "systemd --user session is unavailable"
+        ):
+            print(i18n.t("setup.skip_systemd_unavailable"))
+            _print_manual_scheduling_guidance(resolved_script)
+            return 0
+
     generated = generate_autostart_units(
         home_dir=home,
         source_script=resolved_script,
@@ -10729,7 +10745,7 @@ def run_setup_autostart_mode(
     ]
     for idx, cmd in enumerate(systemctl_commands):
         try:
-            res = subprocess.run(cmd, check=False)
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         except FileNotFoundError:
             print(i18n.t("setup.skip_systemd_missing_systemctl"))
             _print_manual_scheduling_guidance(resolved_script)
