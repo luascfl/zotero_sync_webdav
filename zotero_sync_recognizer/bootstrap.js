@@ -1022,7 +1022,7 @@ function isBetterRecognizedParent(newParent, oldParent) {
 
 async function reRecognizeFallbackAttachments(libraryID, itemKeys, autoRecognize) {
 	let processed = 0;
-	let skipped = [];
+	let skippedByIndex = new Array(itemKeys.length);
 	let createdParents = [];
 
 	let resolvedItems = await mapWithConcurrency(
@@ -1031,25 +1031,36 @@ async function reRecognizeFallbackAttachments(libraryID, itemKeys, autoRecognize
 		key => getItemByLibraryAndKey(libraryID, key)
 	);
 
+	let preCandidates = [];
+	let oldParentIDs = [];
 	for (let i = 0; i < itemKeys.length; i++) {
 		let key = itemKeys[i];
 		let item = resolvedItems[i];
 		if (!item) {
-			skipped.push({ key, reason: "not_found" });
+			skippedByIndex[i] = { key, reason: "not_found" };
 			continue;
 		}
 		if (!item.isAttachment || !item.isAttachment()) {
-			skipped.push({ key, reason: "not_attachment" });
+			skippedByIndex[i] = { key, reason: "not_attachment" };
 			continue;
 		}
 		let oldParentID = item.parentItemID || item.parentID;
 		if (!oldParentID) {
-			skipped.push({ key, reason: "no_parent" });
+			skippedByIndex[i] = { key, reason: "no_parent" };
 			continue;
 		}
-		let oldParent = await Zotero.Items.getAsync(oldParentID);
+		preCandidates.push({ index: i, key, item, oldParentID });
+		oldParentIDs.push(oldParentID);
+	}
+
+	let oldParentsByID = await getItemsByIDs(oldParentIDs);
+
+	let candidates = [];
+	let detachItems = [];
+	for (let entry of preCandidates) {
+		let oldParent = oldParentsByID.get(entry.oldParentID) || null;
 		if (!isWeakFallbackParentForReRecognize(oldParent)) {
-			skipped.push({ key, reason: "parent_not_fallback" });
+			skippedByIndex[entry.index] = { key: entry.key, reason: "parent_not_fallback" };
 			continue;
 		}
 
@@ -1060,28 +1071,91 @@ async function reRecognizeFallbackAttachments(libraryID, itemKeys, autoRecognize
 			? oldParent.getTags().slice()
 			: [];
 
-		item.parentID = false;
-		item.parentItemID = null;
-		await item.saveTx();
+		entry.item.parentID = false;
+		entry.item.parentItemID = null;
+		detachItems.push(entry.item);
+		candidates.push({
+			index: entry.index,
+			key: entry.key,
+			item: entry.item,
+			oldParent,
+			oldCollections,
+			oldTags,
+			recognizeError: null,
+		});
+	}
 
-		let newParent = null;
-		let latest = item;
-		try {
-			if (autoRecognize && Zotero.RecognizeDocument.canRecognize(item)) {
-				processed++;
-				await Zotero.RecognizeDocument.recognizeItems([item]);
+	await saveItems(detachItems);
+
+	let recognizableCandidates = [];
+	if (autoRecognize) {
+		for (let candidate of candidates) {
+			try {
+				if (Zotero.RecognizeDocument.canRecognize(candidate.item)) {
+					processed++;
+					recognizableCandidates.push(candidate);
+				}
 			}
-			latest = await Zotero.Items.getAsync(item.id) || item;
-			let newParentID = latest.parentItemID || latest.parentID;
-			newParent = newParentID ? await Zotero.Items.getAsync(newParentID) : null;
+			catch (err) {
+				candidate.recognizeError = err;
+			}
+		}
+	}
+
+	if (recognizableCandidates.length) {
+		try {
+			await Zotero.RecognizeDocument.recognizeItems(recognizableCandidates.map(c => c.item));
 		}
 		catch (err) {
+			if (recognizableCandidates.length === 1) {
+				recognizableCandidates[0].recognizeError = err;
+			}
+			else {
+				for (let candidate of recognizableCandidates) {
+					if (candidate.item.parentItemID || candidate.item.parentID) {
+						continue;
+					}
+					try {
+						await Zotero.RecognizeDocument.recognizeItems([candidate.item]);
+					}
+					catch (itemErr) {
+						candidate.recognizeError = itemErr;
+					}
+				}
+			}
+		}
+	}
+
+	let activeCandidates = candidates.filter(c => !c.recognizeError);
+	let refreshedByID = await getItemsByIDs(activeCandidates.map(c => c.item.id));
+	let newParentIDs = [];
+	for (let candidate of activeCandidates) {
+		let latest = refreshedByID.get(candidate.item.id) || candidate.item;
+		let newParentID = latest.parentItemID || latest.parentID;
+		if (newParentID) {
+			newParentIDs.push(newParentID);
+		}
+	}
+	let newParentsByID = await getItemsByIDs(newParentIDs);
+
+	let itemsToSave = [];
+	for (let candidate of candidates) {
+		let { index, key, item, oldParent, oldCollections, oldTags, recognizeError } = candidate;
+		if (recognizeError) {
 			item.parentID = oldParent.id;
 			item.parentItemID = oldParent.id;
-			await item.saveTx();
-			skipped.push({ key, reason: "recognize_error", error: String(err && err.message || err) });
+			itemsToSave.push(item);
+			skippedByIndex[index] = {
+				key,
+				reason: "recognize_error",
+				error: String(recognizeError && recognizeError.message || recognizeError),
+			};
 			continue;
 		}
+
+		let latest = refreshedByID.get(item.id) || item;
+		let newParentID = latest.parentItemID || latest.parentID;
+		let newParent = newParentID ? (newParentsByID.get(newParentID) || null) : null;
 
 		if (isBetterRecognizedParent(newParent, oldParent)) {
 			let newTitle = getFieldSafe(newParent, "title");
@@ -1111,9 +1185,8 @@ async function reRecognizeFallbackAttachments(libraryID, itemKeys, autoRecognize
 					}
 				}
 			}
-			await newParent.saveTx();
 			oldParent.deleted = true;
-			await oldParent.saveTx();
+			itemsToSave.push(newParent, oldParent);
 			createdParents.push({
 				attachmentKey: latest.key,
 				parentKey: newParent.key,
@@ -1125,12 +1198,21 @@ async function reRecognizeFallbackAttachments(libraryID, itemKeys, autoRecognize
 		else {
 			latest.parentID = oldParent.id;
 			latest.parentItemID = oldParent.id;
-			await latest.saveTx();
+			itemsToSave.push(latest);
 			if (newParent && newParent.id !== oldParent.id) {
 				newParent.deleted = true;
-				await newParent.saveTx();
+				itemsToSave.push(newParent);
 			}
-			skipped.push({ key, reason: "no_better_metadata" });
+			skippedByIndex[index] = { key, reason: "no_better_metadata" };
+		}
+	}
+
+	await saveItems(itemsToSave);
+
+	let skipped = [];
+	for (let i = 0; i < skippedByIndex.length; i++) {
+		if (skippedByIndex[i]) {
+			skipped.push(skippedByIndex[i]);
 		}
 	}
 
@@ -1193,6 +1275,30 @@ async function saveFallbackParentPair(parentItem, item, useSave) {
 		await parentItem.saveTx();
 		item.parentID = parentItem.id;
 		await item.saveTx();
+	}
+}
+
+async function saveItems(items) {
+	if (!items || !items.length) {
+		return;
+	}
+	let canUseTransaction = Boolean(
+		Zotero.DB
+		&& typeof Zotero.DB.executeTransaction == "function"
+		&& items.every(item => item && typeof item.save == "function")
+	);
+	if (canUseTransaction) {
+		await Zotero.DB.executeTransaction(async () => {
+			for (let item of items) {
+				await item.save();
+			}
+		});
+		return;
+	}
+	for (let item of items) {
+		if (item) {
+			await item.saveTx();
+		}
 	}
 }
 
