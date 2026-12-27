@@ -1679,6 +1679,107 @@ class SyncStatusTests(unittest.TestCase):
             self.assertIn("2 copy-variant uploads were blocked", mixed_dup["alertHelper"])
             self.assertIn("Open log", mixed_dup["alertHelper"])
 
+            # 3d. Combined blocks + duplicate groups (duplicateReview == 0) in EN shows both guidance lines (plural)
+            blocks_and_groups_en = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "nowMs": now_ms,
+                    "snapshot": {
+                        "state": "completed",
+                        "stage": "Sincronização finalizada",
+                        "updatedAt": "2026-12-16T11:30:00Z",
+                        "progress": {"processed": 5, "total": 5},
+                        "counts": {
+                            "duplicateBlocks": 2,
+                            "duplicateGroups": 3,
+                            "duplicateReview": 0,
+                        },
+                    },
+                },
+            )
+            self.assertTrue(blocks_and_groups_en["reviewDuplicatesHidden"])
+            self.assertFalse(blocks_and_groups_en["reviewDuplicatesHighlighted"])
+            self.assertTrue(blocks_and_groups_en["openLogHighlighted"])
+            self.assertIn("is-warning", blocks_and_groups_en["metricClasses"]["duplicateBlocks"])
+            self.assertIn("is-warning", blocks_and_groups_en["metricClasses"]["duplicateGroups"])
+            self.assertIn(
+                "2 copy-variant uploads were blocked",
+                blocks_and_groups_en["alertHelper"],
+            )
+            self.assertIn(
+                "3 duplicate bibliographic groups detected",
+                blocks_and_groups_en["alertHelper"],
+            )
+            self.assertNotIn("Review duplicates", blocks_and_groups_en["alertHelper"])
+
+            # 3e. Combined blocks + duplicate groups (duplicateReview == 0) in PT-BR shows both guidance lines (singular)
+            blocks_and_groups_pt = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "nowMs": now_ms,
+                    "locale": "pt-BR",
+                    "snapshot": {
+                        "state": "completed",
+                        "stage": "Sincronização finalizada",
+                        "updatedAt": "2026-12-16T11:30:00Z",
+                        "progress": {"processed": 5, "total": 5},
+                        "counts": {
+                            "duplicateBlocks": 1,
+                            "duplicateGroups": 1,
+                            "duplicateReview": 0,
+                        },
+                    },
+                },
+            )
+            self.assertTrue(blocks_and_groups_pt["reviewDuplicatesHidden"])
+            self.assertFalse(blocks_and_groups_pt["reviewDuplicatesHighlighted"])
+            self.assertTrue(blocks_and_groups_pt["openLogHighlighted"])
+            self.assertIn("is-warning", blocks_and_groups_pt["metricClasses"]["duplicateBlocks"])
+            self.assertIn("is-warning", blocks_and_groups_pt["metricClasses"]["duplicateGroups"])
+            self.assertIn(
+                "1 envio de cópia foi bloqueado",
+                blocks_and_groups_pt["alertHelper"],
+            )
+            self.assertIn(
+                "1 grupo bibliográfico duplicado detectado",
+                blocks_and_groups_pt["alertHelper"],
+            )
+            self.assertNotIn("Revisar duplicatas", blocks_and_groups_pt["alertHelper"])
+
+            # 3f. When duplicateReview > 0 with duplicateBlocks > 0 and duplicateGroups > 0, dup_groups guidance stays suppressed
+            all_three_dup = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "nowMs": now_ms,
+                    "snapshot": {
+                        "state": "completed",
+                        "stage": "Sincronização finalizada",
+                        "updatedAt": "2026-12-16T11:30:00Z",
+                        "progress": {"processed": 5, "total": 5},
+                        "counts": {
+                            "duplicateBlocks": 1,
+                            "duplicateGroups": 2,
+                            "duplicateReview": 1,
+                        },
+                    },
+                },
+            )
+            self.assertFalse(all_three_dup["reviewDuplicatesHidden"])
+            self.assertTrue(all_three_dup["reviewDuplicatesHighlighted"])
+            self.assertFalse(all_three_dup["openLogHighlighted"])
+            self.assertIn("Review duplicates", all_three_dup["alertHelper"])
+            self.assertIn(
+                "1 copy-variant upload was blocked",
+                all_three_dup["alertHelper"],
+            )
+            self.assertNotIn(
+                "duplicate bibliographic",
+                all_three_dup["alertHelper"],
+            )
+
             # 4. Shown and highlighted during active running sync with duplicateReview > 0
             running_dup = self._run_status_harness(
                 home,
