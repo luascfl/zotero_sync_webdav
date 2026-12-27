@@ -420,6 +420,60 @@ class CliLocalizationAndAliasTests(unittest.TestCase):
         self.assertIn("Verificação | kind=linux", buf.getvalue())
         self.assertIn("Resumo:", buf.getvalue())
 
+    def test_setup_autostart_non_linux_skip_and_pt_br_keys_are_localized(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            zsync.write_zotero_env_file(
+                env_file=env_file,
+                library_id="987654",
+                api_key="secret-token",
+                target_folder=str(fake_home / "sync_folder"),
+            )
+
+            i18n.set_lang("en")
+            buf_en = io.StringIO()
+            with (
+                mock.patch.object(zsync, "stage_desktop_recognizer_assets"),
+                mock.patch.object(zsync.sys, "platform", "darwin"),
+                redirect_stdout(buf_en),
+            ):
+                rc_en = zsync.run_setup_autostart_mode([], home_dir=fake_home)
+            self.assertEqual(rc_en, 0)
+            self.assertIn(
+                "Skipping systemd installation: systemd --user is not available on darwin.",
+                buf_en.getvalue(),
+            )
+
+            i18n.set_lang("pt-BR")
+            buf_pt = io.StringIO()
+            with (
+                mock.patch.object(zsync, "stage_desktop_recognizer_assets"),
+                mock.patch.object(zsync.sys, "platform", "darwin"),
+                redirect_stdout(buf_pt),
+            ):
+                rc_pt = zsync.run_setup_autostart_mode([], home_dir=fake_home)
+            self.assertEqual(rc_pt, 0)
+            self.assertIn(
+                "Pulando instalação do systemd: systemd --user não está disponível em darwin.",
+                buf_pt.getvalue(),
+            )
+            self.assertNotIn("Skipping systemd installation:", buf_pt.getvalue())
+
+        en_catalog = json.loads((LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
+        pt_catalog = json.loads((LOCALES_DIR / "pt-BR.json").read_text(encoding="utf-8"))
+        expected_pt_substrings = {
+            "bootstrap.drive.service_active": "ativo",
+            "bootstrap.system.desc.zotero": "importação sem interface",
+            "bootstrap.systemd.timer_active": "ativo",
+            "bootstrap.systemd.watcher_enabled": "habilitado",
+            "setup.launcher": "Inicializador: {path}",
+        }
+        for key, expected_substring in expected_pt_substrings.items():
+            with self.subTest(key=key):
+                self.assertIn(expected_substring, pt_catalog[key])
+                self.assertNotEqual(pt_catalog[key], en_catalog[key])
+
 
 class PluginLocalizationToggleTests(unittest.TestCase):
     """Verify plugin status window EN default, PT-BR toggle, Zotero.Prefs persistence, and XPI bundle."""

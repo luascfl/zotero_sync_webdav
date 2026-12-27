@@ -18,6 +18,7 @@ Automação em Python para Linux que mantém três sistemas sincronizados: sua b
 - [Exemplos Comuns de Uso](#exemplos-comuns-de-uso)
 - [Documentação de Referência](#documentação-de-referência)
 - [Logs e Solução de Problemas](#logs-e-solução-de-problemas)
+- [Contexto do Stitch Loop](#contexto-do-stitch-loop)
 - [Testes e Verificação](#testes-e-verificação)
 - [Como Contribuir](#como-contribuir)
 - [Licença](#licença)
@@ -220,6 +221,20 @@ python3 zotero_sync_webdav.py events --code ZSW-HASH-001 --days 7
 - **Dependências Python ou `pdftotext` ausentes**: Execute `python3 -m pip install -r requirements.txt` e `sudo apt install poppler-utils`.
 
 ---
+
+## Contexto do Stitch Loop
+
+Requer Node.js 20+ e `@google/stitch` (`npm install -g @google/stitch`). Ative o Loop com `stitch enable loop`; configure o workspace do projeto com `stitch config set workspace <workspace-id>`. A vinculação local `.stitch.json` é ignorada pelo Git.
+
+O script de envio aceita um payload JSON na entrada padrão, valida-o primeiro no modo dry-run do Stitch e não envia nada a menos que `--send` seja especificado.
+
+```bash
+cat <<'JSON' | scripts/stitch-context.sh create
+{"dataSource":"zotero_sync_webdav","description":"Descrição factual dos registros selecionados","data":{"records":[]}}
+JSON
+```
+
+Para enviar após revisar a prévia, adicione `--send` após `create`. Para atualizar um contexto existente, use `scripts/stitch-context.sh edit <context-id> [--send]`. Para documentos locais, use `stitch upload file <path> --dry-run` antes de enviar. Não envie credenciais, chaves de API, tokens de acesso, PDFs privados ou registros identificáveis da biblioteca. Escolha o fluxo de dados e o escopo de privacidade antes de enviar.
 
 ## Testes e Verificação
 

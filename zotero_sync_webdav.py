@@ -10708,9 +10708,7 @@ def run_setup_autostart_mode(
     stage_desktop_recognizer_assets(home_dir=home)
 
     if sys.platform != "linux":
-        print(
-            f"Skipping systemd installation: systemd --user is not available on {sys.platform}."
-        )
+        print(i18n.t("setup.skip_systemd_platform", platform=sys.platform))
         _print_manual_scheduling_guidance(resolved_script)
         return 0
 
