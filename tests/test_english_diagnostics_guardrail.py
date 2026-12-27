@@ -85,15 +85,25 @@ def looks_portuguese(text: str) -> bool:
 
 
 def _extract_string_fragments(node: ast.AST) -> list[str]:
-    """Extract literal string fragments from a Constant or JoinedStr (f-string)."""
+    """Extract literal string fragments from constants, f-strings, and nested expressions."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return [node.value]
     if isinstance(node, ast.JoinedStr):
         fragments: list[str] = []
         for part in node.values:
-            if isinstance(part, ast.Constant) and isinstance(part.value, str):
-                fragments.append(part.value)
+            fragments.extend(_extract_string_fragments(part))
         return fragments
+    if isinstance(node, ast.FormattedValue):
+        return _extract_string_fragments(node.value)
+    if isinstance(node, ast.BoolOp):
+        fragments = []
+        for value in node.values:
+            fragments.extend(_extract_string_fragments(value))
+        return fragments
+    if isinstance(node, ast.IfExp):
+        return _extract_string_fragments(node.body) + _extract_string_fragments(node.orelse)
+    if isinstance(node, ast.BinOp):
+        return _extract_string_fragments(node.left) + _extract_string_fragments(node.right)
     return []
 
 
@@ -112,8 +122,8 @@ def find_python_portuguese_diagnostics(source: str, filename: str = "<string>") 
                 and node.func.attr in LOGGING_METHODS
             ):
                 arg_idx = 1 if node.func.attr == "log" else 0
-                if len(node.args) > arg_idx:
-                    for frag in _extract_string_fragments(node.args[arg_idx]):
+                for arg in node.args[arg_idx:]:
+                    for frag in _extract_string_fragments(arg):
                         if looks_portuguese(frag):
                             violations.append(
                                 f"{filename}:L{node.lineno} logging.{node.func.attr}: {frag!r}"
@@ -273,14 +283,20 @@ class EnglishDiagnosticsGuardrailTests(unittest.TestCase):
             [
                 'import logging',
                 'logging.warning("[SYNC] Falha ao ler pasta alvo: %s", path)',
+                'logging.info("[TAG] Item %s tagged: %s", key, f"duplicata bibliográfica preservada: {reason}")',
+                'logging.error("[WEB-CACHE] Failed to copy %s: %s", key, detail or "A API não retornou chave para o pai do cache.")',
+                'logging.warning("[SYNC] Status: %s", "falha no destino" if bad else "ok")',
                 'log_event("ZSW-SYS-999", "Outra instância em execução.")',
                 'raise ValueError("caminho inválido no vault")',
-                'logging.info("[SYNC] Everything is clean in English: %d", 1)',
+                'logging.info("[SYNC] Everything is clean in English: %d (%s)", 1, detail or "fallback in English")',
             ]
         )
         violations = find_python_portuguese_diagnostics(sample_py, filename="sample.py")
-        self.assertEqual(len(violations), 3)
-        self.assertTrue(any("logging.warning" in v for v in violations))
+        self.assertEqual(len(violations), 6)
+        self.assertTrue(any("logging.warning" in v and "Falha ao ler pasta alvo" in v for v in violations))
+        self.assertTrue(any("logging.info" in v and "duplicata bibliográfica preservada" in v for v in violations))
+        self.assertTrue(any("logging.error" in v and "A API não retornou chave para o pai do cache." in v for v in violations))
+        self.assertTrue(any("logging.warning" in v and "falha no destino" in v for v in violations))
         self.assertTrue(any("log_event" in v for v in violations))
         self.assertTrue(any("raise" in v for v in violations))
 

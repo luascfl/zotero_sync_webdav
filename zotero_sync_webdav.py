@@ -8797,7 +8797,7 @@ def run_safe_bibliographic_duplicate_cleanup(
                                 "[TAG] Item %s tagged with '%s' for manual review: %s",
                                 key,
                                 REVIEW_DUPLICATE_TAG,
-                                f"duplicata bibliográfica preservada: {review_entry['reason']}",
+                                f"preserved bibliographic duplicate: {review_entry['reason']}",
                             )
                     else:
                         exc = failed_updates.get(key)
@@ -8811,7 +8811,7 @@ def run_safe_bibliographic_duplicate_cleanup(
             if add_review_tag_to_item(
                 zot,
                 entry["key"],
-                f"duplicata bibliográfica preservada: {entry['reason']}",
+                f"preserved bibliographic duplicate: {entry['reason']}",
                 item=copy.deepcopy(entry.get("item")),
             ):
                 stats['review_tags_applied'] += 1
@@ -14799,7 +14799,7 @@ def create_web_cache_parents_batch(
                 logging.error(
                     "[WEB-CACHE] Failed to copy attachment %s to cache: %s",
                     candidate["source_attachment_key"],
-                    failure_detail or "A API não retornou chave para o pai do cache.",
+                    failure_detail or "API did not return a key for the cache parent.",
                 )
 
     return created, error_count
@@ -20676,7 +20676,7 @@ def _execute_sync_with_zotero(
                     if add_review_tag_to_item(
                         zot,
                         candidate['key'],
-                        f"candidato ambíguo para anexo bloqueado: {file_name}",
+                        f"ambiguous candidate for blocked attachment: {file_name}",
                         item=copy.deepcopy(candidate.get('item')),
                     ):
                         stats['review_tags_applied'] += 1
