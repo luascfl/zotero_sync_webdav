@@ -656,6 +656,375 @@ class PluginLocalizationToggleTests(unittest.TestCase):
             f"Plugin localization toggle harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
         )
 
+    @unittest.skipUnless(shutil.which("node"), "node is required to test bootstrap.js localization")
+    def test_status_alerts_transient_notices_and_busy_refresh_retranslate_on_toggle(self):
+        script = textwrap.dedent(
+            """
+            const assert = require("assert");
+            const fs = require("fs");
+            const vm = require("vm");
+
+            function makeElement(tagName, doc) {
+                const attrs = {};
+                const classes = new Set();
+                const listeners = {};
+                const el = {
+                    tagName,
+                    ownerDocument: doc,
+                    children: [],
+                    style: {},
+                    hidden: false,
+                    disabled: false,
+                    textContent: "",
+                    id: "",
+                    value: 0,
+                    classList: {
+                        add: (...c) => c.forEach((x) => classes.add(x)),
+                        remove: (...c) => c.forEach((x) => classes.delete(x)),
+                        contains: (c) => classes.has(c),
+                        toggle: (c, force) => {
+                            if (force === undefined) {
+                                if (classes.has(c)) { classes.delete(c); return false; }
+                                classes.add(c); return true;
+                            }
+                            if (force) classes.add(c); else classes.delete(c);
+                            return Boolean(force);
+                        },
+                    },
+                    set className(v) {
+                        classes.clear();
+                        String(v || "").split(/\\s+/).filter(Boolean).forEach((c) => classes.add(c));
+                    },
+                    get className() { return Array.from(classes).join(" "); },
+                    setAttribute(k, v) { attrs[k] = String(v); if (k === "id") this.id = String(v); },
+                    getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+                    removeAttribute(k) { delete attrs[k]; },
+                    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k); },
+                    appendChild(child) { this.children.push(child); return child; },
+                    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+                    click() {
+                        const results = (listeners.click || []).map((fn) => fn({ preventDefault() {} }));
+                        return Promise.all(results);
+                    },
+                    focus() {},
+                };
+                return el;
+            }
+
+            function makeDoc() {
+                const doc = {
+                    title: "",
+                    documentElement: { lang: "" },
+                    head: null,
+                    body: null,
+                    createElement(tag) { return makeElement(tag, doc); },
+                    createElementNS(_ns, tag) { return makeElement(tag, doc); },
+                    getElementById() { return null; },
+                };
+                doc.head = makeElement("head", doc);
+                doc.body = makeElement("body", doc);
+                return doc;
+            }
+
+            const prefsStore = new Map();
+            let envHome = "/tmp/fake-home";
+            let fileReadBehavior = () => {
+                const err = new Error("ENOENT: no such file");
+                err.code = "ENOENT";
+                throw err;
+            };
+            let mainWinBehavior = () => null;
+            let searchResult = [];
+
+            const zoteroStub = {
+                Prefs: {
+                    get(key) { return prefsStore.get(key); },
+                    set(key, val) { prefsStore.set(key, val); },
+                },
+                File: {
+                    async getContentsAsync(path) {
+                        return fileReadBehavior(path);
+                    },
+                },
+                Libraries: { userLibraryID: 1 },
+                Search: function() {
+                    this.addCondition = () => {};
+                    this.search = async () => searchResult;
+                },
+                getMainWindow() { return mainWinBehavior(); },
+                logError() {},
+                debug() {},
+            };
+
+            const servicesStub = {
+                dirsvc: {
+                    get(key) {
+                        if (key === "Home") {
+                            return { path: envHome };
+                        }
+                        return { path: "" };
+                    },
+                },
+            };
+
+            const src = fs.readFileSync(process.argv[1], "utf8");
+            const ctx = {
+                console,
+                Zotero: zoteroStub,
+                Services: servicesStub,
+                Ci: { nsIFile: {} },
+                setTimeout,
+                clearTimeout,
+                setInterval: () => 1,
+                clearInterval() {},
+                URL,
+            };
+            vm.createContext(ctx);
+            vm.runInContext(src, ctx);
+
+            (async () => {
+                const doc = makeDoc();
+                const state = { window: { document: doc, close() {}, addEventListener() {} }, refreshing: false };
+                ctx.buildStatusWindow(state);
+                await new Promise((r) => setImmediate(r));
+
+                // 1. Unavailable snapshots from readSyncStatusSnapshot store messageKey + message and re-translate on toggle.
+                const unavailableCases = [
+                    {
+                        label: "missing",
+                        setup() {
+                            envHome = "/tmp/fake-home";
+                            fileReadBehavior = () => { const e = new Error("ENOENT"); e.code = "ENOENT"; throw e; };
+                        },
+                        key: "snapshot.error_missing",
+                        en: "The local status file has not been created by the synchronizer yet.",
+                        pt: "O arquivo de status local ainda não foi criado pelo sincronizador.",
+                    },
+                    {
+                        label: "unreadable",
+                        setup() {
+                            envHome = "/tmp/fake-home";
+                            fileReadBehavior = () => { throw new Error("EACCES permission denied"); };
+                        },
+                        key: "snapshot.error_unreadable",
+                        en: "Could not read the local status file.",
+                        pt: "Não foi possível ler o arquivo de status local.",
+                    },
+                    {
+                        label: "not_found",
+                        setup() {
+                            envHome = "";
+                        },
+                        key: "snapshot.error_not_found",
+                        en: "Could not locate the local status file.",
+                        pt: "Não foi possível localizar o arquivo de status local.",
+                    },
+                    {
+                        label: "invalid",
+                        setup() {
+                            envHome = "/tmp/fake-home";
+                            fileReadBehavior = () => "{not-json";
+                        },
+                        key: "snapshot.error_invalid",
+                        en: "The local status file contains invalid or incomplete data.",
+                        pt: "O arquivo de status local contém dados inválidos ou incompletos.",
+                    },
+                ];
+
+                for (const tc of unavailableCases) {
+                    ctx.setPreferredLocale("en");
+                    tc.setup();
+                    const snap = await ctx.readSyncStatusSnapshot();
+                    assert.strictEqual(snap.state, "unavailable", tc.label);
+                    assert.strictEqual(snap.messageKey, tc.key, tc.label);
+                    assert.strictEqual(snap.message, tc.en, tc.label);
+
+                    ctx.renderStatusWindow(state, snap, Date.parse("2026-12-22T10:01:00Z"));
+                    assert.strictEqual(doc.documentElement.lang, "en");
+                    assert.strictEqual(state.alertTitle.textContent, tc.en, tc.label);
+                    assert.strictEqual(
+                        state.alertHelper.textContent,
+                        "Open the daily log to check whether the synchronizer is running.",
+                        tc.label,
+                    );
+
+                    state.langToggleButton.click();
+                    assert.strictEqual(doc.documentElement.lang, "pt-BR");
+                    assert.strictEqual(state.alertTitle.textContent, tc.pt, tc.label);
+                    assert.strictEqual(
+                        state.alertHelper.textContent,
+                        "Abra o log diário para verificar se o sincronizador está em execução.",
+                        tc.label,
+                    );
+
+                    state.langToggleButton.click();
+                    assert.strictEqual(doc.documentElement.lang, "en");
+                    assert.strictEqual(state.alertTitle.textContent, tc.en, tc.label);
+                }
+
+                // 2. Legacy unavailable snapshot without messageKey falls back to raw message.
+                ctx.renderStatusWindow(
+                    state,
+                    { state: "unavailable", reason: "unreadable", message: "Legacy custom error" },
+                    Date.parse("2026-12-22T10:01:00Z"),
+                );
+                assert.strictEqual(state.alertTitle.textContent, "Legacy custom error");
+                state.langToggleButton.click();
+                assert.strictEqual(doc.documentElement.lang, "pt-BR");
+                assert.strictEqual(state.alertTitle.textContent, "Legacy custom error");
+                assert.strictEqual(
+                    state.alertHelper.textContent,
+                    "Abra o log diário para verificar se o sincronizador está em execução.",
+                );
+                state.langToggleButton.click();
+                assert.strictEqual(doc.documentElement.lang, "en");
+
+                // 3. Transient notice WITHOUT lastSnapshot re-translates on locale toggle.
+                const docEarly = makeDoc();
+                const stateEarly = { window: { document: docEarly, close() {}, addEventListener() {} }, refreshing: false };
+                envHome = "/tmp/fake-home";
+                fileReadBehavior = () => new Promise(() => {});
+                ctx.buildStatusWindow(stateEarly);
+                assert.strictEqual(stateEarly.lastSnapshot, null);
+                envHome = "";
+                await stateEarly.openLogButton.click();
+                assert.strictEqual(stateEarly.alertBox.hidden, false);
+                assert.strictEqual(stateEarly.alertTitle.textContent, "Daily log unavailable.");
+                assert.strictEqual(
+                    stateEarly.alertHelper.textContent,
+                    "The log file and logs folder do not exist on this computer yet.",
+                );
+                assert.strictEqual(
+                    stateEarly.alertLiveRegion.textContent,
+                    "Daily log unavailable. The log file and logs folder do not exist on this computer yet.",
+                );
+
+                stateEarly.langToggleButton.click();
+                assert.strictEqual(docEarly.documentElement.lang, "pt-BR");
+                assert.strictEqual(stateEarly.alertTitle.textContent, "Log diário indisponível.");
+                assert.strictEqual(
+                    stateEarly.alertHelper.textContent,
+                    "O arquivo de log e a pasta de logs ainda não existem neste computador.",
+                );
+                assert.strictEqual(
+                    stateEarly.alertLiveRegion.textContent,
+                    "Log diário indisponível. O arquivo de log e a pasta de logs ainda não existem neste computador.",
+                );
+
+                stateEarly.langToggleButton.click();
+                assert.strictEqual(docEarly.documentElement.lang, "en");
+                assert.strictEqual(stateEarly.alertTitle.textContent, "Daily log unavailable.");
+
+                // 4. Transient notices WITH lastSnapshot (review not-found with {tag} param, review unavailable, open log).
+                const completedSnapshot = {
+                    schemaVersion: 1,
+                    state: "completed",
+                    stageKey: "stage.completed",
+                    updatedAt: "2026-12-22T10:00:00Z",
+                    progress: { processed: 3, total: 3 },
+                    counts: { added: 1, existing: 2, duplicateReview: 1, titleReview: 1, noOcr: 1 },
+                };
+                ctx.renderStatusWindow(state, completedSnapshot, Date.parse("2026-12-22T10:01:00Z"));
+
+                // 4a. Review not-found notice (duplicates) with {tag} parameter.
+                mainWinBehavior = () => ({ ZoteroPane: { selectItems() {} }, focus() {} });
+                searchResult = [];
+                await state.reviewDuplicatesButton.click();
+                assert.strictEqual(state.alertTitle.textContent, "No items found for duplicate review.");
+                assert.strictEqual(
+                    state.alertHelper.textContent,
+                    "No item in the local library currently has the tag 'zotero-sync: revisar duplicata'.",
+                );
+                assert.strictEqual(
+                    state.alertLiveRegion.textContent,
+                    "No items found for duplicate review. No item in the local library currently has the tag 'zotero-sync: revisar duplicata'.",
+                );
+
+                state.langToggleButton.click();
+                assert.strictEqual(doc.documentElement.lang, "pt-BR");
+                assert.strictEqual(state.alertTitle.textContent, "Nenhum item encontrado para revisão de duplicatas.");
+                assert.strictEqual(
+                    state.alertHelper.textContent,
+                    "Nenhum item na biblioteca local possui a tag 'zotero-sync: revisar duplicata' no momento.",
+                );
+                assert.strictEqual(
+                    state.alertLiveRegion.textContent,
+                    "Nenhum item encontrado para revisão de duplicatas. Nenhum item na biblioteca local possui a tag 'zotero-sync: revisar duplicata' no momento.",
+                );
+
+                // 4b. Review unavailable notice (titles).
+                mainWinBehavior = () => null;
+                await state.reviewTitlesButton.click();
+                assert.strictEqual(state.alertTitle.textContent, "Não foi possível abrir a revisão de títulos no Zotero.");
+                assert.strictEqual(
+                    state.alertHelper.textContent,
+                    "A janela principal do Zotero não está disponível no momento. Tente novamente com a biblioteca aberta.",
+                );
+
+                state.langToggleButton.click();
+                assert.strictEqual(doc.documentElement.lang, "en");
+                assert.strictEqual(state.alertTitle.textContent, "Could not open title review in Zotero.");
+                assert.strictEqual(
+                    state.alertHelper.textContent,
+                    "The main Zotero window is currently unavailable. Try again with the library open.",
+                );
+
+                // 4c. Review not-found notice (no-OCR).
+                mainWinBehavior = () => ({ ZoteroPane: { selectItems() {} }, focus() {} });
+                searchResult = [];
+                await state.reviewNoOcrButton.click();
+                assert.strictEqual(state.alertTitle.textContent, "No items found for no-OCR PDF review.");
+                state.langToggleButton.click();
+                assert.strictEqual(state.alertTitle.textContent, "Nenhum item encontrado para revisão de PDFs sem OCR.");
+                state.langToggleButton.click();
+                assert.strictEqual(state.alertTitle.textContent, "No items found for no-OCR PDF review.");
+
+                // 5. Raw-string fallback transient notice without titleKey/helperKey stays intact across toggles.
+                ctx.showTransientNotice(state, {
+                    tone: "warning",
+                    title: "Custom raw notice title",
+                    helper: "Custom raw notice helper",
+                });
+                assert.strictEqual(state.alertTitle.textContent, "Custom raw notice title");
+                assert.strictEqual(state.alertHelper.textContent, "Custom raw notice helper");
+                state.langToggleButton.click();
+                assert.strictEqual(doc.documentElement.lang, "pt-BR");
+                assert.strictEqual(state.alertTitle.textContent, "Custom raw notice title");
+                assert.strictEqual(state.alertHelper.textContent, "Custom raw notice helper");
+                state.langToggleButton.click();
+                assert.strictEqual(doc.documentElement.lang, "en");
+
+                // 6. Active refresh button label uses btn.refresh_busy instead of raw key btn.refreshing.
+                state.refreshing = true;
+                state.langToggleButton.click();
+                assert.strictEqual(doc.documentElement.lang, "pt-BR");
+                assert.strictEqual(state.refreshButton.textContent, "Atualizando...");
+                state.langToggleButton.click();
+                assert.strictEqual(doc.documentElement.lang, "en");
+                assert.strictEqual(state.refreshButton.textContent, "Refreshing...");
+                state.refreshing = false;
+                state.langToggleButton.click();
+                assert.strictEqual(state.refreshButton.textContent, "Atualizar");
+                state.langToggleButton.click();
+                assert.strictEqual(state.refreshButton.textContent, "Refresh");
+            })().catch((err) => {
+                console.error(err);
+                process.exit(1);
+            });
+            """
+        )
+        proc = subprocess.run(
+            ["node", "-e", script, str(PLUGIN_BOOTSTRAP_PATH)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Plugin alert/refresh localization toggle harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+
     def test_xpi_bundles_locale_catalogs(self):
         xpi_path = REPO_ROOT / "zotero-sync-recognizer.xpi"
         with zipfile.ZipFile(xpi_path, "r") as archive:

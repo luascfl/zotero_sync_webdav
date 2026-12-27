@@ -1757,11 +1757,13 @@ function classifySnapshotReadError(error) {
 	if (isMissing) {
 		return {
 			reason: "missing",
+			messageKey: "snapshot.error_missing",
 			message: t("snapshot.error_missing"),
 		};
 	}
 	return {
 		reason: "unreadable",
+		messageKey: "snapshot.error_unreadable",
 		message: t("snapshot.error_unreadable"),
 	};
 }
@@ -1777,6 +1779,7 @@ async function readSyncStatusSnapshot(cache = null) {
 		return {
 			state: "unavailable",
 			reason: "unreadable",
+			messageKey: "snapshot.error_not_found",
 			message: t("snapshot.error_not_found"),
 		};
 	}
@@ -1795,6 +1798,7 @@ async function readSyncStatusSnapshot(cache = null) {
 		return {
 			state: "unavailable",
 			reason: classified.reason,
+			messageKey: classified.messageKey,
 			message: classified.message,
 		};
 	}
@@ -1826,6 +1830,7 @@ async function readSyncStatusSnapshot(cache = null) {
 		return {
 			state: "unavailable",
 			reason: "invalid",
+			messageKey: "snapshot.error_invalid",
 			message: t("snapshot.error_invalid"),
 		};
 	}
@@ -1913,12 +1918,17 @@ async function handleTaggedReviewButtonClick(statusState, options) {
 			let noticeSpec = outcome.reason == "not-found"
 				? {
 					tone: "warning",
-					title: options.notFoundTitle,
+					titleKey: options.notFoundTitleKey || "",
+					title: options.notFoundTitle || "",
+					helperKey: "notice.review_not_found_helper",
+					helperParams: { tag: options.tagName },
 					helper: t("notice.review_not_found_helper", { tag: options.tagName }),
 				}
 				: {
 					tone: "warning",
-					title: options.unavailableTitle,
+					titleKey: options.unavailableTitleKey || "",
+					title: options.unavailableTitle || "",
+					helperKey: "notice.review_unavailable_helper",
 					helper: t("notice.review_unavailable_helper"),
 				};
 			showTransientNotice(
@@ -1939,9 +1949,14 @@ async function handleTaggedReviewButtonClick(statusState, options) {
 					clearAlertBoxWithoutSnapshot(statusState);
 				}
 			}
+			let resolvedPurpose = resolveSnapshotText(
+				options.reviewPurposeKey,
+				null,
+				options.reviewPurpose
+			);
 			let selectedMessage = outcome.count == 1
-				? t("notice.review_selected_one", { purpose: options.reviewPurpose })
-				: t("notice.review_selected_many", { count: outcome.count, purpose: options.reviewPurpose });
+				? t("notice.review_selected_one", { purpose: resolvedPurpose })
+				: t("notice.review_selected_many", { count: outcome.count, purpose: resolvedPurpose });
 			statusState.lastPoliteAnnouncement = updateLiveRegion(
 				statusState.statusLiveRegion,
 				statusState.lastPoliteAnnouncement,
@@ -2569,9 +2584,51 @@ function setTransientNotice(statusState, notice) {
 	statusState.transientNotice = {
 		tone: notice.tone == "error" ? "error" : "warning",
 		title: notice.title || "",
+		titleKey: typeof notice.titleKey == "string" && notice.titleKey ? notice.titleKey : "",
+		titleParams: notice.titleParams && typeof notice.titleParams == "object" ? notice.titleParams : null,
 		helper: notice.helper || "",
+		helperKey: typeof notice.helperKey == "string" && notice.helperKey ? notice.helperKey : "",
+		helperParams: notice.helperParams && typeof notice.helperParams == "object" ? notice.helperParams : null,
 	};
 	return statusState.transientNotice;
+}
+
+function resolveTransientNoticeText(notice) {
+	if (!notice) {
+		return { title: "", helper: "" };
+	}
+	return {
+		title: resolveSnapshotText(notice.titleKey, notice.titleParams, notice.title),
+		helper: resolveSnapshotText(notice.helperKey, notice.helperParams, notice.helper),
+	};
+}
+
+function renderTransientNoticeWithoutSnapshot(statusState, notice) {
+	if (!statusState || !notice) {
+		return;
+	}
+	let resolvedNotice = resolveTransientNoticeText(notice);
+	statusState.lastRenderKey = null;
+	if (statusState.alertBox) {
+		statusState.alertBox.hidden = false;
+		statusState.alertBox.className = notice.tone == "error"
+			? "status-alert is-error"
+			: "status-alert is-warning";
+	}
+	if (statusState.alertTitle) {
+		statusState.alertTitle.textContent = resolvedNotice.title;
+	}
+	if (statusState.alertHelper) {
+		statusState.alertHelper.textContent = resolvedNotice.helper;
+	}
+	if (statusState.alertDismissButton) {
+		statusState.alertDismissButton.hidden = false;
+	}
+	statusState.lastAlertAnnouncement = updateLiveRegion(
+		statusState.alertLiveRegion,
+		statusState.lastAlertAnnouncement,
+		[resolvedNotice.title, resolvedNotice.helper].filter(Boolean).join(" ")
+	);
 }
 
 function getActiveTransientNotice(statusState) {
@@ -2614,21 +2671,7 @@ function showTransientNotice(statusState, noticeSpec, triggerButton = null, nowM
 		renderStatusWindow(statusState, statusState.lastSnapshot, nowMs);
 	}
 	else if (notice) {
-		statusState.lastRenderKey = null;
-		statusState.alertBox.hidden = false;
-		statusState.alertBox.className = notice.tone == "error"
-			? "status-alert is-error"
-			: "status-alert is-warning";
-		statusState.alertTitle.textContent = notice.title;
-		statusState.alertHelper.textContent = notice.helper;
-		if (statusState.alertDismissButton) {
-			statusState.alertDismissButton.hidden = false;
-		}
-		statusState.lastAlertAnnouncement = updateLiveRegion(
-			statusState.alertLiveRegion,
-			statusState.lastAlertAnnouncement,
-			[notice.title, notice.helper].filter(Boolean).join(" ")
-		);
+		renderTransientNoticeWithoutSnapshot(statusState, notice);
 	}
 	return notice;
 }
@@ -2798,11 +2841,16 @@ function buildStatusRenderKey(snapshot, stale, activeNotice) {
 		? snapshot.phaseProgress
 		: {};
 	let counts = snapshot && snapshot.counts ? snapshot.counts : {};
+	let resolvedNotice = activeNotice ? resolveTransientNoticeText(activeNotice) : null;
 	return JSON.stringify([
 		getPreferredLocale(),
 		snapshot && snapshot.state ? snapshot.state : "",
 		snapshot && snapshot.reason ? snapshot.reason : "",
 		snapshot && snapshot.message ? snapshot.message : "",
+		snapshot && snapshot.messageKey ? String(snapshot.messageKey) : "",
+		snapshot && snapshot.messageParams && typeof snapshot.messageParams == "object"
+			? snapshot.messageParams
+			: null,
 		snapshot && snapshot.stage ? snapshot.stage : "",
 		snapshot && snapshot.stageKey ? String(snapshot.stageKey) : "",
 		snapshot && snapshot.stageParams && typeof snapshot.stageParams == "object"
@@ -2841,8 +2889,12 @@ function buildStatusRenderKey(snapshot, stale, activeNotice) {
 		Number(counts.noOcrShortcuts || 0),
 		Boolean(stale),
 		activeNotice ? activeNotice.tone : "",
-		activeNotice ? activeNotice.title : "",
-		activeNotice ? activeNotice.helper : "",
+		activeNotice ? activeNotice.titleKey : "",
+		activeNotice ? activeNotice.titleParams : null,
+		resolvedNotice ? resolvedNotice.title : "",
+		activeNotice ? activeNotice.helperKey : "",
+		activeNotice ? activeNotice.helperParams : null,
+		resolvedNotice ? resolvedNotice.helper : "",
 	]);
 }
 
@@ -2965,13 +3017,14 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		}
 	}
 
+	let resolvedNotice = activeNotice ? resolveTransientNoticeText(activeNotice) : null;
 	if (activeNotice) {
 		statusState.alertBox.hidden = false;
 		statusState.alertBox.className = activeNotice.tone == "error"
 			? "status-alert is-error"
 			: "status-alert is-warning";
-		statusState.alertTitle.textContent = activeNotice.title;
-		statusState.alertHelper.textContent = activeNotice.helper;
+		statusState.alertTitle.textContent = resolvedNotice.title;
+		statusState.alertHelper.textContent = resolvedNotice.helper;
 		if (statusState.alertDismissButton) {
 			statusState.alertDismissButton.hidden = false;
 		}
@@ -2981,7 +3034,11 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		statusState.alertBox.className = snapshot.reason == "missing"
 			? "status-alert is-warning"
 			: "status-alert is-error";
-		statusState.alertTitle.textContent = snapshot.message || t("alert.unavailable_title");
+		statusState.alertTitle.textContent = resolveSnapshotText(
+			snapshot.messageKey,
+			snapshot.messageParams,
+			snapshot.message || t("alert.unavailable_title")
+		);
 		statusState.alertHelper.textContent = t("alert.unavailable_helper");
 		if (statusState.alertDismissButton) {
 			statusState.alertDismissButton.hidden = true;
@@ -3085,7 +3142,7 @@ function renderStatusWindow(statusState, snapshot, nowMs = Date.now()) {
 		}
 	}
 	if (activeNotice) {
-		alertMessage = [activeNotice.title, activeNotice.helper].filter(Boolean).join(" ");
+		alertMessage = [resolvedNotice.title, resolvedNotice.helper].filter(Boolean).join(" ");
 	}
 	statusState.lastPoliteAnnouncement = updateLiveRegion(
 		statusState.statusLiveRegion,
@@ -3275,7 +3332,7 @@ function applyStatusWindowLocale(statusState) {
 	}
 	if (statusState.refreshButton) {
 		statusState.refreshButton.textContent = statusState.refreshing
-			? t("btn.refreshing")
+			? t("btn.refresh_busy")
 			: t("btn.refresh");
 	}
 	if (statusState.closeButton) {
@@ -3289,6 +3346,12 @@ function applyStatusWindowLocale(statusState) {
 		}
 	}
 	statusState.lastRenderKey = null;
+	if (!statusState.lastSnapshot) {
+		let activeNotice = getActiveTransientNotice(statusState);
+		if (activeNotice) {
+			renderTransientNoticeWithoutSnapshot(statusState, activeNotice);
+		}
+	}
 }
 
 function buildStatusWindow(statusState) {
@@ -3466,7 +3529,9 @@ function buildStatusWindow(statusState) {
 				statusState,
 				{
 					tone: "warning",
+					titleKey: "notice.log_unavailable_title",
 					title: t("notice.log_unavailable_title"),
+					helperKey: "notice.log_unavailable_helper",
 					helper: t("notice.log_unavailable_helper"),
 				},
 				statusState.openLogButton,
@@ -3492,8 +3557,11 @@ function buildStatusWindow(statusState) {
 		await handleTaggedReviewButtonClick(statusState, {
 			busyKey: "reviewingDuplicates",
 			tagName: REVIEW_DUPLICATE_TAG,
+			notFoundTitleKey: "notice.review_duplicates_not_found",
 			notFoundTitle: t("notice.review_duplicates_not_found"),
+			unavailableTitleKey: "notice.review_duplicates_unavailable",
 			unavailableTitle: t("notice.review_duplicates_unavailable"),
+			reviewPurposeKey: "notice.review_duplicates_purpose",
 			reviewPurpose: t("notice.review_duplicates_purpose"),
 			triggerButton: statusState.reviewDuplicatesButton,
 		});
@@ -3506,8 +3574,11 @@ function buildStatusWindow(statusState) {
 		await handleTaggedReviewButtonClick(statusState, {
 			busyKey: "reviewingTitles",
 			tagName: REVIEW_TITLE_TAG,
+			notFoundTitleKey: "notice.review_titles_not_found",
 			notFoundTitle: t("notice.review_titles_not_found"),
+			unavailableTitleKey: "notice.review_titles_unavailable",
 			unavailableTitle: t("notice.review_titles_unavailable"),
+			reviewPurposeKey: "notice.review_titles_purpose",
 			reviewPurpose: t("notice.review_titles_purpose"),
 			triggerButton: statusState.reviewTitlesButton,
 		});
@@ -3520,8 +3591,11 @@ function buildStatusWindow(statusState) {
 		await handleTaggedReviewButtonClick(statusState, {
 			busyKey: "reviewingNoOcr",
 			tagName: NO_OCR_TAG,
+			notFoundTitleKey: "notice.review_no_ocr_not_found",
 			notFoundTitle: t("notice.review_no_ocr_not_found"),
+			unavailableTitleKey: "notice.review_no_ocr_unavailable",
 			unavailableTitle: t("notice.review_no_ocr_unavailable"),
+			reviewPurposeKey: "notice.review_no_ocr_purpose",
 			reviewPurpose: t("notice.review_no_ocr_purpose"),
 			triggerButton: statusState.reviewNoOcrButton,
 		});
