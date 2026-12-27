@@ -33,6 +33,7 @@ class BatchCountingZotero:
         self.server_version_bump = server_version_bump
 
         self.item_calls: list[str] = []
+        self.items_calls: list[list[str]] = []
         self.update_item_calls: list[dict] = []
         self.update_items_calls: list[list[dict]] = []
         self.create_collection_calls: list[list[dict]] = []
@@ -42,6 +43,13 @@ class BatchCountingZotero:
     def item(self, key: str) -> dict:
         self.item_calls.append(key)
         return copy.deepcopy(self.items_by_key[key])
+
+    def items(self, itemKey: str | None = None, **kwargs) -> list[dict]:
+        keys = [k.strip() for k in str(itemKey or "").split(",") if k.strip()]
+        if len(keys) > 50:
+            raise AssertionError(f"Exceeded Zotero 50-key batch fetch limit: {len(keys)}")
+        self.items_calls.append(keys)
+        return [copy.deepcopy(self.items_by_key[k]) for k in keys if k in self.items_by_key]
 
     def update_item(self, payload: dict, last_modified=None) -> bool:
         bad = set(payload) & zsync.ZOTERO_READONLY_UPDATE_FIELDS
@@ -1792,6 +1800,194 @@ class LoopBatchedCollectionUpdateTests(unittest.TestCase):
         self.assertIsNot(updated_attachments[0], standalone_ok)
         self.assertEqual(standalone_ok["data"]["collections"], ["COLA0001"])
         self.assertIn(("ZSW-COLL-001", "PAR00003"), logged_events)
+
+    def test_execute_sync_body_caso4_batches_title_reconciliation_after_loop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive_dir = Path(tmp) / "drive"
+            storage_dir = Path(tmp) / "storage"
+            quarantine_dir = Path(tmp) / "quarantine"
+            (drive_dir / "FolderB").mkdir(parents=True)
+            storage_dir.mkdir()
+            quarantine_dir.mkdir()
+
+            # Prepare 60 Drive PDFs imported via CASO 4 without a pre-matched parent:
+            # - 0..54 (55 items): institutional bad title, Desktop renamed to bad name,
+            #   reconciliation restores original Drive filename (0 Drive renames, local storage renamed back).
+            # - 55..56 (2 items): institutional bad title + numeric filename -> PDF extraction populates
+            #   pdf_title_cache and Drive file is renamed once to extracted title.
+            # - 57..59 (3 items): valid recognized title where Desktop renamed the attachment ->
+            #   Drive file is renamed once to Desktop's canonical name.
+            zot_items: list[dict] = []
+            drive_to_meta: dict[str, dict] = {}
+            pdf_title_by_key: dict[str, str] = {}
+
+            for idx in range(60):
+                pkey = f"CPAR{idx:04d}"
+                akey = f"CATT{idx:04d}"
+                content = f"%PDF-1.4\ncaso4-batch-{idx:03d}\n%%EOF\n".encode("utf-8")
+
+                if idx < 55:
+                    orig_fname = f"Politicas publicas educacionais {idx:03d}.pdf"
+                    desktop_fname = f"Universidade Federal {idx:03d}.pdf"
+                    parent_title = "Universidade Federal de Minas Gerais"
+                    parent_creators = []
+                    parent_date = ""
+                    expected_drive_name = orig_fname
+                    expected_local_name = orig_fname
+                elif idx < 57:
+                    orig_fname = f"100{idx:02d}.pdf"
+                    desktop_fname = f"Universidade Federal {idx:03d}.pdf"
+                    parent_title = "Universidade Federal de Minas Gerais"
+                    parent_creators = [{"creatorType": "author", "firstName": "Ana", "lastName": "Silva"}]
+                    parent_date = "2024"
+                    extracted_title = f"Estudo Empirico Extraido {idx:03d}"
+                    pdf_title_by_key[akey] = extracted_title
+                    expected_drive_name = f"{extracted_title} - Silva 2024.pdf"
+                    expected_local_name = expected_drive_name
+                else:
+                    orig_fname = f"RawScan_{idx:03d}.pdf"
+                    desktop_fname = f"Artigo Reconhecido Valido {idx:03d}.pdf"
+                    parent_title = f"Artigo Reconhecido Valido {idx:03d}"
+                    parent_creators = []
+                    parent_date = ""
+                    expected_drive_name = desktop_fname
+                    expected_local_name = desktop_fname
+
+                (drive_dir / "FolderB" / orig_fname).write_bytes(content)
+
+                zot_items.append(
+                    {
+                        "key": pkey,
+                        "version": 3,
+                        "data": {
+                            "key": pkey,
+                            "version": 3,
+                            "itemType": "journalArticle",
+                            "title": parent_title,
+                            "creators": parent_creators,
+                            "date": parent_date,
+                            "tags": [],
+                        },
+                    }
+                )
+                zot_items.append(_make_attachment(akey, desktop_fname, parent=pkey, version=3))
+                drive_to_meta[orig_fname] = {
+                    "pkey": pkey,
+                    "akey": akey,
+                    "desktop_fname": desktop_fname,
+                    "parent_title": parent_title,
+                    "content": content,
+                    "expected_drive_name": expected_drive_name,
+                    "expected_local_name": expected_local_name,
+                }
+
+            zot = BatchCountingZotero(zot_items)
+            pdf_cache: dict[str, dict] = {}
+            saved_caches: list[dict] = []
+            captured_key_to_path: dict[str, str] = {}
+
+            def fake_desktop_import(file_path, _col_key, parent_key=None, auto_recognize=False):
+                fname = os.path.basename(file_path)
+                meta = drive_to_meta[fname]
+                att_dir = storage_dir / meta["akey"]
+                att_dir.mkdir(exist_ok=True)
+                (att_dir / meta["desktop_fname"]).write_bytes(meta["content"])
+                return {
+                    "attachmentKey": meta["akey"],
+                    "attachmentFilename": meta["desktop_fname"],
+                    "parentKey": meta["pkey"],
+                    "parentTitle": meta["parent_title"],
+                }
+
+            def fake_extract_pdf(
+                pdf_path,
+                *,
+                rejected_titles=None,
+                allow_pdf_metadata=True,
+                source_url="",
+                pdftotext_bin=None,
+                pdfinfo_bin=None,
+                pdf_title_cache=None,
+            ):
+                att_key = Path(pdf_path).parent.name
+                title = pdf_title_by_key[att_key]
+                if pdf_title_cache is not None:
+                    pdf_title_cache[f"cache::{att_key}"] = {"title": title, "source": "pdf_text"}
+                return title, "pdf_text"
+
+            def fake_sync_no_ocr_tags(
+                _zot, _atts, _parents, _stats, *, apply=True, key_to_path=None
+            ):
+                if key_to_path:
+                    captured_key_to_path.update(key_to_path)
+                return []
+
+            with (
+                patch.object(
+                    zsync,
+                    "reconcile_post_recognition_institutional_title",
+                    side_effect=AssertionError("Serial reconciliation must not be called in CASO 4 loop"),
+                ) as serial_mock,
+                patch.object(
+                    zsync,
+                    "_reconcile_post_recognition_titles_batch",
+                    wraps=zsync._reconcile_post_recognition_titles_batch,
+                ) as batch_mock,
+                patch.object(
+                    zsync,
+                    "enforce_drive_canonical_name",
+                    wraps=zsync.enforce_drive_canonical_name,
+                ) as drive_rename_mock,
+                patch.object(zsync, "load_pdf_title_cache", return_value=pdf_cache),
+                patch.object(
+                    zsync,
+                    "save_pdf_title_cache",
+                    side_effect=lambda cache: saved_caches.append(copy.deepcopy(cache)),
+                ),
+                patch.object(zsync, "extract_title_candidate_from_pdf", side_effect=fake_extract_pdf),
+                patch.object(zsync, "_EXTRACT_PDF_TITLE_IMPL", new=zsync.extract_title_candidate_from_pdf),
+            ):
+                # Make use_default_extractor True so pdf_title_cache is populated by fake_extract_pdf
+                zsync._EXTRACT_PDF_TITLE_IMPL = zsync.extract_title_candidate_from_pdf
+                self._run_sync_with_fixtures(
+                    drive_dir=drive_dir,
+                    storage_dir=storage_dir,
+                    quarantine_dir=quarantine_dir,
+                    zot=zot,
+                    attachments=[],
+                    bibliographic_items=[],
+                    collections=self._make_collections(),
+                    desktop_available=True,
+                    desktop_import_side_effect=fake_desktop_import,
+                    select_parent_side_effect=lambda _fname, _idx: (None, []),
+                    extra_patches=[patch.object(zsync, "sync_no_ocr_tags", side_effect=fake_sync_no_ocr_tags)],
+                )
+
+            # 1. Batch reconciliation invoked once; serial helper never invoked
+            self.assertEqual(serial_mock.call_count, 0)
+            self.assertEqual(batch_mock.call_count, 1)
+            self.assertEqual(len(batch_mock.call_args[0][1]), 60)
+
+            # 2. All Zotero reads/writes used <=50-item batch calls, zero single-item calls
+            self.assertEqual(zot.item_calls, [])
+            self.assertEqual(zot.update_item_calls, [])
+            self.assertEqual([len(c) for c in zot.items_calls], [50, 10, 50, 7])
+            self.assertEqual([len(c) for c in zot.update_items_calls], [50, 7, 50, 7])
+
+            # 3. Drive files renamed only when final canonical name differs from original Drive filename
+            #    (items 55..56 extracted title + items 57..59 desktop canonical name = 5 calls, once each)
+            self.assertEqual(drive_rename_mock.call_count, 5)
+
+            # 4. pdf_title_cache saved once with both extracted titles
+            self.assertEqual(len(saved_caches), 1)
+            self.assertEqual(set(saved_caches[0].keys()), {"cache::CATT0055", "cache::CATT0056"})
+
+            # 5. Final Drive paths, Zotero titles, local storage paths, and key_to_path are all consistent
+            for meta in drive_to_meta.values():
+                self.assertTrue((drive_dir / "FolderB" / meta["expected_drive_name"]).exists())
+                expected_local = storage_dir / meta["akey"] / meta["expected_local_name"]
+                self.assertTrue(expected_local.exists())
+                self.assertEqual(captured_key_to_path.get(meta["akey"]), str(expected_local))
 
 
 if __name__ == "__main__":
