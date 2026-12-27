@@ -224,6 +224,121 @@ class DriveSideRenameTests(FolderSyncCase):
         self.assertEqual(stats["folder_sync_errors"], 1)
         self.assertEqual(self.audit_actions(), [])
 
+    def test_multiple_sibling_renames_cache_scans_and_normalizations_linearly(self):
+        folder_count = 6
+        pdfs_per_folder = 4
+        collections = []
+        ledger = {}
+        names = {}
+        expected = []
+        for idx in range(folder_count):
+            key = f"K{idx}"
+            old_name = f"Antiga_{idx:02d}"
+            new_name = f"Nova_{idx:02d}"
+            collections.append(make_collection(key, old_name))
+            ledger[key] = old_name
+            pdf_names = [f"doc_{idx:02d}_{p:02d}.pdf" for p in range(pdfs_per_folder)]
+            for pdf_name in pdf_names:
+                self.pdf(f"{new_name}/{pdf_name}")
+            names.update(self.names(key, *pdf_names))
+            expected.append((key, old_name, new_name, new_name))
+
+        # Include a matched sibling and a hidden directory to confirm they are skipped
+        self.pdf("Mantida/keep.pdf")
+        collections.append(make_collection("KKEEP", "Mantida"))
+        ledger["KKEEP"] = "Mantida"
+        self.pdf(".oculta/hidden.pdf")
+
+        by_key, _children, path_to_key = zsync.build_collection_path_model(collections)
+        orig_scandir = os.scandir
+        orig_normalize = zsync.normalize_aggressive
+        scandir_calls = 0
+        normalize_calls = 0
+
+        def counting_scandir(*args, **kwargs):
+            nonlocal scandir_calls
+            scandir_calls += 1
+            return orig_scandir(*args, **kwargs)
+
+        def counting_normalize(*args, **kwargs):
+            nonlocal normalize_calls
+            normalize_calls += 1
+            return orig_normalize(*args, **kwargs)
+
+        with (
+            mock.patch.object(os, "scandir", side_effect=counting_scandir),
+            mock.patch.object(zsync, "normalize_aggressive", side_effect=counting_normalize),
+        ):
+            actions = zsync.plan_collection_folder_actions(
+                by_key, ledger, self.root, names, path_to_key
+            )
+
+        self.assertEqual(
+            [(a["key"], a["old_name"], a["new_name"], a["path"]) for a in actions],
+            expected,
+        )
+        self.assertTrue(all(a["type"] == "rename_collection" for a in actions))
+        # 1 scan of parent_dir + 1 scan per unmatched sibling directory
+        self.assertEqual(scandir_calls, 1 + folder_count)
+        # 1 normalize_aggressive per PDF across unmatched sibling directories
+        self.assertEqual(normalize_calls, folder_count * pdfs_per_folder)
+
+    def test_unreadable_parent_dir_is_cached_and_not_rescanned(self):
+        self.pdf("Pai/Nova1/a.pdf")
+        collections = [
+            make_collection("P", "Pai"),
+            make_collection("K1", "Antiga1", parent="P"),
+            make_collection("K2", "Antiga2", parent="P"),
+        ]
+        ledger = {"P": "Pai", "K1": "Pai/Antiga1", "K2": "Pai/Antiga2"}
+        names = {**self.names("K1", "a.pdf"), **self.names("K2", "b.pdf")}
+        by_key, _children, path_to_key = zsync.build_collection_path_model(collections)
+
+        parent_path = str(self.root / "Pai")
+        orig_scandir = os.scandir
+        parent_scans = 0
+
+        def failing_parent_scandir(path="."):
+            nonlocal parent_scans
+            if os.fspath(path) == parent_path:
+                parent_scans += 1
+                raise OSError("permission denied")
+            return orig_scandir(path)
+
+        with mock.patch.object(os, "scandir", side_effect=failing_parent_scandir):
+            actions = zsync.plan_collection_folder_actions(
+                by_key, ledger, self.root, names, path_to_key
+            )
+
+        self.assertEqual(actions, [])
+        self.assertEqual(parent_scans, 1)
+
+    def test_unreadable_sibling_dir_does_not_abort_other_siblings(self):
+        self.pdf("Quebrada/x.pdf")
+        self.pdf("Nova/a.pdf")
+        collections = [make_collection("K1", "Antiga")]
+        ledger = {"K1": "Antiga"}
+        names = self.names("K1", "a.pdf")
+        by_key, _children, path_to_key = zsync.build_collection_path_model(collections)
+
+        broken_path = str(self.root / "Quebrada")
+        orig_scandir = os.scandir
+
+        def failing_sibling_scandir(path="."):
+            if os.fspath(path) == broken_path:
+                raise OSError("permission denied")
+            return orig_scandir(path)
+
+        with mock.patch.object(os, "scandir", side_effect=failing_sibling_scandir):
+            actions = zsync.plan_collection_folder_actions(
+                by_key, ledger, self.root, names, path_to_key
+            )
+
+        self.assertEqual(
+            [(a["type"], a["key"], a["new_name"], a["path"]) for a in actions],
+            [("rename_collection", "K1", "Nova", "Nova")],
+        )
+
 
 class DeletionTests(FolderSyncCase):
     def delete_actions(self, collections, ledger, names=None):
