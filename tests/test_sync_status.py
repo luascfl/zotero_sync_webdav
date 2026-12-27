@@ -317,6 +317,9 @@ vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: boo
 		if (scenario.clickDismiss) {
 			await statusState.alertDismissButton.click();
 		}
+		if (scenario.clickLangToggle && statusState.langToggleButton) {
+			await statusState.langToggleButton.click();
+		}
 		if (scenario.clickClose) {
 			await statusState.closeButton.click();
 		}
@@ -351,6 +354,10 @@ vm.runInContext(fs.readFileSync(bootstrapPath, "utf8"), sandbox, { filename: boo
 			alertTitle: statusState.alertTitle.textContent,
 			alertHelper: statusState.alertHelper.textContent,
 			alertDismissHidden: statusState.alertDismissButton ? statusState.alertDismissButton.hidden : true,
+			warningHidden: statusState.warningBox ? statusState.warningBox.hidden : true,
+			warningClass: statusState.warningBox ? statusState.warningBox.className : "",
+			warningTitle: statusState.warningTitle ? statusState.warningTitle.textContent : "",
+			warningHelper: statusState.warningHelper ? statusState.warningHelper.textContent : "",
 			politeAnnouncement: statusState.statusLiveRegion ? statusState.statusLiveRegion.textContent : "",
 			alertAnnouncement: statusState.alertLiveRegion ? statusState.alertLiveRegion.textContent : "",
 			readonlyHidden: statusState.readonlyNote.hidden,
@@ -1482,7 +1489,7 @@ class SyncStatusTests(unittest.TestCase):
     def test_higher_priority_alerts_take_precedence_over_completed_warning(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             home = Path(temp_dir)
-            # 1. lastError takes precedence over completed-run warning guidance
+            # 1. lastError renders in alertBox while completed-run warning guidance renders in secondary warningBox
             completed_with_error = {
                 "state": "completed",
                 "stage": "Sincronização finalizada",
@@ -1498,8 +1505,13 @@ class SyncStatusTests(unittest.TestCase):
             self.assertEqual(rendered_err["alertClass"], "status-alert is-error")
             self.assertIn("Last error: Falha temporária no WebDAV", rendered_err["alertTitle"])
             self.assertTrue(rendered_err["alertDismissHidden"])
+            self.assertFalse(rendered_err["warningHidden"])
+            self.assertEqual(rendered_err["warningClass"], "status-alert is-warning")
+            self.assertEqual(rendered_err["warningTitle"], "Attention after synchronization")
+            self.assertIn("2 items need duplicate review", rendered_err["warningHelper"])
+            self.assertIn("1 PDF remains queued", rendered_err["warningHelper"])
 
-            # 2. activeNotice (missing log click) takes precedence over completed warning, and is dismissible
+            # 2. activeNotice (missing log click) renders in alertBox (dismissible) while warning guidance stays visible in warningBox
             completed_with_warnings = {
                 "state": "completed",
                 "stage": "Sincronização finalizada",
@@ -1514,8 +1526,10 @@ class SyncStatusTests(unittest.TestCase):
             self.assertFalse(rendered_notice["alertHidden"])
             self.assertEqual(rendered_notice["alertTitle"], "Daily log unavailable.")
             self.assertFalse(rendered_notice["alertDismissHidden"])
+            self.assertFalse(rendered_notice["warningHidden"])
+            self.assertIn("2 items need duplicate review", rendered_notice["warningHelper"])
 
-            # 3. stale running run with attention counts keeps stale alert precedence
+            # 3. stale running run with attention counts keeps stale alert precedence and hides secondary warningBox
             stale_with_attention = {
                 "state": "running",
                 "stage": "Processando PDFs",
@@ -1530,8 +1544,9 @@ class SyncStatusTests(unittest.TestCase):
             self.assertEqual(rendered_stale["title"], "Synchronization possibly interrupted")
             self.assertIn("15 minutes", rendered_stale["alertTitle"])
             self.assertTrue(rendered_stale["alertDismissHidden"])
+            self.assertTrue(rendered_stale["warningHidden"])
 
-            # 4. unavailable state keeps unavailable alert precedence
+            # 4. unavailable state keeps unavailable alert precedence and hides secondary warningBox
             unavailable_snapshot = {
                 "state": "unavailable",
                 "reason": "missing",
@@ -1544,6 +1559,291 @@ class SyncStatusTests(unittest.TestCase):
             self.assertEqual(rendered_unavail["title"], "Status unavailable")
             self.assertIn("ainda não foi criado", rendered_unavail["alertTitle"])
             self.assertTrue(rendered_unavail["alertDismissHidden"])
+            self.assertTrue(rendered_unavail["warningHidden"])
+
+    def test_failed_snapshot_shows_bulk_delete_warning_guidance_alongside_last_error(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            failed_snapshot = {
+                "state": "failed",
+                "stage": "Synchronization failed",
+                "stageKey": "stage.failed",
+                "updatedAt": "2026-12-18T14:32:10Z",
+                "progress": {"processed": 10, "total": 10},
+                "counts": {
+                    "added": 1,
+                    "existing": 8,
+                    "errors": 1,
+                    "driveDeleteBlocked": 3,
+                    "driveDeletedTrashed": 2,
+                },
+                "lastError": "Failed to import 'paper.pdf' via Zotero Desktop/WebDAV.",
+                "lastErrorKey": "error.desktop_import_failed",
+                "lastErrorParams": {"filename": "paper.pdf"},
+            }
+            rendered = self._run_status_harness(
+                home, {"mode": "render", "snapshot": failed_snapshot}
+            )
+            self.assertEqual(rendered["title"], "Synchronization interrupted")
+            self.assertFalse(rendered["alertHidden"])
+            self.assertEqual(rendered["alertClass"], "status-alert is-error")
+            self.assertEqual(
+                rendered["alertTitle"],
+                "Last error: Failed to import 'paper.pdf' via Zotero Desktop/WebDAV.",
+            )
+            self.assertFalse(rendered["warningHidden"])
+            self.assertEqual(rendered["warningClass"], "status-alert is-warning")
+            self.assertEqual(rendered["warningTitle"], "Attention after synchronization")
+            self.assertIn("--confirm-bulk-drive-delete", rendered["warningHelper"])
+            self.assertIn("2 items deleted on Drive were moved to Zotero Trash", rendered["warningHelper"])
+            # Generic errors count line is omitted when alertBox already shows lastError.
+            self.assertNotIn("1 error recorded during execution", rendered["warningHelper"])
+            self.assertIn("Last error: Failed to import 'paper.pdf'", rendered["alertAnnouncement"])
+            self.assertIn("--confirm-bulk-drive-delete", rendered["politeAnnouncement"])
+
+            # Failed snapshot with only errors count (no other warnings) hides secondary warningBox.
+            errors_only_failed = {
+                "state": "failed",
+                "stageKey": "stage.failed",
+                "updatedAt": "2026-12-18T14:32:10Z",
+                "progress": {"processed": 10, "total": 10},
+                "counts": {"added": 0, "existing": 9, "errors": 1},
+                "lastError": "Plain text failure",
+            }
+            rendered_only_err = self._run_status_harness(
+                home, {"mode": "render", "snapshot": errors_only_failed}
+            )
+            self.assertFalse(rendered_only_err["alertHidden"])
+            self.assertIn("Last error: Plain text failure", rendered_only_err["alertTitle"])
+            self.assertTrue(rendered_only_err["warningHidden"])
+            self.assertEqual(rendered_only_err["politeAnnouncement"], "")
+
+    def test_dismissing_transient_notice_restores_last_error_and_keeps_warning_box(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            snapshot = {
+                "state": "failed",
+                "stageKey": "stage.failed",
+                "updatedAt": "2026-12-18T14:32:10Z",
+                "progress": {"processed": 10, "total": 10},
+                "counts": {"errors": 1, "duplicateReview": 2, "noOcr": 1},
+                "lastError": "Importing 'scan.pdf' did not return a Zotero key.",
+                "lastErrorKey": "error.desktop_import_missing_key",
+                "lastErrorParams": {"filename": "scan.pdf"},
+            }
+            with_notice = self._run_status_harness(
+                home,
+                {"mode": "render", "snapshot": snapshot, "clickOpenLog": True},
+            )
+            self.assertFalse(with_notice["alertHidden"])
+            self.assertEqual(with_notice["alertTitle"], "Daily log unavailable.")
+            self.assertFalse(with_notice["alertDismissHidden"])
+            self.assertFalse(with_notice["warningHidden"])
+            self.assertIn("2 items need duplicate review", with_notice["warningHelper"])
+            self.assertIn("1 PDF without searchable text", with_notice["warningHelper"])
+
+            after_dismiss = self._run_status_harness(
+                home,
+                {
+                    "mode": "render",
+                    "snapshot": snapshot,
+                    "clickOpenLog": True,
+                    "clickDismiss": True,
+                },
+            )
+            self.assertFalse(after_dismiss["alertHidden"])
+            self.assertEqual(after_dismiss["alertClass"], "status-alert is-error")
+            self.assertEqual(
+                after_dismiss["alertTitle"],
+                "Last error: Importing 'scan.pdf' did not return a Zotero key.",
+            )
+            self.assertTrue(after_dismiss["alertDismissHidden"])
+            self.assertFalse(after_dismiss["warningHidden"])
+            self.assertIn("2 items need duplicate review", after_dismiss["warningHelper"])
+            self.assertIn("1 PDF without searchable text", after_dismiss["warningHelper"])
+            self.assertIn("Last error: Importing 'scan.pdf'", after_dismiss["alertAnnouncement"])
+            self.assertIn("2 items need duplicate review", after_dismiss["politeAnnouncement"])
+            self.assertIn("1 PDF without searchable text", after_dismiss["politeAnnouncement"])
+
+    def test_status_window_localizes_last_error_key_and_updates_on_locale_toggle(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            home = Path(temp_dir)
+            snapshot = {
+                "state": "failed",
+                "stageKey": "stage.failed",
+                "updatedAt": "2026-12-18T14:32:10Z",
+                "progress": {"processed": 4, "total": 4},
+                "counts": {"errors": 1, "driveDeleteBlocked": 1},
+                "lastError": "Exceção ao importar 'tese.pdf' via Zotero Desktop.",
+                "lastErrorKey": "error.desktop_import_exception",
+                "lastErrorParams": {"filename": "tese.pdf"},
+            }
+            rendered_en = self._run_status_harness(
+                home, {"mode": "render", "snapshot": snapshot}
+            )
+            self.assertEqual(
+                rendered_en["alertTitle"],
+                "Last error: Exception while importing 'tese.pdf' via Zotero Desktop.",
+            )
+            self.assertIn("1 Drive deletion was blocked", rendered_en["warningHelper"])
+
+            rendered_pt = self._run_status_harness(
+                home,
+                {"mode": "render", "snapshot": snapshot, "clickLangToggle": True},
+            )
+            self.assertEqual(
+                rendered_pt["alertTitle"],
+                "Último erro: Exceção ao importar 'tese.pdf' via Zotero Desktop.",
+            )
+            self.assertEqual(rendered_pt["warningTitle"], "Atenção após a sincronização")
+            self.assertIn("1 exclusão do Drive foi bloqueada", rendered_pt["warningHelper"])
+
+            # Backward compatibility: snapshot without lastErrorKey falls back to plain-text lastError.
+            legacy_snapshot = {
+                "state": "failed",
+                "stage": "Synchronization failed",
+                "updatedAt": "2026-12-18T14:32:10Z",
+                "progress": {"processed": 4, "total": 4},
+                "counts": {"errors": 1},
+                "lastError": "Legacy plain-text error",
+            }
+            rendered_legacy = self._run_status_harness(
+                home, {"mode": "render", "snapshot": legacy_snapshot}
+            )
+            self.assertEqual(rendered_legacy["alertTitle"], "Last error: Legacy plain-text error")
+
+    def test_record_sync_error_and_snapshot_carry_and_clear_error_localization_keys(self):
+        stats: dict = {}
+        zsync.record_sync_error(
+            stats,
+            "Failed to import 'doc.pdf' via Zotero Desktop/WebDAV.",
+            error_key="error.desktop_import_failed",
+            error_params={"filename": "doc.pdf"},
+        )
+        snap = zsync.build_sync_status_snapshot(stats, "failed", "Synchronization failed")
+        self.assertEqual(snap["lastError"], "Failed to import 'doc.pdf' via Zotero Desktop/WebDAV.")
+        self.assertEqual(snap["lastErrorKey"], "error.desktop_import_failed")
+        self.assertEqual(snap["lastErrorParams"], {"filename": "doc.pdf"})
+
+        # Subsequent plain-text error clears stale localization metadata.
+        zsync.record_sync_error(stats, "Generic network timeout")
+        snap_plain = zsync.build_sync_status_snapshot(stats, "failed", "Synchronization failed")
+        self.assertEqual(snap_plain["lastError"], "Generic network timeout")
+        self.assertNotIn("lastErrorKey", snap_plain)
+        self.assertNotIn("lastErrorParams", snap_plain)
+
+    def test_desktop_import_error_paths_emit_localized_text_and_error_keys(self):
+        import zotero_i18n as i18n
+        from contextlib import ExitStack
+
+        cases = [
+            (
+                "none_result",
+                {"return_value": None},
+                "error.desktop_import_failed",
+                "Failed to import 'doc1.pdf' via Zotero Desktop/WebDAV.",
+                "Falha ao importar 'doc1.pdf' via Zotero Desktop/WebDAV.",
+            ),
+            (
+                "missing_key",
+                {"return_value": {"status": "ok"}},
+                "error.desktop_import_missing_key",
+                "Importing 'doc1.pdf' did not return a Zotero key.",
+                "A importação de 'doc1.pdf' não retornou uma chave Zotero.",
+            ),
+            (
+                "exception",
+                {"side_effect": RuntimeError("bridge boom")},
+                "error.desktop_import_exception",
+                "Exception while importing 'doc1.pdf' via Zotero Desktop.",
+                "Exceção ao importar 'doc1.pdf' via Zotero Desktop.",
+            ),
+        ]
+
+        class _FakeZot:
+            pass
+
+        for label, import_mock_kwargs, expected_key, expected_en, expected_pt in cases:
+            for lang, expected_msg in (("en", expected_en), ("pt-BR", expected_pt)):
+                with self.subTest(case=label, lang=lang):
+                    with tempfile.TemporaryDirectory() as temp_dir:
+                        drive_dir = Path(temp_dir) / "drive"
+                        storage_dir = Path(temp_dir) / "storage"
+                        quarantine_dir = Path(temp_dir) / "quarantine"
+                        status_file = Path(temp_dir) / "sync_status.json"
+                        drive_dir.mkdir()
+                        storage_dir.mkdir()
+                        quarantine_dir.mkdir()
+                        (drive_dir / "doc1.pdf").write_bytes(b"%PDF-1.4\nhello\n%%EOF\n")
+
+                        notified_bodies: list[str] = []
+
+                        def capture_notify(stats, log_path, outcome=None):
+                            notified_bodies.append(
+                                zsync.build_completion_notification_body(
+                                    stats, log_path, outcome=outcome
+                                )
+                            )
+
+                        i18n.set_lang(lang)
+                        try:
+                            with ExitStack() as stack:
+                                for p in (
+                                    patch.object(zsync, "TARGET_FOLDER", str(drive_dir)),
+                                    patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+                                    patch.object(zsync, "QUARANTINE_DIR", str(quarantine_dir)),
+                                    patch.object(zsync, "SYNC_STATUS_FILE", str(status_file)),
+                                    patch.object(zsync, "HASH_CACHE", {}),
+                                    patch.object(zsync, "ensure_single_instance"),
+                                    patch.object(zsync, "purge_quarantine"),
+                                    patch.object(zsync, "purge_old_logs"),
+                                    patch.object(zsync, "preflight_checks", return_value=[]),
+                                    patch.object(zsync, "preprocess_drive_duplicate_folders"),
+                                    patch.object(zsync, "check_environment_requirements"),
+                                    patch.object(zsync, "connect_zotero_client", return_value=_FakeZot()),
+                                    patch.object(zsync, "collect_all_attachments", return_value=([], {}, {})),
+                                    patch.object(zsync, "normalize_standalone_attachment_names", return_value=False),
+                                    patch.object(zsync, "recognize_standalone_pdf_attachments", return_value=False),
+                                    patch.object(zsync, "collect_all_bibliographic_items", return_value=[]),
+                                    patch.object(zsync, "enforce_attachment_metadata_filenames", return_value=False),
+                                    patch.object(zsync, "fetch_zotero_collections", return_value=[]),
+                                    patch.object(zsync, "reconcile_collection_folder_renames", return_value=False),
+                                    patch.object(zsync, "ensure_drive_content_collections", return_value=False),
+                                    patch.object(zsync, "ensure_unified_vault_collection_directories"),
+                                    patch.object(zsync, "ensure_desktop_recognizer_available", return_value=True),
+                                    patch.object(zsync, "import_attachment_via_desktop", **import_mock_kwargs),
+                                    patch.object(zsync, "reconcile_drive_collection_paths"),
+                                    patch.object(zsync, "probe_pdf_content_read", return_value=True),
+                                    patch.object(zsync, "run_safe_bibliographic_duplicate_cleanup", return_value=False),
+                                    patch.object(zsync, "clear_stale_review_duplicate_tags"),
+                                    patch.object(zsync, "materialize_zotero_attachments_to_drive"),
+                                    patch.object(zsync, "prune_superseded_collections", return_value=False),
+                                    patch.object(zsync, "web_cache_enabled", return_value=False),
+                                    patch.object(zsync, "write_folder_ledger_if_clean"),
+                                    patch.object(zsync, "apply_run_events_to_stats"),
+                                    patch.object(zsync, "update_pending_import_queue_files"),
+                                    patch.object(zsync, "send_completion_notification", side_effect=capture_notify),
+                                ):
+                                    stack.enter_context(p)
+                                with self.assertRaises(SystemExit) as exit_cm:
+                                    zsync.run_sync_mode(
+                                        notification_policy={
+                                            "announce_start": False,
+                                            "progress": False,
+                                            "completion": True,
+                                        }
+                                    )
+                        finally:
+                            i18n.set_lang(None)
+
+                        self.assertEqual(exit_cm.exception.code, 1)
+                        snapshot = json.loads(status_file.read_text(encoding="utf-8"))
+                        self.assertEqual(snapshot["state"], "failed")
+                        self.assertEqual(snapshot["lastError"], expected_msg)
+                        self.assertEqual(snapshot["lastErrorKey"], expected_key)
+                        self.assertEqual(snapshot["lastErrorParams"], {"filename": "doc1.pdf"})
+                        self.assertEqual(len(notified_bodies), 1)
+                        self.assertIn(expected_msg, notified_bodies[0])
 
     def test_status_window_styles_include_dark_and_forced_colors_metric_emphasis(self):
         with tempfile.TemporaryDirectory() as temp_dir:

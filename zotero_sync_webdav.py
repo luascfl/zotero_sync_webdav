@@ -1442,6 +1442,10 @@ def build_sync_status_snapshot(
         )
     if stats.get("last_error"):
         snapshot["lastError"] = str(stats["last_error"])
+    if stats.get("last_error_key"):
+        snapshot["lastErrorKey"] = str(stats["last_error_key"])
+    if isinstance(stats.get("last_error_params"), dict) and stats["last_error_params"]:
+        snapshot["lastErrorParams"] = dict(stats["last_error_params"])
     if completed_at:
         snapshot["completedAt"] = completed_at
     return snapshot
@@ -1559,10 +1563,25 @@ def derive_sync_outcome(
     )
 
 
-def record_sync_error(stats: dict, message: str) -> None:
+def record_sync_error(
+    stats: dict,
+    message: str,
+    *,
+    error_key: str | None = None,
+    error_params: dict[str, Any] | None = None,
+) -> None:
     """Registra a última falha relevante exibida pelo painel sem esconder o log."""
     stats["errors"] = int(stats.get("errors", 0) or 0) + 1
     stats["last_error"] = message
+    if error_key:
+        stats["last_error_key"] = str(error_key)
+        if isinstance(error_params, dict) and error_params:
+            stats["last_error_params"] = dict(error_params)
+        else:
+            stats.pop("last_error_params", None)
+    else:
+        stats.pop("last_error_key", None)
+        stats.pop("last_error_params", None)
 
 
 def has_noteworthy_sync_activity(
@@ -20725,7 +20744,9 @@ def _execute_sync_with_zotero(
                     existing_filenames_aggressive.pop(norm_local_aggressive, None)
                     record_sync_error(
                         stats,
-                        f"Falha ao importar '{file_name}' via Zotero Desktop/WebDAV.",
+                        i18n.t("sync.error.desktop_import_failed", filename=file_name),
+                        error_key="error.desktop_import_failed",
+                        error_params={"filename": file_name},
                     )
                     log_event("ZSW-DESK-001", "Failed to import '%s' via Zotero Desktop/WebDAV.", file_name,
                               subject=file_name, in_stats=True)
@@ -20737,7 +20758,9 @@ def _execute_sync_with_zotero(
                     existing_filenames_aggressive.pop(norm_local_aggressive, None)
                     record_sync_error(
                         stats,
-                        f"A importação de '{file_name}' não retornou uma chave Zotero.",
+                        i18n.t("sync.error.desktop_import_missing_key", filename=file_name),
+                        error_key="error.desktop_import_missing_key",
+                        error_params={"filename": file_name},
                     )
                     logging.error("[ERROR] Key not returned by desktop import for '%s'. Response: %s", file_name, desktop_result)
                     continue
@@ -20821,7 +20844,9 @@ def _execute_sync_with_zotero(
                 existing_filenames_aggressive.pop(norm_local_aggressive, None)
                 record_sync_error(
                     stats,
-                    f"Exceção ao importar '{file_name}' via Zotero Desktop.",
+                    i18n.t("sync.error.desktop_import_exception", filename=file_name),
+                    error_key="error.desktop_import_exception",
+                    error_params={"filename": file_name},
                 )
                 logging.error("[ERROR] Exception importing '%s' via Zotero Desktop: %s", file_name, e)
 
