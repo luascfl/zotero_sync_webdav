@@ -72,3 +72,20 @@ Use the GSD plus Ralph workflow for changes. GSD defines milestones and dependen
 
 ## Context update rule
 When behavior changes, update the relevant docs under `.context/docs/`, the GSD state file, and the PRD story status through Ralph rather than creating an external backlog.
+## Workspace Policy for Shared Checkouts
+
+**Important**: The main checkout (`main` branch) is a shared workspace that may be accessed by multiple sessions (Codex, Gemini, Oh My Pi, etc.). This creates specific constraints:
+
+- **No direct rebase/reset/pull** on the main checkout: operations that move `HEAD` or rewrite the working tree (e.g., `git rebase origin/main`, `git reset --hard origin/main`, `git pull`) are blocked by workspace policy because they could interfere with other sessions using this checkout.
+- **Content vs. History**: After squash merges, the main checkout may show `ahead/behind` in commit count relative to `origin/main`, but the **content is identical** (confirmed with `git diff origin/main HEAD --stat` showing 0 differences). The divergence is purely historical (squash creates new commits without descendant relationship).
+- **Use dedicated sync worktrees**: The `merge-sync-repos.sh` script creates dedicated `-main-sync` worktrees (`/home/lucas/Downloads/...-main-sync`) that track `origin/main` exactly. These are the source of truth for synchronization operations.
+- **Verification**: Always confirm content equality with `git diff origin/main HEAD --stat` before taking action. If output is empty, the checkout is functionally aligned despite the `ahead/behind` status.
+- **Verification Command**: `git diff --quiet origin/main HEAD && echo "Content identical"` should return no output.
+
+**Recommended Workflow**:
+1. Use the dedicated `-main-sync` worktree for operations requiring `origin/main` alignment.
+2. For local development, work on feature branches off `main` in your dedicated checkout.
+3. When PRs are ready, merge via GitHub CLI (`gh pr merge`) which handles the squash and updates the main branch cleanly.
+4. Never force-push to `main` on the shared checkout.
+
+This policy ensures consistency while respecting the shared workspace constraint.
