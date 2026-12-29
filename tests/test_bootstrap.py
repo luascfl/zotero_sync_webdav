@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import zotero_i18n as i18n
 import zotero_sync_webdav as zsync
 
 
@@ -1189,6 +1190,193 @@ class BootstrapTests(unittest.TestCase):
                     self.assertIn(expected_msg, output)
                     self.assertIn("There are pending items above", output)
                     self.assertNotIn("All configured!", output)
+
+    def test_bootstrap_zotero_binary_errors_localize_in_pt_br(self):
+        self.addCleanup(i18n.set_lang, None)
+        i18n.set_lang("pt-BR")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            sync_dir = fake_home / "sync_folder"
+            sync_dir.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            missing_path = fake_home / "does_not_exist" / "zotero"
+            dir_path = fake_home / "zotero_dir"
+            dir_path.mkdir(parents=True)
+            non_exec_file = fake_home / "zotero_non_exec"
+            non_exec_file.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            non_exec_file.chmod(0o644)
+
+            cases = [
+                ("missing", str(missing_path), f"NÃO ENCONTRADO ({missing_path})"),
+                ("directory", str(dir_path), f"INVÁLIDO ({dir_path} é um diretório)"),
+                ("non-executable", str(non_exec_file), f"NÃO EXECUTÁVEL ({non_exec_file})"),
+                ("unset_missing", "", "NÃO ENCONTRADO —"),
+            ]
+            for label, bad_path, expected_msg in cases:
+                with self.subTest(case=label):
+                    overrides = {"ZOTERO_DESKTOP_BINARY": bad_path} if bad_path else {}
+                    output = self._run_bootstrap_isolated(
+                        fake_home=fake_home,
+                        fake_cwd=fake_cwd,
+                        inputs=["5551234", str(sync_dir), ""],
+                        api_key="secret-key",
+                        has_zotero=False,
+                        env_overrides=overrides,
+                    )
+                    self.assertEqual(self._last_rc, 1)
+                    self.assertIn(expected_msg, output)
+                    self.assertNotIn("NOT FOUND", output)
+                    self.assertNotIn("NOT EXECUTABLE", output)
+                    self.assertNotIn("is a directory", output)
+
+    def test_check_systemd_user_available_localizes_fallbacks_and_preserves_stderr(self):
+        self.addCleanup(i18n.set_lang, None)
+
+        for lang, expected_platform, expected_missing, expected_unavail, expected_exited in [
+            (
+                "en",
+                "systemd --user is not available on darwin",
+                "systemctl command not found",
+                "systemd --user session is unavailable",
+                "systemctl --user exited with code 7",
+            ),
+            (
+                "pt-BR",
+                "systemd --user não está disponível em darwin",
+                "comando systemctl não encontrado",
+                "sessão systemd --user indisponível",
+                "systemctl --user encerrou com código 7",
+            ),
+        ]:
+            with self.subTest(lang=lang):
+                i18n.set_lang(lang)
+                with patch.object(zsync.sys, "platform", "darwin"):
+                    self.assertEqual(zsync._check_systemd_user_available(), (False, expected_platform))
+
+                with (
+                    patch.object(zsync.sys, "platform", "linux"),
+                    patch.object(zsync.subprocess, "run", side_effect=FileNotFoundError),
+                ):
+                    self.assertEqual(zsync._check_systemd_user_available(), (False, expected_missing))
+
+                with (
+                    patch.object(zsync.sys, "platform", "linux"),
+                    patch.object(
+                        zsync.subprocess,
+                        "run",
+                        return_value=SimpleNamespace(returncode=1, stderr=""),
+                    ),
+                    patch.object(zsync, "_is_systemd_unavailable_stderr", return_value=True),
+                ):
+                    self.assertEqual(zsync._check_systemd_user_available(), (False, expected_unavail))
+
+                with (
+                    patch.object(zsync.sys, "platform", "linux"),
+                    patch.object(
+                        zsync.subprocess,
+                        "run",
+                        return_value=SimpleNamespace(returncode=7, stderr=""),
+                    ),
+                ):
+                    self.assertEqual(zsync._check_systemd_user_available(), (False, expected_exited))
+
+                raw_err = "Failed to connect to bus: No medium found"
+                with (
+                    patch.object(zsync.sys, "platform", "linux"),
+                    patch.object(
+                        zsync.subprocess,
+                        "run",
+                        return_value=SimpleNamespace(returncode=1, stderr=raw_err),
+                    ),
+                ):
+                    self.assertEqual(zsync._check_systemd_user_available(), (False, raw_err))
+
+    def test_bootstrap_mount_prompt_localizes_default_and_clears_on_nenhum_none_or_dash(self):
+        self.addCleanup(i18n.set_lang, None)
+        i18n.set_lang("pt-BR")
+
+        for clear_token in ("nenhum", "NENHUM", "none", "-"):
+            with self.subTest(token=clear_token), tempfile.TemporaryDirectory() as tmp:
+                env_file = Path(tmp) / "zotero_sync.env"
+                sync_dir = Path(tmp) / "sync_dir"
+                sync_dir.mkdir()
+                prompts_seen: list[str] = []
+                answers = iter(["123456", str(sync_dir), clear_token])
+
+                def fake_input(prompt=""):
+                    prompts_seen.append(prompt)
+                    return next(answers)
+
+                with (
+                    patch.object(zsync, "_is_interactive_stdin", return_value=True),
+                    patch("builtins.input", side_effect=fake_input),
+                    patch.object(zsync, "_prompt_secret", return_value="dummy-zotero-key"),
+                    patch.object(zsync, "_validate_zotero_credentials", return_value=(True, "")),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    saved_ok, validated_ok, values = zsync._prompt_and_validate_bootstrap_credentials(
+                        env_file=env_file,
+                        default_target_folder="",
+                        default_library_type="user",
+                        existing_values={"ZOTERO_MOUNT_UNIT": "my-drive.service"},
+                        can_validate_api=True,
+                    )
+
+                self.assertTrue(saved_ok)
+                self.assertTrue(validated_ok)
+                self.assertEqual(values["ZOTERO_MOUNT_UNIT"], "")
+
+        # Verify default display uses localized '[nenhum]' when no mount unit is set
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "zotero_sync.env"
+            sync_dir = Path(tmp) / "sync_dir"
+            sync_dir.mkdir()
+            prompts_seen = []
+            answers = iter(["123456", str(sync_dir), ""])
+
+            def fake_input_default(prompt=""):
+                prompts_seen.append(prompt)
+                return next(answers)
+
+            with (
+                patch.object(zsync, "_is_interactive_stdin", return_value=True),
+                patch("builtins.input", side_effect=fake_input_default),
+                patch.object(zsync, "_prompt_secret", return_value="dummy-zotero-key"),
+                patch.object(zsync, "_validate_zotero_credentials", return_value=(True, "")),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                zsync._prompt_and_validate_bootstrap_credentials(
+                    env_file=env_file,
+                    default_target_folder="",
+                    default_library_type="user",
+                    existing_values={},
+                    can_validate_api=True,
+                )
+
+            self.assertTrue(any("[nenhum]" in p for p in prompts_seen), prompts_seen)
+            self.assertFalse(any("[none]" in p for p in prompts_seen), prompts_seen)
+
+    def test_bootstrap_step6_unset_target_localizes_in_pt_br(self):
+        self.addCleanup(i18n.set_lang, None)
+        i18n.set_lang("pt-BR")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            fake_home.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=[],
+                is_tty=False,
+                timer_initial="inactive",
+                watcher_initial="disabled",
+            )
+            self.assertEqual(self._last_rc, 1)
+            self.assertIn("Pasta de destino indisponível (não definida)", output)
+            self.assertNotIn("(unset)", output)
 
 
 if __name__ == "__main__":

@@ -995,6 +995,7 @@ class ObsidianBundleSecurityTests(unittest.TestCase):
             env = os.environ.copy()
             env.pop("ZOTERO_SYNC_TARGET_FOLDER", None)
             env.pop("ZOTERO_ENV_FILE", None)
+            env.pop("ZOTERO_LANG", None)
             env["HOME"] = str(fake_home)
 
             result = subprocess.run(
@@ -1019,7 +1020,7 @@ class ObsidianBundleSecurityTests(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("fora das raízes permitidas", result.stderr)
+            self.assertIn("outside allowed roots", result.stderr)
             self.assertFalse((unmapped_target / ".obsidian" / "marker.txt").exists())
             self.assertFalse((app_dir / "obsidian.json").exists())
 

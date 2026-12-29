@@ -14,7 +14,7 @@ import tempfile
 import textwrap
 import unittest
 import zipfile
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -419,6 +419,94 @@ class CliLocalizationAndAliasTests(unittest.TestCase):
             zsync.print_obsidian_report(i18n.t("obsidian.report.title_verify"), sample_report)
         self.assertIn("Verificação | kind=linux", buf.getvalue())
         self.assertIn("Resumo:", buf.getvalue())
+
+    def test_obsidian_errors_localize_in_en_and_pt_br(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            missing_app = base / "missing_app"
+            existing_out = base / "existing_out"
+            existing_out.mkdir()
+            missing_bundle = base / "missing_bundle"
+            real_file = base / "real.json"
+            real_file.write_text("{}", encoding="utf-8")
+            symlink_src = base / "link_src.json"
+            symlink_src.symlink_to(real_file)
+            symlink_dst = base / "link_dst.json"
+            symlink_dst.symlink_to(real_file)
+
+            def _capture_fail(fn):
+                err = io.StringIO()
+                out = io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit):
+                    fn()
+                return err.getvalue()
+
+            verify_args = argparse.Namespace(kind="deb", app_dir=str(missing_app), strict=True)
+            export_app = base / "export_app"
+            export_app.mkdir()
+            (export_app / "obsidian.json").write_text(json.dumps({"vaults": {}}), encoding="utf-8")
+            export_args = argparse.Namespace(
+                source="deb",
+                app_dir=str(export_app),
+                out=str(existing_out),
+                force=False,
+                dry_run=True,
+                apply=False,
+            )
+            apply_args = argparse.Namespace(
+                target="deb",
+                app_dir=str(missing_app),
+                bundle=str(missing_bundle),
+                map=[],
+                create_missing_vaults=False,
+                dry_run=True,
+                apply=False,
+            )
+
+            # English (default) mode: zero Portuguese words on stderr
+            i18n.set_lang("en")
+            verify_en = _capture_fail(lambda: zsync.run_obsidian_verify_mode(verify_args))
+            self.assertIn("[obsidian][error] Verification failed in --strict mode", verify_en)
+            self.assertNotIn("Verificação falhou", verify_en)
+
+            export_en = _capture_fail(lambda: zsync.run_obsidian_export_mode(export_args))
+            self.assertIn("[obsidian][error] Output directory already exists:", export_en)
+            self.assertNotIn("Diretório de saída", export_en)
+
+            apply_en = _capture_fail(lambda: zsync.run_obsidian_apply_mode(apply_args))
+            self.assertIn("[obsidian][error] Bundle not found:", apply_en)
+            self.assertNotIn("não encontrado", apply_en)
+
+            map_en = _capture_fail(lambda: zsync.parse_path_map_entries(["bad_mapping"]))
+            self.assertIn("[obsidian][error] Invalid mapping 'bad_mapping'. Use old=new format", map_en)
+
+            sym_src_en = _capture_fail(lambda: zsync.copy_file_checked(symlink_src, base / "out.json", True))
+            self.assertIn("[obsidian][error] Symlink not allowed in source:", sym_src_en)
+            self.assertNotIn("origem", sym_src_en)
+
+            sym_dst_en = _capture_fail(lambda: zsync.copy_file_checked(real_file, symlink_dst, True))
+            self.assertIn("[obsidian][error] Symlink not allowed in target:", sym_dst_en)
+            self.assertNotIn("destino", sym_dst_en)
+
+            # Portuguese mode
+            i18n.set_lang("pt-BR")
+            verify_pt = _capture_fail(lambda: zsync.run_obsidian_verify_mode(verify_args))
+            self.assertIn("[obsidian][erro] Verificação falhou em modo --strict", verify_pt)
+
+            export_pt = _capture_fail(lambda: zsync.run_obsidian_export_mode(export_args))
+            self.assertIn("[obsidian][erro] Diretório de saída já existe:", export_pt)
+
+            apply_pt = _capture_fail(lambda: zsync.run_obsidian_apply_mode(apply_args))
+            self.assertIn("[obsidian][erro] Bundle não encontrado:", apply_pt)
+
+            map_pt = _capture_fail(lambda: zsync.parse_path_map_entries(["bad_mapping"]))
+            self.assertIn("[obsidian][erro] Mapeamento inválido 'bad_mapping'. Use FORMATO antigo=novo", map_pt)
+
+            sym_src_pt = _capture_fail(lambda: zsync.copy_file_checked(symlink_src, base / "out.json", True))
+            self.assertIn("[obsidian][erro] Symlink não permitido em origem:", sym_src_pt)
+
+            sym_dst_pt = _capture_fail(lambda: zsync.copy_file_checked(real_file, symlink_dst, True))
+            self.assertIn("[obsidian][erro] Symlink não permitido em destino:", sym_dst_pt)
 
 
 class PluginLocalizationToggleTests(unittest.TestCase):
