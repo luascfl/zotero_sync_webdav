@@ -1,5 +1,8 @@
 import ast
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -145,6 +148,120 @@ class DocumentationSyncTests(unittest.TestCase):
         self.assertIn("[Service]", rclone_text)
         self.assertIn("[Install]", rclone_text)
         self.assertIn("rclone mount", rclone_text)
+
+    def test_verify_sh_checks_all_tracked_shell_scripts(self):
+        verify_sh = REPO_ROOT / "scripts" / "verify.sh"
+        self.assertTrue(verify_sh.is_file())
+
+        discover = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1" && discover_shell_scripts && printf "%s\\0" "${SHELL_SCRIPTS[@]}"',
+                "_",
+                str(verify_sh),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(
+            discover.returncode,
+            0,
+            f"discover_shell_scripts failed: {discover.stderr.decode('utf-8', errors='replace')}",
+        )
+        discovered = [
+            entry for entry in discover.stdout.decode("utf-8").split("\0") if entry
+        ]
+
+        expected_tracked = subprocess.run(
+            ["git", "ls-files", "-z", "--", ".githooks/pre-commit", "*.sh"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            check=True,
+        )
+        expected = [
+            entry
+            for entry in expected_tracked.stdout.decode("utf-8").split("\0")
+            if entry
+        ]
+
+        self.assertIn("scripts/stitch-context.sh", discovered)
+        self.assertIn(".githooks/pre-commit", discovered)
+        self.assertIn("scripts/verify.sh", discovered)
+        self.assertIn("run_sync_until_done.sh", discovered)
+        self.assertEqual(sorted(discovered), sorted(expected))
+
+        check_run = subprocess.run(
+            ["bash", "-c", 'source "$1" && check_shell_scripts', "_", str(verify_sh)],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(
+            check_run.returncode,
+            0,
+            f"check_shell_scripts failed: {check_run.stderr.decode('utf-8', errors='replace')}",
+        )
+
+    def test_verify_sh_shell_check_fails_on_syntax_error_and_empty_directory(self):
+        verify_sh = REPO_ROOT / "scripts" / "verify.sh"
+        stitch_sh = REPO_ROOT / "scripts" / "stitch-context.sh"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            scripts_dir = tmp_root / "scripts"
+            scripts_dir.mkdir()
+            shutil.copy2(stitch_sh, scripts_dir / "stitch-context.sh")
+            (scripts_dir / "broken.sh").write_text(
+                "#!/usr/bin/env bash\nif then\n",
+                encoding="utf-8",
+            )
+
+            # Without .git (glob fallback path)
+            glob_run = subprocess.run(
+                ["bash", "-c", 'source "$1" && check_shell_scripts', "_", str(verify_sh)],
+                cwd=tmp_root,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                glob_run.returncode,
+                0,
+                "Expected non-zero exit code for syntax error in scripts/*.sh (glob fallback)",
+            )
+
+            # With .git (git ls-files path)
+            subprocess.run(["git", "init", "-q"], cwd=tmp_root, check=True)
+            subprocess.run(
+                ["git", "add", "scripts/stitch-context.sh", "scripts/broken.sh"],
+                cwd=tmp_root,
+                check=True,
+            )
+            git_run = subprocess.run(
+                ["bash", "-c", 'source "$1" && check_shell_scripts', "_", str(verify_sh)],
+                cwd=tmp_root,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                git_run.returncode,
+                0,
+                "Expected non-zero exit code for syntax error in tracked scripts/*.sh",
+            )
+
+        with tempfile.TemporaryDirectory() as empty_tmp:
+            empty_run = subprocess.run(
+                ["bash", "-c", 'source "$1" && check_shell_scripts', "_", str(verify_sh)],
+                cwd=empty_tmp,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(
+                empty_run.returncode,
+                0,
+                "Expected non-zero exit code when no shell scripts are discovered",
+            )
 
 
 if __name__ == "__main__":
