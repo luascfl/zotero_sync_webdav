@@ -303,7 +303,11 @@ class LocalStorageReconciliationTests(unittest.TestCase):
                     "build_unindexed_local_storage_hashes",
                     wraps=zsync.build_unindexed_local_storage_hashes,
                 ) as mock_build_unidx,
-                patch.object(zsync, "rename_local_attachment", side_effect=lambda z, k, p, n, item=None: p) as mock_rename,
+                patch.object(
+                    zsync,
+                    "_flush_caso3_attachment_renames",
+                    side_effect=lambda z, pending, k2p, st, all_att, att_map, par_map, **kw: (all_att, False, False),
+                ) as mock_flush_caso3,
                 patch.object(zsync, "import_attachment_via_desktop", side_effect=fake_desktop_import) as mock_import,
                 _patched_run_sync_env(
                     drive_dir,
@@ -318,7 +322,8 @@ class LocalStorageReconciliationTests(unittest.TestCase):
 
         self.assertEqual(mock_build_idx.call_count, 1)
         self.assertEqual(mock_build_unidx.call_count, 1)
-        mock_rename.assert_called_once()
+        mock_flush_caso3.assert_called_once()
+        self.assertIn("KEYA", mock_flush_caso3.call_args[0][1])
         mock_import.assert_called_once()
 
     def test_caso2_and_caso5_update_key_to_path_without_eager_hash_index(self):

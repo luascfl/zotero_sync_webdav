@@ -1794,5 +1794,555 @@ class LoopBatchedCollectionUpdateTests(unittest.TestCase):
         self.assertIn(("ZSW-COLL-001", "PAR00003"), logged_events)
 
 
+class Caso3BatchedDriveRenameTests(unittest.TestCase):
+    """End-to-end and unit regressions for batching CASO 3 Drive rename Zotero writes."""
+
+    _run_sync_with_fixtures = LoopBatchedCollectionUpdateTests._run_sync_with_fixtures
+
+    def test_execute_sync_caso3_100_drive_preferred_renames_batches_attachments_and_fallback_parents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive_dir = Path(tmp) / "drive"
+            storage_dir = Path(tmp) / "storage"
+            quarantine_dir = Path(tmp) / "quarantine"
+            drive_dir.mkdir()
+            storage_dir.mkdir()
+            quarantine_dir.mkdir()
+
+            parents = []
+            attachments = []
+            for idx in range(100):
+                pkey = f"PAR{idx:05d}"
+                akey = f"ATT{idx:05d}"
+                old_name = f"scan_{idx:03d}.pdf"
+                new_name = f"Renamed Lecture Notes {idx:03d}.pdf"
+                content = f"%PDF-1.4\ncaso3-drive-{idx:03d}\n%%EOF\n".encode("utf-8")
+
+                drive_pdf = drive_dir / new_name
+                drive_pdf.write_bytes(content)
+                att_dir = storage_dir / akey
+                att_dir.mkdir()
+                local_pdf = att_dir / old_name
+                local_pdf.write_bytes(content)
+                # Ensure Drive file is strictly newer than local copy / Zotero dateModified.
+                os.utime(local_pdf, (1700000000, 1700000000))
+                os.utime(drive_pdf, (1800000000, 1800000000))
+
+                parents.append(
+                    {
+                        "key": pkey,
+                        "version": 4,
+                        "data": {
+                            "key": pkey,
+                            "version": 4,
+                            "itemType": "document",
+                            "title": f"scan_{idx:03d}",
+                            "creators": [],
+                            "date": "",
+                            "collections": [],
+                        },
+                    }
+                )
+                att = _make_attachment(akey, old_name, parent=pkey, version=2)
+                att["data"]["dateModified"] = "2023-11-14T00:00:00Z"
+                attachments.append(att)
+
+            zot = BatchCountingZotero(attachments + parents)
+            captured_stats: dict = {}
+            self._run_sync_with_fixtures(
+                drive_dir=drive_dir,
+                storage_dir=storage_dir,
+                quarantine_dir=quarantine_dir,
+                zot=zot,
+                attachments=attachments,
+                bibliographic_items=parents,
+                collections=[],
+                extra_patches=[
+                    patch.object(
+                        zsync,
+                        "apply_run_events_to_stats",
+                        side_effect=lambda s, *a, **kw: captured_stats.update(s),
+                    )
+                ],
+            )
+
+            # 100 attachments -> 2 batches of 50; 100 fallback parents -> 2 batches of 50 (4 total POSTs vs 200 serial)
+            self.assertEqual(len(zot.update_items_calls), 4)
+            self.assertEqual([len(call) for call in zot.update_items_calls], [50, 50, 50, 50])
+            self.assertEqual(len(zot.update_item_calls), 0)
+            self.assertEqual(len(zot.item_calls), 0)
+            self.assertEqual(captured_stats["renamed_local"], 100)
+            self.assertEqual(captured_stats["hash_matches"], 100)
+
+            for idx in (0, 49, 50, 99):
+                pkey = f"PAR{idx:05d}"
+                akey = f"ATT{idx:05d}"
+                new_name = f"Renamed Lecture Notes {idx:03d}.pdf"
+                old_name = f"scan_{idx:03d}.pdf"
+                self.assertTrue((storage_dir / akey / new_name).exists())
+                self.assertFalse((storage_dir / akey / old_name).exists())
+                self.assertEqual(zot.items_by_key[akey]["data"]["filename"], new_name)
+                self.assertEqual(zot.items_by_key[akey]["data"]["title"], new_name)
+                self.assertEqual(zot.items_by_key[pkey]["data"]["title"], f"Renamed Lecture Notes {idx:03d}")
+
+    def test_execute_sync_caso3_metadata_canonical_and_zotero_preferred_branches_batch_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive_dir = Path(tmp) / "drive"
+            storage_dir = Path(tmp) / "storage"
+            quarantine_dir = Path(tmp) / "quarantine"
+            drive_dir.mkdir()
+            storage_dir.mkdir()
+            quarantine_dir.mkdir()
+
+            parents = []
+            attachments = []
+
+            # 1. Metadata-canonical branch: parent has full author/year/title metadata
+            meta_content = b"%PDF-1.4\nmeta-canonical\n%%EOF\n"
+            (drive_dir / "messy_drive_name.pdf").write_bytes(meta_content)
+            (storage_dir / "ATTMETA1").mkdir()
+            (storage_dir / "ATTMETA1" / "old_local.pdf").write_bytes(meta_content)
+            parents.append(
+                {
+                    "key": "PARMETA1",
+                    "version": 3,
+                    "data": {
+                        "key": "PARMETA1",
+                        "version": 3,
+                        "itemType": "journalArticle",
+                        "title": "Clinical Study on Sleep",
+                        "creators": [{"creatorType": "author", "lastName": "Silva"}],
+                        "date": "2024",
+                        "collections": [],
+                    },
+                }
+            )
+            att_meta = _make_attachment("ATTMETA1", "old_local.pdf", parent="PARMETA1", version=2)
+            att_meta["data"]["dateModified"] = "2024-01-01T00:00:00Z"
+            attachments.append(att_meta)
+
+            # 2. Zotero-preferred branch (newer zotero_mtime: Drive has older unrelated filename,
+            #    local copy has stale filename and Zotero attachment title differs so API write is needed)
+            zot_pref_content = b"%PDF-1.4\nzotero-preferred\n%%EOF\n"
+            zot_pref_drive = drive_dir / "legacy_drive_alias.pdf"
+            zot_pref_drive.write_bytes(zot_pref_content)
+            os.utime(zot_pref_drive, (1700000000, 1700000000))
+            (storage_dir / "ATTZOT01").mkdir()
+            (storage_dir / "ATTZOT01" / "stale_copy.pdf").write_bytes(zot_pref_content)
+            att_zot_pref = _make_attachment("ATTZOT01", "Clean Reference.pdf", parent=None, version=2)
+            att_zot_pref["data"]["title"] = "stale_copy.pdf"
+            att_zot_pref["data"]["dateModified"] = "2026-06-01T00:00:00Z"
+            attachments.append(att_zot_pref)
+
+            # 3. Drive-preferred branch (newer webdav_mtime with fallback parent)
+            drv_pref_content = b"%PDF-1.4\ndrive-preferred\n%%EOF\n"
+            drv_pref_drive = drive_dir / "Non Copy Seminar Paper.pdf"
+            drv_pref_drive.write_bytes(drv_pref_content)
+            os.utime(drv_pref_drive, (1800000000, 1800000000))
+            (storage_dir / "ATTDRV01").mkdir()
+            drv_pref_local = storage_dir / "ATTDRV01" / "old_seminar_scan.pdf"
+            drv_pref_local.write_bytes(drv_pref_content)
+            os.utime(drv_pref_local, (1700000000, 1700000000))
+            parents.append(
+                {
+                    "key": "PARDRV01",
+                    "version": 5,
+                    "data": {
+                        "key": "PARDRV01",
+                        "version": 5,
+                        "itemType": "document",
+                        "title": "scan001",
+                        "creators": [],
+                        "date": "",
+                        "collections": [],
+                    },
+                }
+            )
+            att_drv_pref = _make_attachment("ATTDRV01", "old_seminar_scan.pdf", parent="PARDRV01", version=2)
+            att_drv_pref["data"]["dateModified"] = "2023-11-14T00:00:00Z"
+            attachments.append(att_drv_pref)
+
+            zot = BatchCountingZotero(attachments + parents)
+            captured_stats: dict = {}
+            self._run_sync_with_fixtures(
+                drive_dir=drive_dir,
+                storage_dir=storage_dir,
+                quarantine_dir=quarantine_dir,
+                zot=zot,
+                attachments=attachments,
+                bibliographic_items=parents,
+                collections=[],
+                extra_patches=[
+                    patch.object(
+                        zsync,
+                        "apply_run_events_to_stats",
+                        side_effect=lambda s, *a, **kw: captured_stats.update(s),
+                    )
+                ],
+            )
+
+            expected_meta_name = zsync.canonical_parent_pdf_filename(parents[0])
+            self.assertTrue(expected_meta_name)
+            # 1 batch for all 3 attachments + 1 batch for the 1 fallback parent
+            self.assertEqual(len(zot.update_items_calls), 2)
+            self.assertEqual([len(call) for call in zot.update_items_calls], [3, 1])
+            self.assertEqual(len(zot.update_item_calls), 0)
+            self.assertEqual(len(zot.item_calls), 0)
+
+            self.assertEqual(captured_stats["renamed_local"], 3)
+            self.assertEqual(captured_stats["canonical_attachment_names"], 1)
+            self.assertTrue((drive_dir / expected_meta_name).exists())
+            self.assertTrue((storage_dir / "ATTMETA1" / expected_meta_name).exists())
+            self.assertEqual(zot.items_by_key["ATTMETA1"]["data"]["filename"], expected_meta_name)
+
+            self.assertTrue((drive_dir / "Clean Reference.pdf").exists())
+            self.assertTrue((storage_dir / "ATTZOT01" / "Clean Reference.pdf").exists())
+            self.assertEqual(zot.items_by_key["ATTZOT01"]["data"]["title"], "Clean Reference.pdf")
+
+            self.assertTrue((storage_dir / "ATTDRV01" / "Non Copy Seminar Paper.pdf").exists())
+            self.assertEqual(zot.items_by_key["ATTDRV01"]["data"]["filename"], "Non Copy Seminar Paper.pdf")
+            self.assertEqual(zot.items_by_key["PARDRV01"]["data"]["title"], "Non Copy Seminar Paper")
+
+    def test_flush_caso3_rolls_back_rejected_attachment_and_skips_its_fallback_parent_title(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            storage_dir = Path(tmp) / "storage"
+            storage_dir.mkdir()
+
+            att_ok = _make_attachment("ATTOK001", "old_ok.pdf", parent="PAROK001", version=2)
+            att_fail = _make_attachment("ATTFL002", "old_fail.pdf", parent="PARFL002", version=2)
+            parent_ok = {
+                "key": "PAROK001",
+                "version": 4,
+                "data": {
+                    "key": "PAROK001",
+                    "version": 4,
+                    "itemType": "document",
+                    "title": "old_ok",
+                    "creators": [],
+                    "date": "",
+                },
+            }
+            parent_fail = {
+                "key": "PARFL002",
+                "version": 4,
+                "data": {
+                    "key": "PARFL002",
+                    "version": 4,
+                    "itemType": "document",
+                    "title": "old_fail",
+                    "creators": [],
+                    "date": "",
+                },
+            }
+
+            (storage_dir / "ATTOK001").mkdir()
+            (storage_dir / "ATTFL002").mkdir()
+            ok_old_path = str(storage_dir / "ATTOK001" / "old_ok.pdf")
+            fail_old_path = str(storage_dir / "ATTFL002" / "old_fail.pdf")
+            Path(ok_old_path).write_bytes(b"%PDF-1.4 ok")
+            Path(fail_old_path).write_bytes(b"%PDF-1.4 fail")
+
+            zot = BatchCountingZotero(
+                [att_ok, att_fail, parent_ok, parent_fail],
+                reject_keys={"ATTFL002"},
+            )
+            entry_ok = {"key": "ATTOK001", "path": ok_old_path, "filename": "old_ok.pdf"}
+            entry_ok_info = {"original": "old_ok.pdf", "dateModified": "2024-01-01T00:00:00Z"}
+            entry_fail = {"key": "ATTFL002", "path": fail_old_path, "filename": "old_fail.pdf"}
+            entry_fail_info = {"original": "old_fail.pdf", "dateModified": "2024-01-01T00:00:00Z"}
+
+            key_to_path = {"ATTOK001": ok_old_path, "ATTFL002": fail_old_path}
+            stats = {"renamed_local": 0, "canonical_attachment_names": 0}
+            all_attachments = [att_ok, att_fail]
+            attachment_items_by_key = {"ATTOK001": att_ok, "ATTFL002": att_fail}
+            parent_items_by_key = {"PAROK001": parent_ok, "PARFL002": parent_fail}
+
+            pending: dict[str, dict] = {}
+            zsync._queue_caso3_attachment_rename(
+                pending,
+                "ATTOK001",
+                ok_old_path,
+                "Confirmed Seminar Paper.pdf",
+                entry_ok,
+                item=att_ok,
+                entry_info=entry_ok_info,
+                update_entry_info=True,
+                log_message="[CASE 3] Zotero updated to newer drive name: '%s'.",
+                fallback_parent_key="PAROK001",
+                fallback_parent_item=parent_ok,
+                fallback_webdav_name="Confirmed Seminar Paper.pdf",
+            )
+            zsync._queue_caso3_attachment_rename(
+                pending,
+                "ATTFL002",
+                fail_old_path,
+                "Rejected Seminar Paper.pdf",
+                entry_fail,
+                item=att_fail,
+                entry_info=entry_fail_info,
+                update_entry_info=True,
+                log_message="[CASE 3] Zotero updated to newer drive name: '%s'.",
+                fallback_parent_key="PARFL002",
+                fallback_parent_item=parent_fail,
+                fallback_webdav_name="Rejected Seminar Paper.pdf",
+            )
+
+            hash_cache = {
+                ok_old_path: {"hash": "h-ok", "mtime": 1.0, "size": 11},
+                fail_old_path: {"hash": "h-fail", "mtime": 1.0, "size": 13},
+            }
+            with (
+                patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)),
+                patch.object(zsync, "HASH_CACHE", hash_cache),
+            ):
+                updated_attachments, snap_dirty, post_mutated = zsync._flush_caso3_attachment_renames(
+                    zot,
+                    pending,
+                    key_to_path,
+                    stats,
+                    all_attachments,
+                    attachment_items_by_key,
+                    parent_items_by_key,
+                )
+
+            self.assertTrue(snap_dirty)
+            self.assertTrue(post_mutated)
+            self.assertEqual(stats["renamed_local"], 1)
+            # Only confirmed attachment's fallback parent is sent
+            self.assertEqual(len(zot.update_items_calls), 2)
+            self.assertEqual([p["key"] for p in zot.update_items_calls[0]], ["ATTOK001", "ATTFL002"])
+            self.assertEqual([p["key"] for p in zot.update_items_calls[1]], ["PAROK001"])
+
+            # Confirmed attachment & parent updated
+            ok_new_path = str(storage_dir / "ATTOK001" / "Confirmed Seminar Paper.pdf")
+            self.assertTrue(os.path.exists(ok_new_path))
+            self.assertFalse(os.path.exists(ok_old_path))
+            self.assertIn(ok_new_path, hash_cache)
+            self.assertEqual(entry_ok["path"], ok_new_path)
+            self.assertEqual(entry_ok_info["original"], "Confirmed Seminar Paper.pdf")
+            self.assertEqual(key_to_path["ATTOK001"], ok_new_path)
+            self.assertEqual(parent_items_by_key["PAROK001"]["data"]["title"], "Confirmed Seminar Paper")
+            self.assertEqual(updated_attachments[0]["data"]["filename"], "Confirmed Seminar Paper.pdf")
+
+            # Rejected attachment rolled back and its parent title untouched
+            fail_new_path = str(storage_dir / "ATTFL002" / "Rejected Seminar Paper.pdf")
+            self.assertTrue(os.path.exists(fail_old_path))
+            self.assertFalse(os.path.exists(fail_new_path))
+            self.assertIn(fail_old_path, hash_cache)
+            self.assertNotIn(fail_new_path, hash_cache)
+            self.assertEqual(entry_fail["path"], fail_old_path)
+            self.assertEqual(entry_fail_info["original"], "old_fail.pdf")
+            self.assertEqual(key_to_path["ATTFL002"], fail_old_path)
+            self.assertEqual(zot.items_by_key["PARFL002"]["data"]["title"], "old_fail")
+
+    def test_flush_caso3_handles_412_conflict_deduplication_and_refreshes_collection_queue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            storage_dir = Path(tmp) / "storage"
+            storage_dir.mkdir()
+
+            att1 = _make_attachment("ATT00001", "raw1.pdf", parent="PAR00001", version=2)
+            att2 = _make_attachment("ATT00002", "raw2.pdf", parent="PAR00001", version=2)
+            att3 = _make_attachment("ATT00003", "raw3.pdf", parent="PAR00002", version=2)
+
+            parent_shared = {
+                "key": "PAR00001",
+                "version": 4,
+                "data": {
+                    "key": "PAR00001",
+                    "version": 4,
+                    "itemType": "document",
+                    "title": "raw1",
+                    "creators": [],
+                    "date": "",
+                    "collections": ["COLA0001"],
+                },
+            }
+            parent_enriched_on_server = {
+                "key": "PAR00002",
+                "version": 4,
+                "data": {
+                    "key": "PAR00002",
+                    "version": 4,
+                    "itemType": "document",
+                    "title": "raw3",
+                    "creators": [],
+                    "date": "",
+                    "collections": [],
+                },
+            }
+
+            for akey, fname in (("ATT00001", "raw1.pdf"), ("ATT00002", "raw2.pdf"), ("ATT00003", "raw3.pdf")):
+                (storage_dir / akey).mkdir()
+                (storage_dir / akey / fname).write_bytes(f"%PDF-1.4 {akey}".encode("utf-8"))
+
+            zot = BatchCountingZotero(
+                [att1, att2, att3, parent_shared, parent_enriched_on_server],
+                conflict_keys_once={"ATT00001", "PAR00001", "PAR00002"},
+            )
+            # Simulate PAR00002 being enriched concurrently on the server before the 412 reload
+            zot.items_by_key["PAR00002"]["data"]["itemType"] = "journalArticle"
+            zot.items_by_key["PAR00002"]["data"]["title"] = "Verified Server Title"
+            zot.items_by_key["PAR00002"]["data"]["DOI"] = "10.1000/verified"
+
+            collection_by_key = {
+                "COLA0001": {"relative_path": "FolderA"},
+                "COLB0002": {"relative_path": "FolderB"},
+            }
+            pending_coll: dict[str, dict] = {}
+            zsync._queue_loop_collection_update(
+                pending_coll,
+                zot,
+                "PAR00001",
+                "COLB0002",
+                collection_by_key,
+                item=parent_shared,
+                is_parent=True,
+                marks_post_pass1_mutated=True,
+            )
+
+            key_to_path = {
+                "ATT00001": str(storage_dir / "ATT00001" / "raw1.pdf"),
+                "ATT00002": str(storage_dir / "ATT00002" / "raw2.pdf"),
+                "ATT00003": str(storage_dir / "ATT00003" / "raw3.pdf"),
+            }
+            pending_renames: dict[str, dict] = {}
+            e1 = {"key": "ATT00001", "path": key_to_path["ATT00001"], "filename": "raw1.pdf"}
+            e2 = {"key": "ATT00002", "path": key_to_path["ATT00002"], "filename": "raw2.pdf"}
+            e3 = {"key": "ATT00003", "path": key_to_path["ATT00003"], "filename": "raw3.pdf"}
+
+            # Queue ATT00001 twice -> deduplicated to 1
+            self.assertTrue(
+                zsync._queue_caso3_attachment_rename(
+                    pending_renames, "ATT00001", key_to_path["ATT00001"], "Shared Lecture Notes.pdf", e1,
+                    item=att1, fallback_parent_key="PAR00001", fallback_parent_item=parent_shared,
+                    fallback_webdav_name="Shared Lecture Notes.pdf",
+                )
+            )
+            self.assertFalse(
+                zsync._queue_caso3_attachment_rename(
+                    pending_renames, "ATT00001", key_to_path["ATT00001"], "Ignored Second Name.pdf", e1,
+                    item=att1,
+                )
+            )
+            # Second attachment sharing PAR00001 -> parent title update deduplicated to 1
+            zsync._queue_caso3_attachment_rename(
+                pending_renames, "ATT00002", key_to_path["ATT00002"], "Second File Under Shared.pdf", e2,
+                item=att2, fallback_parent_key="PAR00001", fallback_parent_item=parent_shared,
+                fallback_webdav_name="Second File Under Shared.pdf",
+            )
+            zsync._queue_caso3_attachment_rename(
+                pending_renames, "ATT00003", key_to_path["ATT00003"], "Fallback Overwrite Attempt.pdf", e3,
+                item=att3, fallback_parent_key="PAR00002", fallback_parent_item=parent_enriched_on_server,
+                fallback_webdav_name="Fallback Overwrite Attempt.pdf",
+            )
+
+            stats = {"renamed_local": 0, "canonical_attachment_names": 0}
+            all_attachments = [att1, att2, att3]
+            attachment_items_by_key = {"ATT00001": att1, "ATT00002": att2, "ATT00003": att3}
+            parent_items_by_key = {"PAR00001": parent_shared, "PAR00002": parent_enriched_on_server}
+
+            with patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)):
+                all_attachments, snap_dirty, post_mutated = zsync._flush_caso3_attachment_renames(
+                    zot,
+                    pending_renames,
+                    key_to_path,
+                    stats,
+                    all_attachments,
+                    attachment_items_by_key,
+                    parent_items_by_key,
+                    pending_loop_collection_updates=pending_coll,
+                    collection_by_key=collection_by_key,
+                )
+                # Flush collection queue immediately after CASO 3 flush (same order as _execute_sync_with_zotero)
+                all_attachments, coll_updated, _ = zsync._flush_loop_collection_updates(
+                    zot,
+                    pending_coll,
+                    collection_by_key,
+                    parent_items_by_key,
+                    all_attachments,
+                    attachment_items_by_key,
+                )
+
+            self.assertTrue(snap_dirty)
+            self.assertTrue(post_mutated)
+            self.assertTrue(coll_updated)
+            self.assertEqual(stats["renamed_local"], 3)
+            # Batch 1: 3 attachments; Batch 2: 2 deduplicated parents; Batch 3: 1 refreshed collection update
+            self.assertEqual([len(call) for call in zot.update_items_calls], [3, 2, 1])
+            # 412 reloads occurred only for the 3 conflicting keys, NOT for collection flush of PAR00001
+            self.assertEqual(zot.item_calls, ["ATT00001", "PAR00001", "PAR00002"])
+            # PAR00002 was enriched on server so its title must NOT be overwritten
+            self.assertEqual(zot.items_by_key["PAR00002"]["data"]["title"], "Verified Server Title")
+            # PAR00001 preserves BOTH its updated fallback title AND its updated collection!
+            self.assertEqual(zot.items_by_key["PAR00001"]["data"]["title"], "Shared Lecture Notes")
+            self.assertEqual(zot.items_by_key["PAR00001"]["data"]["collections"], ["COLB0002"])
+
+    def test_flush_caso3_falls_back_to_single_item_writes_when_client_lacks_update_items(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            storage_dir = Path(tmp) / "storage"
+            storage_dir.mkdir()
+            (storage_dir / "ATT00001").mkdir()
+            old_path = str(storage_dir / "ATT00001" / "old_scan.pdf")
+            Path(old_path).write_bytes(b"%PDF-1.4 legacy")
+
+            att = _make_attachment("ATT00001", "old_scan.pdf", parent="PAR00001", version=2)
+            parent = {
+                "key": "PAR00001",
+                "version": 4,
+                "data": {
+                    "key": "PAR00001",
+                    "version": 4,
+                    "itemType": "document",
+                    "title": "old_scan",
+                    "creators": [],
+                    "date": "",
+                },
+            }
+
+            class LegacySingleWriteZotero:
+                def __init__(self, items):
+                    self._inner = BatchCountingZotero(items)
+                    self.request = None
+
+                def item(self, key):
+                    return self._inner.item(key)
+
+                def update_item(self, payload, last_modified=None):
+                    res = self._inner.update_item(payload, last_modified=last_modified)
+                    self.request = self._inner.request
+                    return res
+
+            zot = LegacySingleWriteZotero([att, parent])
+            entry = {"key": "ATT00001", "path": old_path, "filename": "old_scan.pdf"}
+            key_to_path = {"ATT00001": old_path}
+            stats = {"renamed_local": 0, "canonical_attachment_names": 0}
+            pending: dict[str, dict] = {}
+            zsync._queue_caso3_attachment_rename(
+                pending,
+                "ATT00001",
+                old_path,
+                "Updated Legacy Title.pdf",
+                entry,
+                item=att,
+                fallback_parent_key="PAR00001",
+                fallback_parent_item=parent,
+                fallback_webdav_name="Updated Legacy Title.pdf",
+            )
+
+            with patch.object(zsync, "LOCAL_COPY_DIR", str(storage_dir)):
+                zsync._flush_caso3_attachment_renames(
+                    zot,
+                    pending,
+                    key_to_path,
+                    stats,
+                    [att],
+                    {"ATT00001": att},
+                    {"PAR00001": parent},
+                )
+
+            self.assertEqual(len(zot._inner.update_item_calls), 2)
+            self.assertEqual(zot._inner.items_by_key["ATT00001"]["data"]["filename"], "Updated Legacy Title.pdf")
+            self.assertEqual(zot._inner.items_by_key["PAR00001"]["data"]["title"], "Updated Legacy Title")
+
+
 if __name__ == "__main__":
     unittest.main()
