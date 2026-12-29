@@ -1793,6 +1793,296 @@ class LoopBatchedCollectionUpdateTests(unittest.TestCase):
         self.assertEqual(standalone_ok["data"]["collections"], ["COLA0001"])
         self.assertIn(("ZSW-COLL-001", "PAR00003"), logged_events)
 
+    def test_execute_collection_alignment_batch_empty_pending_is_noop(self):
+        zot = BatchCountingZotero([])
+        parent_items_by_key: dict[str, dict] = {}
+        updated_standalone, changed_entries = zsync._execute_collection_alignment_batch(
+            zot,
+            [],
+            {"COLA0001": {"relative_path": "FolderA"}},
+            parent_items_by_key,
+            mutate_items=True,
+        )
+        self.assertEqual(updated_standalone, {})
+        self.assertEqual(changed_entries, [])
+        self.assertEqual(zot.update_items_calls, [])
+        self.assertEqual(zot.update_item_calls, [])
+        self.assertEqual(zot.item_calls, [])
+
+    def test_execute_collection_alignment_batch_mutate_items_true(self):
+        collection_by_key = {
+            "COLA0001": {"relative_path": "FolderA"},
+            "COLB0002": {"relative_path": "FolderB"},
+        }
+        parent_item = {
+            "key": "PAR00001",
+            "version": 4,
+            "data": {"key": "PAR00001", "version": 4, "collections": ["COLA0001"]},
+        }
+        standalone_item = _make_attachment("STD00001", "Solo.pdf", parent=None, version=3)
+        standalone_item["data"]["collections"] = ["COLA0001"]
+
+        parent_items_by_key = {"PAR00001": parent_item}
+        zot = BatchCountingZotero([parent_item, standalone_item])
+
+        pending = [
+            {
+                "key": "PAR00001",
+                "payload": {"key": "PAR00001", "version": 4, "collections": ["COLB0002"]},
+                "item": parent_item,
+                "fetched_item": parent_item,
+                "is_parent": True,
+                "drive_collection_key": "COLB0002",
+                "current_collections": ["COLA0001"],
+                "new_collections": ["COLB0002"],
+            },
+            {
+                "key": "STD00001",
+                "payload": {
+                    **standalone_item["data"],
+                    "collections": ["COLB0002"],
+                },
+                "item": standalone_item,
+                "fetched_item": standalone_item,
+                "is_parent": False,
+                "drive_collection_key": "COLB0002",
+                "current_collections": ["COLA0001"],
+                "new_collections": ["COLB0002"],
+            },
+        ]
+
+        with self.assertLogs(level="INFO") as captured_logs:
+            updated_standalone, changed_entries = zsync._execute_collection_alignment_batch(
+                zot,
+                pending,
+                collection_by_key,
+                parent_items_by_key,
+                mutate_items=True,
+            )
+
+        self.assertEqual(updated_standalone, {})
+        self.assertEqual([e["key"] for e in changed_entries], ["PAR00001", "STD00001"])
+        self.assertEqual(parent_item["data"]["collections"], ["COLB0002"])
+        self.assertEqual(parent_item["version"], 5)
+        self.assertEqual(parent_item["data"]["version"], 5)
+        self.assertIs(parent_items_by_key["PAR00001"], parent_item)
+        self.assertEqual(standalone_item["data"]["collections"], ["COLB0002"])
+        self.assertEqual(standalone_item["version"], 4)
+        self.assertTrue(
+            any("[COLLECTION] Item PAR00001 now follows drive collection COLB0002" in msg for msg in captured_logs.output)
+        )
+        self.assertTrue(
+            any("[COLLECTION] Item STD00001 now follows drive collection COLB0002" in msg for msg in captured_logs.output)
+        )
+
+    def test_execute_collection_alignment_batch_mutate_items_false_cow_and_fetched_fallback(self):
+        collection_by_key = {
+            "COLA0001": {"relative_path": "FolderA"},
+            "COLB0002": {"relative_path": "FolderB"},
+        }
+        parent_orig = {
+            "key": "PAR00001",
+            "version": 4,
+            "data": {"key": "PAR00001", "version": 4, "collections": ["COLA0001"]},
+        }
+        fetched_parent = {
+            "key": "PAR00002",
+            "version": 6,
+            "data": {"key": "PAR00002", "version": 6, "collections": ["COLA0001"]},
+        }
+        standalone_orig = _make_attachment("STD00001", "Solo.pdf", parent=None, version=3)
+        standalone_orig["data"]["collections"] = ["COLA0001"]
+
+        parent_items_by_key = {"PAR00001": parent_orig}
+        zot = BatchCountingZotero([parent_orig, fetched_parent, standalone_orig])
+
+        pending = [
+            {
+                "key": "PAR00001",
+                "payload": {"key": "PAR00001", "version": 4, "collections": ["COLB0002"]},
+                "item": parent_orig,
+                "fetched_item": parent_orig,
+                "is_parent": True,
+                "drive_collection_key": "COLB0002",
+                "current_collections": ["COLA0001"],
+                "new_collections": ["COLB0002"],
+            },
+            {
+                "key": "PAR00002",
+                "payload": {"key": "PAR00002", "version": 6, "collections": ["COLB0002"]},
+                "item": None,
+                "fetched_item": fetched_parent,
+                "is_parent": True,
+                "drive_collection_key": "COLB0002",
+                "current_collections": ["COLA0001"],
+                "new_collections": ["COLB0002"],
+            },
+            {
+                "key": "STD00001",
+                "payload": {
+                    **standalone_orig["data"],
+                    "collections": ["COLB0002"],
+                },
+                "item": standalone_orig,
+                "fetched_item": standalone_orig,
+                "is_parent": False,
+                "drive_collection_key": "COLB0002",
+                "current_collections": ["COLA0001"],
+                "new_collections": ["COLB0002"],
+            },
+        ]
+
+        updated_standalone, changed_entries = zsync._execute_collection_alignment_batch(
+            zot,
+            pending,
+            collection_by_key,
+            parent_items_by_key,
+            mutate_items=False,
+        )
+
+        self.assertEqual([e["key"] for e in changed_entries], ["PAR00001", "PAR00002", "STD00001"])
+        # Original objects are never mutated in copy-on-write mode.
+        self.assertEqual(parent_orig["data"]["collections"], ["COLA0001"])
+        self.assertEqual(fetched_parent["data"]["collections"], ["COLA0001"])
+        self.assertEqual(standalone_orig["data"]["collections"], ["COLA0001"])
+        # Cache maps hold new copies with updated collections and versions.
+        self.assertIsNot(parent_items_by_key["PAR00001"], parent_orig)
+        self.assertEqual(parent_items_by_key["PAR00001"]["data"]["collections"], ["COLB0002"])
+        self.assertEqual(parent_items_by_key["PAR00001"]["version"], 5)
+        self.assertIsNot(parent_items_by_key["PAR00002"], fetched_parent)
+        self.assertEqual(parent_items_by_key["PAR00002"]["data"]["collections"], ["COLB0002"])
+        self.assertEqual(parent_items_by_key["PAR00002"]["version"], 7)
+        self.assertIn("STD00001", updated_standalone)
+        self.assertIsNot(updated_standalone["STD00001"], standalone_orig)
+        self.assertEqual(updated_standalone["STD00001"]["data"]["collections"], ["COLB0002"])
+        self.assertEqual(updated_standalone["STD00001"]["version"], 4)
+
+    def test_execute_collection_alignment_batch_412_retry_trash_unchanged_and_failures(self):
+        collection_by_key = {
+            "COLA0001": {"relative_path": "FolderA"},
+            "COLB0002": {"relative_path": "FolderB"},
+        }
+        # Local cached versions (version 4)
+        parent_retry = {
+            "key": "PARRETRY",
+            "version": 4,
+            "data": {"key": "PARRETRY", "version": 4, "collections": ["COLA0001"]},
+        }
+        parent_trashed = {
+            "key": "PARTRASH",
+            "version": 4,
+            "data": {"key": "PARTRASH", "version": 4, "collections": ["COLA0001"]},
+        }
+        parent_unchanged = {
+            "key": "PARUNCHG",
+            "version": 4,
+            "data": {"key": "PARUNCHG", "version": 4, "collections": ["COLA0001"]},
+        }
+        parent_reject = {
+            "key": "PARREJCT",
+            "version": 4,
+            "data": {"key": "PARREJCT", "version": 4, "collections": ["COLA0001"]},
+        }
+
+        # Server-side versions already moved ahead to trigger HTTP 412 on batch write
+        server_retry = {
+            "key": "PARRETRY",
+            "version": 9,
+            "data": {"key": "PARRETRY", "version": 9, "collections": ["COLA0001", "UNMANAGED"]},
+        }
+        server_trashed = {
+            "key": "PARTRASH",
+            "version": 9,
+            "data": {"key": "PARTRASH", "version": 9, "deleted": 1, "collections": ["COLA0001"]},
+        }
+        server_unchanged = {
+            "key": "PARUNCHG",
+            "version": 9,
+            "data": {"key": "PARUNCHG", "version": 9, "collections": ["COLB0002"]},
+        }
+
+        zot = BatchCountingZotero(
+            [server_retry, server_trashed, server_unchanged, parent_reject],
+            reject_keys={"PARREJCT"},
+        )
+        parent_items_by_key = {
+            "PARRETRY": parent_retry,
+            "PARTRASH": parent_trashed,
+            "PARUNCHG": parent_unchanged,
+            "PARREJCT": parent_reject,
+        }
+
+        pending = [
+            {
+                "key": key,
+                "payload": {"key": key, "version": 4, "collections": ["COLB0002"]},
+                "item": parent_items_by_key[key],
+                "fetched_item": parent_items_by_key[key],
+                "is_parent": True,
+                "drive_collection_key": "COLB0002",
+                "current_collections": ["COLA0001"],
+                "new_collections": ["COLB0002"],
+            }
+            for key in ("PARRETRY", "PARTRASH", "PARUNCHG", "PARREJCT")
+        ]
+
+        logged_events = []
+        with (
+            patch.object(
+                zsync,
+                "log_event",
+                side_effect=lambda code, *args, **kwargs: logged_events.append((code, kwargs.get("subject"))),
+            ),
+            self.assertLogs(level="DEBUG") as captured_logs,
+        ):
+            updated_standalone, changed_entries = zsync._execute_collection_alignment_batch(
+                zot,
+                pending,
+                collection_by_key,
+                parent_items_by_key,
+                mutate_items=False,
+            )
+
+        self.assertEqual(updated_standalone, {})
+        # Only PARRETRY actually mutated on the server; PARUNCHG was unchanged, PARTRASH and PARREJCT failed.
+        self.assertEqual([e["key"] for e in changed_entries], ["PARRETRY"])
+        self.assertEqual(changed_entries[0]["current_collections"], ["COLA0001", "UNMANAGED"])
+        self.assertEqual(changed_entries[0]["new_collections"], ["UNMANAGED", "COLB0002"])
+
+        # Only PARRETRY triggered a single-item retry write; PARTRASH and PARUNCHG did not.
+        self.assertEqual(len(zot.update_items_calls), 1)
+        self.assertEqual(zot.item_calls, ["PARRETRY", "PARTRASH", "PARUNCHG"])
+        self.assertEqual([c["key"] for c in zot.update_item_calls], ["PARRETRY"])
+
+        # Cache updated for PARRETRY and PARUNCHG (with fresh server state), unchanged for PARTRASH and PARREJCT.
+        self.assertEqual(parent_items_by_key["PARRETRY"]["data"]["collections"], ["UNMANAGED", "COLB0002"])
+        self.assertEqual(parent_items_by_key["PARRETRY"]["version"], 10)
+        self.assertEqual(parent_items_by_key["PARUNCHG"]["data"]["collections"], ["COLB0002"])
+        self.assertEqual(parent_items_by_key["PARUNCHG"]["version"], 9)
+        self.assertIs(parent_items_by_key["PARTRASH"], parent_trashed)
+        self.assertIs(parent_items_by_key["PARREJCT"], parent_reject)
+
+        # ZSW-COLL-001 logged for both PARTRASH (cancelled on trash) and PARREJCT (rejected).
+        self.assertIn(("ZSW-COLL-001", "PARTRASH"), logged_events)
+        self.assertIn(("ZSW-COLL-001", "PARREJCT"), logged_events)
+        self.assertNotIn(("ZSW-COLL-001", "PARRETRY"), logged_events)
+        self.assertNotIn(("ZSW-COLL-001", "PARUNCHG"), logged_events)
+
+        # Trash debug log emitted for PARTRASH; [COLLECTION] info log emitted only for PARRETRY.
+        self.assertTrue(
+            any("[COLLECTION] Item PARTRASH is in trash; collection not aligned." in msg for msg in captured_logs.output)
+        )
+        self.assertTrue(
+            any(
+                "[COLLECTION] Item PARRETRY now follows drive collection COLB0002 "
+                "(before=['COLA0001', 'UNMANAGED'], after=['UNMANAGED', 'COLB0002'])." in msg
+                for msg in captured_logs.output
+            )
+        )
+        self.assertFalse(
+            any("[COLLECTION] Item PARUNCHG now follows drive collection" in msg for msg in captured_logs.output)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

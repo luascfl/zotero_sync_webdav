@@ -15616,7 +15616,6 @@ def reconcile_drive_collection_paths(
     stats.setdefault('drive_authoritative_collection_updates', 0)
     pending: list[dict] = []
     pending_keys: set[str] = set()
-    updated_standalone_items: dict[str, dict] = {}
     for item in attachments:
         data = item.get('data', {})
         key = item.get('key') or data.get('key')
@@ -15708,83 +15707,23 @@ def reconcile_drive_collection_paths(
         )
 
     if not pending:
-        return updated_standalone_items
+        return {}
 
-    def _rebuild_collection_on_conflict(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
-        retry_prepared = _prepare_item_collection_update(
-            fresh_item,
-            batch_entry["drive_collection_key"],
-            collection_by_key,
-        )
-        if retry_prepared is False:
-            logging.debug(
-                "[COLLECTION] Item %s is in trash; collection not aligned.",
-                batch_entry["key"],
-            )
-            return False
-        if retry_prepared is None:
-            return None
-        retry_data, cur_cols, new_cols = retry_prepared
-        batch_entry["current_collections"] = cur_cols
-        batch_entry["new_collections"] = new_cols
-        return retry_data
-
-    batch_result = update_zotero_items_batch(
+    updated_standalone_items, changed_entries = _execute_collection_alignment_batch(
         zot,
         pending,
-        rebuild_on_conflict=_rebuild_collection_on_conflict,
+        collection_by_key,
+        parent_items_by_key,
+        mutate_items=mutate_items,
     )
 
-    for entry in pending:
-        target_item_key = entry["key"]
-        drive_collection_key = entry["drive_collection_key"]
-        confirmed_info = batch_result["confirmed"].get(target_item_key)
-        if confirmed_info is None:
-            exc = batch_result["failed"].get(target_item_key)
-            log_event(
-                "ZSW-COLL-001",
-                "Failed to align item %s to drive collection %s: %s",
-                target_item_key,
-                drive_collection_key,
-                exc,
-                subject=target_item_key,
-            )
-            continue
-
-        target_item = entry["item"]
-        if mutate_items:
-            if target_item is not None:
-                updated_data = dict(confirmed_info["data"])
-                if confirmed_info["version"] is not None:
-                    updated_data["version"] = confirmed_info["version"]
-                    if "version" in target_item:
-                        target_item["version"] = confirmed_info["version"]
-                target_item["data"] = updated_data
-        else:
-            base_item = target_item if target_item is not None else entry.get("fetched_item")
-            if isinstance(base_item, dict):
-                updated_item = _copy_item_with_updated_data(
-                    base_item,
-                    confirmed_info["data"],
-                    confirmed_info["version"],
-                )
-                if entry["is_parent"]:
-                    parent_items_by_key[target_item_key] = updated_item
-                else:
-                    updated_standalone_items[target_item_key] = updated_item
-
-        if not confirmed_info.get("unchanged"):
-            stats['drive_authoritative_collection_updates'] += 1
-            if move_evidence is not None:
-                for old_key in entry["previous_collection_keys"]:
-                    move_evidence.setdefault((old_key, drive_collection_key), set()).add(target_item_key)
-            logging.info(
-                "[COLLECTION] Item %s now follows drive collection %s (before=%s, after=%s).",
-                target_item_key,
-                drive_collection_key,
-                entry["current_collections"],
-                entry["new_collections"],
-            )
+    for entry in changed_entries:
+        stats['drive_authoritative_collection_updates'] += 1
+        if move_evidence is not None:
+            drive_collection_key = entry["drive_collection_key"]
+            target_item_key = entry["key"]
+            for old_key in entry["previous_collection_keys"]:
+                move_evidence.setdefault((old_key, drive_collection_key), set()).add(target_item_key)
 
     return updated_standalone_items
 
@@ -16525,19 +16464,19 @@ def _queue_loop_collection_update(
     return drive_collection_key
 
 
-def _flush_loop_collection_updates(
+def _execute_collection_alignment_batch(
     zot: zotero.Zotero,
-    pending_updates: dict[str, dict],
+    pending: list[dict],
     collection_by_key: dict[str, dict],
     parent_items_by_key: dict[str, dict],
-    all_attachments: list[dict],
-    attachment_items_by_key: dict[str, dict],
-) -> tuple[list[dict], bool, bool]:
-    """Envia em lotes de até 50 itens as atualizações de coleção acumuladas no loop de PDFs."""
-    if not pending_updates:
-        return all_attachments, False, False
-
-    pending = list(pending_updates.values())
+    *,
+    mutate_items: bool = True,
+) -> tuple[dict[str, dict], list[dict]]:
+    """Executa alinhamento de coleções em lote, trata conflitos 412 e atualiza caches locais."""
+    updated_standalone_items: dict[str, dict] = {}
+    changed_entries: list[dict] = []
+    if not pending:
+        return updated_standalone_items, changed_entries
 
     def _rebuild_collection_on_conflict(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
         retry_prepared = _prepare_item_collection_update(
@@ -16564,10 +16503,6 @@ def _flush_loop_collection_updates(
         rebuild_on_conflict=_rebuild_collection_on_conflict,
     )
 
-    updated_standalone_items: dict[str, dict] = {}
-    any_updated = False
-    any_post_pass1_mutated = False
-
     for entry in pending:
         target_item_key = entry["key"]
         drive_collection_key = entry["drive_collection_key"]
@@ -16584,22 +16519,30 @@ def _flush_loop_collection_updates(
             )
             continue
 
-        base_item = entry["item"] if entry["item"] is not None else entry.get("fetched_item")
-        if isinstance(base_item, dict):
-            updated_item = _copy_item_with_updated_data(
-                base_item,
-                confirmed_info["data"],
-                confirmed_info["version"],
-            )
-            if entry["is_parent"]:
-                parent_items_by_key[target_item_key] = updated_item
-            else:
-                updated_standalone_items[target_item_key] = updated_item
+        target_item = entry["item"]
+        if mutate_items:
+            if target_item is not None:
+                updated_data = dict(confirmed_info["data"])
+                if confirmed_info["version"] is not None:
+                    updated_data["version"] = confirmed_info["version"]
+                    if "version" in target_item:
+                        target_item["version"] = confirmed_info["version"]
+                target_item["data"] = updated_data
+        else:
+            base_item = target_item if target_item is not None else entry.get("fetched_item")
+            if isinstance(base_item, dict):
+                updated_item = _copy_item_with_updated_data(
+                    base_item,
+                    confirmed_info["data"],
+                    confirmed_info["version"],
+                )
+                if entry["is_parent"]:
+                    parent_items_by_key[target_item_key] = updated_item
+                else:
+                    updated_standalone_items[target_item_key] = updated_item
 
         if not confirmed_info.get("unchanged"):
-            any_updated = True
-            if entry.get("marks_post_pass1_mutated"):
-                any_post_pass1_mutated = True
+            changed_entries.append(entry)
             logging.info(
                 "[COLLECTION] Item %s now follows drive collection %s (before=%s, after=%s).",
                 target_item_key,
@@ -16607,6 +16550,31 @@ def _flush_loop_collection_updates(
                 entry["current_collections"],
                 entry["new_collections"],
             )
+
+    return updated_standalone_items, changed_entries
+
+
+def _flush_loop_collection_updates(
+    zot: zotero.Zotero,
+    pending_updates: dict[str, dict],
+    collection_by_key: dict[str, dict],
+    parent_items_by_key: dict[str, dict],
+    all_attachments: list[dict],
+    attachment_items_by_key: dict[str, dict],
+) -> tuple[list[dict], bool, bool]:
+    """Envia em lotes de até 50 itens as atualizações de coleção acumuladas no loop de PDFs."""
+    if not pending_updates:
+        return all_attachments, False, False
+
+    updated_standalone_items, changed_entries = _execute_collection_alignment_batch(
+        zot,
+        list(pending_updates.values()),
+        collection_by_key,
+        parent_items_by_key,
+        mutate_items=False,
+    )
+    any_updated = bool(changed_entries)
+    any_post_pass1_mutated = any(entry.get("marks_post_pass1_mutated") for entry in changed_entries)
 
     if updated_standalone_items:
         all_attachments = _apply_standalone_attachment_updates(
