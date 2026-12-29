@@ -398,6 +398,7 @@
   "notify.body.errors": "Erros: {count}",
   "notify.body.existing": "Existentes: {count}",
   "notify.body.first_open_sync": "Zotero aberto detectado. Primeira sync iniciada.",
+  "notify.body.log_path": "Log: {path}",
   "notify.body.no_ocr": "PDFs sem OCR: {count}. Use 'Revisar sem OCR' no Status da sincronização Zotero ou pesquise a tag '{tag}'.",
   "notify.body.no_ocr_shortcuts_plural": "{count} atalhos disponíveis na pasta '{folder}' do Drive.",
   "notify.body.no_ocr_shortcuts_singular": "1 atalho disponível na pasta '{folder}' do Drive.",
