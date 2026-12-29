@@ -11467,25 +11467,43 @@ def build_unindexed_local_storage_hashes(
     return hashes
 
 
+def _prepare_fallback_parent_title_update(
+    parent_item: dict | None,
+    webdav_name: str,
+) -> tuple[str, dict, str, str] | None:
+    """Prepare a fallback parent title update from a Drive filename, or None if ineligible/unchanged."""
+    if not parent_item or not webdav_name:
+        return None
+    parent_data = dict(parent_item.get("data", parent_item))
+    if parent_item.get("deleted") or parent_data.get("deleted"):
+        return None
+    if not is_rerecognizable_fallback_parent(parent_item):
+        return None
+    new_stem = Path(canonical_duplicate_filename(os.path.basename(webdav_name))).stem.strip()
+    if not new_stem or not is_meaningful_original_title(new_stem):
+        return None
+    cur_title = str(parent_data.get("title") or "").strip()
+    if normalize_title_for_header_check(new_stem) == normalize_title_for_header_check(cur_title):
+        return None
+    parent_key = str(parent_item.get("key") or parent_data.get("key") or "").strip()
+    if not parent_key:
+        return None
+    parent_data["title"] = new_stem
+    return parent_key, parent_data, cur_title, new_stem
+
+
 def _update_fallback_parent_title_from_drive_rename(
     zot: zotero.Zotero | None,
     parent_item: dict | None,
     webdav_name: str,
 ) -> bool:
     """Propagate a newer/non-copy Drive filename to a bare fallback document parent title."""
-    if not zot or not parent_item or not webdav_name:
+    if not zot:
         return False
-    if not is_rerecognizable_fallback_parent(parent_item):
+    prepared = _prepare_fallback_parent_title_update(parent_item, webdav_name)
+    if prepared is None:
         return False
-    new_stem = Path(canonical_duplicate_filename(os.path.basename(webdav_name))).stem.strip()
-    if not new_stem or not is_meaningful_original_title(new_stem):
-        return False
-    parent_data = dict(parent_item.get("data", parent_item))
-    cur_title = str(parent_data.get("title") or "").strip()
-    if normalize_title_for_header_check(new_stem) == normalize_title_for_header_check(cur_title):
-        return False
-    parent_key = str(parent_item.get("key") or parent_data.get("key") or "").strip()
-    parent_data["title"] = new_stem
+    parent_key, parent_data, cur_title, new_stem = prepared
     try:
         zot.update_item(sanitize_zotero_update_payload(parent_data))
         parent_item["data"] = parent_data
@@ -12415,8 +12433,10 @@ def _flush_attachment_filename_renames_batch(
     for chunk in _chunked(candidates, WEB_CACHE_BATCH_SIZE):
         staged_entries: list[dict] = []
         for candidate in chunk:
-            item = candidate["item"]
-            data = item.get("data", {})
+            item = candidate.get("item")
+            if not isinstance(item, dict):
+                item = {}
+            data = item.get("data", {}) if isinstance(item.get("data"), dict) else {}
             key = candidate["key"]
             desired_name = candidate["desired_name"]
             if not key or not is_safe_storage_filename(desired_name):
@@ -12491,7 +12511,7 @@ def _flush_attachment_filename_renames_batch(
                         continue
             else:
                 key_dir = resolve_local_storage_key_dir(key)
-                local_path = get_latest_pdf_path(key_dir) if key_dir else None
+                local_path = candidate.get("local_path") or (get_latest_pdf_path(key_dir) if key_dir else None)
                 if local_path and os.path.exists(local_path):
                     if not is_safe_zotero_key(key):
                         continue
@@ -16618,6 +16638,256 @@ def _flush_loop_collection_updates(
     return all_attachments, any_updated, any_post_pass1_mutated
 
 
+def _queue_caso3_attachment_rename(
+    pending_renames: dict[str, dict],
+    canonical_key: str,
+    canonical_path: str,
+    desired_name: str,
+    entry: dict,
+    *,
+    item: dict | None = None,
+    entry_info: dict | None = None,
+    update_entry_info: bool = False,
+    count_canonical_name: bool = False,
+    log_message: str | None = None,
+    fallback_parent_key: str | None = None,
+    fallback_parent_item: dict | None = None,
+    fallback_webdav_name: str | None = None,
+) -> bool:
+    """Queue a CASO 3 attachment rename for 50-item batched flush after the PDF loop."""
+    if not canonical_key or not is_safe_storage_filename(desired_name):
+        return False
+    existing = pending_renames.get(canonical_key)
+    if existing is not None:
+        if count_canonical_name and existing.get("desired_name") == desired_name:
+            existing["count_canonical_name"] = True
+        return False
+
+    item_copy = (
+        _shallow_copy_attachment_item(item)
+        if isinstance(item, dict)
+        else {"key": canonical_key, "data": {}}
+    )
+    pending_renames[canonical_key] = {
+        "key": canonical_key,
+        "item": item_copy,
+        "local_path": canonical_path,
+        "desired_name": desired_name,
+        "entry": entry,
+        "entry_info": entry_info,
+        "update_entry_info": update_entry_info,
+        "count_canonical_name": count_canonical_name,
+        "log_message": log_message,
+        "fallback_parent_key": fallback_parent_key,
+        "fallback_parent_item": fallback_parent_item,
+        "fallback_webdav_name": fallback_webdav_name,
+    }
+    return True
+
+
+def _flush_caso3_fallback_parent_titles(
+    zot: zotero.Zotero,
+    pending_fallback_parents: dict[str, dict],
+    parent_items_by_key: dict[str, dict],
+) -> set[str]:
+    """Flush deduplicated CASO 3 fallback parent title updates in 50-item batches."""
+    if not pending_fallback_parents:
+        return set()
+
+    batch_entries: list[dict] = []
+    for parent_key, candidate in pending_fallback_parents.items():
+        base_parent = parent_items_by_key.get(parent_key) or candidate.get("parent_item")
+        prepared = _prepare_fallback_parent_title_update(base_parent, candidate["webdav_name"])
+        if prepared is None:
+            continue
+        resolved_key, parent_data, cur_title, new_stem = prepared
+        batch_entries.append(
+            {
+                "key": resolved_key,
+                "payload": parent_data,
+                "parent_item": base_parent,
+                "webdav_name": candidate["webdav_name"],
+                "cur_title": cur_title,
+                "new_stem": new_stem,
+            }
+        )
+
+    if not batch_entries:
+        return set()
+
+    def _rebuild_fallback_parent_on_conflict(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
+        fresh_data = fresh_item.get("data", fresh_item) if isinstance(fresh_item, dict) else {}
+        if not isinstance(fresh_item, dict) or fresh_item.get("deleted") or fresh_data.get("deleted"):
+            return False
+        if not is_rerecognizable_fallback_parent(fresh_item):
+            return False
+        webdav_name = batch_entry["webdav_name"]
+        new_stem = Path(canonical_duplicate_filename(os.path.basename(webdav_name))).stem.strip()
+        if not new_stem or not is_meaningful_original_title(new_stem):
+            return False
+        cur_title = str(fresh_data.get("title") or "").strip()
+        if normalize_title_for_header_check(new_stem) == normalize_title_for_header_check(cur_title):
+            return None
+        rebuilt_data = dict(fresh_data)
+        rebuilt_data["title"] = new_stem
+        batch_entry["cur_title"] = cur_title
+        batch_entry["new_stem"] = new_stem
+        return rebuilt_data
+
+    batch_result = update_zotero_items_batch(
+        zot,
+        batch_entries,
+        rebuild_on_conflict=_rebuild_fallback_parent_on_conflict,
+    )
+
+    updated_parent_keys: set[str] = set()
+    for batch_entry in batch_entries:
+        parent_key = batch_entry["key"]
+        confirmed_info = batch_result["confirmed"].get(parent_key)
+        if confirmed_info is None:
+            exc = batch_result["failed"].get(parent_key)
+            logging.warning(
+                "[CASE 3] Failed to update fallback item %s title: %s",
+                parent_key,
+                exc,
+            )
+            continue
+
+        base_parent = batch_entry["parent_item"]
+        if isinstance(base_parent, dict):
+            parent_items_by_key[parent_key] = _copy_item_with_updated_data(
+                base_parent,
+                confirmed_info["data"],
+                confirmed_info["version"],
+            )
+        if not confirmed_info.get("unchanged"):
+            updated_parent_keys.add(parent_key)
+            logging.info(
+                "[CASE 3] Fallback item %s title updated from drive rename: '%s' -> '%s'.",
+                parent_key,
+                batch_entry["cur_title"],
+                batch_entry["new_stem"],
+            )
+
+    return updated_parent_keys
+
+
+def _flush_caso3_attachment_renames(
+    zot: zotero.Zotero,
+    pending_renames: dict[str, dict],
+    key_to_path: dict[str, str],
+    stats: dict,
+    all_attachments: list[dict],
+    attachment_items_by_key: dict[str, dict],
+    parent_items_by_key: dict[str, dict],
+    *,
+    pending_loop_collection_updates: dict[str, dict] | None = None,
+    collection_by_key: dict[str, dict] | None = None,
+) -> tuple[list[dict], bool, bool]:
+    """Flush queued CASO 3 attachment renames and eligible fallback parent titles in 50-item batches."""
+    if not pending_renames:
+        return all_attachments, False, False
+
+    confirmed = _flush_attachment_filename_renames_batch(zot, list(pending_renames.values()))
+
+    updated_attachment_items: dict[str, dict] = {}
+    pending_fallback_parents: dict[str, dict] = {}
+    any_snapshot_dirty = False
+    any_post_pass1_mutated = False
+
+    for candidate, confirmed_info, staged_rename in confirmed:
+        canonical_key = candidate["key"]
+        desired_name = candidate["desired_name"]
+        entry = candidate["entry"]
+        entry_info = candidate.get("entry_info")
+
+        if staged_rename is not None and staged_rename[2] == "local":
+            dest_path = staged_rename[1]
+            entry["path"] = dest_path
+            entry["filename"] = desired_name
+            key_to_path[canonical_key] = dest_path
+            if candidate.get("update_entry_info") and entry_info is not None:
+                entry_info["original"] = desired_name
+                entry_info["dateModified"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+            stats["renamed_local"] = stats.get("renamed_local", 0) + 1
+            if candidate.get("log_message"):
+                logging.info(candidate["log_message"], desired_name)
+
+            fallback_parent_item = candidate.get("fallback_parent_item")
+            fallback_webdav_name = candidate.get("fallback_webdav_name")
+            if fallback_parent_item and fallback_webdav_name:
+                fallback_parent_key = str(
+                    candidate.get("fallback_parent_key")
+                    or fallback_parent_item.get("key")
+                    or (fallback_parent_item.get("data") or {}).get("key")
+                    or ""
+                ).strip()
+                if fallback_parent_key and fallback_parent_key not in pending_fallback_parents:
+                    pending_fallback_parents[fallback_parent_key] = {
+                        "parent_item": fallback_parent_item,
+                        "webdav_name": fallback_webdav_name,
+                    }
+
+        if candidate.get("count_canonical_name"):
+            stats["canonical_attachment_names"] = stats.get("canonical_attachment_names", 0) + 1
+
+        base_item = candidate.get("item")
+        if isinstance(base_item, dict):
+            updated_attachment_items[canonical_key] = _copy_item_with_updated_data(
+                base_item,
+                confirmed_info["data"],
+                confirmed_info["version"],
+            )
+
+        any_snapshot_dirty = True
+        any_post_pass1_mutated = True
+
+    if updated_attachment_items:
+        all_attachments = _apply_standalone_attachment_updates(
+            all_attachments,
+            attachment_items_by_key,
+            updated_attachment_items,
+        )
+
+    updated_parent_keys = _flush_caso3_fallback_parent_titles(
+        zot,
+        pending_fallback_parents,
+        parent_items_by_key,
+    )
+    if updated_parent_keys:
+        any_snapshot_dirty = True
+
+    if pending_loop_collection_updates and collection_by_key is not None and (
+        updated_attachment_items or updated_parent_keys
+    ):
+        for target_key, coll_entry in list(pending_loop_collection_updates.items()):
+            if coll_entry.get("is_parent"):
+                if target_key not in updated_parent_keys:
+                    continue
+                fresh_item = parent_items_by_key.get(target_key)
+            else:
+                if target_key not in updated_attachment_items:
+                    continue
+                fresh_item = attachment_items_by_key.get(target_key)
+            if not isinstance(fresh_item, dict):
+                continue
+            reprepared = _prepare_item_collection_update(
+                fresh_item,
+                coll_entry["drive_collection_key"],
+                collection_by_key,
+            )
+            if isinstance(reprepared, tuple):
+                new_payload, cur_cols, new_cols = reprepared
+                coll_entry["payload"] = new_payload
+                coll_entry["item"] = fresh_item
+                coll_entry["current_collections"] = cur_cols
+                coll_entry["new_collections"] = new_cols
+            else:
+                pending_loop_collection_updates.pop(target_key, None)
+
+    return all_attachments, any_snapshot_dirty, any_post_pass1_mutated
+
+
 def normalize_duplicate_collection_core_name(name: str) -> str:
     """Nome-núcleo de uma coleção, sem código de disciplina, sufixo [Autor] ou pontuação."""
     core = re.sub(r'^[A-Z]{2}\d{4}\s*-\s*', '', name or '')
@@ -20212,6 +20482,7 @@ def _execute_sync_with_zotero(
 
         updated_content_attachment_keys: list[str] = []
         updated_content_drive_info: dict[str, tuple[str, str]] = {}
+        pending_caso3_attachment_renames: dict[str, dict] = {}
         pending_loop_collection_updates: dict[str, dict] = {}
         _tqdm = _require_tqdm()
         for index, file_path in enumerate(_tqdm(files_to_process, desc="Verificando arquivos locais"), start=1):
@@ -20496,32 +20767,16 @@ def _execute_sync_with_zotero(
                     if metadata_name and should_skip_institutional_rename(attachment_parent_item, file_name):
                         metadata_name = None
                     if metadata_name:
-                        if local_copy_name != metadata_name:
-                            updated_path = _rename_caso3_local_attachment(
-                                zot,
+                        if local_copy_name != metadata_name or zotero_name != metadata_name:
+                            _queue_caso3_attachment_rename(
+                                pending_caso3_attachment_renames,
                                 canonical_key,
                                 canonical_path,
                                 metadata_name,
                                 entry,
-                                key_to_path,
-                                stats,
                                 item=attachment_item,
+                                count_canonical_name=(zotero_name != metadata_name),
                             )
-                            if updated_path != canonical_path:
-                                canonical_path = updated_path
-                                local_copy_name = metadata_name
-                                snapshot_dirty = True
-                                post_pass1_mutated = True
-                        if zotero_name != metadata_name:
-                            if update_zotero_attachment_filename(zot, canonical_key, metadata_name, attachment_item):
-                                stats['canonical_attachment_names'] += 1
-                                snapshot_dirty = True
-                                post_pass1_mutated = True
-                            zotero_name = metadata_name
-                            if attachment_item:
-                                attachment_item.setdefault('data', {})['filename'] = metadata_name
-                                attachment_item.setdefault('data', {})['title'] = metadata_name
-                                attachment_items_by_key[canonical_key] = attachment_item
                         file_path, file_name = _canonicalize_caso3_drive_file(
                             file_path,
                             file_name,
@@ -20538,66 +20793,56 @@ def _execute_sync_with_zotero(
                     if metadata_canonical_applied:
                         pass
                     elif copy_preferred_name == zotero_name:
-                        file_path, file_name, local_renamed = _apply_caso3_zotero_preferred_name(
-                            zot,
-                            canonical_key,
-                            canonical_path,
-                            local_copy_name,
-                            zotero_name,
-                            entry,
-                            key_to_path,
+                        if local_copy_name != zotero_name:
+                            _queue_caso3_attachment_rename(
+                                pending_caso3_attachment_renames,
+                                canonical_key,
+                                canonical_path,
+                                zotero_name,
+                                entry,
+                                item=attachment_item,
+                            )
+                        file_path, file_name = _canonicalize_caso3_drive_file(
                             file_path,
                             file_name,
+                            zotero_name,
                             file_hash,
                             stats,
                             "[CASE 3] Drive copy name consolidated to Zotero canonical name: '%s'.",
-                            item=attachment_item,
                             drive_scan=drive_scan,
-                            snapshot_dirty=False,
                         )
-                        if local_renamed:
-                            snapshot_dirty = True
-                            post_pass1_mutated = True
                         canonical_name = zotero_name
                     elif copy_preferred_name == webdav_name:
-                        updated_path = _rename_caso3_local_attachment(
-                            zot,
+                        _queue_caso3_attachment_rename(
+                            pending_caso3_attachment_renames,
                             canonical_key,
                             canonical_path,
                             webdav_name,
                             entry,
-                            key_to_path,
-                            stats,
                             item=attachment_item,
                             entry_info=entry_info,
                             update_entry_info=True,
                             log_message="[CASE 3] Zotero updated to non-copy drive name: '%s'.",
+                            fallback_parent_key=attachment_parent_key,
+                            fallback_parent_item=attachment_parent_item,
+                            fallback_webdav_name=webdav_name,
                         )
-                        if updated_path != canonical_path:
-                            snapshot_dirty = True
-                            post_pass1_mutated = True
-                            if _update_fallback_parent_title_from_drive_rename(zot, attachment_parent_item, webdav_name):
-                                snapshot_dirty = True
                         canonical_name = webdav_name
                     elif webdav_mtime > zotero_mtime:
-                        updated_path = _rename_caso3_local_attachment(
-                            zot,
+                        _queue_caso3_attachment_rename(
+                            pending_caso3_attachment_renames,
                             canonical_key,
                             canonical_path,
                             webdav_name,
                             entry,
-                            key_to_path,
-                            stats,
                             item=attachment_item,
                             entry_info=entry_info,
                             update_entry_info=True,
                             log_message="[CASE 3] Zotero updated to newer drive name: '%s'.",
+                            fallback_parent_key=attachment_parent_key,
+                            fallback_parent_item=attachment_parent_item,
+                            fallback_webdav_name=webdav_name,
                         )
-                        if updated_path != canonical_path:
-                            snapshot_dirty = True
-                            post_pass1_mutated = True
-                            if _update_fallback_parent_title_from_drive_rename(zot, attachment_parent_item, webdav_name):
-                                snapshot_dirty = True
 
                         canonical_drive_path = os.path.join(os.path.dirname(file_path), zotero_name)
                         if canonical_drive_path != file_path and os.path.exists(canonical_drive_path):
@@ -20605,26 +20850,24 @@ def _execute_sync_with_zotero(
                                 stats['pruned_drive_duplicates'] += 1
                                 drive_scan.invalidate()
                     elif zotero_mtime > webdav_mtime:
-                        file_path, file_name, local_renamed = _apply_caso3_zotero_preferred_name(
-                            zot,
-                            canonical_key,
-                            canonical_path,
-                            local_copy_name,
-                            zotero_name,
-                            entry,
-                            key_to_path,
+                        if local_copy_name != zotero_name:
+                            _queue_caso3_attachment_rename(
+                                pending_caso3_attachment_renames,
+                                canonical_key,
+                                canonical_path,
+                                zotero_name,
+                                entry,
+                                item=attachment_item,
+                            )
+                        file_path, file_name = _canonicalize_caso3_drive_file(
                             file_path,
                             file_name,
+                            zotero_name,
                             file_hash,
                             stats,
                             "[CASE 3] Drive updated to newer Zotero name: '%s'.",
-                            item=attachment_item,
                             drive_scan=drive_scan,
-                            snapshot_dirty=False,
                         )
-                        if local_renamed:
-                            snapshot_dirty = True
-                            post_pass1_mutated = True
                     else:
                         stats['mtime_ties'] += 1
                         tie_conflicts.append({
@@ -20834,6 +21077,23 @@ def _execute_sync_with_zotero(
                 logging.error("[ERROR] Exception importing '%s' via Zotero Desktop: %s", file_name, e)
 
 
+
+        if pending_caso3_attachment_renames:
+            all_attachments, caso3_snapshot_dirty, caso3_post_pass1_mutated = _flush_caso3_attachment_renames(
+                zot,
+                pending_caso3_attachment_renames,
+                key_to_path,
+                stats,
+                all_attachments,
+                attachment_items_by_key,
+                parent_items_by_key,
+                pending_loop_collection_updates=pending_loop_collection_updates,
+                collection_by_key=collection_by_key,
+            )
+            if caso3_snapshot_dirty:
+                snapshot_dirty = True
+            if caso3_post_pass1_mutated:
+                post_pass1_mutated = True
 
         if pending_loop_collection_updates:
             all_attachments, loop_collections_updated, loop_matched_collections_updated = _flush_loop_collection_updates(
