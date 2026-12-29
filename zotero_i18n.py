@@ -2,7 +2,8 @@
 """Standard-library JSON localization helper for Zotero Sync.
 
 Supports English ("en", default) and Brazilian Portuguese ("pt-BR", also accepting "pt").
-Language precedence: explicit CLI --lang > ZOTERO_LANG env var > "en".
+Language precedence: explicit CLI --lang > shell ZOTERO_LANG > ZOTERO_ENV_FILE
+> ~/.config/zotero_sync_webdav/zotero_sync.env > ./.env > "en".
 """
 
 from __future__ import annotations
@@ -18,8 +19,96 @@ from typing import Any
 DEFAULT_LANG = "en"
 SUPPORTED_LANGS = ("en", "pt-BR")
 LOCALE_DIR = Path(__file__).resolve().parent / "locales"
+CONFIG_ENV_RELATIVE_PATH = Path(".config") / "zotero_sync_webdav" / "zotero_sync.env"
 
 _EXPLICIT_LANG: str | None = None
+
+
+def _unescape_env_value(raw_value: str) -> str:
+    """Strip optional outer quotes from a simple .env value."""
+    value = raw_value.strip()
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        inner = value[1:-1]
+        out: list[str] = []
+        i = 0
+        n = len(inner)
+        while i < n:
+            ch = inner[i]
+            if ch == "\\" and i + 1 < n and inner[i + 1] in ("\\", '"', "$", "`"):
+                out.append(inner[i + 1])
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out)
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1]
+    return value
+
+
+def _read_lang_from_env_file(path: Path) -> str | None:
+    """Read ZOTERO_LANG from a single .env file without mutating os.environ."""
+    try:
+        if not path.is_file():
+            return None
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+
+    found: str | None = None
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[7:].strip()
+        if key == "ZOTERO_LANG":
+            found = _unescape_env_value(value).strip()
+    return found or None
+
+
+def resolve_lang_from_env_files(
+    *,
+    env: Mapping[str, str] | None = None,
+    home_dir: os.PathLike[str] | str | None = None,
+    cwd: os.PathLike[str] | str | None = None,
+) -> str | None:
+    """Resolve ZOTERO_LANG from config env files without mutating os.environ.
+
+    Checked in deterministic order:
+    1. ZOTERO_ENV_FILE (if set in env / os.environ)
+    2. ~/.config/zotero_sync_webdav/zotero_sync.env
+    3. ./.env
+    """
+    environ = os.environ if env is None else env
+    candidates: list[Path] = []
+
+    explicit_env_raw = str(environ.get("ZOTERO_ENV_FILE", "") or "").strip()
+    if explicit_env_raw:
+        try:
+            candidates.append(Path(explicit_env_raw).expanduser())
+        except (OSError, RuntimeError):
+            pass
+
+    try:
+        resolved_home = Path(home_dir) if home_dir is not None else Path.home()
+        candidates.append(resolved_home / CONFIG_ENV_RELATIVE_PATH)
+    except (OSError, RuntimeError):
+        pass
+
+    try:
+        resolved_cwd = Path(cwd) if cwd is not None else Path.cwd()
+        candidates.append(resolved_cwd / ".env")
+    except (OSError, RuntimeError):
+        pass
+
+    for candidate in candidates:
+        raw_lang = _read_lang_from_env_file(candidate)
+        if raw_lang:
+            return normalize_lang(raw_lang)
+    return None
 
 
 def normalize_lang(value: str | None, *, strict: bool = False) -> str:
@@ -55,15 +144,49 @@ def validate_lang_arg(value: str) -> str:
 def resolve_lang(
     cli_lang: str | None = None,
     env: Mapping[str, str] | None = None,
+    *,
+    include_env_files: bool = False,
+    home_dir: os.PathLike[str] | str | None = None,
+    cwd: os.PathLike[str] | str | None = None,
 ) -> str:
-    """Resolve active language from CLI flag, then ZOTERO_LANG, defaulting to 'en'."""
+    """Resolve active language from CLI flag, shell ZOTERO_LANG, optional env files, or 'en'."""
     if cli_lang is not None and str(cli_lang).strip():
         return normalize_lang(cli_lang)
     environ = os.environ if env is None else env
     env_lang = environ.get("ZOTERO_LANG")
     if env_lang is not None and str(env_lang).strip():
         return normalize_lang(env_lang)
+    if include_env_files:
+        file_lang = resolve_lang_from_env_files(
+            env=environ,
+            home_dir=home_dir,
+            cwd=cwd,
+        )
+        if file_lang is not None:
+            return file_lang
     return DEFAULT_LANG
+
+
+def resolve_cli_lang(
+    argv: Sequence[str] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    home_dir: os.PathLike[str] | str | None = None,
+    cwd: os.PathLike[str] | str | None = None,
+) -> str:
+    """Resolve language for a CLI invocation before argument parsing.
+
+    Precedence:
+    --lang > shell ZOTERO_LANG > ZOTERO_ENV_FILE > ~/.config/zotero_sync_webdav/zotero_sync.env > ./.env > 'en'.
+    """
+    cli_lang = extract_lang_from_argv(argv)
+    return resolve_lang(
+        cli_lang,
+        env=env,
+        include_env_files=True,
+        home_dir=home_dir,
+        cwd=cwd,
+    )
 
 
 def set_lang(lang: str | None) -> str:

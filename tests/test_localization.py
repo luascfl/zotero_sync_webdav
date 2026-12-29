@@ -204,6 +204,175 @@ class LanguageResolutionTests(unittest.TestCase):
             self.assertEqual(i18n.t("only.en", lang="pt", name="World"), "Hello World")
             self.assertEqual(i18n.t("missing.key", lang="pt"), "missing.key")
 
+    def test_env_file_precedence_and_no_environ_mutation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "cwd"
+            config_env = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            config_env.parent.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+            local_env = fake_cwd / ".env"
+            explicit_env = fake_cwd / "custom.env"
+
+            # 1. Default 'en' when no files exist
+            env_snapshot = dict(os.environ)
+            self.assertEqual(
+                i18n.resolve_cli_lang(["explain"], env={}, home_dir=fake_home, cwd=fake_cwd),
+                "en",
+            )
+            self.assertEqual(dict(os.environ), env_snapshot)
+
+            # 2. ./.env provides fallback
+            local_env.write_text('ZOTERO_LANG="pt-BR"\n', encoding="utf-8")
+            self.assertEqual(
+                i18n.resolve_cli_lang(["explain"], env={}, home_dir=fake_home, cwd=fake_cwd),
+                "pt-BR",
+            )
+
+            # 3. ~/.config/zotero_sync_webdav/zotero_sync.env overrides ./.env
+            config_env.write_text("ZOTERO_LANG=en\n", encoding="utf-8")
+            self.assertEqual(
+                i18n.resolve_cli_lang(["explain"], env={}, home_dir=fake_home, cwd=fake_cwd),
+                "en",
+            )
+
+            # 4. ZOTERO_ENV_FILE overrides zotero_sync.env
+            explicit_env.write_text("export ZOTERO_LANG='pt'\n", encoding="utf-8")
+            self.assertEqual(
+                i18n.resolve_cli_lang(
+                    ["explain"],
+                    env={"ZOTERO_ENV_FILE": str(explicit_env)},
+                    home_dir=fake_home,
+                    cwd=fake_cwd,
+                ),
+                "pt-BR",
+            )
+
+            # 5. Shell ZOTERO_LANG overrides ZOTERO_ENV_FILE
+            self.assertEqual(
+                i18n.resolve_cli_lang(
+                    ["explain"],
+                    env={"ZOTERO_ENV_FILE": str(explicit_env), "ZOTERO_LANG": "en"},
+                    home_dir=fake_home,
+                    cwd=fake_cwd,
+                ),
+                "en",
+            )
+
+            # 6. Explicit --lang overrides shell ZOTERO_LANG
+            self.assertEqual(
+                i18n.resolve_cli_lang(
+                    ["--lang", "pt-BR", "explain"],
+                    env={"ZOTERO_ENV_FILE": str(explicit_env), "ZOTERO_LANG": "en"},
+                    home_dir=fake_home,
+                    cwd=fake_cwd,
+                ),
+                "pt-BR",
+            )
+            self.assertEqual(dict(os.environ), env_snapshot)
+
+    def test_load_config_does_not_overwrite_shell_zotero_lang(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "zotero_sync.env"
+            env_file.write_text("ZOTERO_LANG=pt-BR\n", encoding="utf-8")
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"ZOTERO_ENV_FILE": str(env_file), "ZOTERO_LANG": "en"},
+                    clear=False,
+                ),
+                mock.patch.object(zsync, "_config_loaded", False),
+            ):
+                zsync.load_config()
+                self.assertEqual(os.environ.get("ZOTERO_LANG"), "en")
+                self.assertEqual(i18n.get_lang(), "en")
+
+    def test_saved_zotero_lang_localizes_cli_help_subcommands_and_quota_audit_help(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "cwd"
+            config_env = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            config_env.parent.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+            config_env.write_text("ZOTERO_LANG=pt-BR\n", encoding="utf-8")
+
+            clean_env = {
+                k: v for k, v in os.environ.items() if not k.startswith(("ZOTERO_", "ZSW_"))
+            }
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(Path, "home", return_value=fake_home),
+            ):
+                # zotero_sync_webdav.py --help renders in Portuguese
+                out_help = io.StringIO()
+                with redirect_stdout(out_help), self.assertRaises(SystemExit) as ctx:
+                    zsync.main(["--help"])
+                self.assertEqual(ctx.exception.code, 0)
+                self.assertIn("Entry point unificado do workflow Zotero/WebDAV", out_help.getvalue())
+
+                # explain subcommand renders in Portuguese
+                out_explain = io.StringIO()
+                with redirect_stdout(out_explain):
+                    zsync.main(["explain", "ZSW-HASH-001"])
+                self.assertIn("Causa:", out_explain.getvalue())
+
+                # zotero_storage_quota_audit.py --help renders in Portuguese
+                out_audit_help = io.StringIO()
+                with redirect_stdout(out_audit_help), self.assertRaises(SystemExit) as ctx:
+                    quota_audit.main(["--help"])
+                self.assertEqual(ctx.exception.code, 0)
+                self.assertIn("Audita quais anexos provavelmente consomem a quota do Zotero", out_audit_help.getvalue())
+
+                # --lang en overrides saved ZOTERO_LANG=pt-BR
+                out_override = io.StringIO()
+                with redirect_stdout(out_override), self.assertRaises(SystemExit) as ctx:
+                    quota_audit.main(["--lang", "en", "--help"])
+                self.assertEqual(ctx.exception.code, 0)
+                self.assertIn("Audit which attachments likely consume Zotero storage quota", out_override.getvalue())
+
+                # Shell ZOTERO_LANG=en overrides saved ZOTERO_LANG=pt-BR
+                out_shell = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"ZOTERO_LANG": "en"}, clear=False),
+                    redirect_stdout(out_shell),
+                    self.assertRaises(SystemExit) as ctx,
+                ):
+                    zsync.main(["--help"])
+                self.assertEqual(ctx.exception.code, 0)
+                self.assertIn("Unified entry point for the Zotero/WebDAV workflow", out_shell.getvalue())
+
+            # Explicit language override is cleanly restored after main() exits
+            self.assertIsNone(i18n.get_explicit_lang())
+
+    def test_early_sync_start_notification_uses_saved_zotero_lang(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            config_env = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            config_env.parent.mkdir(parents=True)
+            config_env.write_text("ZOTERO_LANG=pt-BR\n", encoding="utf-8")
+
+            clean_env = {
+                k: v for k, v in os.environ.items() if not k.startswith(("ZOTERO_", "ZSW_"))
+            }
+            captured_bodies: list[str] = []
+
+            def fake_run_sync_mode(**_kwargs):
+                captured_bodies.append(zsync.build_first_open_sync_notification_body())
+
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(Path, "home", return_value=fake_home),
+                mock.patch.object(zsync, "configure_runtime_logging"),
+                mock.patch.object(zsync, "run_sync_mode", side_effect=fake_run_sync_mode),
+            ):
+                zsync.main(["sync"])
+
+            self.assertEqual(len(captured_bodies), 1)
+            self.assertEqual(
+                captured_bodies[0],
+                i18n.t("notify.body.first_open_sync", lang="pt-BR"),
+            )
+
 
 class CliLocalizationAndAliasTests(unittest.TestCase):
     """Verify English defaults, Portuguese toggle, and backward-compatible CLI aliases."""

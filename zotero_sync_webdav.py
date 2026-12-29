@@ -336,12 +336,15 @@ def load_config() -> None:
     if _config_loaded:
         return
     
+    shell_lang = os.environ.get("ZOTERO_LANG")
     env_file_from_env = os.environ.get("ZOTERO_ENV_FILE")
     if env_file_from_env:
         load_env_file(env_file_from_env, override=True)
     else:
         load_env_file(CONFIG_ENV_FILE, override=True)
         load_env_file(PROJECT_ENV_FILE, override=False)
+    if shell_lang is not None and str(shell_lang).strip():
+        os.environ["ZOTERO_LANG"] = shell_lang
 
     LIBRARY_ID = os.environ.get("ZOTERO_LIBRARY_ID", "")
     LIBRARY_TYPE = os.environ.get("ZOTERO_LIBRARY_TYPE", "user")
@@ -10019,6 +10022,7 @@ def write_zotero_env_file(
     mount_unit: str | None = None,
     storage_dir: str | None = None,
     profile_root: str | None = None,
+    lang: str | None = None,
     preserve_existing: bool = True,
 ) -> Path:
     """Write zotero_sync.env with restricted permissions (0o700 dir / 0o600 file).
@@ -10075,6 +10079,11 @@ def write_zotero_env_file(
         updates["ZOTERO_PROFILE_ROOT"] = (
             f'"{_escape_env_quoted_value(clean_profile)}"' if clean_profile else ""
         )
+    if lang is not None:
+        if "\r" in lang or "\n" in lang:
+            raise ValueError("Invalid ZOTERO_LANG: must be 'en', 'pt', or 'pt-BR'.")
+        clean_lang = _sanitize_env_value(lang)
+        updates["ZOTERO_LANG"] = i18n.normalize_lang(clean_lang, strict=True)
 
     output_lines: list[str] = []
     seen_keys: set[str] = set()
@@ -10153,6 +10162,7 @@ def _resolve_config_env_values(
         "ZOTERO_STORAGE_DIR",
         "ZOTERO_PROFILE_ROOT",
         "ZOTERO_DESKTOP_BINARY",
+        "ZOTERO_LANG",
     )
     values: dict[str, str] = {}
     for key in env_keys:
@@ -10247,6 +10257,12 @@ def _prompt_and_validate_bootstrap_credentials(
         return False, False, {}
 
     existing = existing_values or {}
+    raw_existing_lang = _sanitize_env_value(existing.get("ZOTERO_LANG", ""))
+    default_lang = (
+        i18n.normalize_lang(raw_existing_lang)
+        if raw_existing_lang
+        else i18n.get_lang()
+    )
     default_lib_id = _sanitize_env_value(existing.get("ZOTERO_LIBRARY_ID", ""))
     default_api_key = _sanitize_env_value(existing.get("ZOTERO_API_KEY", ""))
     default_target = _sanitize_env_value(
@@ -10259,6 +10275,21 @@ def _prompt_and_validate_bootstrap_credentials(
 
     while True:
         try:
+            lang_prompt = i18n.t("bootstrap.creds.lang_prompt", default=default_lang)
+            entered_lang = _sanitize_env_value(input(lang_prompt))
+            if entered_lang:
+                try:
+                    selected_lang = i18n.normalize_lang(entered_lang, strict=True)
+                except ValueError:
+                    print(i18n.t("bootstrap.creds.lang_invalid", value=entered_lang))
+                    if not _prompt_yes_no(i18n.t("bootstrap.creds.retry_prompt"), default=False):
+                        return False, False, {}
+                    continue
+            else:
+                selected_lang = default_lang
+            i18n.set_lang(selected_lang)
+            default_lang = selected_lang
+
             lib_prompt = (
                 i18n.t("bootstrap.creds.lib_id_prompt_default", default=default_lib_id)
                 if default_lib_id
@@ -10318,6 +10349,7 @@ def _prompt_and_validate_bootstrap_credentials(
                         target_folder=target,
                         library_type=clean_lib_type,
                         mount_unit=mount_unit,
+                        lang=selected_lang,
                         preserve_existing=True,
                     )
                 except ValueError as exc:
@@ -10336,6 +10368,7 @@ def _prompt_and_validate_bootstrap_credentials(
                         "ZOTERO_API_KEY": api_key,
                         "ZOTERO_SYNC_TARGET_FOLDER": target,
                         "ZOTERO_MOUNT_UNIT": mount_unit,
+                        "ZOTERO_LANG": selected_lang,
                     },
                 )
 
@@ -10629,6 +10662,7 @@ def run_setup_autostart_mode(
         mount_unit = _sanitize_env_value(resolved_values.get("ZOTERO_MOUNT_UNIT", ""))
         storage_dir = _sanitize_env_value(resolved_values.get("ZOTERO_STORAGE_DIR", ""))
         profile_root = _sanitize_env_value(resolved_values.get("ZOTERO_PROFILE_ROOT", ""))
+        resolved_lang = _sanitize_env_value(resolved_values.get("ZOTERO_LANG", ""))
 
         needs_prompt = not lib_id or not api_key or not target_folder
         if needs_prompt and not _is_interactive_stdin():
@@ -10695,6 +10729,7 @@ def run_setup_autostart_mode(
                     mount_unit=mount_unit,
                     storage_dir=storage_dir or None,
                     profile_root=profile_root or None,
+                    lang=resolved_lang or None,
                     preserve_existing=True,
                 )
             except ValueError as exc:
@@ -18656,6 +18691,15 @@ def _check_bootstrap_target_folder(drive_path: Path | None) -> tuple[bool, str]:
 
 def run_bootstrap(*, reconfigure: bool = False) -> int:
     """Configure Zotero Sync interactively and idempotently."""
+    previous_lang = i18n.get_explicit_lang()
+    try:
+        return _run_bootstrap_impl(reconfigure=reconfigure)
+    finally:
+        i18n.set_lang(previous_lang)
+
+
+def _run_bootstrap_impl(*, reconfigure: bool = False) -> int:
+    """Internal implementation of run_bootstrap with guaranteed locale cleanup."""
     import importlib
 
     script_path = Path(__file__).resolve()
@@ -18663,6 +18707,13 @@ def run_bootstrap(*, reconfigure: bool = False) -> int:
     config_dir = home_dir / ".config" / "zotero_sync_webdav"
     env_file = config_dir / "zotero_sync.env"
     env_values, active_env_source = _resolve_config_env_values(home_dir=home_dir)
+    saved_lang = _sanitize_env_value(env_values.get("ZOTERO_LANG", ""))
+    if (
+        saved_lang
+        and i18n.get_explicit_lang() is None
+        and not (os.environ.get("ZOTERO_LANG") or "").strip()
+    ):
+        i18n.set_lang(saved_lang)
     configured_lib_type = _sanitize_env_value(env_values.get("ZOTERO_LIBRARY_TYPE", "user")) or "user"
     configured_target_raw = _sanitize_env_value(env_values.get("ZOTERO_SYNC_TARGET_FOLDER", ""))
     configured_mount_unit = _sanitize_env_value(env_values.get("ZOTERO_MOUNT_UNIT", ""))
@@ -21445,9 +21496,7 @@ OPERATIONAL_CLI_COMMANDS = frozenset({
 def main(argv: list[str] | None = None) -> int:
     previous_lang = i18n.get_explicit_lang()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    pre_lang = i18n.extract_lang_from_argv(raw_argv)
-    if pre_lang is not None:
-        i18n.set_lang(pre_lang)
+    i18n.set_lang(i18n.resolve_cli_lang(raw_argv))
 
     try:
         parser = build_cli_parser()
