@@ -950,6 +950,73 @@ class DriveOcrShortcutsTest(unittest.TestCase):
             self.assertEqual(sum(1 for c in fb_calls if c[1] == "deletefile"), 2)
             self.assertFalse(any(c[1] == "rmdir" for c in fb_calls))
 
+    def test_purge_fallback_runs_rmdir_and_clears_state_when_all_deletes_succeed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = str(root / "state.json")
+            p1 = root / "ColA" / "a.pdf"
+            p1.parent.mkdir(parents=True)
+            p1.write_bytes(b"%PDF-1.4\n")
+            mounts = "Google\\040Drive: /fake/Google\\040Drive fuse.rclone rw 0 0\n"
+
+            remote_entries = {
+                "a.pdf": {"Name": "a.pdf", "IsDir": False, "ID": "t1\ts1"},
+                "b.pdf": {"Name": "b.pdf", "IsDir": False, "ID": "t2\ts2"},
+            }
+            zsync.save_drive_ocr_shortcut_state(
+                {
+                    "a.pdf": {"relpath": "ColA/a.pdf"},
+                    "b.pdf": {"relpath": "ColA/b.pdf"},
+                },
+                path=state_path,
+                folder_exists=True,
+            )
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                op = cmd[1]
+                if op == "lsjson":
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps(list(remote_entries.values())), stderr=""
+                    )
+                if op == "purge":
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="purge failed")
+                if op == "deletefile":
+                    self.assertEqual(cmd[2], "--")
+                    name = os.path.basename(cmd[3])
+                    remote_entries.pop(name, None)
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if op == "rmdir":
+                    self.assertEqual(cmd, ["/usr/bin/rclone", "rmdir", "--", "Google Drive:zoterodb/OCR"])
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            stats = {}
+            res = zsync.sync_drive_no_ocr_shortcut_folder(
+                str(root),
+                [],
+                [],
+                {},
+                {},
+                [str(p1)],
+                stats,
+                rclone_bin="/usr/bin/rclone",
+                remote_override="Google Drive:zoterodb",
+                mounts_text=mounts,
+                state_path=state_path,
+                run_cmd=fake_run,
+                max_workers=2,
+            )
+            self.assertEqual(res, {"skipped": False, "folder_removed": True, "created": 0, "removed": 2})
+            self.assertEqual(stats["no_ocr_shortcuts_removed"], 2)
+            self.assertEqual(stats["no_ocr_folder_removed"], 1)
+            self.assertEqual(stats["no_ocr_shortcuts_errors"], 0)
+            self.assertEqual(zsync.load_drive_ocr_shortcut_state_record(state_path), ({}, False))
+            self.assertEqual([c[1] for c in calls[:2]], ["lsjson", "purge"])
+            self.assertEqual(sum(1 for c in calls if c[1] == "deletefile"), 2)
+            self.assertEqual([c[1] for c in calls[-1:]], ["rmdir"])
+
     def test_pruning_100_obsolete_shortcuts_uses_batched_delete_and_preserves_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
