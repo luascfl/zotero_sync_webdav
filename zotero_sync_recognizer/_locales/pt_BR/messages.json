@@ -1,0 +1,8 @@
+{
+  "extensionName": {
+    "message": "Reconhecedor de Sincronização Zotero"
+  },
+  "extensionDescription": {
+    "message": "Reconhece PDFs locais e exibe o status da sincronização do Zotero"
+  }
+}

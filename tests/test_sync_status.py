@@ -3618,7 +3618,17 @@ class StatusWindowReflowTests(unittest.TestCase):
         ext_dir = repo_root / "zotero_sync_recognizer"
 
         with zipfile.ZipFile(xpi_path, "r") as archive:
-            self.assertEqual(sorted(archive.namelist()), ["bootstrap.js", "locales/en.json", "locales/pt-BR.json", "manifest.json"])
+            self.assertEqual(
+                sorted(archive.namelist()),
+                [
+                    "_locales/en/messages.json",
+                    "_locales/pt_BR/messages.json",
+                    "bootstrap.js",
+                    "locales/en.json",
+                    "locales/pt-BR.json",
+                    "manifest.json",
+                ],
+            )
             self.assertEqual(archive.read("bootstrap.js"), (ext_dir / "bootstrap.js").read_bytes())
             self.assertEqual(archive.read("manifest.json"), (ext_dir / "manifest.json").read_bytes())
 

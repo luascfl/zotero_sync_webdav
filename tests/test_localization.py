@@ -661,7 +661,14 @@ class PluginLocalizationToggleTests(unittest.TestCase):
         with zipfile.ZipFile(xpi_path, "r") as archive:
             self.assertEqual(
                 archive.namelist(),
-                ["manifest.json", "bootstrap.js", "locales/en.json", "locales/pt-BR.json"],
+                [
+                    "manifest.json",
+                    "bootstrap.js",
+                    "locales/en.json",
+                    "locales/pt-BR.json",
+                    "_locales/en/messages.json",
+                    "_locales/pt_BR/messages.json",
+                ],
             )
 
 

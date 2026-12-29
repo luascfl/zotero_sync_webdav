@@ -616,6 +616,8 @@ class CommittedXpiParityAndSecurityTests(unittest.TestCase):
             "bootstrap.js",
             "locales/en.json",
             "locales/pt-BR.json",
+            "_locales/en/messages.json",
+            "_locales/pt_BR/messages.json",
         ]
 
         with zipfile.ZipFile(xpi_path, "r") as committed_zip:

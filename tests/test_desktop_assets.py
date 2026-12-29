@@ -397,6 +397,8 @@ class DesktopRecognizerAssetsTests(unittest.TestCase):
                 "bootstrap.js",
                 "locales/en.json",
                 "locales/pt-BR.json",
+                "_locales/en/messages.json",
+                "_locales/pt_BR/messages.json",
             ]
             self.assertEqual(archive.namelist(), expected_entries)
             for entry in expected_entries:
@@ -447,8 +449,55 @@ class DesktopRecognizerAssetsTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(payload), "r") as archive:
             self.assertEqual(
                 archive.namelist(),
-                ["manifest.json", "bootstrap.js", "locales/en.json", "locales/pt-BR.json"],
+                [
+                    "manifest.json",
+                    "bootstrap.js",
+                    "locales/en.json",
+                    "locales/pt-BR.json",
+                    "_locales/en/messages.json",
+                    "_locales/pt_BR/messages.json",
+                ],
             )
+
+    def test_manifest_localization_placeholders_and_message_catalogs(self):
+        plugin_dir = REPO_ROOT / "zotero_sync_recognizer"
+        manifest = json.loads((plugin_dir / "manifest.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(manifest.get("default_locale"), "en")
+        self.assertEqual(manifest.get("name"), "__MSG_extensionName__")
+        self.assertEqual(manifest.get("description"), "__MSG_extensionDescription__")
+        self.assertEqual(
+            manifest.get("applications", {}).get("zotero", {}).get("id"),
+            "zotero-sync-recognizer@luascfl.github.io",
+        )
+
+        catalogs = {}
+        for locale_dir in ("en", "pt_BR"):
+            catalog_path = plugin_dir / "_locales" / locale_dir / "messages.json"
+            self.assertTrue(catalog_path.is_file(), f"Missing message catalog: {catalog_path}")
+            catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+            self.assertIsInstance(catalog, dict)
+            for key in ("extensionName", "extensionDescription"):
+                entry = catalog.get(key)
+                self.assertIsInstance(entry, dict, f"{locale_dir}.{key} must be a message object")
+                message = entry.get("message")
+                self.assertIsInstance(message, str, f"{locale_dir}.{key}.message must be a string")
+                self.assertTrue(message.strip(), f"{locale_dir}.{key}.message must not be empty")
+            catalogs[locale_dir] = catalog
+
+        self.assertEqual(catalogs["en"]["extensionName"]["message"], "Zotero Sync Recognizer")
+        self.assertEqual(
+            catalogs["en"]["extensionDescription"]["message"],
+            "Recognizes local PDFs and shows the Zotero sync status",
+        )
+        self.assertNotEqual(
+            catalogs["pt_BR"]["extensionName"]["message"],
+            catalogs["en"]["extensionName"]["message"],
+        )
+        self.assertNotEqual(
+            catalogs["pt_BR"]["extensionDescription"]["message"],
+            catalogs["en"]["extensionDescription"]["message"],
+        )
 
 
 class DesktopImportEndpointSecurityTests(unittest.TestCase):

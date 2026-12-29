@@ -1,8 +1,9 @@
 {
   "manifest_version": 2,
-  "name": "Zotero Sync Recognizer",
+  "default_locale": "en",
+  "name": "__MSG_extensionName__",
   "version": "0.3.8",
-  "description": "Recognizes local PDFs and shows the Zotero sync status",
+  "description": "__MSG_extensionDescription__",
   "author": "Oh My Pi",
   "applications": {
     "zotero": {
