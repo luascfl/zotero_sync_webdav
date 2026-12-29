@@ -1794,5 +1794,204 @@ class LoopBatchedCollectionUpdateTests(unittest.TestCase):
         self.assertIn(("ZSW-COLL-001", "PAR00003"), logged_events)
 
 
+class ZoteroBatchResponseClassifierTests(unittest.TestCase):
+    """Direct unit tests for the shared Zotero batch response classifier helper."""
+
+    def test_classifies_string_and_integer_index_keys_across_all_buckets(self):
+        entries = [
+            {"key": "K_SUCC_STR", "payload": {"key": "K_SUCC_STR"}},
+            {"key": "K_SUCC_INT", "payload": {"key": "K_SUCC_INT"}},
+            {"key": "K_SUCCESS_KEY_INT", "payload": {"key": "K_SUCCESS_KEY_INT"}},
+            {"key": "K_UNCHANGED_STR", "payload": {"key": "K_UNCHANGED_STR"}},
+            {"key": "K_UNCHANGED_INT", "payload": {"key": "K_UNCHANGED_INT"}},
+            {"key": "K_CONFLICT_STR", "payload": {"key": "K_CONFLICT_STR"}},
+            {"key": "K_CONFLICT_INT", "payload": {"key": "K_CONFLICT_INT"}},
+            {"key": "K_FAILED_STR", "payload": {"key": "K_FAILED_STR"}},
+            {"key": "K_FAILED_INT", "payload": {"key": "K_FAILED_INT"}},
+            {"key": "K_MISSING", "payload": {"key": "K_MISSING"}},
+        ]
+        succ_obj_0 = {"key": "K_SUCC_STR", "version": 11, "data": {"key": "K_SUCC_STR", "version": 11}}
+        succ_obj_1 = {"key": "K_SUCC_INT", "version": 12, "data": {"key": "K_SUCC_INT", "version": 12}}
+        resp_json = {
+            "successful": {
+                "0": succ_obj_0,
+                0: {"key": "WRONG_INT_FALLBACK"},
+                1: succ_obj_1,
+            },
+            "success": {
+                2: "K_SUCCESS_KEY_INT",
+            },
+            "unchanged": {
+                "3": "",
+                4: None,
+            },
+            "failed": {
+                "5": {"code": 412, "message": "Item modified since version 1"},
+                6: {"code": "412", "message": "Precondition Failed"},
+                "7": {"code": 400, "message": "Bad request"},
+                8: "Rejected by server",
+            },
+        }
+
+        classified = zsync._classify_zotero_batch_response(
+            resp_json,
+            entries,
+            default_failure_message="Fallback failure message.",
+        )
+
+        self.assertEqual(
+            classified["succeeded"],
+            [
+                (entries[0], succ_obj_0),
+                (entries[1], succ_obj_1),
+                (entries[2], None),
+            ],
+        )
+        self.assertEqual(classified["unchanged"], [entries[3], entries[4]])
+        self.assertEqual(classified["conflicts"], [entries[5], entries[6]])
+        self.assertEqual(
+            classified["failed"],
+            {
+                "K_FAILED_STR": {"code": 400, "message": "Bad request"},
+                "K_FAILED_INT": "Rejected by server",
+                "K_MISSING": "Fallback failure message.",
+            },
+        )
+
+    def test_enforces_classification_precedence_succeeded_over_unchanged_over_failed(self):
+        entries = [
+            {"key": "K_ALL", "payload": {"key": "K_ALL"}},
+            {"key": "K_UNCHANGED_AND_FAILED", "payload": {"key": "K_UNCHANGED_AND_FAILED"}},
+        ]
+        succ_obj = {"key": "K_ALL", "version": 9}
+        resp_json = {
+            "successful": {"0": succ_obj},
+            "unchanged": {"0": "K_ALL", "1": "K_UNCHANGED_AND_FAILED"},
+            "failed": {
+                "0": {"code": 412, "message": "Precondition Failed"},
+                "1": {"code": 412, "message": "Precondition Failed"},
+            },
+        }
+
+        classified = zsync._classify_zotero_batch_response(
+            resp_json,
+            entries,
+            default_failure_message="Default error.",
+        )
+
+        self.assertEqual(classified["succeeded"], [(entries[0], succ_obj)])
+        self.assertEqual(classified["unchanged"], [entries[1]])
+        self.assertEqual(classified["conflicts"], [])
+        self.assertEqual(classified["failed"], {})
+
+    def test_normalizes_malformed_non_dict_response_maps_and_uses_default_failure(self):
+        entries = [
+            {"key": "K1", "payload": {"key": "K1"}},
+            {"key": "K2", "payload": {"key": "K2"}},
+        ]
+        resp_json = {
+            "successful": ["not-a-dict"],
+            "success": None,
+            "unchanged": "invalid",
+            "failed": 42,
+        }
+
+        classified = zsync._classify_zotero_batch_response(
+            resp_json,
+            entries,
+            default_failure_message="Zotero não confirmou atualização do item no lote.",
+        )
+
+        self.assertEqual(classified["succeeded"], [])
+        self.assertEqual(classified["unchanged"], [])
+        self.assertEqual(classified["conflicts"], [])
+        self.assertEqual(
+            classified["failed"],
+            {
+                "K1": "Zotero não confirmou atualização do item no lote.",
+                "K2": "Zotero não confirmou atualização do item no lote.",
+            },
+        )
+
+    def test_empty_failed_detail_uses_caller_default_failure_message(self):
+        entries = [
+            {"key": "K_EMPTY_STR", "payload": {"key": "K_EMPTY_STR"}},
+            {"key": "K_EMPTY_DICT", "payload": {"key": "K_EMPTY_DICT"}},
+        ]
+        resp_json = {
+            "failed": {
+                "0": "",
+                "1": {},
+            },
+        }
+
+        classified = zsync._classify_zotero_batch_response(
+            resp_json,
+            entries,
+            default_failure_message="Zotero não confirmou envio do item à lixeira no lote.",
+        )
+
+        self.assertEqual(classified["conflicts"], [])
+        self.assertEqual(
+            classified["failed"],
+            {
+                "K_EMPTY_STR": "Zotero não confirmou envio do item à lixeira no lote.",
+                "K_EMPTY_DICT": "Zotero não confirmou envio do item à lixeira no lote.",
+            },
+        )
+
+    def test_trash_zotero_items_batch_preserves_portuguese_default_failure_and_unchanged(self):
+        class _TrashRespStub:
+            def __init__(self, payload: dict):
+                self._payload = payload
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return self._payload
+
+        class _TrashClientStub:
+            def post(self, url, headers=None, json=None):
+                return _TrashRespStub(
+                    {
+                        "successful": ["malformed"],
+                        "success": {"0": "TRASH_OK"},
+                        "unchanged": {1: "TRASH_UNCH"},
+                        "failed": {},
+                    }
+                )
+
+        zot = types.SimpleNamespace(
+            endpoint="https://api.zotero.org",
+            library_type="user",
+            library_id="12345",
+            client=_TrashClientStub(),
+            default_headers=lambda: {},
+        )
+        entries = [
+            {
+                "key": "TRASH_OK",
+                "item": {"key": "TRASH_OK", "version": 1, "data": {"key": "TRASH_OK", "version": 1}},
+            },
+            {
+                "key": "TRASH_UNCH",
+                "item": {"key": "TRASH_UNCH", "version": 2, "data": {"key": "TRASH_UNCH", "version": 2}},
+            },
+            {
+                "key": "TRASH_MISSING",
+                "item": {"key": "TRASH_MISSING", "version": 3, "data": {"key": "TRASH_MISSING", "version": 3}},
+            },
+        ]
+
+        res = zsync.trash_zotero_items_batch(zot, entries)
+
+        self.assertEqual(res["confirmed"], {"TRASH_OK", "TRASH_UNCH"})
+        self.assertEqual(
+            res["failed"],
+            {"TRASH_MISSING": "Zotero não confirmou envio do item à lixeira no lote."},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

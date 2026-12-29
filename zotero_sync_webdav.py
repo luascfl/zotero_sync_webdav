@@ -6648,6 +6648,57 @@ def _extract_zotero_batch_response_json(zot: object, result: object, prev_reques
     return parsed if isinstance(parsed, dict) else None
 
 
+def _classify_zotero_batch_response(
+    resp_json: dict,
+    entries: list[dict],
+    *,
+    default_failure_message: str,
+) -> dict[str, object]:
+    """Classifica entradas de um lote a partir dos mapas de resposta da API Zotero."""
+    response_dict = resp_json if isinstance(resp_json, dict) else {}
+    successful_map, success_map, unchanged_map, failed_map = (
+        val if isinstance(val, dict) else {}
+        for val in (response_dict.get(k) for k in ("successful", "success", "unchanged", "failed"))
+    )
+
+    succeeded: list[tuple[dict, object]] = []
+    unchanged: list[dict] = []
+    conflicts: list[dict] = []
+    failed: dict[str, object] = {}
+
+    for idx, entry in enumerate(entries):
+        idx_str = str(idx)
+        succ_obj = successful_map.get(idx_str)
+        if succ_obj is None:
+            succ_obj = successful_map.get(idx)
+        succ_key = success_map.get(idx_str)
+        if succ_key is None:
+            succ_key = success_map.get(idx)
+
+        if succ_obj is not None or succ_key is not None:
+            succeeded.append((entry, succ_obj))
+            continue
+
+        if idx_str in unchanged_map or idx in unchanged_map:
+            unchanged.append(entry)
+            continue
+
+        fail_detail = failed_map.get(idx_str)
+        if fail_detail is None:
+            fail_detail = failed_map.get(idx)
+        if fail_detail is not None and _is_zotero_batch_item_conflict(fail_detail):
+            conflicts.append(entry)
+        else:
+            failed[entry["key"]] = fail_detail or default_failure_message
+
+    return {
+        "succeeded": succeeded,
+        "unchanged": unchanged,
+        "conflicts": conflicts,
+        "failed": failed,
+    }
+
+
 def _retry_single_item_update_after_conflict(
     zot: zotero.Zotero,
     entry: dict,
@@ -6778,64 +6829,35 @@ def update_zotero_items_batch(
                     }
             continue
 
-        successful_map = resp_json.get("successful")
-        if not isinstance(successful_map, dict):
-            successful_map = {}
-        success_map = resp_json.get("success")
-        if not isinstance(success_map, dict):
-            success_map = {}
-        unchanged_map = resp_json.get("unchanged")
-        if not isinstance(unchanged_map, dict):
-            unchanged_map = {}
-        failed_map = resp_json.get("failed")
-        if not isinstance(failed_map, dict):
-            failed_map = {}
+        classified = _classify_zotero_batch_response(
+            resp_json,
+            chunk,
+            default_failure_message="Zotero não confirmou atualização do item no lote.",
+        )
+        for entry, succ_obj in classified["succeeded"]:
+            item_version = chunk_version
+            applied_data = dict(entry["payload"])
+            if isinstance(succ_obj, dict):
+                if isinstance(succ_obj.get("data"), dict):
+                    applied_data = dict(succ_obj["data"])
+                if succ_obj.get("version") is not None:
+                    item_version = succ_obj.get("version")
+                elif isinstance(succ_obj.get("data"), dict) and succ_obj["data"].get("version") is not None:
+                    item_version = succ_obj["data"].get("version")
+            confirmed[entry["key"]] = {
+                "data": applied_data,
+                "version": item_version,
+                "unchanged": False,
+            }
+        for entry in classified["unchanged"]:
+            confirmed[entry["key"]] = {
+                "data": dict(entry["payload"]),
+                "version": chunk_version,
+                "unchanged": True,
+            }
+        failed.update(classified["failed"])
 
-        conflict_entries: list[dict] = []
-        for idx, entry in enumerate(chunk):
-            key = entry["key"]
-            idx_str = str(idx)
-            succ_obj = successful_map.get(idx_str)
-            if succ_obj is None:
-                succ_obj = successful_map.get(idx)
-            succ_key = success_map.get(idx_str)
-            if succ_key is None:
-                succ_key = success_map.get(idx)
-
-            if succ_obj is not None or succ_key is not None:
-                item_version = chunk_version
-                applied_data = dict(entry["payload"])
-                if isinstance(succ_obj, dict):
-                    if isinstance(succ_obj.get("data"), dict):
-                        applied_data = dict(succ_obj["data"])
-                    if succ_obj.get("version") is not None:
-                        item_version = succ_obj.get("version")
-                    elif isinstance(succ_obj.get("data"), dict) and succ_obj["data"].get("version") is not None:
-                        item_version = succ_obj["data"].get("version")
-                confirmed[key] = {
-                    "data": applied_data,
-                    "version": item_version,
-                    "unchanged": False,
-                }
-                continue
-
-            if idx_str in unchanged_map or idx in unchanged_map:
-                confirmed[key] = {
-                    "data": dict(entry["payload"]),
-                    "version": chunk_version,
-                    "unchanged": True,
-                }
-                continue
-
-            fail_detail = failed_map.get(idx_str)
-            if fail_detail is None:
-                fail_detail = failed_map.get(idx)
-            if fail_detail is not None and _is_zotero_batch_item_conflict(fail_detail):
-                conflict_entries.append(entry)
-            else:
-                failed[key] = fail_detail or "Zotero não confirmou atualização do item no lote."
-
-        for entry in conflict_entries:
+        for entry in classified["conflicts"]:
             key = entry["key"]
             ok, info, err = _retry_single_item_update_after_conflict(
                 zot, entry, rebuild_on_conflict
@@ -8246,47 +8268,16 @@ def trash_zotero_items_batch(
                 confirmed.add(entry["key"])
             continue
 
-        successful_map = resp_json.get("successful")
-        if not isinstance(successful_map, dict):
-            successful_map = {}
-        success_map = resp_json.get("success")
-        if not isinstance(success_map, dict):
-            success_map = {}
-        unchanged_map = resp_json.get("unchanged")
-        if not isinstance(unchanged_map, dict):
-            unchanged_map = {}
-        failed_map = resp_json.get("failed")
-        if not isinstance(failed_map, dict):
-            failed_map = {}
+        classified = _classify_zotero_batch_response(
+            resp_json,
+            batch_entries,
+            default_failure_message="Zotero não confirmou envio do item à lixeira no lote.",
+        )
+        confirmed.update(entry["key"] for entry, _ in classified["succeeded"])
+        confirmed.update(entry["key"] for entry in classified["unchanged"])
+        failed.update(classified["failed"])
 
-        conflict_entries: list[dict] = []
-        for idx, entry in enumerate(batch_entries):
-            key = entry["key"]
-            idx_str = str(idx)
-            succ_obj = successful_map.get(idx_str)
-            if succ_obj is None:
-                succ_obj = successful_map.get(idx)
-            succ_key = success_map.get(idx_str)
-            if succ_key is None:
-                succ_key = success_map.get(idx)
-
-            if succ_obj is not None or succ_key is not None:
-                confirmed.add(key)
-                continue
-
-            if idx_str in unchanged_map or idx in unchanged_map:
-                confirmed.add(key)
-                continue
-
-            fail_detail = failed_map.get(idx_str)
-            if fail_detail is None:
-                fail_detail = failed_map.get(idx)
-            if fail_detail is not None and _is_zotero_batch_item_conflict(fail_detail):
-                conflict_entries.append(entry)
-            else:
-                failed[key] = fail_detail or "Zotero não confirmou envio do item à lixeira no lote."
-
-        for entry in conflict_entries:
+        for entry in classified["conflicts"]:
             key = entry["key"]
             ok, err = _retry_single_item_trash_after_conflict(zot, key)
             if ok:
