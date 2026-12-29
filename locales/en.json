@@ -398,6 +398,7 @@
   "notify.body.errors": "Errors: {count}",
   "notify.body.existing": "Existing: {count}",
   "notify.body.first_open_sync": "Open Zotero detected. Initial sync started.",
+  "notify.body.log_path": "Log: {path}",
   "notify.body.no_ocr": "PDFs without OCR: {count}. Use 'Review no-OCR' in Zotero Sync Status or search for tag '{tag}'.",
   "notify.body.no_ocr_shortcuts_plural": "{count} shortcuts available in Drive's '{folder}' folder.",
   "notify.body.no_ocr_shortcuts_singular": "1 shortcut available in Drive's '{folder}' folder.",

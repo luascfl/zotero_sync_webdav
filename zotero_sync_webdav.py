@@ -61,6 +61,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from functools import lru_cache
 from operator import itemgetter
 import io
 import json
@@ -1180,6 +1181,37 @@ def configure_runtime_logging(enable_file_log: bool = True) -> str | None:
     return log_path
 
 
+@lru_cache(maxsize=8)
+def _notify_send_supports_actions(notify_send_bin: str) -> bool:
+    """Return True when notify-send supports both --action and --wait."""
+    try:
+        result = subprocess.run(
+            [notify_send_bin, "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if result.returncode != 0:
+        return False
+    help_text = f"{result.stdout or ''}\n{result.stderr or ''}"
+    return "--action" in help_text and "--wait" in help_text
+
+
+def _format_notification_log_path(log_path: str) -> str:
+    """Format a log path compactly by shortening the user's home directory to ~."""
+    abs_path = os.path.abspath(os.path.expanduser(log_path))
+    home = os.path.abspath(os.path.expanduser("~"))
+    if abs_path == home:
+        return "~"
+    home_clean = home.rstrip(os.sep)
+    if home_clean and abs_path.startswith(home_clean + os.sep):
+        return "~" + abs_path[len(home_clean):]
+    return abs_path
+
+
 def send_desktop_notification_action(
     summary: str,
     body: str,
@@ -1190,18 +1222,33 @@ def send_desktop_notification_action(
     urgency: str | None = None,
 ) -> bool:
     """Envia uma notificação cujo clique executa o comando fornecido."""
-    dunstify = shutil.which("dunstify")
-    if not dunstify or not command:
+    if not command:
         return False
 
-    resolved_urgency = urgency if urgency in NOTIFICATION_URGENCY_BYTES else "normal"
-    action_runner = """\
+    dunstify = shutil.which("dunstify")
+    if dunstify:
+        notifier = dunstify
+        action_runner = """\
 action="$("$1" -a "$2" -i "$3" -A "$4,$5" -u "$8" --block "$6" "$7" 2>/dev/null || true)"
 if [ "$action" = "$4" ]; then
     shift 8
     exec "$@"
 fi
 """
+    else:
+        notify_send = shutil.which("notify-send")
+        if not notify_send or not _notify_send_supports_actions(notify_send):
+            return False
+        notifier = notify_send
+        action_runner = """\
+action="$("$1" -a "$2" -i "$3" -A "$4=$5" -u "$8" --wait "$6" "$7" 2>/dev/null || true)"
+if [ "$action" = "$4" ]; then
+    shift 8
+    exec "$@"
+fi
+"""
+
+    resolved_urgency = urgency if urgency in NOTIFICATION_URGENCY_BYTES else "normal"
     try:
         subprocess.Popen(
             [
@@ -1209,7 +1256,7 @@ fi
                 "-c",
                 action_runner,
                 "zotero-notification-action",
-                dunstify,
+                notifier,
                 "Zotero Sync",
                 icon,
                 action_name,
@@ -1602,6 +1649,7 @@ def build_completion_notification_body(
     stats: dict,
     log_path: str | None,
     outcome: SyncOutcome | None = None,
+    actionable: bool = True,
 ) -> str:
     """Build the completion desktop notification body."""
     resolved_outcome = outcome or derive_sync_outcome(stats)
@@ -1694,7 +1742,13 @@ def build_completion_notification_body(
         if error_detail:
             body += "\n" + i18n.t("notify.body.error_detail", detail=error_detail)
     if log_path:
-        body += "\n" + i18n.t("notify.body.click_open_log")
+        if actionable:
+            body += "\n" + i18n.t("notify.body.click_open_log")
+        else:
+            body += "\n" + i18n.t(
+                "notify.body.log_path",
+                path=_format_notification_log_path(log_path),
+            )
     return body
 
 
@@ -1725,7 +1779,12 @@ def send_completion_notification(
 
     send_desktop_notification(
         summary,
-        build_completion_notification_body(stats, None, outcome=resolved_outcome),
+        build_completion_notification_body(
+            stats,
+            log_path,
+            outcome=resolved_outcome,
+            actionable=False,
+        ),
         icon="text-x-log",
         desktop_hint=None,
         urgency=urgency,

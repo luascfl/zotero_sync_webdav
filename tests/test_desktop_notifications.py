@@ -630,5 +630,163 @@ class DesktopNotificationTests(unittest.TestCase):
         self.assertIn("Bloqueios de duplicata: 1 envio de cópia bloqueado.", mixed_pt)
         self.assertIn("log diário", mixed_pt)
 
+    def test_completion_notification_uses_notify_send_action_when_dunstify_absent_and_caches_probe(self):
+        log_path = "/tmp/zotero_sync_test/.cache/zotero_sync_webdav/logs/zotero_sync_today.log"
+        stats = {"added": 2, "skipped": 1, "errors": 0}
+        zsync._notify_send_supports_actions.cache_clear()
+        try:
+            with (
+                patch.object(
+                    zsync.shutil,
+                    "which",
+                    side_effect=[None, "/usr/bin/notify-send", None, "/usr/bin/notify-send"],
+                ) as mock_which,
+                patch.object(
+                    zsync.subprocess,
+                    "run",
+                    return_value=SimpleNamespace(
+                        returncode=0,
+                        stdout="  -A, --action=[NAME=]Text\n  -w, --wait\n",
+                        stderr="",
+                    ),
+                ) as mock_run,
+                patch.object(zsync.subprocess, "Popen") as mock_popen,
+                patch.object(zsync, "send_desktop_notification") as mock_notify,
+            ):
+                zsync.send_completion_notification(stats, log_path)
+                zsync.send_completion_notification(stats, log_path)
+        finally:
+            zsync._notify_send_supports_actions.cache_clear()
+
+        mock_notify.assert_not_called()
+        mock_run.assert_called_once_with(
+            ["/usr/bin/notify-send", "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        self.assertEqual(
+            mock_which.call_args_list,
+            [call("dunstify"), call("notify-send"), call("dunstify"), call("notify-send")],
+        )
+        self.assertEqual(mock_popen.call_count, 2)
+        command = mock_popen.call_args.args[0]
+        self.assertEqual(command[:2], ["/bin/sh", "-c"])
+        self.assertIn('-A "$4=$5"', command[2])
+        self.assertIn("--wait", command[2])
+        self.assertEqual(
+            command[4:9],
+            [
+                "/usr/bin/notify-send",
+                "Zotero Sync",
+                "text-x-log",
+                "open-log",
+                "Open log",
+            ],
+        )
+        self.assertIn("Click to open today's log.", command[10])
+        self.assertEqual(command[-2:], ["xdg-open", log_path])
+
+    def test_send_desktop_notification_action_returns_false_when_notify_send_lacks_flags_or_fails(self):
+        cases = [
+            (
+                "missing_wait",
+                SimpleNamespace(returncode=0, stdout="  -A, --action=[NAME=]Text\n", stderr=""),
+                None,
+            ),
+            (
+                "missing_action",
+                SimpleNamespace(returncode=0, stdout="  -w, --wait\n", stderr=""),
+                None,
+            ),
+            (
+                "nonzero_exit",
+                SimpleNamespace(returncode=1, stdout="--action --wait", stderr=""),
+                None,
+            ),
+            (
+                "os_error",
+                None,
+                OSError("exec failed"),
+            ),
+        ]
+
+        for name, run_result, run_exc in cases:
+            with self.subTest(case=name):
+                zsync._notify_send_supports_actions.cache_clear()
+                try:
+                    run_kwargs = {"side_effect": run_exc} if run_exc else {"return_value": run_result}
+                    with (
+                        patch.object(zsync.shutil, "which", side_effect=[None, "/usr/bin/notify-send"]),
+                        patch.object(zsync.subprocess, "run", **run_kwargs),
+                        patch.object(zsync.subprocess, "Popen") as mock_popen,
+                    ):
+                        sent = zsync.send_desktop_notification_action(
+                            "Sync completed",
+                            "Added: 1 • Existing: 0",
+                            "text-x-log",
+                            "open-log",
+                            "Open log",
+                            ["xdg-open", "/tmp/today.log"],
+                        )
+                finally:
+                    zsync._notify_send_supports_actions.cache_clear()
+
+                self.assertFalse(sent)
+                mock_popen.assert_not_called()
+
+    def test_completion_notification_fallback_prints_home_shortened_log_path_en_and_pt(self):
+        fake_home = "/home/tester"
+        home_log = f"{fake_home}/.cache/zotero_sync_webdav/logs/zotero_sync_today.log"
+        sibling_log = "/home/tester2/.cache/zotero_sync_webdav/logs/zotero_sync_today.log"
+        stats = {"added": 1, "skipped": 2, "errors": 0, "blocked_duplicate_risk": 1}
+
+        with patch.dict("os.environ", {"HOME": fake_home}):
+            with (
+                patch.object(zsync, "send_desktop_notification_action", return_value=False),
+                patch.object(zsync, "send_desktop_notification") as mock_notify,
+            ):
+                zsync.send_completion_notification(stats, home_log)
+
+            mock_notify.assert_called_once()
+            en_body = mock_notify.call_args.args[1]
+            self.assertNotIn("Click to open today's log.", en_body)
+            self.assertIn(
+                "Log: ~/.cache/zotero_sync_webdav/logs/zotero_sync_today.log",
+                en_body,
+            )
+
+            sibling_body = zsync.build_completion_notification_body(
+                stats,
+                sibling_log,
+                actionable=False,
+            )
+            self.assertIn(f"Log: {sibling_log}", sibling_body)
+
+            no_log_body = zsync.build_completion_notification_body(
+                stats,
+                None,
+                actionable=False,
+            )
+            self.assertNotIn("Log:", no_log_body)
+            self.assertNotIn("Click to open today's log.", no_log_body)
+
+            try:
+                zsync.i18n.set_lang("pt")
+                pt_body = zsync.build_completion_notification_body(
+                    stats,
+                    home_log,
+                    actionable=False,
+                )
+            finally:
+                zsync.i18n.set_lang(None)
+
+            self.assertNotIn("Clique para abrir o log de hoje.", pt_body)
+            self.assertIn(
+                "Log: ~/.cache/zotero_sync_webdav/logs/zotero_sync_today.log",
+                pt_body,
+            )
+
 if __name__ == "__main__":
     unittest.main()
