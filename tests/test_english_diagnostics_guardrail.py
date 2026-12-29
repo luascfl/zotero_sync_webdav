@@ -97,6 +97,49 @@ def _extract_string_fragments(node: ast.AST) -> list[str]:
     return []
 
 
+def _is_raw_string_expr(node: ast.AST) -> bool:
+    """Return True if an AST expression is a raw string literal, f-string, or literal formatting."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return True
+    if isinstance(node, ast.JoinedStr):
+        return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+        return _is_raw_string_expr(node.left) or _is_raw_string_expr(node.right)
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "format"
+        and _is_raw_string_expr(node.func.value)
+    ):
+        return True
+    return False
+
+
+def find_raw_obsidian_fail_literals(source: str, filename: str = "<string>") -> list[str]:
+    """Scan Python source via AST for raw string literals passed directly to obsidian_fail."""
+    tree = ast.parse(source, filename=filename)
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "obsidian_fail"
+        ):
+            msg_node: ast.AST | None = node.args[0] if node.args else None
+            if msg_node is None:
+                for kw in node.keywords:
+                    if kw.arg == "msg":
+                        msg_node = kw.value
+                        break
+            if msg_node is not None and _is_raw_string_expr(msg_node):
+                violations.append(
+                    f"{filename}:L{node.lineno} obsidian_fail: raw string literal passed directly"
+                )
+
+    return violations
+
+
 def find_python_portuguese_diagnostics(source: str, filename: str = "<string>") -> list[str]:
     """Scan Python source via AST for Portuguese logging.*, log_event, raise, and indirect diagnostics."""
     tree = ast.parse(source, filename=filename)
@@ -306,6 +349,35 @@ class EnglishDiagnosticsGuardrailTests(unittest.TestCase):
         self.assertEqual(len(violations), 2)
         self.assertTrue(any("falha ao abrir janela de status" in v for v in violations))
         self.assertTrue(any("Somente anexos standalone" in v for v in violations))
+
+    def test_zotero_sync_webdav_has_no_raw_obsidian_fail_literals(self):
+        py_path = REPO_ROOT / "zotero_sync_webdav.py"
+        violations = find_raw_obsidian_fail_literals(
+            py_path.read_text(encoding="utf-8"),
+            filename=py_path.name,
+        )
+        self.assertEqual(
+            violations,
+            [],
+            "Found raw string literals passed directly to obsidian_fail in zotero_sync_webdav.py:\n"
+            + "\n".join(violations[:25]),
+        )
+
+    def test_guardrail_catches_raw_obsidian_fail_literals_and_allows_i18n_and_exc(self):
+        sample_py = "\n".join(
+            [
+                'obsidian_fail("Hardcoded English message")',
+                'obsidian_fail(f"Hardcoded f-string: {path}")',
+                'obsidian_fail(msg="Hardcoded keyword message")',
+                'obsidian_fail("Prefix: " + str(path))',
+                'obsidian_fail("Formatted: {}".format(path))',
+                'obsidian_fail(i18n.t("obsidian.error.bundle_not_found", path=path))',
+                'obsidian_fail(str(exc))',
+            ]
+        )
+        violations = find_raw_obsidian_fail_literals(sample_py, filename="sample.py")
+        self.assertEqual(len(violations), 5)
+        self.assertTrue(all("obsidian_fail" in v for v in violations))
 
     def test_guardrail_catches_deprecated_doc_aliases_and_allows_english_commands(self):
         bad_doc = "\n".join(

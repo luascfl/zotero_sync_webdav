@@ -1,12 +1,15 @@
 """Tests for US-011: Zotero trash for duplicate removal and the read-only duplicates report."""
+import io
 import json
 import os
 import shutil
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import zotero_i18n as i18n
 import zotero_sync_webdav as zsync
 
 
@@ -464,6 +467,133 @@ class BuildDuplicatesReportTests(unittest.TestCase):
         (group,) = groups
         self.assertEqual(group["verdict"], "conflict")
         self.assertEqual({owner["key"] for owner in group["owners"]}, {"P1", "P2"})
+        self.assertEqual(group["reason_code"], "dup.report.reason.multiple_owners")
+        self.assertEqual(group["reason_params"], {"count": 2})
+
+    def test_duplicate_reasons_and_report_localize_in_en_and_pt_br(self):
+        self.addCleanup(i18n.set_lang, None)
+
+        cases = [
+            (
+                "unowned",
+                ["A/x.pdf", "B/x.pdf"],
+                [],
+                "dup.report.reason.unowned",
+                {},
+                "no Zotero item references these copies",
+                "nenhum item do Zotero referencia estas cópias",
+            ),
+            (
+                "multiple_owners",
+                ["A/x.pdf", "B/y.pdf"],
+                [
+                    {"key": "I1", "title": "", "collections": ["A"]},
+                    {"key": "I2", "title": "", "collections": ["B"]},
+                ],
+                "dup.report.reason.multiple_owners",
+                {"count": 2},
+                "2 distinct Zotero items use this content",
+                "2 itens distintos do Zotero usam este conteúdo",
+            ),
+            (
+                "single_collection_keeper",
+                ["Doc.pdf", "A/Doc.pdf"],
+                [{"key": "I1", "title": "Doc", "collections": ["A"]}],
+                "dup.report.reason.single_collection_keeper",
+                {},
+                "one copy is in an item collection; the others are outside its collections",
+                "uma cópia está numa coleção do item; as outras estão fora das coleções dele",
+            ),
+            (
+                "none_in_collection",
+                ["A/x.pdf", "B/x.pdf"],
+                [{"key": "I1", "title": "", "collections": ["C"]}],
+                "dup.report.reason.none_in_collection",
+                {},
+                "no copy is in an item collection",
+                "nenhuma cópia está numa coleção do item",
+            ),
+            (
+                "multiple_collections",
+                ["A/x.pdf", "B/x.pdf"],
+                [{"key": "I1", "title": "", "collections": ["A", "B"]}],
+                "dup.report.reason.multiple_collections",
+                {},
+                "the item has copies in more than one of its collections",
+                "o item tem cópias em mais de uma das suas coleções",
+            ),
+        ]
+
+        for label, copies, owners, expected_code, expected_params, expected_en, expected_pt in cases:
+            with self.subTest(case=label):
+                i18n.set_lang("en")
+                res_en = zsync.classify_duplicate_copies(copies, owners)
+                self.assertEqual(res_en["reason_code"], expected_code)
+                self.assertEqual(res_en["reason_params"], expected_params)
+                self.assertEqual(res_en["reason"], expected_en)
+
+                i18n.set_lang("pt-BR")
+                res_pt = zsync.classify_duplicate_copies(copies, owners)
+                self.assertEqual(res_pt["reason_code"], expected_code)
+                self.assertEqual(res_pt["reason_params"], expected_params)
+                self.assertEqual(res_pt["reason"], expected_pt)
+
+        # Name collision reasons: hash_failed & same_name_different_content
+        a = self.write("A/Same.pdf", b"version one")
+        b = self.write("B/Same.pdf", b"version two!")
+        i18n.set_lang("en")
+        (diff_group_en,) = zsync.build_duplicates_report([a, b], self.root, [], {}, {})
+        self.assertEqual(diff_group_en["reason_code"], "dup.report.reason.same_name_different_content")
+        self.assertEqual(diff_group_en["reason"], "same filename in different folders with different content")
+
+        (hash_fail_en,) = zsync.build_duplicates_report([a, b], self.root, [], {}, {}, hash_fn=lambda _p: None)
+        self.assertEqual(hash_fail_en["reason_code"], "dup.report.reason.hash_failed")
+        self.assertEqual(hash_fail_en["reason"], "could not compute the hash for all copies")
+
+        # print_duplicates_report renders from reason_code in active locale even if group was built in EN,
+        # and falls back to group['reason'] when reason_code is absent.
+        legacy_group = {
+            "kind": "same_content",
+            "sha256": "abcdef1234567890",
+            "verdict": "unowned",
+            "reason": "legacy fallback reason",
+            "copies": [{"path": "A/Legacy.pdf", "role": "review"}],
+            "owners": [],
+        }
+        i18n.set_lang("pt-BR")
+        out_pt = io.StringIO()
+        with redirect_stdout(out_pt):
+            zsync.print_duplicates_report([diff_group_en, hash_fail_en, legacy_group], [])
+        rendered_pt = out_pt.getvalue()
+        self.assertIn("mesmo nome em pastas diferentes com conteúdo diferente", rendered_pt)
+        self.assertIn("não foi possível calcular o hash de todas as cópias", rendered_pt)
+        self.assertIn("legacy fallback reason", rendered_pt)
+
+        i18n.set_lang("en")
+        out_en = io.StringIO()
+        with redirect_stdout(out_en):
+            zsync.print_duplicates_report([diff_group_en, hash_fail_en, legacy_group], [])
+        rendered_en = out_en.getvalue()
+        self.assertIn("same filename in different folders with different content", rendered_en)
+        self.assertIn("could not compute the hash for all copies", rendered_en)
+        self.assertIn("legacy fallback reason", rendered_en)
+
+    def test_run_duplicates_report_mode_missing_target_folder_localizes_exit(self):
+        self.addCleanup(i18n.set_lang, None)
+        missing_dir = os.path.join(self.root, "does_not_exist")
+        with (
+            patch.object(zsync, "connect_zotero_client", return_value=MagicMock()),
+            patch.object(zsync, "TARGET_FOLDER", missing_dir),
+        ):
+            i18n.set_lang("en")
+            with self.assertRaises(SystemExit) as ctx_en:
+                zsync.run_duplicates_report_mode()
+            self.assertEqual(str(ctx_en.exception), f"Target folder not found: {missing_dir}")
+
+            i18n.set_lang("pt-BR")
+            with self.assertRaises(SystemExit) as ctx_pt:
+                zsync.run_duplicates_report_mode()
+            self.assertEqual(str(ctx_pt.exception), f"Pasta de destino não encontrada: {missing_dir}")
 
 
 class _BatchFakeResponse:

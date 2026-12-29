@@ -686,12 +686,12 @@ def _resolve_bootstrap_zotero_binary(
     if has_path_sep:
         candidate_path = Path(candidate)
         if candidate_path.is_dir():
-            return None, f"INVALID ({candidate} is a directory)"
+            return None, i18n.t("bootstrap.system.zotero_invalid_dir", path=candidate)
         if candidate_path.is_file():
             if os.access(candidate_path, os.X_OK):
                 return str(candidate_path), None
-            return None, f"NOT EXECUTABLE ({candidate})"
-    return None, f"NOT FOUND ({candidate})"
+            return None, i18n.t("bootstrap.system.zotero_not_executable", path=candidate)
+    return None, i18n.t("bootstrap.system.zotero_not_found_path", path=candidate)
 
 
 
@@ -9027,16 +9027,23 @@ def classify_duplicate_copies(copies: list[str], owners: list[dict]) -> dict:
     """
     review_roles = {path: 'review' for path in copies}
     if not owners:
+        reason_code = 'dup.report.reason.unowned'
         return {
             'verdict': 'unowned',
             'roles': review_roles,
-            'reason': 'nenhum item do Zotero referencia estas cópias',
+            'reason_code': reason_code,
+            'reason_params': {},
+            'reason': i18n.t(reason_code),
         }
     if len(owners) > 1:
+        reason_code = 'dup.report.reason.multiple_owners'
+        reason_params = {'count': len(owners)}
         return {
             'verdict': 'conflict',
             'roles': review_roles,
-            'reason': f'{len(owners)} itens distintos do Zotero usam este conteúdo',
+            'reason_code': reason_code,
+            'reason_params': reason_params,
+            'reason': i18n.t(reason_code, **reason_params),
         }
     collection_keys = {normalize_relative_path_key(path) for path in owners[0].get('collections', [])}
     in_collection = [
@@ -9045,17 +9052,26 @@ def classify_duplicate_copies(copies: list[str], owners: list[dict]) -> dict:
     ]
     if len(in_collection) == 1:
         keeper = in_collection[0]
+        reason_code = 'dup.report.reason.single_collection_keeper'
         return {
             'verdict': 'stray',
             'roles': {path: ('keep' if path == keeper else 'stray') for path in copies},
-            'reason': 'uma cópia está numa coleção do item; as outras estão fora das coleções dele',
+            'reason_code': reason_code,
+            'reason_params': {},
+            'reason': i18n.t(reason_code),
         }
-    reason = (
-        'nenhuma cópia está numa coleção do item'
+    reason_code = (
+        'dup.report.reason.none_in_collection'
         if not in_collection
-        else 'o item tem cópias em mais de uma das suas coleções'
+        else 'dup.report.reason.multiple_collections'
     )
-    return {'verdict': 'conflict', 'roles': review_roles, 'reason': reason}
+    return {
+        'verdict': 'conflict',
+        'roles': review_roles,
+        'reason_code': reason_code,
+        'reason_params': {},
+        'reason': i18n.t(reason_code),
+    }
 
 
 def build_duplicates_report(
@@ -9126,6 +9142,8 @@ def build_duplicates_report(
             'kind': 'same_content',
             'sha256': digest,
             'verdict': verdict['verdict'],
+            'reason_code': verdict['reason_code'],
+            'reason_params': verdict['reason_params'],
             'reason': verdict['reason'],
             'copies': [{'path': path, 'role': verdict['roles'][path]} for path in copies],
             'owners': owners,
@@ -9140,16 +9158,18 @@ def build_duplicates_report(
     for _name, paths in sorted(by_name.items()):
         digests = {hash_fn(path) for path in paths}
         if None in digests:
-            verdict, reason = 'unverified', 'não foi possível calcular o hash de todas as cópias'
+            verdict, reason_code = 'unverified', 'dup.report.reason.hash_failed'
         elif len(digests) > 1:
-            verdict, reason = 'conflict', 'mesmo nome em pastas diferentes com conteúdo diferente'
+            verdict, reason_code = 'conflict', 'dup.report.reason.same_name_different_content'
         else:
             continue
         groups.append({
             'kind': 'name_collision',
             'sha256': None,
             'verdict': verdict,
-            'reason': reason,
+            'reason_code': reason_code,
+            'reason_params': {},
+            'reason': i18n.t(reason_code),
             'copies': [{'path': relative[path], 'role': 'review'} for path in sorted(paths)],
             'owners': owners_for(paths),
         })
@@ -9184,7 +9204,12 @@ def print_duplicates_report(groups: list[dict], bibliographic_groups: list[dict]
     for group in groups:
         digest = f" sha256 {group['sha256'][:12]}" if group['sha256'] else ''
         print(f"\n[{verdict_labels.get(group['verdict'], group['verdict'])}] {group['kind']}{digest}")
-        print(f"  {group['reason']}")
+        reason_code = group.get('reason_code')
+        if reason_code:
+            reason_text = i18n.t(reason_code, **(group.get('reason_params') or {}))
+        else:
+            reason_text = group['reason']
+        print(f"  {reason_text}")
         for entry in group['copies']:
             print(f"  {role_labels[entry['role']]:>8}  {entry['path']}")
         for owner in group['owners']:
@@ -9208,7 +9233,7 @@ def run_duplicates_report_mode() -> None:
 
     zot = connect_zotero_client()
     if not os.path.isdir(TARGET_FOLDER):
-        raise SystemExit(f'Target folder not found: {TARGET_FOLDER}')
+        raise SystemExit(i18n.t("bootstrap.drive.folder_not_found", path=TARGET_FOLDER))
     stats: dict = defaultdict(int)
     attachments, _, _ = collect_all_attachments(zot, stats, read_only=True, include_indexes=False)
     bibliographic_items = collect_all_bibliographic_items(zot, stats, refresh=False, read_only=True)
@@ -10298,10 +10323,12 @@ def _prompt_and_validate_bootstrap_credentials(
                     return False, False, {}
                 continue
 
-            mount_display = default_mount_unit or "none"
+            mount_none_label = i18n.t("bootstrap.creds.mount_none")
+            mount_display = default_mount_unit or mount_none_label
             mount_prompt = i18n.t("bootstrap.creds.mount_prompt", default=mount_display)
             entered_mount = _sanitize_env_value(input(mount_prompt))
-            if entered_mount.lower() in ("none", "-"):
+            clear_mount_tokens = {"none", "-", mount_none_label.strip().lower()}
+            if entered_mount.lower() in clear_mount_tokens:
                 mount_unit = ""
             elif entered_mount:
                 mount_unit = entered_mount
@@ -10542,7 +10569,7 @@ def _is_systemd_unavailable_stderr(stderr_text: str) -> bool:
 def _check_systemd_user_available() -> tuple[bool, str]:
     """Return (available, reason) for systemd --user on the current host."""
     if sys.platform != "linux":
-        return False, f"systemd --user is not available on {sys.platform}"
+        return False, i18n.t("bootstrap.systemd.unavailable_platform", platform=sys.platform)
     try:
         result = subprocess.run(
             ["systemctl", "--user", "show-environment"],
@@ -10551,12 +10578,12 @@ def _check_systemd_user_available() -> tuple[bool, str]:
             check=False,
         )
     except FileNotFoundError:
-        return False, "systemctl command not found"
+        return False, i18n.t("bootstrap.systemd.systemctl_not_found")
     if result.returncode != 0:
         stderr = (getattr(result, "stderr", "") or "").strip()
         if _is_systemd_unavailable_stderr(stderr):
-            return False, stderr or "systemd --user session is unavailable"
-        return False, stderr or f"systemctl --user exited with code {result.returncode}"
+            return False, stderr or i18n.t("bootstrap.systemd.session_unavailable")
+        return False, stderr or i18n.t("bootstrap.systemd.systemctl_exited", code=result.returncode)
     return True, ""
 
 
@@ -15846,12 +15873,12 @@ def parse_path_map_entries(entries: list[str] | None) -> list[tuple[str, str]]:
     pairs: list[tuple[str, str]] = []
     for raw in entries or []:
         if "=" not in raw:
-            obsidian_fail(f"Mapeamento inválido '{raw}'. Use FORMATO antigo=novo")
+            obsidian_fail(i18n.t("obsidian.error.invalid_map_format", raw=raw))
         old, new = raw.split("=", 1)
         old = old.strip()
         new = new.strip()
         if not old or not new:
-            obsidian_fail(f"Mapeamento inválido '{raw}'. Lados antigo e novo são obrigatórios")
+            obsidian_fail(i18n.t("obsidian.error.invalid_map_sides", raw=raw))
         pairs.append((old, new))
     return pairs
 
@@ -15882,10 +15909,10 @@ def _match_path_prefix(text: str, pairs: list[tuple[str, str]]) -> tuple[str, st
 
 def default_windows_obsidian_app_dir() -> Path:
     if os.name != "nt":
-        obsidian_fail("Diretório padrão do Windows só é resolvido no próprio Windows")
+        obsidian_fail(i18n.t("obsidian.error.windows_default_dir_only"))
     appdata = os.environ.get("APPDATA")
     if not appdata:
-        obsidian_fail("APPDATA não definido no Windows")
+        obsidian_fail(i18n.t("obsidian.error.windows_appdata_unset"))
     return Path(appdata) / "Obsidian"
 
 
@@ -15916,9 +15943,7 @@ def resolve_obsidian_app_dir(kind: str, explicit_app_dir: str | None) -> tuple[s
         if candidate_path.exists():
             return candidate_kind, candidate_path
 
-    obsidian_fail(
-        "Não foi possível detectar instalação do Obsidian. Use --source/--target explícito e --app-dir"
-    )
+    obsidian_fail(i18n.t("obsidian.error.install_not_detected"))
     raise AssertionError("unreachable")
 
 
@@ -15926,9 +15951,9 @@ def read_json_file(path: Path) -> dict:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        obsidian_fail(f"Arquivo não encontrado: {path}")
+        obsidian_fail(i18n.t("obsidian.error.file_not_found", path=path))
     except json.JSONDecodeError as exc:
-        obsidian_fail(f"JSON inválido em {path}: {exc}")
+        obsidian_fail(i18n.t("obsidian.error.invalid_json", path=path, error=exc))
     raise AssertionError("unreachable")
 
 
@@ -15942,7 +15967,13 @@ def write_json_file(path: Path, payload: dict, dry_run: bool) -> None:
 
 def backup_existing_path(path: Path, dry_run: bool) -> Path | None:
     if path.is_symlink():
-        obsidian_fail(f"Symlink não permitido em destino: {path}")
+        obsidian_fail(
+            i18n.t(
+                "obsidian.error.symlink_not_allowed",
+                label=i18n.t("obsidian.label.target"),
+                path=path,
+            )
+        )
     if not path.exists():
         return None
     backup = path.parent / f"{path.name}.backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
@@ -15955,7 +15986,7 @@ def backup_existing_path(path: Path, dry_run: bool) -> Path | None:
 
 def validate_tree_no_symlinks(root: Path, label: str) -> None:
     if root.is_symlink():
-        obsidian_fail(f"Symlink não permitido em {label}: {root}")
+        obsidian_fail(i18n.t("obsidian.error.symlink_not_allowed", label=label, path=root))
     if not root.is_dir():
         return
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
@@ -15963,19 +15994,19 @@ def validate_tree_no_symlinks(root: Path, label: str) -> None:
         for name in dirnames:
             entry = current / name
             if entry.is_symlink():
-                obsidian_fail(f"Symlink não permitido em {label}: {entry}")
+                obsidian_fail(i18n.t("obsidian.error.symlink_not_allowed", label=label, path=entry))
         for name in filenames:
             entry = current / name
             if entry.is_symlink():
-                obsidian_fail(f"Symlink não permitido em {label}: {entry}")
+                obsidian_fail(i18n.t("obsidian.error.symlink_not_allowed", label=label, path=entry))
 
 
 def copy_tree_checked(src: Path, dst: Path, dry_run: bool) -> None:
     if not src.exists() and not src.is_symlink():
-        obsidian_fail(f"Origem não encontrada: {src}")
-    validate_tree_no_symlinks(src, "origem")
+        obsidian_fail(i18n.t("obsidian.error.source_not_found", path=src))
+    validate_tree_no_symlinks(src, i18n.t("obsidian.label.source"))
     if dst.exists() or dst.is_symlink():
-        validate_tree_no_symlinks(dst, "destino")
+        validate_tree_no_symlinks(dst, i18n.t("obsidian.label.target"))
     if dry_run:
         obsidian_log(i18n.t("obsidian.dry_run.copy_tree", src=src, dst=dst))
         return
@@ -15989,11 +16020,11 @@ def _validate_path_parents_no_symlinks(
     allowed_root: Path | None = None,
 ) -> None:
     if allowed_root is not None and allowed_root.is_symlink():
-        obsidian_fail(f"Symlink não permitido em {label}: {allowed_root}")
+        obsidian_fail(i18n.t("obsidian.error.symlink_not_allowed", label=label, path=allowed_root))
     resolved_root = allowed_root.resolve() if allowed_root is not None else None
     for parent in path.parents:
         if parent.is_symlink():
-            obsidian_fail(f"Symlink não permitido em {label}: {parent}")
+            obsidian_fail(i18n.t("obsidian.error.symlink_not_allowed", label=label, path=parent))
         if resolved_root is not None and (
             parent == allowed_root or (parent.exists() and parent.resolve() == resolved_root)
         ):
@@ -16007,23 +16038,29 @@ def copy_file_checked(
     allowed_src_root: Path | None = None,
     allowed_dst_root: Path | None = None,
 ) -> None:
+    source_label = i18n.t("obsidian.label.source")
+    target_label = i18n.t("obsidian.label.target")
     if src.is_symlink():
-        obsidian_fail(f"Symlink não permitido em origem: {src}")
+        obsidian_fail(i18n.t("obsidian.error.symlink_not_allowed", label=source_label, path=src))
     if dst.is_symlink():
-        obsidian_fail(f"Symlink não permitido em destino: {dst}")
-    _validate_path_parents_no_symlinks(src, "origem", allowed_src_root)
-    _validate_path_parents_no_symlinks(dst, "destino", allowed_dst_root)
+        obsidian_fail(i18n.t("obsidian.error.symlink_not_allowed", label=target_label, path=dst))
+    _validate_path_parents_no_symlinks(src, source_label, allowed_src_root)
+    _validate_path_parents_no_symlinks(dst, target_label, allowed_dst_root)
     if not src.exists():
-        obsidian_fail(f"Arquivo origem não encontrado: {src}")
+        obsidian_fail(i18n.t("obsidian.error.source_file_not_found", path=src))
     if not src.is_file():
-        obsidian_fail(f"Arquivo origem inválido (não é arquivo regular): {src}")
+        obsidian_fail(i18n.t("obsidian.error.source_file_not_regular", path=src))
 
     if allowed_src_root is not None:
         resolved_src_root = allowed_src_root.resolve()
         resolved_src = src.resolve()
         if not resolved_src.is_relative_to(resolved_src_root):
             obsidian_fail(
-                f"Arquivo origem ({resolved_src}) escapa da raiz permitida ({resolved_src_root})"
+                i18n.t(
+                    "obsidian.error.source_escapes_root",
+                    path=resolved_src,
+                    root=resolved_src_root,
+                )
             )
 
     if allowed_dst_root is not None:
@@ -16032,7 +16069,11 @@ def copy_file_checked(
         resolved_dst = dst.resolve()
         if not resolved_dst_parent.is_relative_to(resolved_dst_root) or not resolved_dst.is_relative_to(resolved_dst_root):
             obsidian_fail(
-                f"Arquivo destino ({resolved_dst}) escapa da raiz permitida ({resolved_dst_root})"
+                i18n.t(
+                    "obsidian.error.target_escapes_root",
+                    path=resolved_dst,
+                    root=resolved_dst_root,
+                )
             )
 
     if dry_run:
@@ -18245,7 +18286,7 @@ def run_obsidian_verify_mode(args: argparse.Namespace) -> None:
     report = inspect_obsidian_config(kind, app_dir)
     print_obsidian_report(i18n.t("obsidian.report.title_verify"), report)
     if args.strict and not report["ready"]:
-        obsidian_fail("Verificação falhou em modo --strict")
+        obsidian_fail(i18n.t("obsidian.error.verify_strict_failed"))
 
 
 def resolve_cli_dry_run(args: argparse.Namespace) -> bool:
@@ -18267,32 +18308,38 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
     dry_run = resolve_cli_dry_run(args)
     obsidian_log(i18n.t("obsidian.export.mode_dry_run") if dry_run else i18n.t("obsidian.export.mode_apply"))
     source_kind, app_dir = resolve_obsidian_app_dir(args.source, args.app_dir)
+    source_label = i18n.t("obsidian.label.source")
+    target_label = i18n.t("obsidian.label.target")
     if app_dir.is_symlink():
-        obsidian_fail(f"Symlink não permitido em origem: {app_dir}")
+        obsidian_fail(i18n.t("obsidian.error.symlink_not_allowed", label=source_label, path=app_dir))
     source_report = inspect_obsidian_config(source_kind, app_dir)
     print_obsidian_report(i18n.t("obsidian.report.title_pre_export"), source_report)
     if not source_report["ready"]:
-        obsidian_fail("Configuração de origem inválida para exportar")
+        obsidian_fail(i18n.t("obsidian.error.export_invalid_source"))
 
     obsidian_json_path = app_dir / "obsidian.json"
     if obsidian_json_path.is_symlink():
-        obsidian_fail(f"Symlink não permitido em origem: {obsidian_json_path}")
+        obsidian_fail(
+            i18n.t("obsidian.error.symlink_not_allowed", label=source_label, path=obsidian_json_path)
+        )
     obsidian_json = read_json_file(obsidian_json_path)
     vaults_info = obsidian_json.get("vaults", {})
     if not isinstance(vaults_info, dict):
-        obsidian_fail("campo 'vaults' não é objeto no obsidian.json de origem")
+        obsidian_fail(i18n.t("obsidian.error.source_vaults_not_object"))
 
     out_dir = Path(args.out).expanduser()
     if out_dir.is_symlink():
-        obsidian_fail(f"Symlink não permitido em destino: {out_dir}")
+        obsidian_fail(i18n.t("obsidian.error.symlink_not_allowed", label=target_label, path=out_dir))
     app_bundle = out_dir / "app"
     if app_bundle.is_symlink():
-        obsidian_fail(f"Symlink não permitido em destino: {app_bundle}")
+        obsidian_fail(
+            i18n.t("obsidian.error.symlink_not_allowed", label=target_label, path=app_bundle)
+        )
     vaults_bundle = out_dir / "vaults"
     validated_vaults: list[tuple[str, dict, Path]] = []
     for vault_id, info in vaults_info.items():
         if not isinstance(info, dict):
-            obsidian_fail(f"Entrada de vault inválida para '{vault_id}' no obsidian.json de origem")
+            obsidian_fail(i18n.t("obsidian.error.source_invalid_vault_entry", vault_id=vault_id))
         try:
             bundle_target = resolve_obsidian_bundle_obsidian_dir(vaults_bundle, vault_id)
         except ValueError as exc:
@@ -18300,7 +18347,7 @@ def run_obsidian_export_mode(args: argparse.Namespace) -> None:
         validated_vaults.append((vault_id, info, bundle_target))
 
     if out_dir.exists() and not args.force:
-        obsidian_fail(f"Diretório de saída já existe: {out_dir}. Use --force para sobrescrever")
+        obsidian_fail(i18n.t("obsidian.error.output_dir_exists", path=out_dir))
     if out_dir.exists() and args.force and not dry_run:
         shutil.rmtree(out_dir)
 
@@ -18388,41 +18435,57 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
     dry_run = resolve_cli_dry_run(args)
     obsidian_log(i18n.t("obsidian.apply.mode_dry_run") if dry_run else i18n.t("obsidian.apply.mode_apply"))
 
+    source_label = i18n.t("obsidian.label.source")
+    target_label = i18n.t("obsidian.label.target")
     bundle_dir = Path(args.bundle).expanduser()
     if bundle_dir.is_symlink():
-        obsidian_fail(f"Symlink não permitido em origem: {bundle_dir}")
+        obsidian_fail(i18n.t("obsidian.error.symlink_not_allowed", label=source_label, path=bundle_dir))
     if not bundle_dir.exists():
-        obsidian_fail(f"Bundle não encontrado: {bundle_dir}")
+        obsidian_fail(i18n.t("obsidian.error.bundle_not_found", path=bundle_dir))
     app_bundle = bundle_dir / "app"
     if app_bundle.is_symlink():
-        obsidian_fail(f"Symlink não permitido em origem: {app_bundle}")
+        obsidian_fail(i18n.t("obsidian.error.symlink_not_allowed", label=source_label, path=app_bundle))
     vaults_bundle = bundle_dir / "vaults"
     source_obsidian_json_path = app_bundle / "obsidian.json"
     if source_obsidian_json_path.is_symlink():
-        obsidian_fail(f"Symlink não permitido em origem: {source_obsidian_json_path}")
+        obsidian_fail(
+            i18n.t(
+                "obsidian.error.symlink_not_allowed",
+                label=source_label,
+                path=source_obsidian_json_path,
+            )
+        )
     source_obsidian_json = read_json_file(source_obsidian_json_path)
 
     target_kind, target_app_dir = resolve_obsidian_app_dir(args.target, args.app_dir)
     if target_app_dir.is_symlink():
-        obsidian_fail(f"Symlink não permitido em destino: {target_app_dir}")
+        obsidian_fail(
+            i18n.t("obsidian.error.symlink_not_allowed", label=target_label, path=target_app_dir)
+        )
     map_pairs = parse_path_map_entries(args.map)
     pre_report = inspect_obsidian_config(target_kind, target_app_dir)
     print_obsidian_report(i18n.t("obsidian.report.title_pre_apply"), pre_report)
     target_obsidian_json_path = target_app_dir / "obsidian.json"
     if target_obsidian_json_path.is_symlink():
-        obsidian_fail(f"Symlink não permitido em destino: {target_obsidian_json_path}")
+        obsidian_fail(
+            i18n.t(
+                "obsidian.error.symlink_not_allowed",
+                label=target_label,
+                path=target_obsidian_json_path,
+            )
+        )
     existing_vaults: dict[str, dict] = {}
     if target_obsidian_json_path.exists():
         existing_payload = read_json_file(target_obsidian_json_path)
         configured_vaults = existing_payload.get("vaults", {})
         if not isinstance(configured_vaults, dict):
-            obsidian_fail("campo 'vaults' não é objeto no Obsidian de destino")
+            obsidian_fail(i18n.t("obsidian.error.target_vaults_not_object"))
         existing_vaults = configured_vaults
 
 
     source_vaults = source_obsidian_json.get("vaults", {})
     if not isinstance(source_vaults, dict):
-        obsidian_fail("campo 'vaults' não é objeto no obsidian.json do bundle")
+        obsidian_fail(i18n.t("obsidian.error.bundle_vaults_not_object"))
 
     if not (TARGET_FOLDER or "").strip():
         load_config()
@@ -18433,7 +18496,9 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
     mapped_roots: list[Path] = []
     for _, new_prefix in map_pairs:
         if path_has_parent_traversal(new_prefix):
-            obsidian_fail(f"Prefixo de destino contém segmento '..' ou caractere inválido: {new_prefix!r}")
+            obsidian_fail(
+                i18n.t("obsidian.error.target_prefix_traversal", prefix=repr(new_prefix))
+            )
         root_path = Path(new_prefix) if (target_kind == "windows" and os.name == "nt") else Path(new_prefix).expanduser()
         mapped_roots.append(root_path.resolve())
 
@@ -18455,7 +18520,7 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
             obsidian_fail(str(exc))
 
         if not isinstance(vault_info, dict):
-            obsidian_fail(f"Entrada de vault inválida para '{vault_id}' no obsidian.json do bundle")
+            obsidian_fail(i18n.t("obsidian.error.bundle_invalid_vault_entry", vault_id=vault_id))
 
         original_path = str(vault_info.get("path", "")).strip()
         if not original_path:
@@ -18467,7 +18532,7 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
                 original_path, target_kind, map_pairs
             )
         except ValueError as exc:
-            obsidian_fail(f"Caminho inválido para vault '{vault_id}': {exc}")
+            obsidian_fail(i18n.t("obsidian.error.invalid_vault_path", vault_id=vault_id, error=exc))
 
         local_vault_path = Path(mapped_path).expanduser()
         if target_kind == "windows" and os.name == "nt":
@@ -18479,7 +18544,12 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
             resolved_allowed_root = allowed_root.resolve()
             if not resolved_target.is_relative_to(resolved_allowed_root):
                 obsidian_fail(
-                    f"Caminho do vault '{vault_id}' ({resolved_target}) escapa da raiz mapeada ({resolved_allowed_root})"
+                    i18n.t(
+                        "obsidian.error.vault_escapes_mapped_root",
+                        vault_id=vault_id,
+                        path=resolved_target,
+                        root=resolved_allowed_root,
+                    )
                 )
         else:
             is_allowed_unmapped = (
@@ -18489,14 +18559,21 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
             )
             if not is_allowed_unmapped:
                 obsidian_fail(
-                    f"Caminho não mapeado para vault '{vault_id}' fora das raízes permitidas: {resolved_target}. "
-                    "Use --map para mapear explicitamente o destino"
+                    i18n.t(
+                        "obsidian.error.unmapped_vault_outside_roots",
+                        vault_id=vault_id,
+                        path=resolved_target,
+                    )
                 )
 
         target_obsidian_dir = local_vault_path / ".obsidian"
         if target_obsidian_dir.is_symlink() or not target_obsidian_dir.resolve().is_relative_to(resolved_target):
             obsidian_fail(
-                f"Pasta .obsidian inválida ou fora do vault '{vault_id}': {target_obsidian_dir}"
+                i18n.t(
+                    "obsidian.error.invalid_obsidian_dir",
+                    vault_id=vault_id,
+                    path=target_obsidian_dir,
+                )
             )
         prepared_vaults.append((vault_id, vault_info, mapped_path, local_vault_path, source_obsidian_dir))
 
@@ -18534,7 +18611,11 @@ def run_obsidian_apply_mode(args: argparse.Namespace) -> None:
         target_obsidian_dir = local_vault_path / ".obsidian"
         if target_obsidian_dir.is_symlink() or not target_obsidian_dir.resolve().is_relative_to(local_vault_path.resolve()):
             obsidian_fail(
-                f"Pasta .obsidian inválida ou fora do vault '{vault_id}': {target_obsidian_dir}"
+                i18n.t(
+                    "obsidian.error.invalid_obsidian_dir",
+                    vault_id=vault_id,
+                    path=target_obsidian_dir,
+                )
             )
         backup_existing_path(target_obsidian_dir, dry_run)
         try:
@@ -18699,7 +18780,7 @@ def run_bootstrap(*, reconfigure: bool = False) -> int:
             if found:
                 print(f"  ✔ {cmd}: {found}")
             else:
-                reason = zotero_err or "NOT FOUND"
+                reason = zotero_err or i18n.t("bootstrap.system.zotero_not_found")
                 print(f"  ✗ {cmd}: {reason} — {desc}")
                 missing_sys.append(cmd)
             continue
@@ -18934,7 +19015,12 @@ def run_bootstrap(*, reconfigure: bool = False) -> int:
 
         if not target_folder_ok:
             print()
-            print(i18n.t("bootstrap.systemd.target_unavailable", path=drive_path or "unset"))
+            print(
+                i18n.t(
+                    "bootstrap.systemd.target_unavailable",
+                    path=drive_path or i18n.t("bootstrap.systemd.target_unset"),
+                )
+            )
             print(i18n.t("bootstrap.systemd.mount_and_retry"))
             print(f"    python3 {script_path.name} bootstrap")
         elif not timer_active or not watcher_ok or (reconfigure and config_updated):
