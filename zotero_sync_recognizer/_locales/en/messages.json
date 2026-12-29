@@ -1,0 +1,8 @@
+{
+  "extensionName": {
+    "message": "Zotero Sync Recognizer"
+  },
+  "extensionDescription": {
+    "message": "Recognizes local PDFs and shows the Zotero sync status"
+  }
+}

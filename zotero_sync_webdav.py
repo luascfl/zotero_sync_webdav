@@ -12069,6 +12069,8 @@ def build_desktop_recognizer_xpi() -> bytes:
             "bootstrap.js",
             "locales/en.json",
             "locales/pt-BR.json",
+            "_locales/en/messages.json",
+            "_locales/pt_BR/messages.json",
         ):
             source = ZOTERO_DESKTOP_RECOGNIZER_PLUGIN_DIR / relative
             zinfo = zipfile.ZipInfo(relative, (2026, 1, 1, 0, 0, 0))
