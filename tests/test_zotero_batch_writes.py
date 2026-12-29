@@ -621,31 +621,6 @@ class ZoteroBatchWriteRegressionTests(unittest.TestCase):
         self.assertEqual(len(res["failed"]), 0)
         self.assertEqual([len(batch) for batch in zot.update_items_calls], [50, 5])
 
-    def test_sync_item_collections_optimistic_write_uses_0_gets_when_current(self):
-        item = {
-            "key": "ITEM1",
-            "version": 10,
-            "data": {
-                "key": "ITEM1",
-                "version": 10,
-                "collections": ["OLDCOL", "FREEFORM"],
-            },
-        }
-        zot = BatchCountingZotero([item])
-        changed = zsync.sync_item_collections_to_drive_collection(
-            zot,
-            "ITEM1",
-            "NEWCOL",
-            {"OLDCOL": {}, "NEWCOL": {}},
-            item=item,
-        )
-
-        self.assertTrue(changed)
-        self.assertEqual(zot.item_calls, [])
-        self.assertEqual(len(zot.update_item_calls), 1)
-        self.assertEqual(item["data"]["collections"], ["FREEFORM", "NEWCOL"])
-        self.assertEqual(item["version"], 11)
-
     def test_ensure_drive_content_collections_chunks_over_50_siblings_and_skips_failed_parent_children(self):
         drive_root = Path(self.tmpdir) / "wide"
         for idx in range(55):
@@ -1073,23 +1048,34 @@ class ZoteroBatchWriteRegressionTests(unittest.TestCase):
                         updated_standalone,
                     )
 
-                    # Stage 2: Main file loop calling sync_item_collections_to_drive_collection(mutate_item=False)
+                    # Stage 2: Main file loop queueing and flushing via _queue_loop_collection_update / _flush_loop_collection_updates
+                    pending_loop_updates: dict[str, dict] = {}
                     for att in all_attachments:
                         akey = att["key"]
                         pkey = att["data"].get("parentItem")
                         target_key = pkey or akey
                         target_item = parent_items_by_key.get(pkey) if pkey else attachment_items_by_key.get(akey)
-                        target_store = parent_items_by_key if pkey else attachment_items_by_key
-                        changed = zsync.sync_item_collections_to_drive_collection(
+                        queued = zsync._queue_loop_collection_update(
+                            pending_loop_updates,
                             zot,
                             target_key,
                             "COLB",
                             collections,
                             item=target_item,
-                            mutate_item=False,
-                            item_store=target_store,
+                            is_parent=bool(pkey),
                         )
-                        self.assertFalse(changed)
+                        self.assertIsNone(queued)
+                    self.assertEqual(pending_loop_updates, {})
+                    all_attachments, any_updated, any_post_pass1_mutated = zsync._flush_loop_collection_updates(
+                        zot,
+                        pending_loop_updates,
+                        collections,
+                        parent_items_by_key,
+                        all_attachments,
+                        attachment_items_by_key,
+                    )
+                    self.assertFalse(any_updated)
+                    self.assertFalse(any_post_pass1_mutated)
 
                     # Stage 3: Pass 2 reconciliation with mutate_items=False
                     updated_standalone_pass2 = zsync.reconcile_drive_collection_paths(
@@ -1213,10 +1199,10 @@ class ZoteroBatchWriteRegressionTests(unittest.TestCase):
         self.assertIs(parent_items_by_key["PFAIL"], cached_parents["PFAIL"])
         self.assertEqual(parent_items_by_key["PFAIL"]["data"]["collections"], ["COLA"])
 
-    def test_sync_item_collections_cow_item_store_propagates_confirmed_write_and_412_reload(self):
+    def test_loop_collection_updates_cow_item_store_propagates_confirmed_write_and_412_reload(self):
         collections = {"OLDCOL": {}, "NEWCOL": {}}
 
-        # Case 1: Confirmed write with mutate_item=False writes copy into item_store without mutating original.
+        # Case 1: Confirmed batch write writes copy into parent_items_by_key without mutating original.
         original_item = {
             "key": "ITEM1",
             "version": 10,
@@ -1227,40 +1213,62 @@ class ZoteroBatchWriteRegressionTests(unittest.TestCase):
             },
         }
         original_snapshot = copy.deepcopy(original_item)
-        item_store = {"ITEM1": original_item}
+        parent_items_by_key = {"ITEM1": original_item}
         zot = BatchCountingZotero([original_item])
 
-        changed = zsync.sync_item_collections_to_drive_collection(
+        pending: dict[str, dict] = {}
+        queued = zsync._queue_loop_collection_update(
+            pending,
             zot,
             "ITEM1",
             "NEWCOL",
             collections,
-            item=item_store["ITEM1"],
-            mutate_item=False,
-            item_store=item_store,
+            item=parent_items_by_key["ITEM1"],
+            is_parent=True,
         )
-        self.assertTrue(changed)
+        self.assertEqual(queued, "NEWCOL")
+        _, any_updated, _ = zsync._flush_loop_collection_updates(
+            zot,
+            pending,
+            collections,
+            parent_items_by_key,
+            [],
+            {},
+        )
+        self.assertTrue(any_updated)
         self.assertEqual(original_item, original_snapshot)
-        self.assertIsNot(item_store["ITEM1"], original_item)
-        self.assertEqual(item_store["ITEM1"]["data"]["collections"], ["FREEFORM", "NEWCOL"])
-        self.assertEqual(item_store["ITEM1"]["version"], 11)
-        self.assertEqual(item_store["ITEM1"]["data"]["version"], 11)
+        self.assertIsNot(parent_items_by_key["ITEM1"], original_item)
+        self.assertEqual(parent_items_by_key["ITEM1"]["data"]["collections"], ["FREEFORM", "NEWCOL"])
+        self.assertEqual(parent_items_by_key["ITEM1"]["version"], 11)
+        self.assertEqual(parent_items_by_key["ITEM1"]["data"]["version"], 11)
 
-        # Follow-up call reads updated item_store entry -> 0 extra API calls.
-        changed_again = zsync.sync_item_collections_to_drive_collection(
+        # Follow-up call reads updated parent_items_by_key entry -> 0 extra API calls.
+        pending_again: dict[str, dict] = {}
+        queued_again = zsync._queue_loop_collection_update(
+            pending_again,
             zot,
             "ITEM1",
             "NEWCOL",
             collections,
-            item=item_store["ITEM1"],
-            mutate_item=False,
-            item_store=item_store,
+            item=parent_items_by_key["ITEM1"],
+            is_parent=True,
         )
-        self.assertFalse(changed_again)
-        self.assertEqual(len(zot.update_item_calls), 1)
+        self.assertIsNone(queued_again)
+        self.assertEqual(pending_again, {})
+        _, any_updated_again, _ = zsync._flush_loop_collection_updates(
+            zot,
+            pending_again,
+            collections,
+            parent_items_by_key,
+            [],
+            {},
+        )
+        self.assertFalse(any_updated_again)
+        self.assertEqual(len(zot.update_items_calls), 1)
+        self.assertEqual(len(zot.update_item_calls), 0)
         self.assertEqual(len(zot.item_calls), 0)
 
-        # Case 2: HTTP 412 reload where server already has NEWCOL writes fresh copy into item_store.
+        # Case 2: HTTP 412 reload where server already has NEWCOL writes fresh copy into parent_items_by_key.
         stale_item = {
             "key": "ITEM2",
             "version": 5,
@@ -1280,39 +1288,62 @@ class ZoteroBatchWriteRegressionTests(unittest.TestCase):
                 "collections": ["NEWCOL"],
             },
         }
-        item_store_412 = {"ITEM2": stale_item}
+        parent_items_412 = {"ITEM2": stale_item}
         zot_412 = BatchCountingZotero([server_already_aligned])
 
-        changed_412 = zsync.sync_item_collections_to_drive_collection(
+        pending_412: dict[str, dict] = {}
+        queued_412 = zsync._queue_loop_collection_update(
+            pending_412,
             zot_412,
             "ITEM2",
             "NEWCOL",
             collections,
-            item=item_store_412["ITEM2"],
-            mutate_item=False,
-            item_store=item_store_412,
+            item=parent_items_412["ITEM2"],
+            is_parent=True,
         )
-        self.assertFalse(changed_412)
+        self.assertEqual(queued_412, "NEWCOL")
+        _, any_updated_412, _ = zsync._flush_loop_collection_updates(
+            zot_412,
+            pending_412,
+            collections,
+            parent_items_412,
+            [],
+            {},
+        )
+        self.assertFalse(any_updated_412)
         self.assertEqual(stale_item, stale_snapshot)
-        self.assertIsNot(item_store_412["ITEM2"], stale_item)
-        self.assertEqual(item_store_412["ITEM2"]["data"]["collections"], ["NEWCOL"])
-        self.assertEqual(item_store_412["ITEM2"]["version"], 9)
-        self.assertEqual(item_store_412["ITEM2"]["data"]["version"], 9)
-        self.assertEqual(len(zot_412.update_item_calls), 1)
+        self.assertIsNot(parent_items_412["ITEM2"], stale_item)
+        self.assertEqual(parent_items_412["ITEM2"]["data"]["collections"], ["NEWCOL"])
+        self.assertEqual(parent_items_412["ITEM2"]["version"], 9)
+        self.assertEqual(parent_items_412["ITEM2"]["data"]["version"], 9)
+        self.assertEqual(len(zot_412.update_items_calls), 1)
+        self.assertEqual(len(zot_412.update_item_calls), 0)
         self.assertEqual(zot_412.item_calls, ["ITEM2"])
 
-        # Follow-up call sees refreshed item_store_412 entry -> 0 extra PUTs/GETs.
-        changed_412_again = zsync.sync_item_collections_to_drive_collection(
+        # Follow-up call sees refreshed parent_items_412 entry -> 0 extra PUTs/GETs.
+        pending_412_again: dict[str, dict] = {}
+        queued_412_again = zsync._queue_loop_collection_update(
+            pending_412_again,
             zot_412,
             "ITEM2",
             "NEWCOL",
             collections,
-            item=item_store_412["ITEM2"],
-            mutate_item=False,
-            item_store=item_store_412,
+            item=parent_items_412["ITEM2"],
+            is_parent=True,
         )
-        self.assertFalse(changed_412_again)
-        self.assertEqual(len(zot_412.update_item_calls), 1)
+        self.assertIsNone(queued_412_again)
+        self.assertEqual(pending_412_again, {})
+        _, any_updated_412_again, _ = zsync._flush_loop_collection_updates(
+            zot_412,
+            pending_412_again,
+            collections,
+            parent_items_412,
+            [],
+            {},
+        )
+        self.assertFalse(any_updated_412_again)
+        self.assertEqual(len(zot_412.update_items_calls), 1)
+        self.assertEqual(len(zot_412.update_item_calls), 0)
         self.assertEqual(zot_412.item_calls, ["ITEM2"])
 
 

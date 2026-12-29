@@ -1455,7 +1455,7 @@ class BibliographicMatchingTests(unittest.TestCase):
         self.assertIn("discardStandaloneAttachment", bootstrap)
 
 
-    def test_sync_item_collections_to_drive_collection_uses_latest_item_version(self):
+    def test_loop_collection_updates_reload_latest_item_version_on_412(self):
         class FakeZotero:
             def __init__(self):
                 self.updated = []
@@ -1478,17 +1478,32 @@ class BibliographicMatchingTests(unittest.TestCase):
                 return True
 
         zot = FakeZotero()
+        collections = {"OLDCOL": {}, "NEWCOL": {}}
         stale_item = {"data": {"key": "ITEM1", "version": 41, "collections": ["OLDCOL", "FREEFORM"]}}
-        changed = zsync.sync_item_collections_to_drive_collection(
+        parent_items_by_key = {"ITEM1": stale_item}
+        pending: dict[str, dict] = {}
+        queued = zsync._queue_loop_collection_update(
+            pending,
             zot,
             "ITEM1",
             "NEWCOL",
-            {"OLDCOL": {}, "NEWCOL": {}},
+            collections,
             item=stale_item,
+            is_parent=True,
         )
-        self.assertTrue(changed)
+        self.assertEqual(queued, "NEWCOL")
+        _, any_updated, _ = zsync._flush_loop_collection_updates(
+            zot,
+            pending,
+            collections,
+            parent_items_by_key,
+            [],
+            {},
+        )
+        self.assertTrue(any_updated)
         self.assertEqual(zot.item_calls, ["ITEM1"])
-        self.assertEqual(stale_item["data"]["collections"], ["FREEFORM", "NEWCOL"])
+        self.assertEqual(parent_items_by_key["ITEM1"]["data"]["collections"], ["FREEFORM", "NEWCOL"])
+        self.assertEqual(stale_item["data"]["collections"], ["OLDCOL", "FREEFORM"])
         self.assertEqual(zot.updated, [
             {
                 "key": "ITEM1",
@@ -1502,7 +1517,7 @@ class BibliographicMatchingTests(unittest.TestCase):
             },
         ])
 
-    def test_sync_item_collections_to_drive_collection_skips_fetch_when_cached_collections_match(self):
+    def test_loop_collection_updates_skip_fetch_when_cached_collections_match(self):
         class FakeZotero:
             def __init__(self):
                 self.updated = []
@@ -1516,19 +1531,33 @@ class BibliographicMatchingTests(unittest.TestCase):
                 self.updated.append(item)
 
         zot = FakeZotero()
+        collections = {"OLDCOL": {}, "NEWCOL": {}}
         aligned_item = {"data": {"key": "ITEM1", "version": 41, "collections": ["FREEFORM", "NEWCOL"]}}
-        changed = zsync.sync_item_collections_to_drive_collection(
+        pending: dict[str, dict] = {}
+        queued = zsync._queue_loop_collection_update(
+            pending,
             zot,
             "ITEM1",
             "NEWCOL",
-            {"OLDCOL": {}, "NEWCOL": {}},
+            collections,
             item=aligned_item,
+            is_parent=True,
         )
-        self.assertFalse(changed)
+        self.assertIsNone(queued)
+        self.assertEqual(pending, {})
+        _, any_updated, _ = zsync._flush_loop_collection_updates(
+            zot,
+            pending,
+            collections,
+            {"ITEM1": aligned_item},
+            [],
+            {},
+        )
+        self.assertFalse(any_updated)
         self.assertEqual(zot.item_calls, [])
         self.assertEqual(zot.updated, [])
 
-    def test_sync_item_collections_to_drive_collection_skips_fetch_when_cached_item_is_trashed(self):
+    def test_loop_collection_updates_skip_fetch_when_cached_item_is_trashed(self):
         class FakeZotero:
             def __init__(self):
                 self.updated = []
@@ -1542,19 +1571,33 @@ class BibliographicMatchingTests(unittest.TestCase):
                 self.updated.append(item)
 
         zot = FakeZotero()
+        collections = {"OLDCOL": {}, "NEWCOL": {}}
         trashed_item = {"data": {"key": "ITEM1", "version": 9, "deleted": 1, "collections": ["OLDCOL"]}}
-        changed = zsync.sync_item_collections_to_drive_collection(
+        pending: dict[str, dict] = {}
+        queued = zsync._queue_loop_collection_update(
+            pending,
             zot,
             "ITEM1",
             "NEWCOL",
-            {"OLDCOL": {}, "NEWCOL": {}},
+            collections,
             item=trashed_item,
+            is_parent=True,
         )
-        self.assertFalse(changed)
+        self.assertIsNone(queued)
+        self.assertEqual(pending, {})
+        _, any_updated, _ = zsync._flush_loop_collection_updates(
+            zot,
+            pending,
+            collections,
+            {"ITEM1": trashed_item},
+            [],
+            {},
+        )
+        self.assertFalse(any_updated)
         self.assertEqual(zot.item_calls, [])
         self.assertEqual(zot.updated, [])
 
-    def test_sync_item_collections_to_drive_collection_fetches_when_cached_item_lacks_data(self):
+    def test_loop_collection_updates_fetch_when_cached_item_lacks_data(self):
         class FakeZotero:
             def __init__(self):
                 self.updated = []
@@ -1574,14 +1617,28 @@ class BibliographicMatchingTests(unittest.TestCase):
                 self.updated.append(item)
 
         zot = FakeZotero()
-        changed = zsync.sync_item_collections_to_drive_collection(
+        collections = {"OLDCOL": {}, "NEWCOL": {}}
+        pending: dict[str, dict] = {}
+        queued = zsync._queue_loop_collection_update(
+            pending,
             zot,
             "ITEM1",
             "NEWCOL",
-            {"OLDCOL": {}, "NEWCOL": {}},
+            collections,
             item={"key": "ITEM1"},
+            is_parent=True,
         )
-        self.assertFalse(changed)
+        self.assertIsNone(queued)
+        self.assertEqual(pending, {})
+        _, any_updated, _ = zsync._flush_loop_collection_updates(
+            zot,
+            pending,
+            collections,
+            {},
+            [],
+            {},
+        )
+        self.assertFalse(any_updated)
         self.assertEqual(zot.item_calls, ["ITEM1"])
         self.assertEqual(zot.updated, [])
 

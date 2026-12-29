@@ -493,9 +493,11 @@ class TrashedItemTests(FolderSyncCase):
                 self.items_updated.append(payload)
 
         zot = Zot()
-        changed = zsync.sync_item_collections_to_drive_collection(
-            zot, "ITEM", "NEW", {"OLD": {}, "NEW": {}})
-        self.assertFalse(changed)
+        pending: dict[str, dict] = {}
+        queued = zsync._queue_loop_collection_update(
+            pending, zot, "ITEM", "NEW", {"OLD": {}, "NEW": {}})
+        self.assertIsNone(queued)
+        self.assertEqual(pending, {})
         self.assertEqual(zot.items_updated, [])
 
 
