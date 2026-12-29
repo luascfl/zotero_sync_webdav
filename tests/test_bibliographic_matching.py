@@ -1128,7 +1128,7 @@ class BibliographicMatchingTests(unittest.TestCase):
         )
 
         self.assertFalse(can_delete)
-        self.assertIn("não redundante", reason)
+        self.assertIn("not redundant", reason)
 
     def test_duplicate_cleanup_blocks_title_only_metadata_when_all_items_are_empty(self):
         duplicate = {"key": "DUP", "doi": "", "relations": {}}
@@ -1142,7 +1142,7 @@ class BibliographicMatchingTests(unittest.TestCase):
         )
 
         self.assertFalse(can_delete)
-        self.assertIn("sem DOI", reason)
+        self.assertIn("without DOI", reason)
 
     def test_duplicate_cleanup_allows_empty_duplicate_when_keeper_has_attachment(self):
         duplicate = {"key": "DUP", "doi": "", "relations": {}}
@@ -1166,7 +1166,7 @@ class BibliographicMatchingTests(unittest.TestCase):
         )
 
         self.assertTrue(can_delete, reason)
-        self.assertIn("sem anexos", reason)
+        self.assertIn("no attachments", reason)
 
     def test_duplicate_cleanup_allows_empty_duplicate_with_relations(self):
         duplicate = {
@@ -1194,7 +1194,7 @@ class BibliographicMatchingTests(unittest.TestCase):
         )
 
         self.assertTrue(can_delete, reason)
-        self.assertIn("sem anexos", reason)
+        self.assertIn("no attachments", reason)
 
     def test_duplicate_cleanup_merges_relations_before_deletion(self):
         class FakeZotero:
@@ -1407,7 +1407,7 @@ class BibliographicMatchingTests(unittest.TestCase):
         summary = {
             "pdf_hashes": {"same"},
             "unsafe_children": ["SNAP1"],
-            "unsafe_child_details": [{"key": "SNAP1", "reason": "snapshot", "label": "snapshot HTML"}],
+            "unsafe_child_details": [{"key": "SNAP1", "reason": "snapshot", "label": "HTML snapshot"}],
             "missing_hash_attachments": [],
         }
         keeper_summary = {
@@ -1425,7 +1425,7 @@ class BibliographicMatchingTests(unittest.TestCase):
         )
 
         self.assertFalse(can_delete)
-        self.assertIn("snapshot HTML", reason)
+        self.assertIn("HTML snapshot", reason)
 
     def test_desktop_recognizer_manifest_declares_update_url(self):
         manifest = json.loads(Path("zotero_sync_recognizer/manifest.json").read_text(encoding="utf-8"))

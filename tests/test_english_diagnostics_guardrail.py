@@ -36,8 +36,10 @@ PT_DIAGNOSTIC_WORD_RE = re.compile(
     r"desativado|varredura|varrer|mestre|empate|trava|livro|razao|atalho|"
     r"atalhos|iniciando|concluido|concluida|adiado|outra|instancia|execucao|"
     r"processando|ausente|ausentes|fora|limite|teto|somente|descartados|"
-    r"revelar|janela|ferramentas|instalado|pendente|seguranca|verifique|"
-    r"credenciais|indisponivel|recarregando|revertido|conflito|destino|origem"
+    r"revelar|janela|ferramentas|instalado|pendente|pendentes|fila|seguranca|"
+    r"seguro|nota|duplicado|filho|filhos|preservado|preservados|desconhecido|"
+    r"recarga|lote|verifique|credenciais|recarregando|revertido|conflito|"
+    r"destino|origem"
     r")\b",
     re.IGNORECASE,
 )
@@ -68,6 +70,36 @@ INDIRECT_DIAGNOSTIC_KWARGS = frozenset(
     {"error_message", "log_message", "error_label", "log_prefix", "failure_log_format"}
 )
 
+PENDING_QUEUE_LOG_FUNCTIONS = frozenset({"update_pending_import_queue_files"})
+
+ZOTERO_BATCH_RETRY_HELPER_FUNCTIONS = frozenset(
+    {
+        "_retry_single_item_update_after_conflict",
+        "_update_single_zotero_item_with_retry",
+        "update_zotero_items_batch",
+        "_retry_single_item_trash_after_conflict",
+        "trash_zotero_items_batch",
+    }
+)
+
+DUPLICATE_SAFETY_REASON_FUNCTIONS = frozenset(
+    {
+        "classify_unsafe_duplicate_child",
+        "describe_unsafe_duplicate_children",
+        "duplicate_item_can_be_deleted",
+        "bibliographic_group_auto_delete_block_reason",
+    }
+)
+
+EMPTY_FOLDER_CLEANUP_FUNCTIONS = frozenset({"execute_empty_drive_folders_cleanup"})
+
+FOLDER_SYNC_AUDIT_FUNCTIONS = frozenset(
+    {
+        "plan_collection_folder_actions",
+        "apply_collection_folder_actions",
+    }
+)
+
 
 def _strip_allowed_prefixes(text: str) -> str:
     stripped = text
@@ -95,6 +127,54 @@ def _extract_string_fragments(node: ast.AST) -> list[str]:
                 fragments.append(part.value)
         return fragments
     return []
+
+
+def _extract_expr_string_fragments(node: ast.AST) -> list[str]:
+    """Extract literal string fragments from constants, f-strings, tuples, lists, bool ops, and ternaries."""
+    direct = _extract_string_fragments(node)
+    if direct:
+        return direct
+    if isinstance(node, (ast.Tuple, ast.List)):
+        fragments: list[str] = []
+        for elt in node.elts:
+            fragments.extend(_extract_expr_string_fragments(elt))
+        return fragments
+    if isinstance(node, ast.BoolOp):
+        fragments = []
+        for value in node.values:
+            fragments.extend(_extract_expr_string_fragments(value))
+        return fragments
+    if isinstance(node, ast.IfExp):
+        return _extract_expr_string_fragments(node.body) + _extract_expr_string_fragments(node.orelse)
+    if isinstance(node, ast.Dict):
+        fragments = []
+        for key, value in zip(node.keys, node.values):
+            if value is not None and isinstance(key, ast.Constant) and key.value in ("label", "reason"):
+                fragments.extend(_extract_expr_string_fragments(value))
+        return fragments
+    return []
+
+
+def _is_conflict_dict(node: ast.Dict) -> bool:
+    """Return True if an AST Dict literal represents a {'type': 'conflict', ...} entry."""
+    for key, value in zip(node.keys, node.values):
+        if (
+            isinstance(key, ast.Constant)
+            and key.value == "type"
+            and isinstance(value, ast.Constant)
+            and value.value == "conflict"
+        ):
+            return True
+    return False
+
+
+def _dict_reason_values(node: ast.Dict) -> list[ast.AST]:
+    """Return value AST nodes for all literal 'reason' keys in a Dict literal."""
+    values: list[ast.AST] = []
+    for key, value in zip(node.keys, node.values):
+        if isinstance(key, ast.Constant) and key.value == "reason" and value is not None:
+            values.append(value)
+    return values
 
 
 def find_python_portuguese_diagnostics(source: str, filename: str = "<string>") -> list[str]:
@@ -137,7 +217,22 @@ def find_python_portuguese_diagnostics(source: str, filename: str = "<string>") 
                                 f"{filename}:L{node.lineno} _record_shortcut_error: {frag!r}"
                             )
 
-            # 4. Indirect diagnostic keyword arguments (error_message=, log_message=, etc.)
+            # 4. add_review_tag_to_item(zot, item_key, reason, ...)
+            elif isinstance(node.func, ast.Name) and node.func.id == "add_review_tag_to_item":
+                reason_nodes: list[ast.AST] = []
+                if len(node.args) >= 3:
+                    reason_nodes.append(node.args[2])
+                for kw in node.keywords:
+                    if kw.arg == "reason":
+                        reason_nodes.append(kw.value)
+                for reason_node in reason_nodes:
+                    for frag in _extract_expr_string_fragments(reason_node):
+                        if looks_portuguese(frag):
+                            violations.append(
+                                f"{filename}:L{node.lineno} add_review_tag_to_item: {frag!r}"
+                            )
+
+            # 5. Indirect diagnostic keyword arguments (error_message=, log_message=, etc.)
             for kw in node.keywords:
                 if kw.arg in INDIRECT_DIAGNOSTIC_KWARGS:
                     for frag in _extract_string_fragments(kw.value):
@@ -146,7 +241,7 @@ def find_python_portuguese_diagnostics(source: str, filename: str = "<string>") 
                                 f"{filename}:L{node.lineno} {kw.arg}=: {frag!r}"
                             )
 
-        # 5. raise <Exception>(...)
+        # 6. raise <Exception>(...)
         elif isinstance(node, ast.Raise) and node.exc is not None:
             exc = node.exc
             if isinstance(exc, ast.Call):
@@ -162,6 +257,98 @@ def find_python_portuguese_diagnostics(source: str, filename: str = "<string>") 
                             violations.append(
                                 f"{filename}:L{node.lineno} raise ({kw.arg}=): {frag!r}"
                             )
+
+        # 7. Conflict dictionaries ({'type': 'conflict', ..., 'reason': ...})
+        elif isinstance(node, ast.Dict) and _is_conflict_dict(node):
+            for reason_val in _dict_reason_values(node):
+                for frag in _extract_expr_string_fragments(reason_val):
+                    if looks_portuguese(frag):
+                        violations.append(
+                            f"{filename}:L{reason_val.lineno} conflict reason: {frag!r}"
+                        )
+
+        # 8. Function-scoped diagnostic sinks (queue log writes, retry/batch errors, audit/cleanup reasons)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn_name = node.name
+            if fn_name in PENDING_QUEUE_LOG_FUNCTIONS:
+                for sub in ast.walk(node):
+                    if (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr == "write"
+                    ):
+                        for arg in sub.args:
+                            for frag in _extract_expr_string_fragments(arg):
+                                if looks_portuguese(frag):
+                                    violations.append(
+                                        f"{filename}:L{sub.lineno} {fn_name}.write: {frag!r}"
+                                    )
+
+            elif fn_name in ZOTERO_BATCH_RETRY_HELPER_FUNCTIONS:
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Return) and sub.value is not None:
+                        for frag in _extract_expr_string_fragments(sub.value):
+                            if looks_portuguese(frag):
+                                violations.append(
+                                    f"{filename}:L{sub.lineno} {fn_name} return: {frag!r}"
+                                )
+                    elif isinstance(sub, ast.Assign):
+                        is_failed_assign = any(
+                            isinstance(t, ast.Subscript)
+                            and isinstance(t.value, ast.Name)
+                            and t.value.id == "failed"
+                            for t in sub.targets
+                        )
+                        if is_failed_assign:
+                            for frag in _extract_expr_string_fragments(sub.value):
+                                if looks_portuguese(frag):
+                                    violations.append(
+                                        f"{filename}:L{sub.lineno} {fn_name} failed[]: {frag!r}"
+                                    )
+
+            elif fn_name in DUPLICATE_SAFETY_REASON_FUNCTIONS:
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Return) and sub.value is not None:
+                        for frag in _extract_expr_string_fragments(sub.value):
+                            if looks_portuguese(frag):
+                                violations.append(
+                                    f"{filename}:L{sub.lineno} {fn_name} return: {frag!r}"
+                                )
+                    elif isinstance(sub, ast.Assign):
+                        is_label_assign = any(
+                            isinstance(t, ast.Name) and t.id == "label"
+                            for t in sub.targets
+                        )
+                        if is_label_assign:
+                            for frag in _extract_expr_string_fragments(sub.value):
+                                if looks_portuguese(frag):
+                                    violations.append(
+                                        f"{filename}:L{sub.lineno} {fn_name} label: {frag!r}"
+                                    )
+
+            elif fn_name in EMPTY_FOLDER_CLEANUP_FUNCTIONS:
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Assign):
+                        is_reason_label = any(
+                            isinstance(t, ast.Name) and t.id == "reason_label"
+                            for t in sub.targets
+                        )
+                        if is_reason_label:
+                            for frag in _extract_expr_string_fragments(sub.value):
+                                if looks_portuguese(frag):
+                                    violations.append(
+                                        f"{filename}:L{sub.lineno} {fn_name} reason_label: {frag!r}"
+                                    )
+
+            elif fn_name in FOLDER_SYNC_AUDIT_FUNCTIONS:
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Dict) and not _is_conflict_dict(sub):
+                        for reason_val in _dict_reason_values(sub):
+                            for frag in _extract_expr_string_fragments(reason_val):
+                                if looks_portuguese(frag):
+                                    violations.append(
+                                        f"{filename}:L{reason_val.lineno} {fn_name} reason: {frag!r}"
+                                    )
 
     return violations
 
@@ -283,6 +470,80 @@ class EnglishDiagnosticsGuardrailTests(unittest.TestCase):
         self.assertTrue(any("logging.warning" in v for v in violations))
         self.assertTrue(any("log_event" in v for v in violations))
         self.assertTrue(any("raise" in v for v in violations))
+
+    def test_guardrail_catches_queue_retry_audit_and_review_tag_portuguese_diagnostics(self):
+        sample_py = "\n".join(
+            [
+                'def update_pending_import_queue_files(fh, today, now, pending):',
+                '    fh.write(f"# Log diário da fila - {today}\\n")',
+                '    fh.write(f"Pendentes: {len(pending)}\\n")',
+                '    fh.write(f"Pending: {len(pending)}\\n")',
+                '',
+                'def _retry_single_item_update_after_conflict(key):',
+                '    return False, None, f"Recarga do item {key} após HTTP 412 falhou."',
+                '',
+                'def update_zotero_items_batch(failed, key, detail):',
+                '    failed[key] = detail or "Zotero não confirmou atualização no lote."',
+                '',
+                'def trash_zotero_items_batch(failed, key, detail):',
+                '    failed[key] = detail or "Zotero não confirmou envio à lixeira no lote."',
+                '',
+                'def duplicate_item_can_be_deleted():',
+                '    return True, "seguro"',
+                '',
+                'def execute_empty_drive_folders_cleanup(entry):',
+                '    reason_label = "sem coleção no Zotero" if entry else "Zotero collection is also empty"',
+                '    return reason_label',
+                '',
+                'def plan_collection_folder_actions(key, rel):',
+                '    return [{"type": "conflict", "key": key, "reason": f"renomeação ambígua para {rel}"}]',
+                '',
+                'def apply_collection_folder_actions(record_duplicate_action):',
+                '    record_duplicate_action({"action": "folder_rename", "reason": "coleção renomeada no Zotero"})',
+                '',
+                'def caller(zot, key, file_name):',
+                '    add_review_tag_to_item(zot, key, f"candidato ambíguo para anexo bloqueado: {file_name}")',
+                '    add_review_tag_to_item(zot, key, f"ambiguous candidate for blocked attachment: {file_name}")',
+            ]
+        )
+        violations = find_python_portuguese_diagnostics(sample_py, filename="sample_extended.py")
+        self.assertEqual(len(violations), 11, "\n".join(violations))
+        self.assertTrue(any("update_pending_import_queue_files.write" in v for v in violations))
+        self.assertTrue(any("_retry_single_item_update_after_conflict return" in v for v in violations))
+        self.assertTrue(any("update_zotero_items_batch failed[]" in v for v in violations))
+        self.assertTrue(any("trash_zotero_items_batch failed[]" in v for v in violations))
+        self.assertTrue(any("duplicate_item_can_be_deleted return" in v for v in violations))
+        self.assertTrue(any("execute_empty_drive_folders_cleanup reason_label" in v for v in violations))
+        self.assertTrue(any("conflict reason" in v for v in violations))
+        self.assertTrue(any("apply_collection_folder_actions reason" in v for v in violations))
+        self.assertTrue(any("add_review_tag_to_item" in v for v in violations))
+
+    def test_guardrail_allows_english_in_extended_sinks_and_ignores_non_diagnostic_strings(self):
+        sample_py = "\n".join(
+            [
+                'def update_pending_import_queue_files(fh, today, now, pending):',
+                '    fh.write(f"# Daily Zotero-closed pending import queue log - {today}\\n")',
+                '    fh.write(f"--- Queue updated: {now.isoformat()} ---\\n")',
+                '    fh.write(f"Pending: {len(pending)}\\n")',
+                '',
+                'def _retry_single_item_update_after_conflict(key):',
+                '    return False, None, f"Reload of item {key} after HTTP 412 did not return valid data."',
+                '',
+                'def update_zotero_items_batch(failed, key, detail):',
+                '    failed[key] = detail or "Zotero did not confirm item update in batch."',
+                '',
+                'def plan_collection_folder_actions(key, rel):',
+                '    return [{"type": "conflict", "key": key, "reason": f"ambiguous rename to {rel}"}]',
+                '',
+                'def apply_collection_folder_actions(record_duplicate_action):',
+                '    record_duplicate_action({"action": "folder_rename", "reason": "collection renamed in Zotero"})',
+                '',
+                'def unrelated_bibliographic_fixture():',
+                '    return {"title": "Introdução à Filosofia da Ciência", "note": "não é diagnóstico"}',
+            ]
+        )
+        violations = find_python_portuguese_diagnostics(sample_py, filename="sample_clean.py")
+        self.assertEqual(violations, [])
 
     def test_guardrail_catches_sample_portuguese_js_diagnostics_and_ignores_pt_br_catalog(self):
         sample_js = "\n".join(

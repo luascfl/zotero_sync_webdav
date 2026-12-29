@@ -1331,9 +1331,9 @@ def update_pending_import_queue_files(pending: list[str]) -> None:
         mode = "w" if header_needed else "a"
         with open(pending_log, mode, encoding="utf-8") as fh:
             if header_needed:
-                fh.write(f"# Log diário da fila do Zotero fechado - {today}\n")
-            fh.write(f"--- Fila atualizada: {now.isoformat()} ---\n")
-            fh.write(f"Pendentes: {len(pending)}\n")
+                fh.write(f"# Daily Zotero-closed pending import queue log - {today}\n")
+            fh.write(f"--- Queue updated: {now.isoformat()} ---\n")
+            fh.write(f"Pending: {len(pending)}\n")
             for item in pending:
                 fh.write(f"- {item}\n")
         Path(PENDING_IMPORTS_LOG_DATE_FILE).write_text(today, encoding="utf-8")
@@ -6357,7 +6357,7 @@ def classify_unsafe_duplicate_child(child: dict) -> dict:
     link_mode = (data.get('linkMode') or '').lower()
 
     if item_type == 'note':
-        return {'key': child_key, 'reason': 'note', 'label': 'nota'}
+        return {'key': child_key, 'reason': 'note', 'label': 'note'}
     if item_type == 'annotation':
         if annotation_type == 'highlight':
             return {'key': child_key, 'reason': 'highlight', 'label': 'highlight'}
@@ -6365,16 +6365,16 @@ def classify_unsafe_duplicate_child(child: dict) -> dict:
             return {
                 'key': child_key,
                 'reason': f'annotation:{annotation_type}',
-                'label': f'anotação {annotation_type}',
+                'label': f'{annotation_type} annotation',
             }
-        return {'key': child_key, 'reason': 'annotation', 'label': 'anotação'}
+        return {'key': child_key, 'reason': 'annotation', 'label': 'annotation'}
     if item_type == 'attachment' and (link_mode == 'imported_url' or content_type == 'text/html'):
-        return {'key': child_key, 'reason': 'snapshot', 'label': 'snapshot HTML'}
+        return {'key': child_key, 'reason': 'snapshot', 'label': 'HTML snapshot'}
     if item_type == 'attachment':
-        return {'key': child_key, 'reason': 'non_pdf_attachment', 'label': 'anexo não-PDF'}
+        return {'key': child_key, 'reason': 'non_pdf_attachment', 'label': 'non-PDF attachment'}
     if item_type:
         return {'key': child_key, 'reason': f'child:{item_type}', 'label': f'child {item_type}'}
-    return {'key': child_key, 'reason': 'unknown_child', 'label': 'child desconhecido'}
+    return {'key': child_key, 'reason': 'unknown_child', 'label': 'unknown child'}
 
 
 def describe_unsafe_duplicate_children(summary: dict) -> str:
@@ -6385,14 +6385,14 @@ def describe_unsafe_duplicate_children(summary: dict) -> str:
     labels: list[str] = []
     seen: set[str] = set()
     for detail in details:
-        label = detail.get('label') or 'child preservado'
+        label = detail.get('label') or 'preserved child'
         if label in seen:
             continue
         seen.add(label)
         labels.append(label)
     if len(labels) == 1:
-        return f"item duplicado tem {labels[0]} filho"
-    return f"item duplicado tem filhos preservados: {', '.join(labels)}"
+        return f"duplicate item has child {labels[0]}"
+    return f"duplicate item has preserved children: {', '.join(labels)}"
 
 
 def summarize_duplicate_children(
@@ -6484,23 +6484,23 @@ def duplicate_item_can_be_deleted(
             and duplicate_entry.get('doi') == keeper_entry.get('doi')
         )
     ):
-        return True, "item duplicado sem anexos"
+        return True, "duplicate item has no attachments"
 
     if duplicate_entry.get('relations'):
-        return False, "item duplicado tem relações Zotero"
+        return False, "duplicate item has Zotero relations"
     unsafe_reason = describe_unsafe_duplicate_children(duplicate_summary)
     if unsafe_reason:
         return False, unsafe_reason
     if duplicate_summary.get('missing_hash_attachments'):
-        return False, "não foi possível validar hash de todos os anexos PDF"
+        return False, "could not validate hash for all PDF attachments"
 
     duplicate_hashes = set(duplicate_summary.get('pdf_hashes') or set())
     keeper_hashes = set(keeper_summary.get('pdf_hashes') or set())
     if not duplicate_entry.get('doi') and not duplicate_hashes and not keeper_hashes:
-        return False, "duplicata por título sem DOI nem PDF redundante validado"
+        return False, "title-only duplicate without DOI or validated redundant PDF"
     if duplicate_hashes and not duplicate_hashes.issubset(keeper_hashes):
-        return False, "item duplicado tem PDF não redundante no mestre"
-    return True, "seguro"
+        return False, "duplicate item has PDF not redundant with keeper"
+    return True, "safe"
 
 def _merge_duplicate_metadata_into_data(
     base_data: dict,
@@ -6658,7 +6658,7 @@ def _retry_single_item_update_after_conflict(
     try:
         fresh_item = zot.item(key)
         if not _has_item_data(fresh_item):
-            return False, None, f"Recarga do item {key} após HTTP 412 não retornou dados válidos."
+            return False, None, f"Reload of item {key} after HTTP 412 did not return valid data."
 
         if rebuild_on_conflict is not None:
             retry_payload = rebuild_on_conflict(entry, fresh_item)
@@ -6669,7 +6669,7 @@ def _retry_single_item_update_after_conflict(
                 retry_payload["version"] = fresh_data["version"]
 
         if retry_payload is False:
-            return False, None, f"Atualização do item {key} cancelada após recarga de conflito."
+            return False, None, f"Update of item {key} cancelled after conflict reload."
         if retry_payload is None:
             fresh_data = dict(fresh_item.get("data") or fresh_item)
             fresh_version = fresh_item.get("version", fresh_data.get("version"))
@@ -6677,7 +6677,7 @@ def _retry_single_item_update_after_conflict(
 
         res = zot.update_item(sanitize_zotero_update_payload(retry_payload))
         if res is False:
-            return False, None, f"Zotero não confirmou atualização do item {key} após HTTP 412."
+            return False, None, f"Zotero did not confirm update of item {key} after HTTP 412."
         new_version = _extract_last_modified_version(zot)
         return True, {"data": dict(retry_payload), "version": new_version, "unchanged": False}, None
     except Exception as exc:
@@ -6695,7 +6695,7 @@ def _update_single_zotero_item_with_retry(
     try:
         res = zot.update_item(sanitize_zotero_update_payload(payload))
         if res is False:
-            return False, None, f"Zotero não confirmou atualização do item {key}."
+            return False, None, f"Zotero did not confirm update of item {key}."
         new_version = _extract_last_modified_version(zot)
         return True, {"data": dict(payload), "version": new_version, "unchanged": False}, None
     except Exception as exc:
@@ -6768,7 +6768,7 @@ def update_zotero_items_batch(
         if resp_json is None:
             if result is False:
                 for entry in chunk:
-                    failed[entry["key"]] = "Zotero não confirmou atualização em lote."
+                    failed[entry["key"]] = "Zotero did not confirm batch update."
             else:
                 for entry in chunk:
                     confirmed[entry["key"]] = {
@@ -6833,7 +6833,7 @@ def update_zotero_items_batch(
             if fail_detail is not None and _is_zotero_batch_item_conflict(fail_detail):
                 conflict_entries.append(entry)
             else:
-                failed[key] = fail_detail or "Zotero não confirmou atualização do item no lote."
+                failed[key] = fail_detail or "Zotero did not confirm item update in batch."
 
         for entry in conflict_entries:
             key = entry["key"]
@@ -8112,7 +8112,7 @@ def _retry_single_item_trash_after_conflict(
     try:
         fresh_item = zot.item(key)
         if not isinstance(fresh_item, dict):
-            return False, f"Recarga do item {key} após HTTP 412 não retornou dados válidos."
+            return False, f"Reload of item {key} after HTTP 412 did not return valid data."
         fresh_data = fresh_item.get("data") or {}
         if isinstance(fresh_data, dict) and fresh_data.get("deleted"):
             return True, None
@@ -8284,7 +8284,7 @@ def trash_zotero_items_batch(
             if fail_detail is not None and _is_zotero_batch_item_conflict(fail_detail):
                 conflict_entries.append(entry)
             else:
-                failed[key] = fail_detail or "Zotero não confirmou envio do item à lixeira no lote."
+                failed[key] = fail_detail or "Zotero did not confirm moving item to trash in batch."
 
         for entry in conflict_entries:
             key = entry["key"]
@@ -8811,7 +8811,7 @@ def run_safe_bibliographic_duplicate_cleanup(
             if add_review_tag_to_item(
                 zot,
                 entry["key"],
-                f"duplicata bibliográfica preservada: {entry['reason']}",
+                f"preserved bibliographic duplicate: {entry['reason']}",
                 item=copy.deepcopy(entry.get("item")),
             ):
                 stats['review_tags_applied'] += 1
@@ -9013,7 +9013,7 @@ def bibliographic_group_auto_delete_block_reason(identity: tuple[str, str] | Non
     """Só duplicatas confirmadas por DOI podem ser removidas automaticamente."""
     if identity and identity[0] == 'doi':
         return None
-    return "duplicata identificada só pelo título; revisão manual necessária"
+    return "duplicate matched by title only; manual review required"
 
 
 def classify_duplicate_copies(copies: list[str], owners: list[dict]) -> dict:
@@ -9636,9 +9636,9 @@ def execute_empty_drive_folders_cleanup(
 
     for entry in plan['deletable_orphans']:
         reason_label = (
-            'sem coleção no Zotero'
+            'no matching Zotero collection'
             if entry['reason'] == 'empty_folder_no_collection'
-            else 'coleção Zotero também vazia'
+            else 'Zotero collection is also empty'
         )
         if not dry_run:
             try:
@@ -17014,7 +17014,7 @@ def plan_collection_folder_actions(
             try:
                 old_dir = _vault_dir(drive_root, old)
             except ValueError as exc:
-                actions.append({'type': 'conflict', 'key': key, 'reason': f"caminho inseguro '{old}': {exc}"})
+                actions.append({'type': 'conflict', 'key': key, 'reason': f"unsafe path '{old}': {exc}"})
                 continue
             if os.path.isdir(old_dir) and not _dir_has_files(old_dir):
                 actions.append({'type': 'remove_empty_drive_dir', 'key': key, 'path': old})
@@ -17027,7 +17027,7 @@ def plan_collection_folder_actions(
             except ValueError as exc:
                 actions.append({
                     'type': 'conflict', 'key': key,
-                    'reason': f"caminho inseguro '{old}' -> '{new}': {exc}",
+                    'reason': f"unsafe path '{old}' -> '{new}': {exc}",
                 })
                 continue
             actions.append({'type': 'rename_drive_dir', 'key': key, 'old': old, 'new': new})
@@ -17042,7 +17042,7 @@ def plan_collection_folder_actions(
         try:
             path_dir = _vault_dir(drive_root, path)
         except ValueError as exc:
-            actions.append({'type': 'conflict', 'key': key, 'reason': f"caminho inseguro '{path}': {exc}"})
+            actions.append({'type': 'conflict', 'key': key, 'reason': f"unsafe path '{path}': {exc}"})
             continue
         if os.path.isdir(path_dir):
             continue
@@ -17050,7 +17050,7 @@ def plan_collection_folder_actions(
         try:
             parent_dir = _vault_dir(drive_root, parent_rel) if parent_rel else str(drive_root)
         except ValueError as exc:
-            actions.append({'type': 'conflict', 'key': key, 'reason': f"caminho pai inseguro '{parent_rel}': {exc}"})
+            actions.append({'type': 'conflict', 'key': key, 'reason': f"unsafe parent path '{parent_rel}': {exc}"})
             continue
         if os.path.isdir(parent_dir):  # pai ausente: tratado no nível do ancestral
             vanished.append(key)
@@ -17065,7 +17065,7 @@ def plan_collection_folder_actions(
         try:
             parent_dir = _vault_dir(drive_root, parent_rel) if parent_rel else str(drive_root)
         except ValueError as exc:
-            actions.append({'type': 'conflict', 'key': key, 'reason': f"caminho pai inseguro '{parent_rel}': {exc}"})
+            actions.append({'type': 'conflict', 'key': key, 'reason': f"unsafe parent path '{parent_rel}': {exc}"})
             continue
         if parent_rel not in unmatched_siblings_by_parent:
             cached_siblings: list[tuple[str, str, set[str]]] = []
@@ -17109,7 +17109,7 @@ def plan_collection_folder_actions(
                 'old_name': collection_by_key[key]['name'], 'new_name': new_name, 'path': rel,
             })
         else:
-            actions.append({'type': 'conflict', 'key': key, 'reason': f"renomeação ambígua para '{rel}'"})
+            actions.append({'type': 'conflict', 'key': key, 'reason': f"ambiguous rename to '{rel}'"})
 
     # 3. Pasta apagada sem destino identificável: só coleção vazia e sem filhos é removida.
     has_children = {col['parent'] for col in collection_by_key.values() if col.get('parent')}
@@ -17190,7 +17190,7 @@ def apply_collection_folder_actions(
             rename_cache_prefix(HASH_CACHE, src, dst)
             record_duplicate_action({
                 'action': 'folder_rename', 'collection_key': key,
-                'original': action['old'], 'kept': action['new'], 'reason': 'coleção renomeada no Zotero',
+                'original': action['old'], 'kept': action['new'], 'reason': 'collection renamed in Zotero',
             })
             stats['folder_sync_drive_renames'] += 1
             drive_changed = True
@@ -17220,7 +17220,7 @@ def apply_collection_folder_actions(
                 continue
             record_duplicate_action({
                 'action': 'collection_rename', 'collection_key': key,
-                'original': action['old_name'], 'kept': action['new_name'], 'reason': 'pasta renomeada no drive',
+                'original': action['old_name'], 'kept': action['new_name'], 'reason': 'folder renamed on drive',
             })
             stats['folder_sync_collection_renames'] += 1
             collections_changed = True
@@ -20676,7 +20676,7 @@ def _execute_sync_with_zotero(
                     if add_review_tag_to_item(
                         zot,
                         candidate['key'],
-                        f"candidato ambíguo para anexo bloqueado: {file_name}",
+                        f"ambiguous candidate for blocked attachment: {file_name}",
                         item=copy.deepcopy(candidate.get('item')),
                     ):
                         stats['review_tags_applied'] += 1
