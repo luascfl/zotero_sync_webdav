@@ -3413,27 +3413,12 @@ def repair_institutional_parent_titles(
     if not planned or not apply or zot is None:
         return planned
 
-    pending: list[dict] = []
-    for entry in planned:
-        parent_key = entry["parent_key"]
-        parent_item = parent_items_by_key.get(parent_key)
-        if not parent_item:
-            continue
+    def _build_title_payload(parent_item: dict, entry: dict) -> dict:
         parent_data = dict(parent_item.get('data', parent_item))
         parent_data['title'] = entry["new_title"]
         if entry.get("clear_creators"):
             parent_data['creators'] = []
-        pending.append(
-            {
-                "key": parent_key,
-                "payload": parent_data,
-                "plan_entry": entry,
-                "parent_item": parent_item,
-            }
-        )
-
-    if not pending:
-        return []
+        return parent_data
 
     def _rebuild_title_on_conflict(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
         fresh_data = dict(fresh_item.get("data") or fresh_item)
@@ -3450,40 +3435,7 @@ def repair_institutional_parent_titles(
             fresh_data["creators"] = []
         return fresh_data
 
-    batch_result = update_zotero_items_batch(
-        zot,
-        pending,
-        rebuild_on_conflict=_rebuild_title_on_conflict,
-    )
-
-    applied: list[dict] = []
-    for item_entry in pending:
-        parent_key = item_entry["key"]
-        plan_entry = item_entry["plan_entry"]
-        parent_item = item_entry["parent_item"]
-        confirmed_info = batch_result["confirmed"].get(parent_key)
-        if confirmed_info is None:
-            exc = batch_result["failed"].get(parent_key)
-            failure = _record_repair_write_failure(
-                stats,
-                stage="title_repair",
-                item_key=parent_key,
-                error=exc,
-            )
-            logging.warning(
-                "[TITULO-REPARO] Failed to update title of %s: %s",
-                parent_key,
-                failure["error"],
-            )
-            continue
-        updated_data = dict(confirmed_info["data"])
-        if confirmed_info["version"] is not None:
-            updated_data["version"] = confirmed_info["version"]
-            if "version" in parent_item:
-                parent_item["version"] = confirmed_info["version"]
-        parent_item['data'] = updated_data
-        stats['repaired_institutional_titles'] += 1
-        applied.append(plan_entry)
+    def _log_confirmed_title(parent_key: str, plan_entry: dict) -> None:
         logging.info(
             "[TITULO-REPARO] Title restored on %s (%s): '%s' -> '%s'.",
             parent_key,
@@ -3491,7 +3443,19 @@ def repair_institutional_parent_titles(
             plan_entry["old_title"],
             plan_entry["new_title"],
         )
-    return applied
+
+    return _apply_parent_repair_batch(
+        zot,
+        planned,
+        parent_items_by_key,
+        stats,
+        build_payload=_build_title_payload,
+        rebuild_on_conflict=_rebuild_title_on_conflict,
+        stage="title_repair",
+        stat_key="repaired_institutional_titles",
+        failure_log_format="[TITULO-REPARO] Failed to update title of %s: %s",
+        log_confirmed=_log_confirmed_title,
+    )
 
 
 _PORTUGUESE_MONTHS = {
@@ -4523,62 +4487,13 @@ def enrich_fallback_parents_from_catalog_card(
     if not planned or not apply or zot is None:
         return planned
 
-    pending: list[dict] = []
-    for entry in planned:
-        parent_key = entry["parent_key"]
-        parent_item = parent_items_by_key.get(parent_key)
-        if not parent_item:
-            continue
-        payload = apply_catalog_metadata_to_item_data(
-            parent_item.get("data", parent_item),
-            entry["metadata"],
-        )
-        pending.append(
-            {
-                "key": parent_key,
-                "payload": payload,
-                "plan_entry": entry,
-                "parent_item": parent_item,
-            }
-        )
-    if not pending:
-        return []
-
     def _rebuild_catalog_on_conflict(batch_entry: dict, fresh_item: dict) -> dict | None | bool:
         fresh_data = dict(fresh_item.get("data") or fresh_item)
         if fresh_data.get("deleted") or not is_fallback_unenriched_parent(fresh_item):
             return False
         return apply_catalog_metadata_to_item_data(fresh_data, batch_entry["plan_entry"]["metadata"])
 
-    batch_result = update_zotero_items_batch(
-        zot,
-        pending,
-        rebuild_on_conflict=_rebuild_catalog_on_conflict,
-    )
-    applied: list[dict] = []
-    for item_entry in pending:
-        parent_key = item_entry["key"]
-        plan_entry = item_entry["plan_entry"]
-        parent_item = item_entry["parent_item"]
-        confirmed_info = batch_result["confirmed"].get(parent_key)
-        if confirmed_info is None:
-            exc = batch_result["failed"].get(parent_key)
-            failure = _record_repair_write_failure(
-                stats,
-                stage="catalog_enrichment",
-                item_key=parent_key,
-                error=exc,
-            )
-            logging.warning("[FICHA-CAT] Failed to enrich %s: %s", parent_key, failure["error"])
-            continue
-        updated_data = dict(confirmed_info["data"])
-        if confirmed_info["version"] is not None:
-            updated_data["version"] = confirmed_info["version"]
-            if "version" in parent_item:
-                parent_item["version"] = confirmed_info["version"]
-        parent_item["data"] = updated_data
-        stats["enriched_catalog_card_items"] += 1
-        applied.append(plan_entry)
+    def _log_confirmed_catalog(parent_key: str, plan_entry: dict) -> None:
         logging.info(
             "[FICHA-CAT] Metadata populated on %s (%s/%s): '%s' -> '%s'.",
             parent_key,
@@ -4587,7 +4502,22 @@ def enrich_fallback_parents_from_catalog_card(
             plan_entry["old_title"],
             plan_entry["new_title"],
         )
-    return applied
+
+    return _apply_parent_repair_batch(
+        zot,
+        planned,
+        parent_items_by_key,
+        stats,
+        build_payload=lambda parent_item, entry: apply_catalog_metadata_to_item_data(
+            parent_item.get("data", parent_item),
+            entry["metadata"],
+        ),
+        rebuild_on_conflict=_rebuild_catalog_on_conflict,
+        stage="catalog_enrichment",
+        stat_key="enriched_catalog_card_items",
+        failure_log_format="[FICHA-CAT] Failed to enrich %s: %s",
+        log_confirmed=_log_confirmed_catalog,
+    )
 
 
 def _item_has_tag(item: dict | None, tag_name: str) -> bool:
@@ -4630,6 +4560,68 @@ def _propagate_confirmed_version(item: dict, target_data: dict, confirmed_versio
         target_data["version"] = confirmed_version
         if "version" in item:
             item["version"] = confirmed_version
+
+
+def _apply_parent_repair_batch(
+    zot: zotero.Zotero,
+    planned: list[dict],
+    parent_items_by_key: dict[str, dict],
+    stats: dict,
+    *,
+    build_payload: Callable[[dict, dict], dict],
+    rebuild_on_conflict: Callable[[dict, dict], dict | None | bool],
+    stage: str,
+    stat_key: str,
+    failure_log_format: str,
+    log_confirmed: Callable[[str, dict], None],
+) -> list[dict]:
+    """Stage, write, and reconcile a planned batch of parent item metadata repairs."""
+    pending: list[dict] = []
+    for entry in planned:
+        parent_key = entry["parent_key"]
+        parent_item = parent_items_by_key.get(parent_key)
+        if not parent_item:
+            continue
+        pending.append(
+            {
+                "key": parent_key,
+                "payload": build_payload(parent_item, entry),
+                "plan_entry": entry,
+                "parent_item": parent_item,
+            }
+        )
+    if not pending:
+        return []
+
+    batch_result = update_zotero_items_batch(
+        zot,
+        pending,
+        rebuild_on_conflict=rebuild_on_conflict,
+    )
+
+    applied: list[dict] = []
+    for item_entry in pending:
+        parent_key = item_entry["key"]
+        plan_entry = item_entry["plan_entry"]
+        parent_item = item_entry["parent_item"]
+        confirmed_info = batch_result["confirmed"].get(parent_key)
+        if confirmed_info is None:
+            exc = batch_result["failed"].get(parent_key)
+            failure = _record_repair_write_failure(
+                stats,
+                stage=stage,
+                item_key=parent_key,
+                error=exc,
+            )
+            logging.warning(failure_log_format, parent_key, failure["error"])
+            continue
+        updated_data = dict(confirmed_info["data"])
+        _propagate_confirmed_version(parent_item, updated_data, confirmed_info.get("version"))
+        parent_item["data"] = updated_data
+        stats[stat_key] = int(stats.get(stat_key, 0) or 0) + 1
+        applied.append(plan_entry)
+        log_confirmed(parent_key, plan_entry)
+    return applied
 
 
 def _batch_mutate_item_tag(

@@ -929,6 +929,193 @@ class ZoteroBatchWriteRegressionTests(unittest.TestCase):
         self.assertEqual(item_nomut["data"]["version"], 2)
         self.assertEqual(item_nomut["data"]["tags"], [{"tag": "revisar-duplicata"}, {"tag": "keep"}])
 
+    def test_apply_parent_repair_batch_full_confirmation_and_version_propagation(self):
+        parent_with_ver = {
+            "key": "P1",
+            "version": 5,
+            "data": {"key": "P1", "version": 5, "title": "Old 1"},
+        }
+        parent_without_ver = {
+            "key": "P2",
+            "data": {"key": "P2", "version": 7, "title": "Old 2"},
+        }
+        parent_none_ver = {
+            "key": "P3",
+            "version": 9,
+            "data": {"key": "P3", "version": 9, "title": "Old 3"},
+        }
+        planned = [
+            {"parent_key": "P1", "new_title": "New 1"},
+            {"parent_key": "MISSING", "new_title": "Ignored"},
+            {"parent_key": "P2", "new_title": "New 2"},
+            {"parent_key": "P3", "new_title": "New 3"},
+        ]
+        parents = {
+            "P1": parent_with_ver,
+            "P2": parent_without_ver,
+            "P3": parent_none_ver,
+        }
+        stats: dict = {"repaired_count": 0}
+        confirmed_logs: list[tuple[str, dict]] = []
+        captured_calls: list[tuple[list[dict], object]] = []
+
+        def build_payload(parent_item: dict, entry: dict) -> dict:
+            data = dict(parent_item["data"])
+            data["title"] = entry["new_title"]
+            return data
+
+        def rebuild_on_conflict(_batch_entry: dict, _fresh_item: dict):
+            return None
+
+        confirmed_p1_data = {"key": "P1", "version": 5, "title": "New 1", "serverField": "ok"}
+
+        def fake_batch(_zot, pending, rebuild_on_conflict=None):
+            captured_calls.append((pending, rebuild_on_conflict))
+            return {
+                "confirmed": {
+                    "P1": {"data": confirmed_p1_data, "version": 6},
+                    "P2": {"data": {"key": "P2", "version": 7, "title": "New 2"}, "version": 8},
+                    "P3": {"data": {"key": "P3", "version": 9, "title": "New 3"}, "version": None},
+                },
+                "failed": {},
+            }
+
+        fake_zot = unittest.mock.Mock()
+        with unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_batch):
+            applied = zsync._apply_parent_repair_batch(
+                fake_zot,
+                planned,
+                parents,
+                stats,
+                build_payload=build_payload,
+                rebuild_on_conflict=rebuild_on_conflict,
+                stage="test_stage",
+                stat_key="repaired_count",
+                failure_log_format="[TEST] Failed %s: %s",
+                log_confirmed=lambda key, entry: confirmed_logs.append((key, entry)),
+            )
+
+        self.assertEqual([e["parent_key"] for e in applied], ["P1", "P2", "P3"])
+        self.assertEqual(len(captured_calls), 1)
+        staged_pending, passed_rebuilder = captured_calls[0]
+        self.assertEqual([entry["key"] for entry in staged_pending], ["P1", "P2", "P3"])
+        self.assertIs(passed_rebuilder, rebuild_on_conflict)
+        self.assertEqual(stats["repaired_count"], 3)
+        self.assertEqual([key for key, _ in confirmed_logs], ["P1", "P2", "P3"])
+
+        # Confirmed data is copied and version is propagated to both data and parent item.
+        self.assertIsNot(parent_with_ver["data"], confirmed_p1_data)
+        self.assertEqual(parent_with_ver["data"]["title"], "New 1")
+        self.assertEqual(parent_with_ver["data"]["serverField"], "ok")
+        self.assertEqual(parent_with_ver["data"]["version"], 6)
+        self.assertEqual(parent_with_ver["version"], 6)
+        self.assertEqual(confirmed_p1_data["version"], 5)
+
+        # Parent without top-level "version" gets data["version"] updated without adding top-level key.
+        self.assertEqual(parent_without_ver["data"]["version"], 8)
+        self.assertNotIn("version", parent_without_ver)
+
+        # None confirmed version leaves versions unchanged.
+        self.assertEqual(parent_none_ver["data"]["version"], 9)
+        self.assertEqual(parent_none_ver["version"], 9)
+
+    def test_apply_parent_repair_batch_partial_failure_records_stats_and_logs(self):
+        parent_ok = {"key": "P1", "version": 2, "data": {"key": "P1", "version": 2, "title": "Old 1"}}
+        parent_fail = {"key": "P2", "version": 3, "data": {"key": "P2", "version": 3, "title": "Old 2"}}
+        planned = [
+            {"parent_key": "P1", "new_title": "New 1"},
+            {"parent_key": "P2", "new_title": "New 2"},
+        ]
+        stats: dict = {
+            "repaired_count": 0,
+            "repair_write_failures": 0,
+            "repair_write_failure_items": [],
+        }
+        confirmed_logs: list[str] = []
+
+        def fake_batch(_zot, _pending, rebuild_on_conflict=None):
+            return {
+                "confirmed": {
+                    "P1": {"data": {"key": "P1", "version": 2, "title": "New 1"}, "version": 3},
+                },
+                "failed": {
+                    "P2": {"code": 403, "message": "Forbidden"},
+                },
+            }
+
+        fake_zot = unittest.mock.Mock()
+        with (
+            unittest.mock.patch.object(zsync, "update_zotero_items_batch", side_effect=fake_batch),
+            self.assertLogs(level="WARNING") as captured_logs,
+        ):
+            applied = zsync._apply_parent_repair_batch(
+                fake_zot,
+                planned,
+                {"P1": parent_ok, "P2": parent_fail},
+                stats,
+                build_payload=lambda item, entry: {**item["data"], "title": entry["new_title"]},
+                rebuild_on_conflict=lambda _e, _f: None,
+                stage="title_repair",
+                stat_key="repaired_count",
+                failure_log_format="[TEST-REPAIR] Failed on %s: %s",
+                log_confirmed=lambda key, _entry: confirmed_logs.append(key),
+            )
+
+        self.assertEqual(applied, [{"parent_key": "P1", "new_title": "New 1"}])
+        self.assertEqual(confirmed_logs, ["P1"])
+        self.assertEqual(stats["repaired_count"], 1)
+        self.assertEqual(stats["repair_write_failures"], 1)
+        self.assertEqual(
+            stats["repair_write_failure_items"],
+            [{"stage": "title_repair", "item_key": "P2", "error": "HTTP 403: Forbidden"}],
+        )
+        self.assertTrue(
+            any("[TEST-REPAIR] Failed on P2: HTTP 403: Forbidden" in msg for msg in captured_logs.output)
+        )
+        self.assertEqual(parent_ok["data"]["title"], "New 1")
+        self.assertEqual(parent_ok["version"], 3)
+        self.assertEqual(parent_fail["data"]["title"], "Old 2")
+        self.assertEqual(parent_fail["version"], 3)
+
+    def test_apply_parent_repair_batch_empty_pending_short_circuits(self):
+        fake_zot = unittest.mock.Mock()
+        stats: dict = {"repaired_count": 0}
+        with unittest.mock.patch.object(zsync, "update_zotero_items_batch") as mock_batch:
+            # Empty planned list
+            self.assertEqual(
+                zsync._apply_parent_repair_batch(
+                    fake_zot,
+                    [],
+                    {"P1": {"key": "P1", "data": {"key": "P1"}}},
+                    stats,
+                    build_payload=lambda item, _entry: dict(item["data"]),
+                    rebuild_on_conflict=lambda _e, _f: None,
+                    stage="title_repair",
+                    stat_key="repaired_count",
+                    failure_log_format="[TEST] Failed %s: %s",
+                    log_confirmed=lambda _k, _e: None,
+                ),
+                [],
+            )
+            # Planned entries whose parents are missing from parent_items_by_key
+            self.assertEqual(
+                zsync._apply_parent_repair_batch(
+                    fake_zot,
+                    [{"parent_key": "MISSING", "new_title": "New"}],
+                    {"P1": {"key": "P1", "data": {"key": "P1"}}},
+                    stats,
+                    build_payload=lambda item, _entry: dict(item["data"]),
+                    rebuild_on_conflict=lambda _e, _f: None,
+                    stage="title_repair",
+                    stat_key="repaired_count",
+                    failure_log_format="[TEST] Failed %s: %s",
+                    log_confirmed=lambda _k, _e: None,
+                ),
+                [],
+            )
+            mock_batch.assert_not_called()
+        self.assertEqual(stats["repaired_count"], 0)
+
     def test_cow_reconcile_pass1_main_loop_pass2_avoids_412_and_preserves_cache_for_50_and_250_items(self):
         for total_moved, expected_requests in ((50, 1), (250, 5)):
             with self.subTest(total_moved=total_moved):
