@@ -5747,36 +5747,7 @@ def sync_drive_no_ocr_shortcut_folder(
                     error_label="Failed to remove shortcut",
                 )
                 delete_errors = len(failed_names)
-                if delete_errors == 0:
-                    try:
-                        rm_res = run_cmd(
-                            [str(resolved_rclone), "rmdir", "--", ocr_remote_path],
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                            timeout=60,
-                        )
-                        if rm_res.returncode == 0:
-                            folder_removed = True
-                            stats["no_ocr_folder_removed"] = 1
-                            logging.info("[OCR-SHORTCUTS] No PDFs without OCR; folder '%s' removed.", ocr_remote_path)
-                        else:
-                            err_text = (rm_res.stderr or "").strip()
-                            _record_shortcut_error(
-                                "rmdir",
-                                f"[OCR-SHORTCUTS] Failed to remove folder '{ocr_remote_path}': {err_text}",
-                                subject=f"rmdir:{ocr_remote_path}",
-                                remote_path=ocr_remote_path,
-                                returncode=rm_res.returncode,
-                            )
-                    except (OSError, subprocess.SubprocessError) as exc:
-                        _record_shortcut_error(
-                            "rmdir",
-                            f"[OCR-SHORTCUTS] Failed to remove folder '{ocr_remote_path}': {exc}",
-                            subject=f"rmdir:{ocr_remote_path}",
-                            remote_path=ocr_remote_path,
-                        )
-        else:
+        if not non_shortcut_entries and not folder_removed and delete_errors == 0:
             try:
                 rm_res = run_cmd(
                     [str(resolved_rclone), "rmdir", "--", ocr_remote_path],
