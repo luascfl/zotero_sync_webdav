@@ -52,14 +52,14 @@ class PendingImportQueueTests(unittest.TestCase):
 
         log_text = self.pending_log.read_text(encoding="utf-8")
         self.assertEqual(
-            log_text.count("# Log diário da fila do Zotero fechado - 2026-07-09"),
+            log_text.count("# Daily Zotero-closed pending import queue log - 2026-07-09"),
             1,
         )
-        self.assertIn("--- Fila atualizada: 2026-07-09T09:30:00 ---", log_text)
-        self.assertIn("Pendentes: 1", log_text)
+        self.assertIn("--- Queue updated: 2026-07-09T09:30:00 ---", log_text)
+        self.assertIn("Pending: 1", log_text)
         self.assertIn("- alpha.pdf", log_text)
-        self.assertIn("--- Fila atualizada: 2026-07-09T11:45:30 ---", log_text)
-        self.assertIn("Pendentes: 2", log_text)
+        self.assertIn("--- Queue updated: 2026-07-09T11:45:30 ---", log_text)
+        self.assertIn("Pending: 2", log_text)
         self.assertIn("- beta.pdf", log_text)
         self.assertEqual(self.pending_log_date_file.read_text(encoding="utf-8"), "2026-07-09")
 
