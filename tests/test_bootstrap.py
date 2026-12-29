@@ -169,7 +169,7 @@ class BootstrapTests(unittest.TestCase):
             output = self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
-                inputs=["5551234", str(sync_dir), ""],
+                inputs=["", "5551234", str(sync_dir), ""],
                 api_key="super-secret-api-key",
                 has_rclone=False,
                 timer_post_install="active",
@@ -214,7 +214,7 @@ class BootstrapTests(unittest.TestCase):
             self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
-                inputs=["5551234", str(sync_dir), ""],
+                inputs=["", "5551234", str(sync_dir), ""],
                 api_key="stable-secret-key",
                 timer_post_install="active",
                 watcher_post_install="enabled",
@@ -262,11 +262,11 @@ class BootstrapTests(unittest.TestCase):
             with env_file.open("a", encoding="utf-8") as fh:
                 fh.write("ZOTERO_LOG_RETENTION_DAYS=45\n")
 
-            # Press Enter for library ID, Enter for API key, Enter for target folder, set mount unit
+            # Press Enter for language, library ID, API key, target folder; set mount unit
             output = self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
-                inputs=["", "", "my-nextcloud.service"],
+                inputs=["", "", "", "my-nextcloud.service"],
                 api_key="",  # Enter keeps existing API key
                 mount_unit_states={"my-nextcloud.service": "active"},
                 timer_initial="active",
@@ -304,7 +304,7 @@ class BootstrapTests(unittest.TestCase):
             output = self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
-                inputs=["5551234", str(sync_dir), ""],
+                inputs=["", "5551234", str(sync_dir), ""],
                 api_key="secret-key",
                 systemd_available=False,
             )
@@ -326,7 +326,7 @@ class BootstrapTests(unittest.TestCase):
             output = self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
-                inputs=["5551234", str(sync_dir), ""],
+                inputs=["", "5551234", str(sync_dir), ""],
                 api_key="secret-key",
                 timer_post_install="inactive",
                 watcher_post_install="enabled",
@@ -346,7 +346,7 @@ class BootstrapTests(unittest.TestCase):
             output = self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
-                inputs=["5551234", str(sync_dir), ""],
+                inputs=["", "5551234", str(sync_dir), ""],
                 api_key="secret-key",
                 timer_post_install="active",
                 watcher_post_install="disabled",
@@ -365,7 +365,7 @@ class BootstrapTests(unittest.TestCase):
             output = self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
-                inputs=["", ""],
+                inputs=["", "", ""],
                 api_key="secret-key",
             )
 
@@ -392,7 +392,7 @@ class BootstrapTests(unittest.TestCase):
             output = self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
-                inputs=["5551234", str(sync_dir), "", "n"],
+                inputs=["", "5551234", str(sync_dir), "", "n"],
                 api_key=bad_key,
                 zotero_key_info_side_effect=RuntimeError(f"403 Forbidden for key {bad_key}"),
             )
@@ -418,10 +418,12 @@ class BootstrapTests(unittest.TestCase):
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
                 inputs=[
+                    "",             # attempt 1 preferred language
                     "5551234",      # attempt 1 library id
                     str(sync_dir),  # attempt 1 target folder
                     "",             # attempt 1 optional mount unit
                     "y",            # retry? yes
+                    "",             # attempt 2 preferred language
                     "5559999",      # attempt 2 library id
                     str(sync_dir),  # attempt 2 target folder
                     "",             # attempt 2 optional mount unit
@@ -468,6 +470,7 @@ class BootstrapTests(unittest.TestCase):
                 fake_cwd=fake_cwd,
                 inputs=[
                     "y",       # repair existing broken config? yes
+                    "",        # keep existing language
                     "222222",  # new library id
                     "",        # keep existing target folder
                     "",        # keep existing mount unit (none)
@@ -653,7 +656,7 @@ class BootstrapTests(unittest.TestCase):
             self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
-                inputs=["5551234", str(sync_dir), ""],
+                inputs=["", "5551234", str(sync_dir), ""],
                 api_key="valid-key",
                 timer_post_install="active",
                 watcher_post_install="enabled",
@@ -671,7 +674,7 @@ class BootstrapTests(unittest.TestCase):
             self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
-                inputs=["5551234", str(sync_dir), ""],
+                inputs=["", "5551234", str(sync_dir), ""],
                 api_key="valid-key",
                 timer_post_install="inactive",
                 watcher_post_install="enabled",
@@ -690,7 +693,7 @@ class BootstrapTests(unittest.TestCase):
             output = self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
-                inputs=["5551234", str(sync_dir), "", KeyboardInterrupt()],
+                inputs=["", "5551234", str(sync_dir), "", KeyboardInterrupt()],
                 api_key="interrupted-secret-key",
                 zotero_key_info_side_effect=RuntimeError("403 Unauthorized"),
             )
@@ -812,7 +815,7 @@ class BootstrapTests(unittest.TestCase):
             output = self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
-                inputs=["5551234", str(sync_dir), ""],
+                inputs=["", "5551234", str(sync_dir), ""],
                 api_key="secret-key",
                 missing_py_modules={"tqdm"},
             )
@@ -835,7 +838,7 @@ class BootstrapTests(unittest.TestCase):
             output = self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
-                inputs=["5551234", str(sync_dir), "custom-cloud.service"],
+                inputs=["", "5551234", str(sync_dir), "custom-cloud.service"],
                 api_key="secret-key",
                 mount_unit_states={"custom-cloud.service": "inactive"},
             )
@@ -857,7 +860,7 @@ class BootstrapTests(unittest.TestCase):
             output = self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
-                inputs=["5551234", str(missing_dir), ""],
+                inputs=["", "5551234", str(missing_dir), ""],
                 api_key="secret-key",
             )
 
@@ -887,7 +890,7 @@ class BootstrapTests(unittest.TestCase):
                 output = self._run_bootstrap_isolated(
                     fake_home=fake_home,
                     fake_cwd=fake_cwd,
-                    inputs=["5551234", str(sync_dir), ""],
+                    inputs=["", "5551234", str(sync_dir), ""],
                     api_key="secret-key",
                 )
 
@@ -908,7 +911,7 @@ class BootstrapTests(unittest.TestCase):
             output = self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
-                inputs=["5551234", str(custom_dir), ""],
+                inputs=["", "5551234", str(custom_dir), ""],
                 api_key="secret-key",
             )
 
@@ -928,7 +931,7 @@ class BootstrapTests(unittest.TestCase):
             output = self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
-                inputs=["5551234", str(missing_custom), ""],
+                inputs=["", "5551234", str(missing_custom), ""],
                 api_key="secret-key",
             )
 
@@ -1024,7 +1027,7 @@ class BootstrapTests(unittest.TestCase):
                 output_ok = self._run_bootstrap_isolated(
                     fake_home=fake_home,
                     fake_cwd=fake_cwd,
-                    inputs=["5551234", str(drive_dir), ""],
+                    inputs=["", "5551234", str(drive_dir), ""],
                     api_key="secret-key",
                     rclone_state="active",
                 )
@@ -1046,7 +1049,7 @@ class BootstrapTests(unittest.TestCase):
                 output_missing = self._run_bootstrap_isolated(
                     fake_home=fake_home,
                     fake_cwd=fake_cwd,
-                    inputs=["5551234", str(drive_dir), ""],
+                    inputs=["", "5551234", str(drive_dir), ""],
                     api_key="secret-key",
                     rclone_state="active",
                 )
@@ -1108,7 +1111,7 @@ class BootstrapTests(unittest.TestCase):
             output = self._run_bootstrap_isolated(
                 fake_home=fake_home,
                 fake_cwd=fake_cwd,
-                inputs=["5551234", str(sync_dir), ""],
+                inputs=["", "5551234", str(sync_dir), ""],
                 api_key="secret-key",
                 has_zotero=False,
             )
@@ -1179,7 +1182,7 @@ class BootstrapTests(unittest.TestCase):
                     output = self._run_bootstrap_isolated(
                         fake_home=fake_home,
                         fake_cwd=fake_cwd,
-                        inputs=["5551234", str(sync_dir), ""],
+                        inputs=["", "5551234", str(sync_dir), ""],
                         api_key="secret-key",
                         has_zotero=False,
                         env_overrides={"ZOTERO_DESKTOP_BINARY": bad_path},
@@ -1189,6 +1192,157 @@ class BootstrapTests(unittest.TestCase):
                     self.assertIn(expected_msg, output)
                     self.assertIn("There are pending items above", output)
                     self.assertNotIn("All configured!", output)
+
+    def test_bootstrap_language_prompt_switches_immediately_and_persists_zotero_lang(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            sync_dir = fake_home / "sync_folder"
+            sync_dir.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            seen_prompts: list[str] = []
+            answers = iter(["pt-BR", "5551234", str(sync_dir), ""])
+
+            def fake_input(prompt: str = "") -> str:
+                seen_prompts.append(prompt)
+                return next(answers)
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=fake_input,
+                api_key="dummy-key",
+                timer_post_install="active",
+                watcher_post_install="enabled",
+                via_main=True,
+            )
+
+            self.assertEqual(self._last_rc, 0)
+            self.assertIn("Preferred language (en, pt-BR) [en]:", seen_prompts[0])
+            self.assertIn("ZOTERO_LIBRARY_ID (numérico):", seen_prompts[1])
+            self.assertIn("Pasta de destino do sync", seen_prompts[2])
+            self.assertIn("Tudo configurado!", output)
+            self.assertNotIn("All configured!", output)
+
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            self.assertEqual(stat.S_IMODE(os.stat(env_file).st_mode), 0o600)
+            env_text = env_file.read_text(encoding="utf-8")
+            self.assertIn("ZOTERO_LANG=pt-BR\n", env_text)
+
+    def test_bootstrap_reconfigure_prefills_saved_language_and_updates_when_changed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            sync_dir = fake_home / "sync_folder"
+            sync_dir.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            zsync.write_zotero_env_file(
+                env_file=env_file,
+                library_id="5551234",
+                api_key="dummy-key",
+                target_folder=str(sync_dir),
+                lang="pt-BR",
+            )
+            with env_file.open("a", encoding="utf-8") as fh:
+                fh.write("CUSTOM_KEY=keep-me\n")
+
+            seen_prompts: list[str] = []
+            answers = iter(["en", "", "", ""])
+
+            def fake_input(prompt: str = "") -> str:
+                seen_prompts.append(prompt)
+                return next(answers)
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=fake_input,
+                api_key="",
+                timer_initial="active",
+                watcher_initial="enabled",
+                timer_post_install="active",
+                watcher_post_install="enabled",
+                via_main=True,
+                reconfigure=True,
+            )
+
+            self.assertEqual(self._last_rc, 0)
+            self.assertIn("[pt-BR]:", seen_prompts[0])
+            self.assertIn("All configured!", output)
+            env_text = env_file.read_text(encoding="utf-8")
+            self.assertIn("ZOTERO_LANG=en\n", env_text)
+            self.assertIn("CUSTOM_KEY=keep-me\n", env_text)
+            self.assertEqual(stat.S_IMODE(os.stat(env_file).st_mode), 0o600)
+
+    def test_bootstrap_invalid_language_prompts_retry_and_recovers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            sync_dir = fake_home / "sync_folder"
+            sync_dir.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=["es", "y", "pt", "5551234", str(sync_dir), ""],
+                api_key="dummy-key",
+                timer_post_install="active",
+                watcher_post_install="enabled",
+            )
+
+            self.assertEqual(self._last_rc, 0)
+            self.assertIn("Unsupported language 'es'", output)
+            self.assertIn("Tudo configurado!", output)
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            self.assertIn("ZOTERO_LANG=pt-BR\n", env_file.read_text(encoding="utf-8"))
+
+    def test_bootstrap_idempotent_run_applies_saved_zotero_lang_without_prompting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_cwd = Path(tmp) / "workdir"
+            sync_dir = fake_home / "sync_folder"
+            sync_dir.mkdir(parents=True)
+            fake_cwd.mkdir(parents=True)
+
+            env_file = fake_home / ".config" / "zotero_sync_webdav" / "zotero_sync.env"
+            zsync.write_zotero_env_file(
+                env_file=env_file,
+                library_id="5551234",
+                api_key="dummy-key",
+                target_folder=str(sync_dir),
+                lang="pt-BR",
+            )
+
+            output = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=AssertionError("input() must not be called on idempotent run"),
+                api_key="dummy-key",
+                timer_initial="active",
+                watcher_initial="enabled",
+            )
+
+            self.assertEqual(self._last_rc, 0)
+            self.assertIn("Dependências do sistema", output)
+            self.assertIn("Tudo configurado!", output)
+
+            # Shell ZOTERO_LANG=en overrides saved ZOTERO_LANG=pt-BR
+            output_override = self._run_bootstrap_isolated(
+                fake_home=fake_home,
+                fake_cwd=fake_cwd,
+                inputs=AssertionError("input() must not be called on idempotent run"),
+                api_key="dummy-key",
+                timer_initial="active",
+                watcher_initial="enabled",
+                env_overrides={"ZOTERO_LANG": "en"},
+            )
+            self.assertEqual(self._last_rc, 0)
+            self.assertIn("System dependencies", output_override)
+            self.assertIn("All configured!", output_override)
 
 
 if __name__ == "__main__":

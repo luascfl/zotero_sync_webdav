@@ -30,6 +30,8 @@
   "bootstrap.creds.env_local": "  ✔ .env local (projeto)",
   "bootstrap.creds.env_not_found": "  ✗ Nenhum arquivo de configuração encontrado",
   "bootstrap.creds.input_interrupted": "  ✗ Entrada interrompida. Crie ou edite o arquivo de configuração manualmente:",
+  "bootstrap.creds.lang_invalid": "  ✗ Idioma não suportado '{value}'. Valores suportados: en, pt, pt-BR.",
+  "bootstrap.creds.lang_prompt": "    Idioma preferido (en, pt-BR) [{default}]: ",
   "bootstrap.creds.lib_id_prompt": "    ZOTERO_LIBRARY_ID (numérico): ",
   "bootstrap.creds.lib_id_prompt_default": "    ZOTERO_LIBRARY_ID [{default}]: ",
   "bootstrap.creds.lib_id_required": "  ✗ ZOTERO_LIBRARY_ID é obrigatório.",

@@ -336,9 +336,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> None:
     raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
     previous_lang = i18n.get_explicit_lang()
-    pre_lang = i18n.extract_lang_from_argv(raw_argv)
-    if pre_lang is not None:
-        i18n.set_lang(pre_lang)
+    i18n.set_lang(i18n.resolve_cli_lang(raw_argv))
     try:
         parser = build_parser()
         args = parser.parse_args(raw_argv)

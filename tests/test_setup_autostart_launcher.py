@@ -290,7 +290,7 @@ class SetupAutostartLauncherTests(unittest.TestCase):
             with (
                 patch.dict(os.environ, {"HOME": str(fake_home)}, clear=False),
                 patch.object(zsync, "_is_interactive_stdin", return_value=True),
-                patch("builtins.input", side_effect=["123456", "~/Google Drive/zoterodb", ""]),
+                patch("builtins.input", side_effect=["", "123456", "~/Google Drive/zoterodb", ""]),
                 patch.object(zsync, "_prompt_secret", return_value="valid-api-key"),
                 patch.object(zsync, "_validate_zotero_credentials", return_value=(True, "")),
                 contextlib.redirect_stdout(io.StringIO()),
