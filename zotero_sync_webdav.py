@@ -17702,6 +17702,41 @@ def reconcile_drive_deleted_pdfs(
     trashed_att_keys: set[str] = set()
     trashed_parent_keys: set[str] = set()
 
+    def _record_trashed_attachment(att_key: str, parent_key: str | None, filename: str) -> None:
+        record_duplicate_action(
+            {
+                "action": "drive_delete_trash_attachment",
+                "reason": "deleted_on_drive",
+                "item_key": att_key,
+                "parent_key": parent_key or None,
+                "title": filename[:200],
+            }
+        )
+        trashed_att_keys.add(att_key)
+        stats["drive_deleted_trashed_zotero"] += 1
+        logging.info(
+            "[DRIVE-DEL] '%s' (%s) deleted on drive -> attachment moved to Zotero trash.",
+            filename,
+            att_key,
+        )
+
+    def _record_trashed_parent(plan: dict, trashed_children: list[str]) -> None:
+        parent_key = plan["parent_key"]
+        trashed_parent_keys.add(parent_key)
+        trashed_att_keys.update(plan["att_keys"])
+        trashed_att_keys.update(trashed_children)
+        parent_items_by_key.pop(parent_key, None)
+        stats["drive_deleted_trashed_zotero"] += 1
+        logging.info(
+            "[DRIVE-DEL] '%s' deleted on drive -> parent %s and attachment(s) moved to Zotero trash.",
+            plan["first_entry"]["filename"],
+            parent_key,
+        )
+
+    def _record_trash_failure(filename: str, item_key: str, error: object) -> None:
+        stats["errors"] = stats.get("errors", 0) + 1
+        logging.warning("[DRIVE-DEL] Failed to move '%s' (%s) to trash: %s", filename, item_key, error)
+
     unique_parent_keys = {
         c["parent_key"]
         for c in candidates
@@ -17743,13 +17778,7 @@ def reconcile_drive_deleted_pdfs(
 
         if parent_key and parent_key in parent_items_by_key:
             if parent_key in parent_lookup_errors:
-                stats["errors"] = stats.get("errors", 0) + 1
-                logging.warning(
-                    "[DRIVE-DEL] Failed to move '%s' (%s) to trash: %s",
-                    entry["filename"],
-                    att_key,
-                    parent_lookup_errors[parent_key],
-                )
+                _record_trash_failure(entry["filename"], att_key, parent_lookup_errors[parent_key])
                 continue
 
             if parent_key in empty_parent_plans:
@@ -17809,19 +17838,9 @@ def reconcile_drive_deleted_pdfs(
                     children=plan["children"],
                     item=plan["parent_item"],
                 )
-                trashed_parent_keys.add(parent_key)
-                trashed_att_keys.update(plan["att_keys"])
-                trashed_att_keys.update(trashed_children)
-                parent_items_by_key.pop(parent_key, None)
-                stats["drive_deleted_trashed_zotero"] += 1
-                logging.info(
-                    "[DRIVE-DEL] '%s' deleted on drive -> parent %s and attachment(s) moved to Zotero trash.",
-                    entry["filename"],
-                    parent_key,
-                )
+                _record_trashed_parent(plan, trashed_children)
             except Exception as exc:
-                stats["errors"] = stats.get("errors", 0) + 1
-                logging.warning("[DRIVE-DEL] Failed to move '%s' (%s) to trash: %s", entry["filename"], att_key, exc)
+                _record_trash_failure(entry["filename"], att_key, exc)
 
         for entry in attachment_only_entries:
             att_key = entry["attachment_key"]
@@ -17832,25 +17851,9 @@ def reconcile_drive_deleted_pdfs(
             att_version = att_item.get("version") or (att_item.get("data") or {}).get("version")
             try:
                 patch_item_deleted_flag(zot, att_key, att_version)
-                record_duplicate_action(
-                    {
-                        "action": "drive_delete_trash_attachment",
-                        "reason": "deleted_on_drive",
-                        "item_key": att_key,
-                        "parent_key": parent_key or None,
-                        "title": entry["filename"][:200],
-                    }
-                )
-                trashed_att_keys.add(att_key)
-                stats["drive_deleted_trashed_zotero"] += 1
-                logging.info(
-                    "[DRIVE-DEL] '%s' (%s) deleted on drive -> attachment moved to Zotero trash.",
-                    entry["filename"],
-                    att_key,
-                )
+                _record_trashed_attachment(att_key, parent_key, entry["filename"])
             except Exception as exc:
-                stats["errors"] = stats.get("errors", 0) + 1
-                logging.warning("[DRIVE-DEL] Failed to move '%s' (%s) to trash: %s", entry["filename"], att_key, exc)
+                _record_trash_failure(entry["filename"], att_key, exc)
     else:
         # Phase 1: batch-trash all child attachments of empty parents and all standalone/attachment-only items.
         phase1_entries: list[dict] = []
@@ -17875,26 +17878,10 @@ def reconcile_drive_deleted_pdfs(
             att_key = entry["attachment_key"]
             parent_key = entry["parent_key"]
             if att_key in phase1_confirmed:
-                record_duplicate_action(
-                    {
-                        "action": "drive_delete_trash_attachment",
-                        "reason": "deleted_on_drive",
-                        "item_key": att_key,
-                        "parent_key": parent_key or None,
-                        "title": entry["filename"][:200],
-                    }
-                )
-                trashed_att_keys.add(att_key)
-                stats["drive_deleted_trashed_zotero"] += 1
-                logging.info(
-                    "[DRIVE-DEL] '%s' (%s) deleted on drive -> attachment moved to Zotero trash.",
-                    entry["filename"],
-                    att_key,
-                )
+                _record_trashed_attachment(att_key, parent_key, entry["filename"])
             else:
                 err = phase1_failed.get(att_key, "falha ao mover anexo para a lixeira")
-                stats["errors"] = stats.get("errors", 0) + 1
-                logging.warning("[DRIVE-DEL] Failed to move '%s' (%s) to trash: %s", entry["filename"], att_key, err)
+                _record_trash_failure(entry["filename"], att_key, err)
 
         # Phase 2: batch-trash only empty parents whose children were all confirmed trashed in Phase 1.
         phase2_plans: list[dict] = []
@@ -17909,13 +17896,7 @@ def reconcile_drive_deleted_pdfs(
                 entry = plan["first_entry"]
                 first_failed = failed_child_keys[0]
                 err = phase1_failed.get(first_failed, "falha ao mover anexo filho para a lixeira")
-                stats["errors"] = stats.get("errors", 0) + 1
-                logging.warning(
-                    "[DRIVE-DEL] Failed to move '%s' (%s) to trash: %s",
-                    entry["filename"],
-                    first_failed,
-                    err,
-                )
+                _record_trash_failure(entry["filename"], first_failed, err)
                 continue
             plan["confirmed_child_keys"] = confirmed_child_keys
             phase2_plans.append(plan)
@@ -17938,26 +17919,11 @@ def reconcile_drive_deleted_pdfs(
                 }
                 if parent_key in phase2_confirmed:
                     record_duplicate_action({**record_base, "action": "drive_delete_trash"})
-                    trashed_parent_keys.add(parent_key)
-                    trashed_att_keys.update(plan["att_keys"])
-                    trashed_att_keys.update(plan["confirmed_child_keys"])
-                    parent_items_by_key.pop(parent_key, None)
-                    stats["drive_deleted_trashed_zotero"] += 1
-                    logging.info(
-                        "[DRIVE-DEL] '%s' deleted on drive -> parent %s and attachment(s) moved to Zotero trash.",
-                        entry["filename"],
-                        parent_key,
-                    )
+                    _record_trashed_parent(plan, plan["confirmed_child_keys"])
                 else:
                     record_duplicate_action({**record_base, "action": "drive_delete_trash_partial"})
                     err = phase2_failed.get(parent_key, "falha ao mover item pai para a lixeira")
-                    stats["errors"] = stats.get("errors", 0) + 1
-                    logging.warning(
-                        "[DRIVE-DEL] Failed to move '%s' (%s) to trash: %s",
-                        entry["filename"],
-                        entry["attachment_key"],
-                        err,
-                    )
+                    _record_trash_failure(entry["filename"], entry["attachment_key"], err)
 
     if not trashed_att_keys:
         return attachments, False, set()
