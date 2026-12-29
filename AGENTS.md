@@ -28,7 +28,7 @@ This repository contains automation scripts for a personal Linux Zotero/WebDAV w
   ```bash
   python3 -c "import inspect, zotero_sync_webdav as z; assert 'upload_timeout' in inspect.signature(z.zotero.Zotero.__init__).parameters; z.resolve_pyzotero_upload_timeout()"
   ```
-- Full offline verification (shared entrypoint executed by `.github/workflows/tests.yml` and `.githooks/pre-commit`):
+- Full offline verification (shared entrypoint executed by `.github/workflows/tests.yml` and `.githooks/pre-commit`; syntax-checks all repository shell scripts with `bash -n`):
   ```bash
   ./scripts/verify.sh
   ```
