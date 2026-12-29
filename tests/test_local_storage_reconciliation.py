@@ -1250,6 +1250,127 @@ class DriveDeleteBatchTrashTests(unittest.TestCase):
             self.assertEqual(len(audit_records), 1)
             self.assertEqual(audit_records[0]["action"], "drive_delete_trash")
 
+    def test_single_item_and_batch_paths_have_bookkeeping_audit_cache_and_log_parity(self):
+        def _run_mode(use_batch: bool) -> dict:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                ledger_path = str(Path(temp_dir) / "ledger.json")
+                zsync.save_synced_pdf_ledger(
+                    {
+                        "ATTOK001": {"relative_path": "ok.pdf", "filename": "ok.pdf", "parent_key": "PAROK001", "hash": "h1"},
+                        "ATTNOT01": {"relative_path": "noted.pdf", "filename": "noted.pdf", "parent_key": "PARNOT01", "hash": "h2"},
+                        "ATTPRT01": {"relative_path": "partial.pdf", "filename": "partial.pdf", "parent_key": "PARPRT01", "hash": "h3"},
+                        "ATTFAIL1": {"relative_path": "attfail.pdf", "filename": "attfail.pdf", "parent_key": "PARFAIL1", "hash": "h4"},
+                        "ATTCHDFL": {"relative_path": "childfail.pdf", "filename": "childfail.pdf", "parent_key": "PARCHDFL", "hash": "h5"},
+                    },
+                    path=ledger_path,
+                    updated_at="2026-12-22T12:00:00+00:00",
+                )
+                attachments = [
+                    {"key": "ATTOK001", "version": 1, "data": {"key": "ATTOK001", "version": 1, "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PAROK001", "filename": "ok.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+                    {"key": "ATTNOT01", "version": 1, "data": {"key": "ATTNOT01", "version": 1, "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARNOT01", "filename": "noted.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+                    {"key": "ATTPRT01", "version": 1, "data": {"key": "ATTPRT01", "version": 1, "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARPRT01", "filename": "partial.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+                    {"key": "ATTFAIL1", "version": 1, "data": {"key": "ATTFAIL1", "version": 1, "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARFAIL1", "filename": "attfail.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+                    {"key": "ATTCHDFL", "version": 1, "data": {"key": "ATTCHDFL", "version": 1, "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARCHDFL", "filename": "childfail.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+                    {"key": "ATTKEEP1", "version": 1, "data": {"key": "ATTKEEP1", "version": 1, "itemType": "attachment", "contentType": "application/pdf", "parentItem": "PARKEEP1", "filename": "keep.pdf", "dateModified": "2026-12-20T00:00:00Z"}},
+                ]
+                parents = {
+                    "PAROK001": {"key": "PAROK001", "version": 2, "data": {"key": "PAROK001", "version": 2, "itemType": "journalArticle", "title": "OK Parent", "dateModified": "2026-12-20T00:00:00Z"}},
+                    "PARNOT01": {"key": "PARNOT01", "version": 2, "data": {"key": "PARNOT01", "version": 2, "itemType": "journalArticle", "title": "Noted Parent", "dateModified": "2026-12-20T00:00:00Z"}},
+                    "PARPRT01": {"key": "PARPRT01", "version": 2, "data": {"key": "PARPRT01", "version": 2, "itemType": "journalArticle", "title": "Partial Parent", "dateModified": "2026-12-20T00:00:00Z"}},
+                    "PARFAIL1": {"key": "PARFAIL1", "version": 2, "data": {"key": "PARFAIL1", "version": 2, "itemType": "journalArticle", "title": "Fail Attachment Parent", "dateModified": "2026-12-20T00:00:00Z"}},
+                    "PARCHDFL": {"key": "PARCHDFL", "version": 2, "data": {"key": "PARCHDFL", "version": 2, "itemType": "journalArticle", "title": "Child Fail Parent", "dateModified": "2026-12-20T00:00:00Z"}},
+                    "PARKEEP1": {"key": "PARKEEP1", "version": 2, "data": {"key": "PARKEEP1", "version": 2, "itemType": "journalArticle", "title": "Keep Parent", "dateModified": "2026-12-20T00:00:00Z"}},
+                }
+                notes = [
+                    {"key": "NOTE0001", "version": 1, "data": {"key": "NOTE0001", "version": 1, "itemType": "note", "parentItem": "PARNOT01"}},
+                    {"key": "NOTE0002", "version": 1, "data": {"key": "NOTE0002", "version": 1, "itemType": "note", "parentItem": "PARFAIL1"}},
+                ]
+                all_items = list(attachments) + list(parents.values()) + notes
+                zot = _BatchTrashFakeZotero(all_items, fail_keys={"PARPRT01", "ATTFAIL1", "ATTCHDFL"})
+                self._seed_snapshot(zot, all_items, mode="full")
+                stats = {"library_fetch_mode": "full"}
+                audit_records = []
+
+                with (
+                    patch.object(zsync, "_supports_batch_trash_post", return_value=use_batch),
+                    patch.object(zsync, "record_duplicate_action", side_effect=audit_records.append),
+                    self.assertLogs(level="INFO") as log_ctx,
+                ):
+                    remaining, changed, blocked_keys = zsync.reconcile_drive_deleted_pdfs(
+                        zot,
+                        attachments,
+                        parents,
+                        {"keep.pdf": "/d/keep.pdf"},
+                        {"keep.pdf": "/d/keep.pdf"},
+                        {"keep.pdf": "/d/keep.pdf"},
+                        {"keep.pdf": "/d/keep.pdf"},
+                        {},
+                        stats,
+                        ledger_path=ledger_path,
+                        now=zsync.datetime(2026, 12, 22, 15, 0, 0, tzinfo=zsync.UTC),
+                    )
+
+                drive_del_logs = [msg for msg in log_ctx.output if "[DRIVE-DEL]" in msg]
+                return {
+                    "changed": changed,
+                    "blocked_keys": blocked_keys,
+                    "remaining_keys": [a["key"] for a in remaining],
+                    "parent_keys": set(parents.keys()),
+                    "stats": {
+                        "drive_deleted_trashed_zotero": stats["drive_deleted_trashed_zotero"],
+                        "errors": stats.get("errors", 0),
+                    },
+                    "audit_by_action": {rec["action"]: rec for rec in audit_records},
+                    "audit_count": len(audit_records),
+                    "info_logs": sorted(msg for msg in drive_del_logs if msg.startswith("INFO:")),
+                    "warning_prefixes": sorted(
+                        msg.split(": ", 1)[0]
+                        for msg in drive_del_logs
+                        if msg.startswith("WARNING:")
+                    ),
+                }
+
+        single = _run_mode(use_batch=False)
+        batch = _run_mode(use_batch=True)
+
+        self.assertTrue(single["changed"])
+        self.assertTrue(batch["changed"])
+        self.assertEqual(single["blocked_keys"], set())
+        self.assertEqual(batch["blocked_keys"], set())
+
+        self.assertEqual(single["stats"], {"drive_deleted_trashed_zotero": 2, "errors": 3})
+        self.assertEqual(batch["stats"], single["stats"])
+
+        # Empty parent PAROK001 is evicted; noted, failed, and kept parents remain cached.
+        expected_parents = {"PARNOT01", "PARPRT01", "PARFAIL1", "PARCHDFL", "PARKEEP1"}
+        self.assertEqual(single["parent_keys"], expected_parents)
+        self.assertEqual(batch["parent_keys"], expected_parents)
+
+        # Audit payloads match across both paths with no duplicate entries for empty parents.
+        self.assertEqual(single["audit_count"], 3)
+        self.assertEqual(batch["audit_count"], 3)
+        self.assertEqual(single["audit_by_action"], batch["audit_by_action"])
+
+        # [DRIVE-DEL] INFO and WARNING log lines match across both paths.
+        self.assertEqual(
+            single["info_logs"],
+            [
+                "INFO:root:[DRIVE-DEL] 'noted.pdf' (ATTNOT01) deleted on drive -> attachment moved to Zotero trash.",
+                "INFO:root:[DRIVE-DEL] 'ok.pdf' deleted on drive -> parent PAROK001 and attachment(s) moved to Zotero trash.",
+            ],
+        )
+        self.assertEqual(batch["info_logs"], single["info_logs"])
+
+        expected_warning_prefixes = sorted(
+            [
+                "WARNING:root:[DRIVE-DEL] Failed to move 'partial.pdf' (ATTPRT01) to trash",
+                "WARNING:root:[DRIVE-DEL] Failed to move 'attfail.pdf' (ATTFAIL1) to trash",
+                "WARNING:root:[DRIVE-DEL] Failed to move 'childfail.pdf' (ATTCHDFL) to trash",
+            ]
+        )
+        self.assertEqual(single["warning_prefixes"], expected_warning_prefixes)
+        self.assertEqual(batch["warning_prefixes"], expected_warning_prefixes)
+
 
 if __name__ == "__main__":
     unittest.main()
