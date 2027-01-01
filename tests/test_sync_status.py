@@ -3526,28 +3526,54 @@ class StatusWindowReflowTests(unittest.TestCase):
             vm.runInNewContext(code, sandbox, { filename: bootstrapPath });
             sandbox.buildStatusWindow(statusState);
 
-            function parseCssBlocks(cssText) {
-                const blocks = {};
-                const blockRe = /([^{}]+)\\{([^{}]+)\\}/g;
-                let match;
-                while ((match = blockRe.exec(String(cssText || ""))) !== null) {
-                    const selector = match[1].trim();
-                    const decls = {};
-                    for (const decl of match[2].split(";")) {
-                        const colon = decl.indexOf(":");
-                        if (colon < 0) continue;
-                        const prop = decl.slice(0, colon).trim().toLowerCase();
-                        const val = decl.slice(colon + 1).trim().toLowerCase().replace(/\\s+/g, " ");
-                        if (prop) decls[prop] = val;
-                    }
-                    blocks[selector] = Object.assign(blocks[selector] || {}, decls);
+            function parseDeclarations(body) {
+                const decls = {};
+                for (const decl of String(body || "").split(";")) {
+                    const colon = decl.indexOf(":");
+                    if (colon < 0) continue;
+                    const prop = decl.slice(0, colon).trim().toLowerCase();
+                    const val = decl.slice(colon + 1).trim().toLowerCase().replace(/\\s+/g, " ");
+                    if (prop) decls[prop] = val;
                 }
-                return blocks;
+                return decls;
+            }
+
+            function parseCssBlocks(cssText) {
+                const src = String(cssText || "");
+                const blocks = {};
+                const media = {};
+                let i = 0;
+                while (i < src.length) {
+                    const openIdx = src.indexOf("{", i);
+                    if (openIdx < 0) break;
+                    const header = src.slice(i, openIdx).trim().replace(/\\s+/g, " ");
+                    let depth = 1;
+                    let j = openIdx + 1;
+                    while (j < src.length && depth > 0) {
+                        if (src[j] === "{") depth += 1;
+                        else if (src[j] === "}") depth -= 1;
+                        j += 1;
+                    }
+                    const inner = src.slice(openIdx + 1, j - 1);
+                    if (header.toLowerCase().startsWith("@media")) {
+                        const nested = parseCssBlocks(inner);
+                        media[header] = media[header] || {};
+                        for (const [sel, decls] of Object.entries(nested.blocks)) {
+                            media[header][sel] = Object.assign(media[header][sel] || {}, decls);
+                        }
+                    } else if (header) {
+                        blocks[header] = Object.assign(blocks[header] || {}, parseDeclarations(inner));
+                    }
+                    i = j;
+                }
+                return { blocks, media };
             }
 
             const styleEl = body.children.find((c) => c.tagName === "style");
             assert(styleEl, "embedded style element must exist");
-            const cssBlocks = parseCssBlocks(styleEl.textContent);
+            const parsedCss = parseCssBlocks(styleEl.textContent);
+            const cssBlocks = parsedCss.blocks;
+            const mediaBlocks = parsedCss.media;
 
             // Body must not hardcode min-width: 430px or 480px and must allow shrinking to 0.
             assert(!styleEl.textContent.includes("430px"), "stylesheet still has 430px");
@@ -3591,6 +3617,18 @@ class StatusWindowReflowTests(unittest.TestCase):
             assert.strictEqual(cssBlocks[".status-footer"]["display"], "flex");
             assert.strictEqual(cssBlocks[".status-footer"]["flex-wrap"], "wrap");
             assert.strictEqual(cssBlocks[".status-footer"]["min-width"], "0");
+            assert.strictEqual(cssBlocks[".status-btn"]["max-width"], "100%");
+            assert.strictEqual(cssBlocks[".status-btn"]["overflow-wrap"], "anywhere");
+
+            // Compact and zoomed viewports must unpin the footer and switch to document scrolling.
+            const compactMedia = mediaBlocks["@media (max-height: 360px), (max-width: 300px)"];
+            assert(compactMedia, "compact viewport @media rule must exist");
+            assert.strictEqual(compactMedia["html, body"]["height"], "auto");
+            assert.strictEqual(compactMedia["html, body"]["min-height"], "100%");
+            assert.strictEqual(compactMedia["html, body"]["overflow-y"], "auto");
+            assert.strictEqual(compactMedia["html, body"]["overflow-x"], "hidden");
+            assert.strictEqual(compactMedia[".status-main"]["flex"], "1 0 auto");
+            assert.strictEqual(compactMedia[".status-main"]["overflow-y"], "visible");
 
             const closeButton = statusState.closeButton;
             assert(closeButton, "Fechar button must exist");
@@ -3906,6 +3944,196 @@ window.addEventListener("load", () => {{
                 review_btn = next(b for b in item["buttons"] if b["text"] == "Review duplicates")
                 self.assertFalse(review_btn["highlighted"])
                 self.assertIsNone(review_btn["dataHighlighted"])
+
+    def test_rendered_status_window_unpins_footer_on_compact_and_zoomed_viewports(self):
+        browser = _find_chromium_binary()
+        if not browser:
+            self.skipTest("Chrome/Chromium is required to verify compact/zoomed reflow")
+
+        repo_root = Path(__file__).resolve().parent.parent
+        bootstrap_src = (repo_root / "zotero_sync_recognizer" / "bootstrap.js").read_text(encoding="utf-8")
+
+        six_button_snapshot = {
+            "state": "failed",
+            "stage": "Processando PDFs",
+            "progress": {"processed": 18, "total": 40},
+            "counts": {
+                "added": 2,
+                "existing": 16,
+                "pending": 3,
+                "pendingImports": 1,
+                "errors": 1,
+                "duplicateBlocks": 3,
+                "duplicateReview": 3,
+                "duplicateGroups": 4,
+                "titleReview": 2,
+                "noOcr": 2,
+            },
+            "lastError": (
+                "Falha ao importar pending.pdf — tempo limite excedido ao gravar anexo no servidor "
+                "WebDAV após três tentativas consecutivas em /mnt/webdav/Zotero/Psicologia_Clinica/"
+                "Avaliacao_Neuropsicologica_2026_Revisao_Completa_Final_v2.pdf"
+            ),
+            "updatedAt": "2026-12-16T11:30:00Z",
+        }
+
+        text_spacing_css = """
+* {
+  line-height: 1.5 !important;
+  letter-spacing: 0.12em !important;
+  word-spacing: 0.16em !important;
+}
+p {
+  margin-bottom: 2em !important;
+}
+"""
+
+        def build_compact_doc(locale: str, *, apply_text_spacing: bool = False) -> str:
+            extra_style = f"<style>{text_spacing_css}</style>" if apply_text_spacing else ""
+            return f"""<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Status</title>{extra_style}</head>
+<body>
+<script>
+const __prefs = new Map([["extensions.zotero-sync-recognizer.language", {json.dumps(locale)}]]);
+window.Zotero = {{
+  debug() {{}},
+  logError() {{}},
+  getMainWindows() {{ return []; }},
+  Prefs: {{
+    get: (k) => __prefs.get(k),
+    set: (k, v) => __prefs.set(k, v),
+  }},
+  Server: {{ Endpoints: {{}} }},
+  File: {{ getContentsAsync: async () => {json.dumps(json.dumps(six_button_snapshot))} }},
+}};
+window.IOUtils = {{ readUTF8: async () => {json.dumps(json.dumps(six_button_snapshot))} }};
+window.Services = {{ dirsvc: {{ get: () => ({{ path: "/tmp" }}) }} }};
+window.Ci = {{ nsIFile: {{}} }};
+</script>
+<script>
+{bootstrap_src}
+</script>
+<script>
+const statusState = {{
+  window: {{
+    document,
+    setInterval: () => 1,
+    clearInterval: () => {{}},
+    close: () => {{}},
+  }},
+  timer: null,
+  refreshing: false,
+}};
+buildStatusWindow(statusState);
+renderStatusWindow(statusState, {json.dumps(six_button_snapshot)}, 1797420660000);
+window.__compactMetrics = () => {{
+  const main = document.querySelector(".status-main");
+  const mainStyle = getComputedStyle(main);
+  const padTop = parseFloat(mainStyle.paddingTop) || 0;
+  const padBottom = parseFloat(mainStyle.paddingBottom) || 0;
+  const footer = document.querySelector(".status-footer");
+  const buttons = Array.from(footer.querySelectorAll("button:not([hidden])")).map((b) => {{
+    b.scrollIntoView({{ block: "end", inline: "nearest" }});
+    const r = b.getBoundingClientRect();
+    return {{
+      text: b.textContent,
+      left: Math.round(r.left),
+      right: Math.round(r.right),
+      top: Math.round(r.top),
+      bottom: Math.round(r.bottom),
+      width: Math.round(r.width),
+      height: Math.round(r.height),
+      scrollY: Math.round(window.scrollY),
+    }};
+  }});
+  window.scrollTo(0, 0);
+  return {{
+    viewportWidth: window.innerWidth,
+    viewportHeight: window.innerHeight,
+    docScrollWidth: document.documentElement.scrollWidth,
+    docClientWidth: document.documentElement.clientWidth,
+    docScrollHeight: document.documentElement.scrollHeight,
+    docClientHeight: document.documentElement.clientHeight,
+    mainOverflowY: mainStyle.overflowY,
+    mainClientHeight: main.clientHeight,
+    mainInnerHeight: Math.round(main.clientHeight - padTop - padBottom),
+    buttons,
+  }};
+}};
+</script>
+</body>
+</html>
+"""
+
+        cases = [
+            ("zoom200_en", 280, 215, "en", False),
+            ("zoom200_pt_br", 280, 215, "pt-BR", False),
+            ("reflow_320x256_pt_br_spacing", 320, 256, "pt-BR", True),
+        ]
+        iframes = "\n".join(
+            f'<iframe id="{cid}" srcdoc="{html.escape(build_compact_doc(loc, apply_text_spacing=spacing), quote=True)}" '
+            f'style="width:{w}px;height:{h}px;border:0;display:block;"></iframe>'
+            for cid, w, h, loc, spacing in cases
+        )
+        metrics_entries = ",\n".join(
+            f'    {cid}: document.getElementById("{cid}").contentWindow.__compactMetrics()'
+            for cid, _, _, _, _ in cases
+        )
+        wrapper_html = f"""<!doctype html>
+<html><body style="margin:0;">
+{iframes}
+<script>
+window.addEventListener("load", () => {{
+  const payload = {{
+{metrics_entries}
+  }};
+  document.documentElement.dataset.metrics = JSON.stringify(payload);
+}});
+</script>
+</body></html>
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            wrapper_path = Path(tmp) / "compact_viewport_check.html"
+            wrapper_path.write_text(wrapper_html, encoding="utf-8")
+            proc = _run_headless_chromium_dump_dom(browser, wrapper_path)
+
+        self.assertEqual(proc.returncode, 0, f"Headless browser failed:\n{proc.stderr}")
+        match = re.search(r'data-metrics="([^"]+)"', proc.stdout)
+        self.assertIsNotNone(match, "Headless browser did not emit compact viewport metrics")
+        metrics = json.loads(html.unescape(match.group(1)))
+
+        for cid, width, height, _loc, _spacing in cases:
+            item = metrics[cid]
+            with self.subTest(case=cid):
+                self.assertEqual(item["mainOverflowY"], "visible", f"{cid}: .status-main must expand naturally ({item})")
+                self.assertGreater(item["mainInnerHeight"], 0, f"{cid}: .status-main inner height collapsed ({item})")
+                self.assertLessEqual(
+                    item["docScrollWidth"],
+                    item["docClientWidth"],
+                    f"{cid}: horizontal overflow detected ({item})",
+                )
+                self.assertGreater(
+                    item["docScrollHeight"],
+                    item["docClientHeight"],
+                    f"{cid}: document must be vertically scrollable ({item})",
+                )
+                self.assertEqual(len(item["buttons"]), 6, f"{cid}: expected 6 visible footer buttons ({item})")
+                for btn in item["buttons"]:
+                    self.assertGreater(btn["width"], 0)
+                    self.assertGreater(btn["height"], 0)
+                    self.assertGreaterEqual(btn["left"], 0, f"{cid}: button {btn['text']} clipped left ({btn})")
+                    self.assertLessEqual(
+                        btn["right"],
+                        item["docClientWidth"],
+                        f"{cid}: button {btn['text']} clipped right ({btn})",
+                    )
+                    self.assertGreaterEqual(btn["top"], 0, f"{cid}: button {btn['text']} clipped top when scrolled ({btn})")
+                    self.assertLessEqual(
+                        btn["bottom"],
+                        height,
+                        f"{cid}: button {btn['text']} clipped bottom when scrolled ({btn})",
+                    )
 
     def test_rendered_dismiss_button_meets_target_size_and_returns_focus(self):
         browser = _find_chromium_binary()
